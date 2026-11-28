@@ -1,9 +1,12 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using VardyParty.Auth;
 using VardyParty.Catalog;
+using VardyParty.Kernel;
 using VardyParty.Playback;
 using VardyParty.Ports;
+using VardyParty.Presentation;
 using VardyParty.Streaming;
 
 namespace VardyParty.Hosting;
@@ -118,6 +121,25 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
                 client.Timeout = TimeSpan.FromMinutes(15);
             })
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));
+
+        services.TryAddSingleton<ILocalServicePackageApplier, NullLocalServicePackageApplier>();
+        services.TryAddSingleton<ILocalServiceUpdateService, NullLocalServiceUpdateService>();
+
+        services.AddHttpClient(LocalServiceUpdateService.HttpClientName)
+            .AddHttpMessageHandler<Auth0ApiTokenHandler>()
+            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, ignoreSslCertificateErrors))
+            .ConfigureHttpClient((sp, client) =>
+            {
+                var baseUrl = sp.GetRequiredService<IOptions<APISettings>>().Value.HeadlessBaseUrl
+                    ?.Trim()
+                    .TrimEnd('/');
+                if (!string.IsNullOrWhiteSpace(baseUrl))
+                {
+                    client.BaseAddress = new Uri(baseUrl + "/");
+                }
+
+                client.Timeout = TimeSpan.FromMinutes(15);
+            });
 
         return services;
     }

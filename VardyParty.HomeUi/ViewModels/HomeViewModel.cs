@@ -50,9 +50,12 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private bool _pendingClearResolving;
     private bool _pendingResetScores;
     private readonly IDesktopUpdateService _updates;
+    private readonly ILocalServiceUpdateService _localServiceUpdates;
     private readonly IRemoteComputeController? _remote;
     private readonly IReadOnlySet<string> _leagueAcronyms;
     private DesktopUpdateOffer? _offer;
+    private LocalServiceUpdateOffer? _localServiceOffer;
+    private bool _localServiceUpdateBusy;
     private bool _updateBusy;
 
     /// <summary>
@@ -90,6 +93,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         SelectionState selection,
         ILogger<HomeViewModel> logger,
         IDesktopUpdateService updates,
+        ILocalServiceUpdateService? localServiceUpdates = null,
         IRemoteComputeController? remoteCompute = null,
         Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null)
     {
@@ -103,6 +107,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _selection = selection ?? throw new ArgumentNullException(nameof(selection));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _updates = updates ?? throw new ArgumentNullException(nameof(updates));
+        _localServiceUpdates = localServiceUpdates ?? new NullLocalServiceUpdateService();
         _remote = remoteCompute;
         _leagueAcronyms = LeagueDisplayName.AcronymSet(gamesApi?.Value?.LeagueAcronyms);
         if (_remote is not null)
@@ -116,6 +121,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _updates.OfferChanged += OnUpdateOfferChanged;
         _updates.ApplyFailed += OnUpdateApplyFailed;
         _updates.Start();
+        _localServiceUpdates.OfferChanged += OnLocalServiceUpdateOfferChanged;
+        _localServiceUpdates.ApplyFailed += OnLocalServiceUpdateApplyFailed;
+        _localServiceUpdates.Start();
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -583,12 +591,27 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public bool HasUpdateAvailable => _offer is not null;
 
+    public bool HasAnyUpdateAvailable => HasUpdateAvailable || HasLocalServiceUpdateAvailable;
+
     public bool ShowUpdateButton => HasUpdateAvailable;
 
     public bool UpdateIdle => !_updateBusy;
 
     public string UpdateButtonLabel =>
         _updateBusy ? "Updating…" : "Update";
+
+    public bool HasLocalServiceUpdateAvailable => _localServiceOffer is not null;
+
+    public bool ShowLocalServiceUpdateButton => HasLocalServiceUpdateAvailable;
+
+    public bool LocalServiceUpdateIdle => !_localServiceUpdateBusy;
+
+    public string LocalServiceUpdateButtonLabel =>
+        _localServiceUpdateBusy
+            ? "Updating Local Service…"
+            : _localServiceOffer is null
+                ? "Update Local Service"
+                : $"Update Local Service {_localServiceOffer.Version}";
 
     public void RequestUpdate()
     {
@@ -602,6 +625,20 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _updateBusy = true;
         RaiseUpdateUi();
         _ = InstallUpdateAsync(offer);
+    }
+
+    public void RequestLocalServiceUpdate()
+    {
+        var offer = _localServiceOffer;
+        if (offer is null || _localServiceUpdateBusy)
+        {
+            return;
+        }
+
+        _sounds.Play(UiSound.Select);
+        _localServiceUpdateBusy = true;
+        RaiseLocalServiceUpdateUi();
+        _ = InstallLocalServiceUpdateAsync(offer);
     }
 
     private async Task InstallUpdateAsync(DesktopUpdateOffer offer)
@@ -630,6 +667,32 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private async Task InstallLocalServiceUpdateAsync(LocalServiceUpdateOffer offer)
+    {
+        try
+        {
+            await _localServiceUpdates.InstallAsync(offer, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "LocalService update install failed");
+            SetError("Could not update Local Service.");
+        }
+        finally
+        {
+            lock (_pendingLock)
+            {
+                _pendingUpdateUi.Enqueue(() =>
+                {
+                    _localServiceUpdateBusy = false;
+                    RaiseLocalServiceUpdateUi();
+                });
+            }
+
+            NotifyWorkQueued();
+        }
+    }
+
     private void OnUpdateOfferChanged(DesktopUpdateOffer? offer)
     {
         lock (_pendingLock)
@@ -644,12 +707,46 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         NotifyWorkQueued();
     }
 
+    private void OnLocalServiceUpdateOfferChanged(LocalServiceUpdateOffer? offer)
+    {
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(() =>
+            {
+                _localServiceOffer = offer;
+                RaiseLocalServiceUpdateUi();
+            });
+        }
+
+        NotifyWorkQueued();
+    }
+
+    private void OnLocalServiceUpdateApplyFailed(string message)
+    {
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(() => SetError(message));
+        }
+
+        NotifyWorkQueued();
+    }
+
     private void RaiseUpdateUi()
     {
         Raise(nameof(HasUpdateAvailable));
+        Raise(nameof(HasAnyUpdateAvailable));
         Raise(nameof(ShowUpdateButton));
         Raise(nameof(UpdateIdle));
         Raise(nameof(UpdateButtonLabel));
+    }
+
+    private void RaiseLocalServiceUpdateUi()
+    {
+        Raise(nameof(HasLocalServiceUpdateAvailable));
+        Raise(nameof(HasAnyUpdateAvailable));
+        Raise(nameof(ShowLocalServiceUpdateButton));
+        Raise(nameof(LocalServiceUpdateIdle));
+        Raise(nameof(LocalServiceUpdateButtonLabel));
     }
 
     /// <summary>Focus landed on a card or menu item (throttled tick).</summary>
@@ -677,6 +774,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _leagueFilter.Changed -= OnFilterChanged;
         _updates.OfferChanged -= OnUpdateOfferChanged;
         _updates.ApplyFailed -= OnUpdateApplyFailed;
+        _localServiceUpdates.OfferChanged -= OnLocalServiceUpdateOfferChanged;
+        _localServiceUpdates.ApplyFailed -= OnLocalServiceUpdateApplyFailed;
         if (_remote is not null)
         {
             _remote.Changed -= OnRemoteComputeChanged;

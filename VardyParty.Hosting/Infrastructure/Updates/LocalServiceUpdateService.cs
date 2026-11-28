@@ -1,0 +1,224 @@
+using System.Net.Http.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using VardyParty.Kernel;
+using VardyParty.Presentation;
+using VardyParty.Streaming;
+
+namespace VardyParty.Hosting;
+
+/// <summary>
+/// Polls the Auth0 API helper catalog and offers same-machine LocalService updates.
+/// </summary>
+public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDisposable
+{
+    public const string HttpClientName = "LocalServiceHelperApi";
+
+    private static readonly TimeSpan PollInterval = TimeSpan.FromHours(6);
+    private static readonly TimeSpan FirstCheckDelay = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan HealthProbeTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan HealthProbeInterval = TimeSpan.FromSeconds(2);
+
+    private readonly IHttpClientFactory _http;
+    private readonly ILocalLanPlayService _localService;
+    private readonly ILocalServicePackageApplier _applier;
+    private readonly IOptions<APISettings> _api;
+    private readonly ILogger<LocalServiceUpdateService> _logger;
+    private readonly DesktopUpdatePlatform? _platform;
+    private Timer? _timer;
+    private int _started;
+    private int _checking;
+
+    public LocalServiceUpdateService(
+        IHttpClientFactory http,
+        ILocalLanPlayService localService,
+        ILocalServicePackageApplier applier,
+        IOptions<APISettings> api,
+        ILogger<LocalServiceUpdateService> logger)
+    {
+        _http = http;
+        _localService = localService;
+        _applier = applier;
+        _api = api;
+        _logger = logger;
+        _platform = DesktopUpdatePolicy.DetectPlatform();
+    }
+
+    public LocalServiceUpdateOffer? Offer { get; private set; }
+
+    public event Action<LocalServiceUpdateOffer?>? OfferChanged;
+
+    public event Action<string>? ApplyFailed;
+
+    public void Start()
+    {
+        if (_platform is null
+            || !_applier.CanApply(_platform.Value)
+            || Interlocked.Exchange(ref _started, 1) != 0)
+        {
+            return;
+        }
+
+        _timer = new Timer(OnTick, null, FirstCheckDelay, PollInterval);
+    }
+
+    public async Task InstallAsync(LocalServiceUpdateOffer offer, CancellationToken cancellationToken)
+    {
+        var apiBase = _api.Value.HeadlessBaseUrl?.Trim().TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(apiBase))
+        {
+            throw new InvalidOperationException("Api:HeadlessBaseUrl is not configured.");
+        }
+
+        var downloadUrl = apiBase + offer.DownloadPath;
+        if (!LocalServiceUpdatePolicy.IsAllowedApiDownloadUrl(downloadUrl, apiBase))
+        {
+            throw new InvalidOperationException("LocalService update download URL is not the configured API host.");
+        }
+
+        var destDir = Path.Combine(Path.GetTempPath(), "VardyParty");
+        Directory.CreateDirectory(destDir);
+        var dest = Path.Combine(destDir, offer.AssetFileName);
+        _logger.LogInformation(
+            "Downloading LocalService update {Version} to {Path}",
+            offer.Version,
+            dest);
+
+        var client = _http.CreateClient(HttpClientName);
+        await using (var remote = await client.GetStreamAsync(downloadUrl, cancellationToken).ConfigureAwait(false))
+        await using (var local = File.Create(dest))
+        {
+            await CopyCappedAsync(remote, local, cancellationToken).ConfigureAwait(false);
+        }
+
+        await _applier.ApplyAsync(dest, offer, cancellationToken).ConfigureAwait(false);
+        await WaitForVersionAsync(offer.Version, cancellationToken).ConfigureAwait(false);
+        Offer = null;
+        OfferChanged?.Invoke(null);
+    }
+
+    public void Dispose() => _timer?.Dispose();
+
+    private async void OnTick(object? _)
+    {
+        if (Interlocked.Exchange(ref _checking, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await CheckAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "LocalService helper catalog check failed");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _checking, 0);
+        }
+    }
+
+    internal async Task CheckAsync(CancellationToken cancellationToken = default)
+    {
+        if (_platform is null || !_applier.CanApply(_platform.Value))
+        {
+            return;
+        }
+
+        var baseUrl = await _localService.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
+        if (!LocalServiceUpdatePolicy.IsSameMachineHost(baseUrl))
+        {
+            ClearOffer();
+            return;
+        }
+
+        var installed = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var client = _http.CreateClient(HttpClientName);
+        var catalog = await client.GetFromJsonAsync<HelpersCatalogResponse>(
+                LocalServiceUpdatePolicy.CatalogPath,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (catalog is null)
+        {
+            return;
+        }
+
+        var offer = LocalServiceUpdatePolicy.SelectOffer(catalog, installed, _platform.Value);
+        if (Equals(Offer, offer))
+        {
+            return;
+        }
+
+        Offer = offer;
+        OfferChanged?.Invoke(offer);
+        if (offer is not null)
+        {
+            _logger.LogInformation(
+                "LocalService update available: {Version} (installed {Installed})",
+                offer.Version,
+                installed ?? "(unknown)");
+        }
+    }
+
+    private void ClearOffer()
+    {
+        if (Offer is null)
+        {
+            return;
+        }
+
+        Offer = null;
+        OfferChanged?.Invoke(null);
+    }
+
+    private async Task WaitForVersionAsync(string expected, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow + HealthProbeTimeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var version = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(version)
+                && string.Equals(version.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("LocalService is now reporting {Version}", version);
+                return;
+            }
+
+            await Task.Delay(HealthProbeInterval, cancellationToken).ConfigureAwait(false);
+        }
+
+        var message = $"LocalService did not report version {expected} after the update.";
+        _logger.LogWarning("{Message}", message);
+        ApplyFailed?.Invoke(message);
+        throw new InvalidOperationException(message);
+    }
+
+    private static async Task CopyCappedAsync(System.IO.Stream remote, System.IO.Stream local, CancellationToken cancellationToken)
+    {
+        var remaining = DesktopUpdateDownload.MaxAssetBytes;
+        var buffer = new byte[81920];
+        while (true)
+        {
+            var read = await remote.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
+                .ConfigureAwait(false);
+            if (read == 0)
+            {
+                return;
+            }
+
+            remaining -= read;
+            if (remaining < 0)
+            {
+                throw new InvalidOperationException("LocalService update asset exceeds the download size cap.");
+            }
+
+            await local.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+    }
+}
