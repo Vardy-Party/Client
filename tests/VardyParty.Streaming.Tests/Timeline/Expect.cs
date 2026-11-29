@@ -277,6 +277,27 @@ internal static class Expect
         $"pool (channel numbers) starts {string.Join(", ", keys.Select((k, i) => $"#{i + 1} {k}"))}",
         t => t.Pool.Take(keys.Length).SequenceEqual(keys) ? null : $"pool is {string.Join(", ", t.Pool)}");
 
+    /// <summary>A row is Healthy in the pool by scenario time (mid-game host recovery).</summary>
+    public static Expectation InPoolBy(string key, double by) => new(
+        $"{key} in the pool by t+{by}s",
+        t =>
+        {
+            var hit = t.Results.FirstOrDefault(r =>
+                r.Key == key && r.Status == StreamResolutionStatus.Healthy && r.At <= by + Eps);
+            return hit is not null ? null : t.Results.Any(r => r.Key == key && r.Status == StreamResolutionStatus.Healthy)
+                ? $"{key} healthy at {Fmt(t.Results.First(r => r.Key == key && r.Status == StreamResolutionStatus.Healthy).At)}"
+                : $"{key} never Healthy (results: {string.Join(", ", t.Results.Where(r => r.Key == key).Select(r => $"{r.Status}@{Fmt(r.At)}"))})";
+        });
+
+    /// <summary>At least <paramref name="n"/> Healthy rows have joined by scenario time.</summary>
+    public static Expectation PoolSizeAtLeastBy(int n, double by) => new(
+        $"at least {n} Healthy in the pool by t+{by}s",
+        t =>
+        {
+            var count = t.Results.Count(r => r.Status == StreamResolutionStatus.Healthy && r.At <= by + Eps);
+            return count >= n ? null : $"only {count} Healthy by then";
+        });
+
     // ---- LocalService load (rules 2-3) ----
 
     /// <summary>Rule 3: LocalService never runs more than <paramref name="n"/> <c>POST /mp</c> at once.</summary>

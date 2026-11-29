@@ -26,6 +26,103 @@ public class LivePageRefreshPolicyTests
         Assert.True(LivePageRefreshPolicy.KeepScanning(working));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void DelayBeforeNextSweep_ScanningWithImminentKickoff_WaitsOnlyUntilKickoff(int working)
+    {
+        // Arrange — kickoff sooner than ScanFloor while still hunting a backup.
+        var untilKickoff = TimeSpan.FromSeconds(12);
+
+        // Act
+        var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(working, untilKickoff, viewerInPlayer: true);
+
+        // Assert — viewer-first: ask as soon as pages may come online at kickoff.
+        Assert.Equal(untilKickoff, delay);
+        Assert.True(LivePageRefreshPolicy.KeepScanning(working));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void DelayBeforeNextSweep_Scanning_KickoffExactlyScanFloor_DoesNotShorten(int working)
+    {
+        // Arrange — boundary: shorten only when untilKickoff < ScanFloor, not ==.
+        var untilKickoff = LivePageRefreshPolicy.ScanFloor;
+
+        // Act
+        var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(working, untilKickoff, viewerInPlayer: true);
+
+        // Assert — waiting a full ScanFloor lands the ask at kickoff; do not special-case equality.
+        Assert.Equal(LivePageRefreshPolicy.ScanFloor, delay);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void DelayBeforeNextSweep_Scanning_PastKickoff_StillUsesScanFloor(int working)
+    {
+        // Arrange — untilKickoff is Zero after kickoff; must not collapse to a zero delay hammer.
+        // Act
+        var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(working, TimeSpan.Zero, viewerInPlayer: true);
+
+        // Assert
+        Assert.Equal(LivePageRefreshPolicy.ScanFloor, delay);
+    }
+
+    [Fact]
+    public void DelayBeforeNextSweep_Backup_KickoffExactlyRestAfterBackup_DoesNotShortenToKickoff()
+    {
+        // Arrange — boundary: kickoff special-case is untilKickoff < RestAfterBackup.
+        var untilKickoff = LivePageRefreshPolicy.RestAfterBackup;
+
+        // Act
+        var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(2, untilKickoff, viewerInPlayer: true);
+
+        // Assert
+        Assert.Equal(LivePageRefreshPolicy.RestAfterBackup, delay);
+    }
+
+    [Fact]
+    public void KeepScanning_IsStrictlyFewerThanTwo()
+    {
+        Assert.True(LivePageRefreshPolicy.KeepScanning(0));
+        Assert.True(LivePageRefreshPolicy.KeepScanning(1));
+        Assert.False(LivePageRefreshPolicy.KeepScanning(2));
+        Assert.False(LivePageRefreshPolicy.KeepScanning(3));
+    }
+
+    [Fact]
+    public void PagesToAskAgain_AllPagesOnCdnWait_ReturnsEmpty()
+    {
+        // Arrange — sweep must yield entirely to the CDN loop.
+        var a = Page("https://fb.example/a", source: "fb", status: "ready", channel: "A");
+        var b = Page("https://mp.example/b", source: "mp", status: "ready", channel: "B");
+
+        // Act
+        var pages = LivePageRefreshPolicy.PagesToAskAgain([a, b], waitingOnCdnRecheck: [a, b]);
+
+        // Assert
+        Assert.Empty(pages);
+    }
+
+    [Fact]
+    public void PagesToAskAgain_DuplicateUrlsCollapsed_MpStillFirst()
+    {
+        // Arrange — same FB URL twice plus an MP page later in catalog order.
+        var fb1 = Page("https://fb.example/same", source: "fb", status: "ready", channel: "One");
+        var fb2 = Page("https://fb.example/same", source: "fb", status: "ready", channel: "Two");
+        var mp = Page("https://mp.example/late", source: "mp", status: "ready", channel: "");
+
+        // Act
+        var pages = LivePageRefreshPolicy.PagesToAskAgain([fb1, fb2, mp]);
+
+        // Assert — one FB row; MP still ahead of FB despite catalog order.
+        Assert.Equal(2, pages.Count);
+        Assert.Equal("https://mp.example/late", pages[0].Url);
+        Assert.Equal("https://fb.example/same", pages[1].Url);
+    }
+
     [Fact]
     public void DelayBeforeNextSweep_TwoStreams_RestsFiveMinutes()
     {
@@ -129,17 +226,17 @@ public class LivePageRefreshPolicyTests
         // Act
         var pages = LivePageRefreshPolicy.PagesToAskAgain([fbLive, fbCountdown, mpChipA, mpChipB]);
 
-        // Assert — a playable FB page is asked again, so a later sweep can see it die.
-        // Countdown is asked with the API flag cleared. Both MP chips are one unlabeled page.
+        // Assert — v2/MP seeds are asked before FB (viewer-first). Countdown is asked with
+        // the API flag cleared. Both MP chips are one unlabeled page.
         Assert.Equal(3, pages.Count);
-        Assert.Equal("https://fb.example/live", pages[0].Url);
-        Assert.False(pages[0].IsCountdown);
-        Assert.Equal("https://fb.example/soon", pages[1].Url);
+        Assert.Equal("https://mp.example/match", pages[0].Url);
+        Assert.True(pages[0].RequiresV2StreamSelection);
+        Assert.True(string.IsNullOrEmpty(pages[0].PlayerStream));
+        Assert.Empty(pages[0].PlayerStreams);
+        Assert.Equal("https://fb.example/live", pages[1].Url);
         Assert.False(pages[1].IsCountdown);
-        Assert.Equal("https://mp.example/match", pages[2].Url);
-        Assert.True(pages[2].RequiresV2StreamSelection);
-        Assert.True(string.IsNullOrEmpty(pages[2].PlayerStream));
-        Assert.Empty(pages[2].PlayerStreams);
+        Assert.Equal("https://fb.example/soon", pages[2].Url);
+        Assert.False(pages[2].IsCountdown);
         Assert.Equal(1, LivePageRefreshPolicy.SlotsPerSweep);
     }
 

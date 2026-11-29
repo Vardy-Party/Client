@@ -155,9 +155,10 @@ public class CdnReachabilityPolicyTests
     }
 
     [Fact]
-    public void RecheckDelay_NoBackup_OnlyTheFirstRecheckIs30s()
+    public void RecheckDelay_NoBackup_StaysOnThirtySecondsUntilABackupExists()
     {
-        // Arrange - Jon, 13 Nov 2026: a shorter first recheck while there is no backup.
+        // Arrange — viewer-first: while fewer than two streams work, do not climb the
+        // 5/10-minute ladder (a page that only answers around kickoff would wait ~10 min).
         var attempts = new[] { 0, 1, 2, 9 };
 
         // Act
@@ -165,8 +166,21 @@ public class CdnReachabilityPolicyTests
         var withBackup = attempts.Select(a => CdnReachabilityPolicy.RecheckDelay(a, noBackup: false)).ToArray();
 
         // Assert
-        Assert.Equal([TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)], noBackup);
+        Assert.All(noBackup, d => Assert.Equal(CdnReachabilityPolicy.FirstRecheckWithoutBackup, d));
         Assert.Equal(attempts.Select(CdnReachabilityPolicy.RecheckDelay), withBackup);
+        Assert.Equal(
+            [TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)],
+            withBackup);
+    }
+
+    [Fact]
+    public void RecheckDelay_NoBackupFlagIsPerCall_NotStickyAcrossAttempts()
+    {
+        // Arrange — trap: attempt index alone must not keep the short floor once a backup exists.
+        // Act / Assert — attempt 2 with backup is 10m even if earlier attempts used noBackup.
+        Assert.Equal(CdnReachabilityPolicy.FirstRecheckWithoutBackup, CdnReachabilityPolicy.RecheckDelay(2, noBackup: true));
+        Assert.Equal(TimeSpan.FromMinutes(10), CdnReachabilityPolicy.RecheckDelay(2, noBackup: false));
+        Assert.Equal(TimeSpan.FromMinutes(2), CdnReachabilityPolicy.RecheckDelay(0, noBackup: false));
     }
 
     [Fact]

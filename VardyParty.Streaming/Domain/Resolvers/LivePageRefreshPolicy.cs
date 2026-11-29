@@ -34,14 +34,20 @@ public static class LivePageRefreshPolicy
 
     /// <summary>
     /// How long to wait before the next sweep. <see cref="ScanFloor"/> while fewer
-    /// than two streams work. Five minutes once a backup is in hand, unless the
-    /// viewer is already watching and kickoff is sooner than that rest: that sweep
-    /// starts when the game starts.
+    /// than two streams work, shortened to <paramref name="untilKickoff"/> when kickoff
+    /// is sooner so the ask lands as pages may come online. Five minutes once a backup
+    /// is in hand, unless the viewer is already watching and kickoff is sooner than that
+    /// rest: that sweep starts when the game starts.
     /// </summary>
     public static TimeSpan DelayBeforeNextSweep(int workingStreams, TimeSpan untilKickoff, bool viewerInPlayer)
     {
         if (KeepScanning(workingStreams))
+        {
+            // Viewer-first: do not sleep a full ScanFloor past an imminent kickoff.
+            if (untilKickoff > TimeSpan.Zero && untilKickoff < ScanFloor)
+                return untilKickoff;
             return ScanFloor;
+        }
 
         if (viewerInPlayer && untilKickoff > TimeSpan.Zero && untilKickoff < RestAfterBackup)
             return untilKickoff;
@@ -88,7 +94,8 @@ public static class LivePageRefreshPolicy
         }
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pages = new List<StreamModel>();
+        var mpFirst = new List<StreamModel>();
+        var fbRest = new List<StreamModel>();
         foreach (var row in catalogRows)
         {
             if (string.IsNullOrWhiteSpace(row.Url))
@@ -101,10 +108,20 @@ public static class LivePageRefreshPolicy
             if (waiting != null && waiting.Contains(key))
                 continue;
 
-            pages.Add(CopyForLocalAsk(row));
+            var copy = CopyForLocalAsk(row);
+            // Viewer-first: re-ask v2/MP seeds before FB so a page that just came
+            // online is not stuck behind dozens of dead FB rows in catalog order.
+            if (row.RequiresV2StreamSelection)
+                mpFirst.Add(copy);
+            else
+                fbRest.Add(copy);
         }
 
-        return pages;
+        if (mpFirst.Count == 0)
+            return fbRest;
+
+        mpFirst.AddRange(fbRest);
+        return mpFirst;
     }
 
     /// <summary>

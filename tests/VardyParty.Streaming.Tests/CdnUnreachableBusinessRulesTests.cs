@@ -299,6 +299,9 @@ public class CdnUnreachableBusinessRulesTests
         var recheckDelays = new List<TimeSpan>();
         var lsDelays = new List<TimeSpan>();
         sut.DelayAsync = (d, _) => { lock (lsDelays) lsDelays.Add(d); return Task.CompletedTask; };
+        // Sweep overlaps the first pass; without a stub it sleeps real ScanFloor seconds
+        // while CDN rechecks advance a fake clock and StartAsync's finally awaits the sweep.
+        sut.LiveRefreshDelayAsync = (_, _) => Task.CompletedTask;
         sut.CdnRecheckDelayAsync = (d, _) =>
         {
             lock (recheckDelays) recheckDelays.Add(d);
@@ -390,10 +393,12 @@ public class CdnUnreachableBusinessRulesTests
     }
 
     [Fact]
-    public async Task Orchestrator_CdnStaysUnreachable_NoBackup_Rechecks30sFiveThenTen_UntilGameNoLongerLive_NeverReportedOrDropped()
+    public async Task Orchestrator_CdnStaysUnreachable_NoBackup_RechecksEvery30s_UntilGameNoLongerLive_NeverReportedOrDropped()
     {
         var kickOff = new DateTime(2026, 10, 31, 19, 0, 0, DateTimeKind.Utc);
-        var now = kickOff.AddMinutes(2);
+        // Start near the end of the live window so a handful of 30s rechecks finish the session
+        // (a 4h window of 30s steps with an overlapping sweep livelocks under CompletedTask delays).
+        var now = kickOff + CdnReachabilityPolicy.MaxLiveWindow - TimeSpan.FromMinutes(2);
         var stream = CreateStream();
         var resolves = 0;
         var (sut, reports, recheckDelays, _) = Orchestrator(
@@ -404,10 +409,10 @@ public class CdnUnreachableBusinessRulesTests
 
         var outcome = await sut.StartAsync(LiveGame(kickOff), _fixture.GetMock<IPlaybackLauncher>().Object);
 
-        // The shorter wait replaces only the first recheck; the back-off then carries on.
-        Assert.Equal(TimeSpan.FromSeconds(30), recheckDelays[0]);
-        Assert.Equal(TimeSpan.FromMinutes(5), recheckDelays[1]);
-        Assert.All(recheckDelays.Skip(2), d => Assert.Equal(TimeSpan.FromMinutes(10), d));
+        // Viewer-first: while no backup exists, every recheck stays on the 30s floor
+        // (not 5/10 min) so a late-online page is not parked for ~10 minutes.
+        Assert.NotEmpty(recheckDelays);
+        Assert.All(recheckDelays, d => Assert.Equal(CdnReachabilityPolicy.FirstRecheckWithoutBackup, d));
         Assert.True(now > kickOff + CdnReachabilityPolicy.MaxLiveWindow);
         // One recheck per wait that ended while the game was still live.
         Assert.Equal(recheckDelays.Count, resolves);

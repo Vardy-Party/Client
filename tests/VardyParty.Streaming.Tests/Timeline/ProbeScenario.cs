@@ -188,7 +188,14 @@ internal sealed class MpScript
 }
 
 /// <param name="Retry">What LocalService does with the row's second and later <c>/play</c> (a re-queue pass); null repeats <paramref name="Play"/>.</param>
-internal sealed record RowSpec(string Id, PlayScript? Play, MpScript? Mp, int Run = 1, PlayScript? Retry = null)
+internal sealed record RowSpec(
+    string Id,
+    PlayScript? Play,
+    MpScript? Mp,
+    int Run = 1,
+    PlayScript? Retry = null,
+    /// <summary>Scenario seconds after which LocalService answers with the real script; before that the page is dark (no playlist).</summary>
+    double? OnlineFrom = null)
 {
     public bool IsMp => Mp is not null;
 }
@@ -238,10 +245,31 @@ internal sealed class ProbeScenario
         return this;
     }
 
-    /// <summary>An FB row; <paramref name="retry"/> answers its later <c>/play</c>s (e.g. a re-queue pass).</summary>
-    public ProbeScenario Fb(string id, PlayScript script, PlayScript? retry = null)
+    /// <summary>
+    /// Kickoff as scenario seconds (t+). Finding may start before or after; used with
+    /// <see cref="OnlineFrom"/> scripts and viewer-first expectations.
+    /// </summary>
+    public double? KickoffAt { get; private set; }
+
+    /// <summary>While scenario time is before this, every /play and health check is CDN unreachable (TCP/IP block).</summary>
+    public double? TcpBlockUntil { get; private set; }
+
+    public ProbeScenario KickoffAtSeconds(double seconds)
     {
-        _rows.Add(new RowSpec(id, script, null, Run, retry));
+        KickoffAt = seconds;
+        return this;
+    }
+
+    public ProbeScenario TcpBlockedUntil(double seconds)
+    {
+        TcpBlockUntil = seconds;
+        return this;
+    }
+
+    /// <summary>An FB row; <paramref name="retry"/> answers its later <c>/play</c>s (e.g. a re-queue pass).</summary>
+    public ProbeScenario Fb(string id, PlayScript script, PlayScript? retry = null, double? onlineFrom = null)
+    {
+        _rows.Add(new RowSpec(id, script, null, Run, retry, onlineFrom));
         return this;
     }
 
@@ -253,9 +281,9 @@ internal sealed class ProbeScenario
     }
 
     /// <summary>An unlabeled catalog MP row (V2 page; LocalService discovers the chips).</summary>
-    public ProbeScenario Mp(string id, MpScript script)
+    public ProbeScenario Mp(string id, MpScript script, double? onlineFrom = null)
     {
-        _rows.Add(new RowSpec(id, null, script, Run));
+        _rows.Add(new RowSpec(id, null, script, Run, OnlineFrom: onlineFrom));
         return this;
     }
 
@@ -290,6 +318,33 @@ internal sealed class ProbeScenario
     {
         ReResolveDeferredAfter = 0;
         CdnRecheckFromPolicy = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Keep applying <see cref="CdnReachabilityPolicy.RecheckDelay(int, bool)"/> rounds until
+    /// deferred CDN rows clear or the horizon ends (models the orchestrator loop).
+    /// </summary>
+    public bool CdnRecheckLoop { get; private set; }
+
+    public ProbeScenario ThenCdnRecheckLoop()
+    {
+        ReResolveDeferredAfter = 0;
+        CdnRecheckFromPolicy = true;
+        CdnRecheckLoop = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Model the orchestrator's live-page sweep after the first pass: re-ask catalog pages
+    /// that are not yet in the pool on <see cref="LivePageRefreshPolicy"/> delays so a v1
+    /// host that comes online mid-game can join.
+    /// </summary>
+    public bool LiveSweep { get; private set; }
+
+    public ProbeScenario WithLiveSweep()
+    {
+        LiveSweep = true;
         return this;
     }
 

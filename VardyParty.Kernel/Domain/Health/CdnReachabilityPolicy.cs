@@ -78,12 +78,14 @@ public static class CdnReachabilityPolicy
         RecheckDelays[Math.Clamp(attempt, 0, RecheckDelays.Count - 1)];
 
     /// <summary>
-    /// The delay before recheck number <paramref name="attempt"/> (0-based): the first one is
-    /// <see cref="FirstRecheckWithoutBackup"/> while <paramref name="noBackup"/> (the viewer has
-    /// fewer than two playable streams); otherwise, and for every later one, <see cref="RecheckDelays"/>.
+    /// The delay before recheck number <paramref name="attempt"/> (0-based).
+    /// While <paramref name="noBackup"/> (fewer than two playable streams), every attempt uses
+    /// <see cref="FirstRecheckWithoutBackup"/> so a page that only becomes reachable around
+    /// kickoff is not parked on the 5/10-minute ladder. Once a backup exists, the full
+    /// <see cref="RecheckDelays"/> back-off applies (IP-block caution).
     /// </summary>
     public static TimeSpan RecheckDelay(int attempt, bool noBackup) =>
-        attempt <= 0 && noBackup ? FirstRecheckWithoutBackup : RecheckDelay(attempt);
+        noBackup ? FirstRecheckWithoutBackup : RecheckDelay(attempt);
 
     /// <summary>
     /// Keep rechecking while the game is live: not finished and within

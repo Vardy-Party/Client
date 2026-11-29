@@ -341,12 +341,12 @@ public class StreamResolutionOrchestrator(
         // never probe together. The sweep itself asks one page at a time.
         var probeGate = new SemaphoreSlim(1, 1);
         var liveScan = Task.CompletedTask;
+        var priorityAsk = Task.CompletedTask;
+        var deferred = new List<StreamModel>();
+        var cdnDeferred = new List<StreamModel>();
 
         try
         {
-            var deferred = new List<StreamModel>();
-            var cdnDeferred = new List<StreamModel>();
-
             // Returns true when the viewer has left and the outcome is final.
             async Task<bool> ViewerLeftAsync()
             {
@@ -387,8 +387,8 @@ public class StreamResolutionOrchestrator(
                     case StreamResolutionStatus.Deferred:
                         // An infrastructure failure: nothing about the stream is
                         // known. Don't report it and don't drop it; re-queue it.
-                        // A CDN-unreachable row waits minutes, not seconds: it goes to
-                        // the CDN recheck (CdnReachabilityPolicy), not the 5s/15s passes.
+                        // CDN-unreachable goes to CdnReachabilityPolicy (short floor while
+                        // no backup; full 2/5/10 once a backup exists), not the 5s/15s passes.
                         if (enrichedStream.DeferReason == StreamDeferReason.CdnUnreachable)
                         {
                             lock (cdnDeferred)
@@ -399,6 +399,33 @@ public class StreamResolutionOrchestrator(
                         break;
                 }
             }
+
+            void OnSweepHealthy(EnrichedStream enriched)
+            {
+                if (enriched.Stream == null)
+                    return;
+                _ = ReportHealthAsync(game, enriched.Stream, "working", null, enriched.Health, enumerationCts.Token);
+                JoinPool(enriched);
+            }
+
+            // Viewer-first: ask v2/MP seeds alongside the first pass so a page that comes
+            // online at kickoff is not stuck behind dead FB rows. The full catalog sweep
+            // still starts after the first pass (and LocalService deferred requeues).
+            var firstPassDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            priorityAsk = PriorityAskV2PagesAsync(
+                game,
+                orderedStreams,
+                cdnDeferred,
+                () =>
+                {
+                    lock (playbackLock)
+                        return streamSwitchingService.CountSwitchable();
+                },
+                OnSweepHealthy,
+                () => playbackTask,
+                probeGate,
+                firstPassDone.Task,
+                enumerationCts.Token);
 
             // Recommended tiers first (rule 1): High-confidence rows may use both
             // LocalService slots, Medium rows one, and finding fills the rest; the head start
@@ -417,54 +444,61 @@ public class StreamResolutionOrchestrator(
 
             var headStart = raceThrottle?.BeginTopTierHeadStart(topTier, mediumTier, HeadStartTime);
             _tiers = headStart?.Tiers;
-            using (headStart)
+            try
             {
-                await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
-                                   orderedStreams,
-                                   2,
-                                   enumerationCts.Token,
-                                   totalCount =>
-                                   {
-                                       _totalStreams = totalCount;
-                                       PublishProgress();
-                                   }).WithCancellation(enumerationCts.Token))
+                using (headStart)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
+                                       orderedStreams,
+                                       2,
+                                       enumerationCts.Token,
+                                       totalCount =>
+                                       {
+                                           _totalStreams = totalCount;
+                                           PublishProgress();
+                                       }).WithCancellation(enumerationCts.Token))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (await ViewerLeftAsync())
+                            return outcome;
+
+                        Accept(enrichedStream, requeued: false);
+                    }
+                }
+
+                for (var pass = 0; pass < DeferredRequeueDelays.Length && deferred.Count > 0; pass++)
+                {
+                    var retry = deferred.ToList();
+                    deferred.Clear();
+                    logger.LogInformation(
+                        "[StreamResolution] Re-queueing {Count} stream(s) deferred by local-service unavailability (pass {Pass}/{Max}) in {Delay}s",
+                        retry.Count, pass + 1, DeferredRequeueDelays.Length, DeferredRequeueDelays[pass].TotalSeconds);
+                    await DelayAsync(DeferredRequeueDelays[pass], enumerationCts.Token).ConfigureAwait(false);
                     if (await ViewerLeftAsync())
                         return outcome;
 
-                    Accept(enrichedStream, requeued: false);
+                    await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
+                                       retry, 2, enumerationCts.Token).WithCancellation(enumerationCts.Token))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (await ViewerLeftAsync())
+                            return outcome;
+
+                        Accept(enrichedStream, requeued: true);
+                    }
                 }
-            }
 
-            for (var pass = 0; pass < DeferredRequeueDelays.Length && deferred.Count > 0; pass++)
-            {
-                var retry = deferred.ToList();
-                deferred.Clear();
-                logger.LogInformation(
-                    "[StreamResolution] Re-queueing {Count} stream(s) deferred by local-service unavailability (pass {Pass}/{Max}) in {Delay}s",
-                    retry.Count, pass + 1, DeferredRequeueDelays.Length, DeferredRequeueDelays[pass].TotalSeconds);
-                await DelayAsync(DeferredRequeueDelays[pass], enumerationCts.Token).ConfigureAwait(false);
-                if (await ViewerLeftAsync())
-                    return outcome;
-
-                await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
-                                   retry, 2, enumerationCts.Token).WithCancellation(enumerationCts.Token))
+                outcome.DeferredStreamCount = deferred.Count;
+                if (deferred.Count > 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (await ViewerLeftAsync())
-                        return outcome;
-
-                    Accept(enrichedStream, requeued: true);
+                    logger.LogWarning(
+                        "[StreamResolution] {Count} stream(s) still deferred after re-queue passes; local service unavailable (not reported, not dropped)",
+                        deferred.Count);
                 }
             }
-
-            outcome.DeferredStreamCount = deferred.Count;
-            if (deferred.Count > 0)
+            finally
             {
-                logger.LogWarning(
-                    "[StreamResolution] {Count} stream(s) still deferred after re-queue passes; local service unavailable (not reported, not dropped)",
-                    deferred.Count);
+                firstPassDone.TrySetResult();
             }
 
             liveScan = SweepNewlyOnlinePagesAsync(
@@ -477,22 +511,15 @@ public class StreamResolutionOrchestrator(
                         return streamSwitchingService.CountSwitchable();
                 },
                 playbackLock,
-                enriched =>
-                {
-                    if (enriched.Stream == null)
-                        return;
-                    _ = ReportHealthAsync(game, enriched.Stream, "working", null, enriched.Health, enumerationCts.Token);
-                    JoinPool(enriched);
-                },
+                OnSweepHealthy,
                 () => playbackTask,
                 probeGate,
                 enumerationCts.Token);
 
-            // CDN unreachable is never dead (Deferred): recheck those rows after 2 min (30s
-            // while the viewer has no backup stream, Jon 13 Nov 2026), 5 min, then every
-            // 10 min while the game is live. A row that comes back Healthy
-            // joins the pool through Accept (appended, stable numbering). Playback
-            // that is already running carries on meanwhile.
+            // CDN unreachable is never dead (Deferred): while fewer than two streams work,
+            // recheck every FirstRecheckWithoutBackup (30s); once a backup exists, 2/5/10 min.
+            // A row that comes back Healthy joins the pool through Accept (appended, stable
+            // numbering). Playback that is already running carries on meanwhile.
             if (cdnDeferred.Count > 0)
             {
                 var viewerLeft = await CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
@@ -656,14 +683,11 @@ public class StreamResolutionOrchestrator(
         }
         finally
         {
-            // The sweep outlives the first pass: with no backup it keeps asking
-            // the local service; with a backup it rests, then asks again. It
-            // returns when the viewer leaves or playback ends cleanly. A fault
-            // in that sweep must not fail the playback outcome, and the gate
-            // is disposed either way.
+            // Priority v2 ask overlaps the first pass; the full sweep outlives it.
+            // A fault in either must not fail the playback outcome.
             try
             {
-                await liveScan.ConfigureAwait(false);
+                await Task.WhenAll(priorityAsk, liveScan).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1952,6 +1976,109 @@ public class StreamResolutionOrchestrator(
 
 
     /// <summary>
+    /// While the first pass is still grinding FB rows, keep asking v2/MP catalog seeds
+    /// (one slot) so a page that comes online at kickoff can join the pool early.
+    /// Stops when the first pass finishes or the session ends.
+    /// </summary>
+    private async Task PriorityAskV2PagesAsync(
+        Game game,
+        IReadOnlyList<StreamModel> catalogRows,
+        List<StreamModel> cdnWaiting,
+        Func<int> workingCount,
+        Action<EnrichedStream> onHealthy,
+        Func<Task<PlaybackResult?>?> playback,
+        SemaphoreSlim probeGate,
+        Task firstPassDone,
+        CancellationToken cancellationToken)
+    {
+        var mpPages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting))
+            .Where(p => p.RequiresV2StreamSelection)
+            .ToList();
+        if (mpPages.Count == 0)
+            return;
+
+        try
+        {
+            logger.LogInformation(
+                "[StreamResolution] Priority v2/MP ask started ({Pages} page(s)) alongside the first pass",
+                mpPages.Count);
+
+            while (!cancellationToken.IsCancellationRequested && !firstPassDone.IsCompleted)
+            {
+                if (PlaybackSessionEnded(playback()) || !GameStillOpen(game))
+                    return;
+                if (!LivePageRefreshPolicy.KeepScanning(workingCount()))
+                    return;
+
+                var untilKickoff = LivePageRefreshPolicy.UntilKickoff(game, UtcNow());
+                var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(
+                    workingCount(), untilKickoff, playback() is { IsCompleted: false });
+                if (delay > TimeSpan.Zero
+                    && !await WaitSweepDelayAsync(
+                            delay, workingCount, playback, cancellationToken,
+                            abandonWhenScanning: false,
+                            sessionOpen: () => GameStillOpen(game),
+                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()),
+                            wakeEarly: firstPassDone)
+                        .ConfigureAwait(false))
+                    return;
+
+                if (firstPassDone.IsCompleted || PlaybackSessionEnded(playback()) || !GameStillOpen(game))
+                    return;
+
+                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting))
+                    .Where(p => p.RequiresV2StreamSelection)
+                    .ToList();
+                // Do not exit the loop when every v2 page is temporarily with the CDN
+                // recheck (or otherwise unaskable): keep waiting until firstPassDone so a
+                // page that leaves cdnWaiting mid-pass can still be asked.
+                if (pages.Count == 0)
+                    continue;
+
+                foreach (var page in pages)
+                {
+                    if (firstPassDone.IsCompleted || PlaybackSessionEnded(playback()) || cancellationToken.IsCancellationRequested)
+                        return;
+
+                    using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    var acquired = false;
+                    try
+                    {
+                        await probeGate.WaitAsync(pageCts.Token).ConfigureAwait(false);
+                        acquired = true;
+                        await foreach (var enriched in streamResolver
+                                           .ResolveStreamsIncrementallyAsync(
+                                               [page],
+                                               LivePageRefreshPolicy.SlotsPerSweep,
+                                               pageCts.Token)
+                                           .ConfigureAwait(false))
+                        {
+                            if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
+                                continue;
+                            logger.LogInformation(
+                                "[StreamResolution] Priority v2/MP ask found {Stream}",
+                                SweepRowLabel(enriched));
+                            onHealthy(enriched);
+                        }
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        logger.LogWarning(ex, "[StreamResolution] Priority v2/MP ask failed for {Page}", SweepPageLabel(page));
+                    }
+                    finally
+                    {
+                        if (acquired)
+                            probeGate.Release();
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    /// <summary>
     /// One catalog page at a time through the local service. The games API list
     /// is unchanged; a page that had no playlist can have one now, and a page
     /// that was playable can stop being playable. Uses a single slot
@@ -2012,7 +2139,8 @@ public class StreamResolutionOrchestrator(
                     if (!await WaitSweepDelayAsync(
                             delay, workingCount, playback, cancellationToken,
                             abandonWhenScanning: !LivePageRefreshPolicy.KeepScanning(working),
-                            sessionOpen: () => GameStillOpen(game))
+                            sessionOpen: () => GameStillOpen(game),
+                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()))
                         .ConfigureAwait(false))
                         return;
                 }
@@ -2024,21 +2152,20 @@ public class StreamResolutionOrchestrator(
                 var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, waiting);
                 if (pages.Count == 0)
                 {
-                    // Nothing to ask, and no CDN back-off to wait out: stop scanning.
-                    // Pages the CDN loop already owns stay out until that delay elapses.
+                    // Nothing to ask. If the CDN loop owns every remaining page, exit so
+                    // that loop can use probeGate (a CompletedTask delay seam otherwise
+                    // livelocks it). If nothing is waiting either, stop while still scanning.
                     logger.LogInformation(
                         "[StreamResolution] Sweep has no page to ask ({Waiting} left with the CDN recheck)",
                         waiting.Count);
-                    if (waiting.Count == 0 && LivePageRefreshPolicy.KeepScanning(workingCount()))
+                    if (waiting.Count > 0 || LivePageRefreshPolicy.KeepScanning(workingCount()))
                         return;
 
-                    var pause = LivePageRefreshPolicy.KeepScanning(workingCount())
-                        ? LivePageRefreshPolicy.ScanFloor
-                        : LivePageRefreshPolicy.RestAfterBackup;
                     if (!await WaitSweepDelayAsync(
-                            pause, workingCount, playback, cancellationToken,
-                            abandonWhenScanning: pause == LivePageRefreshPolicy.RestAfterBackup,
-                            sessionOpen: () => GameStillOpen(game))
+                            LivePageRefreshPolicy.RestAfterBackup, workingCount, playback, cancellationToken,
+                            abandonWhenScanning: true,
+                            sessionOpen: () => GameStillOpen(game),
+                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()))
                         .ConfigureAwait(false))
                         return;
                     continue;
@@ -2239,8 +2366,13 @@ public class StreamResolutionOrchestrator(
         Func<Task<PlaybackResult?>?> playback,
         CancellationToken cancellationToken,
         bool abandonWhenScanning,
-        Func<bool> sessionOpen)
+        Func<bool> sessionOpen,
+        Func<TimeSpan>? untilKickoff = null,
+        Task? wakeEarly = null)
     {
+        // If this wait began before kickoff while still hunting, wake as soon as
+        // kickoff lands so v2/MP pages can be asked without finishing ScanFloor.
+        var kickoffWasAhead = untilKickoff?.Invoke() > TimeSpan.Zero;
         var remaining = delay;
         while (remaining > TimeSpan.Zero)
         {
@@ -2250,26 +2382,45 @@ public class StreamResolutionOrchestrator(
             if (abandonWhenScanning && LivePageRefreshPolicy.KeepScanning(workingCount()))
                 return true;
 
+            if (kickoffWasAhead
+                && LivePageRefreshPolicy.KeepScanning(workingCount())
+                && untilKickoff?.Invoke() == TimeSpan.Zero)
+            {
+                logger.LogInformation(
+                    "[StreamResolution] Kickoff reached while scanning; asking the local service now");
+                return true;
+            }
+
+            if (wakeEarly is { IsCompleted: true })
+                return true;
+
             var slice = remaining > TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : remaining;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var waiting = LiveRefreshDelayAsync(slice, linked.Token);
             var playing = playback();
-            if (playing is { IsCompleted: false })
+            Task[] race = playing is { IsCompleted: false } && wakeEarly is { IsCompleted: false }
+                ? [waiting, playing, wakeEarly]
+                : playing is { IsCompleted: false }
+                    ? [waiting, playing]
+                    : wakeEarly is { IsCompleted: false }
+                        ? [waiting, wakeEarly]
+                        : [waiting];
+            var done = await Task.WhenAny(race).ConfigureAwait(false);
+            if (!ReferenceEquals(done, waiting))
             {
-                var done = await Task.WhenAny(waiting, playing).ConfigureAwait(false);
-                if (!ReferenceEquals(done, waiting))
+                linked.Cancel();
+                try
                 {
-                    linked.Cancel();
-                    try
-                    {
-                        await waiting.ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                    }
-
-                    return !PlaybackSessionEnded(playing);
+                    await waiting.ConfigureAwait(false);
                 }
+                catch (OperationCanceledException)
+                {
+                }
+
+                if (wakeEarly is { IsCompleted: true })
+                    return true;
+
+                return !PlaybackSessionEnded(playing);
             }
 
             try
@@ -2282,6 +2433,9 @@ public class StreamResolutionOrchestrator(
             }
 
             remaining -= slice;
+            // Let CDN rechecks and other probeGate waiters run when the delay seam
+            // completes synchronously (tests stub LiveRefreshDelayAsync to CompletedTask).
+            await Task.Yield();
         }
 
         return !PlaybackSessionEnded(playback()) && sessionOpen();
