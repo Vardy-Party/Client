@@ -675,8 +675,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex)
         {
+            // Download/apply failures only — WaitForVersion uses ApplyFailed without throwing.
             _logger.LogError(ex, "LocalService update install failed");
-            SetError("Could not update Local Service.");
+            lock (_pendingLock)
+            {
+                _pendingUpdateUi.Enqueue(() => SetError("Could not update Local Service."));
+            }
+
+            NotifyWorkQueued();
         }
         finally
         {

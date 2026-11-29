@@ -16,8 +16,8 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
 
     private static readonly TimeSpan PollInterval = TimeSpan.FromHours(6);
     private static readonly TimeSpan FirstCheckDelay = TimeSpan.FromSeconds(8);
-    private static readonly TimeSpan HealthProbeTimeout = TimeSpan.FromSeconds(90);
-    private static readonly TimeSpan HealthProbeInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DefaultHealthProbeTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan DefaultHealthProbeInterval = TimeSpan.FromSeconds(2);
 
     private readonly IHttpClientFactory _http;
     private readonly ILocalLanPlayService _localService;
@@ -42,7 +42,15 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         _api = api;
         _logger = logger;
         _platform = DesktopUpdatePolicy.DetectPlatform();
+        HealthProbeTimeout = DefaultHealthProbeTimeout;
+        HealthProbeInterval = DefaultHealthProbeInterval;
     }
+
+    /// <summary>Test seam: post-apply /health wait budget.</summary>
+    internal TimeSpan HealthProbeTimeout { get; set; }
+
+    /// <summary>Test seam: delay between post-apply /health probes.</summary>
+    internal TimeSpan HealthProbeInterval { get; set; }
 
     public LocalServiceUpdateOffer? Offer { get; private set; }
 
@@ -52,9 +60,9 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
 
     public void Start()
     {
-        if (_platform is null
-            || !_applier.CanApply(_platform.Value)
-            || Interlocked.Exchange(ref _started, 1) != 0)
+        // Match GitHubDesktopUpdateService: arm the timer whenever the platform is supported.
+        // CanApply is re-checked on each tick so a late LocalService install still gets offers.
+        if (_platform is null || Interlocked.Exchange(ref _started, 1) != 0)
         {
             return;
         }
@@ -92,7 +100,13 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         }
 
         await _applier.ApplyAsync(dest, offer, cancellationToken).ConfigureAwait(false);
-        await WaitForVersionAsync(offer.Version, cancellationToken).ConfigureAwait(false);
+        if (!await WaitForVersionAsync(offer.Version, cancellationToken).ConfigureAwait(false))
+        {
+            // ApplyFailed already published the user-facing text; do not throw
+            // so HomeViewModel does not race a generic SetError over it.
+            return;
+        }
+
         Offer = null;
         OfferChanged?.Invoke(null);
     }
@@ -124,6 +138,7 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
     {
         if (_platform is null || !_applier.CanApply(_platform.Value))
         {
+            ClearOffer();
             return;
         }
 
@@ -175,19 +190,26 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         OfferChanged?.Invoke(null);
     }
 
-    private async Task WaitForVersionAsync(string expected, CancellationToken cancellationToken)
+    /// <summary>
+    /// Polls LocalService until <c>/health</c> reports <paramref name="expected"/>.
+    /// Busts the LAN health cache each iteration so a warm pre-apply version cannot
+    /// look like a failed apply within the 90s probe window.
+    /// </summary>
+    /// <returns><see langword="true"/> when the expected version was observed.</returns>
+    internal async Task<bool> WaitForVersionAsync(string expected, CancellationToken cancellationToken)
     {
         var deadline = DateTime.UtcNow + HealthProbeTimeout;
         while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            _localService.InvalidateHealthCache();
             var version = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken)
                 .ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(version)
                 && string.Equals(version.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogInformation("LocalService is now reporting {Version}", version);
-                return;
+                return true;
             }
 
             await Task.Delay(HealthProbeInterval, cancellationToken).ConfigureAwait(false);
@@ -196,7 +218,7 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         var message = $"LocalService did not report version {expected} after the update.";
         _logger.LogWarning("{Message}", message);
         ApplyFailed?.Invoke(message);
-        throw new InvalidOperationException(message);
+        return false;
     }
 
     private static async Task CopyCappedAsync(System.IO.Stream remote, System.IO.Stream local, CancellationToken cancellationToken)

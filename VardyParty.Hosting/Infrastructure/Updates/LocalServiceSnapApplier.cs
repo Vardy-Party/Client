@@ -21,12 +21,11 @@ public sealed class LocalServiceSnapApplier : ILocalServicePackageApplier
             throw new PlatformNotSupportedException("LocalService snap apply is Linux only.");
         }
 
-        ApplyLinux(localPackagePath, cancellationToken);
-        return Task.CompletedTask;
+        return ApplyLinuxAsync(localPackagePath, cancellationToken);
     }
 
     [SupportedOSPlatform("linux")]
-    private static void ApplyLinux(string localPackagePath, CancellationToken cancellationToken)
+    private static async Task ApplyLinuxAsync(string localPackagePath, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(localPackagePath) || !File.Exists(localPackagePath))
         {
@@ -56,10 +55,32 @@ public sealed class LocalServiceSnapApplier : ILocalServicePackageApplier
 
         using var process = Process.Start(start)
             ?? throw new InvalidOperationException("Failed to start the LocalService snap update helper.");
-        process.WaitForExit();
+
+        // Drain pipes while waiting so a chatty pkexec/snap cannot fill the buffers and deadlock.
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        try
+        {
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Best-effort; the polkit/snap child may already be gone.
+            }
+
+            throw;
+        }
+
+        var err = await stderrTask.ConfigureAwait(false);
+        _ = await stdoutTask.ConfigureAwait(false);
         if (process.ExitCode != 0)
         {
-            var err = process.StandardError.ReadToEnd();
             throw new InvalidOperationException(
                 string.IsNullOrWhiteSpace(err)
                     ? $"LocalService snap install failed (exit {process.ExitCode})."
