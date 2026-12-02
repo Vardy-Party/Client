@@ -17,6 +17,7 @@ using VardyParty.Kernel;
 using VardyParty.LocalService.Abstractions;
 using VardyParty.LocalService.V2;
 using VardyParty.Playback;
+using VardyParty.Streaming;
 using StreamModel = VardyParty.Kernel.Stream;
 
 namespace VardyParty.Streaming.Tests.Timeline;
@@ -234,32 +235,100 @@ internal static class ProbeTimelineHarness
                 }
 
                 // The orchestrator's re-queue pass: the Deferred rows again, same session (the
-                // tiers and the Medium cap still apply), no head start.
-                if (_scenario.ReResolveDeferredAfter is not { } after)
-                    return;
-                List<StreamModel> retry;
-                lock (_gate)
+                // tiers and the Medium cap still apply), no head start. With CdnRecheckLoop,
+                // keep applying policy delays until deferred CDN rows clear or the horizon ends.
+                if (_scenario.ReResolveDeferredAfter is { } after)
                 {
-                    retry = _deferred.ToList();
-                    _deferred.Clear();
+                    for (var attempt = 0; ; attempt++)
+                    {
+                        List<StreamModel> retry;
+                        lock (_gate)
+                        {
+                            retry = _deferred.ToList();
+                            _deferred.Clear();
+                        }
+
+                        if (retry.Count == 0)
+                            break;
+                        if (_clock.T >= _scenario.Horizon)
+                        {
+                            Note("re-queue stopped at horizon");
+                            break;
+                        }
+
+                        var wait = _scenario.CdnRecheckFromPolicy
+                            ? CdnReachabilityPolicy.RecheckDelay(attempt, noBackup: _pool.GetHealthyStreams().Count < 2)
+                            : TimeSpan.FromSeconds(after);
+                        Note($"re-queue wait {wait.TotalSeconds:F0}s (attempt {attempt + 1})");
+                        await Task.Delay(wait, _clock, _cts.Token).ConfigureAwait(false);
+                        Note($"re-queue pass: {string.Join(", ", retry.Select(KeyOf))}");
+                        Interlocked.Add(ref _mpTotal, retry.Count(MpPageUrl.IsV2Stream));
+                        Interlocked.Add(ref _fbTotal, retry.Count(r => !MpPageUrl.IsV2Stream(r)));
+                        await foreach (var row in resolver
+                                           .ResolveStreamsIncrementallyAsync(retry, 2, _cts.Token)
+                                           .ConfigureAwait(false))
+                        {
+                            Accept(row);
+                        }
+
+                        if (!_scenario.CdnRecheckLoop || !_scenario.CdnRecheckFromPolicy)
+                            break;
+                    }
                 }
 
-                if (retry.Count == 0)
+                // Live-page sweep (viewer-first): re-ask catalog pages not yet in the pool so a
+                // v1 host that comes online mid-game can join (models SweepNewlyOnlinePagesAsync).
+                if (!_scenario.LiveSweep)
                     return;
-                var wait = _scenario.CdnRecheckFromPolicy
-                    ? CdnReachabilityPolicy.RecheckDelay(0, noBackup: _pool.GetHealthyStreams().Count < 2)
-                    : TimeSpan.FromSeconds(after);
-                Note($"re-queue wait {wait.TotalSeconds:F0}s");
-                await Task.Delay(wait, _clock, _cts.Token).ConfigureAwait(false);
-                Note($"re-queue pass: {string.Join(", ", retry.Select(KeyOf))}");
-                Interlocked.Add(ref _mpTotal, retry.Count(MpPageUrl.IsV2Stream));
-                Interlocked.Add(ref _fbTotal, retry.Count(r => !MpPageUrl.IsV2Stream(r)));
-                await foreach (var row in resolver
-                                   .ResolveStreamsIncrementallyAsync(retry, 2, _cts.Token)
-                                   .ConfigureAwait(false))
+
+                Note("live sweep started");
+                while (_clock.T < _scenario.Horizon && !_cts.IsCancellationRequested)
                 {
-                    Accept(row);
+                    var working = _pool.GetHealthyStreams().Count;
+                    var untilKickoff = _scenario.KickoffAt is { } kick
+                        ? TimeSpan.FromSeconds(Math.Max(0, kick - _clock.T))
+                        : TimeSpan.Zero;
+                    var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(
+                        working, untilKickoff, viewerInPlayer: _hasPlayed);
+                    if (delay > TimeSpan.Zero)
+                    {
+                        Note($"live sweep wait {delay.TotalSeconds:0.#}s (working={working})");
+                        await Task.Delay(delay, _clock, _cts.Token).ConfigureAwait(false);
+                    }
+
+                    if (_clock.T >= _scenario.Horizon)
+                        break;
+
+                    var inPool = new HashSet<string>(
+                        _pool.GetHealthyStreams().Select(e => KeyOf(e.Stream)),
+                        StringComparer.OrdinalIgnoreCase);
+                    var ask = _ordered
+                        .Where(s => !inPool.Contains(KeyOf(s)))
+                        .ToList();
+                    // Viewer-first page order: v2/MP before FB (LivePageRefreshPolicy.PagesToAskAgain).
+                    ask = ask
+                        .OrderByDescending(MpPageUrl.IsV2Stream)
+                        .ThenBy(s => _ordered.IndexOf(s))
+                        .ToList();
+                    if (ask.Count == 0)
+                    {
+                        if (!LivePageRefreshPolicy.KeepScanning(working))
+                            break;
+                        continue;
+                    }
+
+                    Note($"live sweep ask: {string.Join(", ", ask.Select(KeyOf))}");
+                    Interlocked.Add(ref _mpTotal, ask.Count(MpPageUrl.IsV2Stream));
+                    Interlocked.Add(ref _fbTotal, ask.Count(r => !MpPageUrl.IsV2Stream(r)));
+                    await foreach (var row in resolver
+                                       .ResolveStreamsIncrementallyAsync(ask, LivePageRefreshPolicy.SlotsPerSweep, _cts.Token)
+                                       .ConfigureAwait(false))
+                    {
+                        Accept(row);
+                    }
                 }
+
+                Note("live sweep stopped");
             });
 
             if (_scenario.SwitchAt is { } switchAt)
@@ -824,6 +893,24 @@ internal static class ProbeTimelineHarness
                 run.LocalServiceEvent(row.Id, "GET /play");
                 try
                 {
+                    // TCP/IP block: every play is CDN unreachable until the block clears.
+                    if (run._scenario.TcpBlockUntil is { } blockUntil && run.T < blockUntil)
+                    {
+                        var waitBlock = Math.Min(script.AnswerAt, Math.Max(0.1, blockUntil - run.T));
+                        await Task.Delay(TimeSpan.FromSeconds(waitBlock), run._clock, ct).ConfigureAwait(false);
+                        run.LocalServiceEvent(row.Id, "/play answers CdnUnreachable (tcp block)");
+                        return Json(HttpStatusCode.GatewayTimeout, """{"error":"page navigation timed out"}""");
+                    }
+
+                    // Page not live yet: no playlist (scan path), not CDN deferred.
+                    if (row.OnlineFrom is { } onlineFrom && run.T < onlineFrom)
+                    {
+                        var waitDark = Math.Min(script.AnswerAt, Math.Max(0.1, onlineFrom - run.T));
+                        await Task.Delay(TimeSpan.FromSeconds(waitDark), run._clock, ct).ConfigureAwait(false);
+                        run.LocalServiceEvent(row.Id, "/play answers NoPlaylist (not online yet)");
+                        return Json(HttpStatusCode.NotFound, """{"error":"M3U8 not captured"}""");
+                    }
+
                     await Task.Delay(TimeSpan.FromSeconds(script.AnswerAt), run._clock, ct).ConfigureAwait(false);
                 }
                 finally
@@ -856,9 +943,34 @@ internal static class ProbeTimelineHarness
                 var row = run.RowFor(page);
                 var script = row.Mp ?? throw new InvalidOperationException($"{row.Id} is not an MP row");
                 var feed = new LineFeedStream();
-                var startedAt = run.T;
                 Interlocked.Increment(ref run._mpOpen);
                 run.LocalServiceEvent(row.Id, label is null ? "POST /mp" : $"POST /mp (stream={label})");
+
+                // TCP/IP block: harvest cannot reach the page CDN.
+                if (run._scenario.TcpBlockUntil is { } blockUntil && run.T < blockUntil)
+                {
+                    var waitBlock = Math.Max(0.1, blockUntil - run.T);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(Math.Min(5, waitBlock)), run._clock, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref run._mpOpen);
+                        run.Bump();
+                    }
+
+                    run.LocalServiceEvent(row.Id, "/mp CDN unreachable (tcp block)");
+                    return Json(HttpStatusCode.GatewayTimeout, """{"error":"page navigation timed out"}""");
+                }
+
+                // Page not live yet: lines are scheduled from OnlineFrom (scenario t+),
+                // so a harvest that starts early waits for chips until the page comes on.
+                // Headers still return soon so the client can hold the NDJSON body open.
+                var startedAt = run.T;
+                var onlineAt = row.OnlineFrom is { } from && from > startedAt ? from : startedAt;
+                if (onlineAt > startedAt)
+                    run.LocalServiceEvent(row.Id, $"/mp page online from t+{onlineAt:0.#}s");
                 _ = Task.Run(async () =>
                 {
                     // The client hanging up (cancel before headers, or disposing the body
@@ -868,7 +980,8 @@ internal static class ProbeTimelineHarness
                     {
                         foreach (var line in script.Lines.OrderBy(l => l.At))
                         {
-                            var wait = startedAt + line.At - run.T;
+                            var absolute = onlineAt + line.At;
+                            var wait = absolute - run.T;
                             if (wait > 0)
                                 await Task.Delay(TimeSpan.FromSeconds(wait), run._clock, hangUp.Token).ConfigureAwait(false);
                             if (hangUp.IsCancellationRequested)
@@ -975,6 +1088,8 @@ internal static class ProbeTimelineHarness
             private async Task<StreamHealth> CheckAsync(string url, CancellationToken ct)
             {
                 var (key, takes, status) = Verdict(url);
+                if (run._scenario.TcpBlockUntil is { } blockUntil && run.T < blockUntil)
+                    status = StreamHealthStatus.CdnUnreachable;
                 Interlocked.Increment(ref run._healthOpen);
                 run.Note($"health start {key}");
                 try

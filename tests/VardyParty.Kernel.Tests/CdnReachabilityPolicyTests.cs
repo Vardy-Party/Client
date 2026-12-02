@@ -155,18 +155,42 @@ public class CdnReachabilityPolicyTests
     }
 
     [Fact]
-    public void RecheckDelay_NoBackup_OnlyTheFirstRecheckIs30s()
+    public void RecheckDelay_NoBackup_IsAFiveAttemptThirtySecondBurstThenTheLadder()
     {
-        // Arrange - Jon, 13 Nov 2026: a shorter first recheck while there is no backup.
-        var attempts = new[] { 0, 1, 2, 9 };
+        // Arrange — Jon, 2 Dec 2026, Option B: a bounded 30s burst while there is no backup,
+        // then the 2/5/10-minute ladder even without a backup (so a persistent block is not
+        // hammered every 30s all game).
+        var attempts = new[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 20 };
 
         // Act
         var noBackup = attempts.Select(a => CdnReachabilityPolicy.RecheckDelay(a, noBackup: true)).ToArray();
+
+        // Assert
+        var burst = CdnReachabilityPolicy.FirstRecheckWithoutBackup;
+        Assert.Equal(5, CdnReachabilityPolicy.NoBackupBurstAttempts);
+        Assert.Equal(
+            [
+                burst, burst, burst, burst, burst,
+                TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10),
+                TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)
+            ],
+            noBackup);
+    }
+
+    [Fact]
+    public void RecheckDelay_WithBackup_UsesTheLadderByAttemptNumber()
+    {
+        // Arrange
+        var attempts = new[] { 0, 1, 2, 9 };
+
+        // Act
         var withBackup = attempts.Select(a => CdnReachabilityPolicy.RecheckDelay(a, noBackup: false)).ToArray();
 
         // Assert
-        Assert.Equal([TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)], noBackup);
         Assert.Equal(attempts.Select(CdnReachabilityPolicy.RecheckDelay), withBackup);
+        Assert.Equal(
+            [TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)],
+            withBackup);
     }
 
     [Fact]
