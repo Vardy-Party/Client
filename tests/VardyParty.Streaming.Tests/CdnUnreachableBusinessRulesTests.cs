@@ -299,9 +299,13 @@ public class CdnUnreachableBusinessRulesTests
         var recheckDelays = new List<TimeSpan>();
         var lsDelays = new List<TimeSpan>();
         sut.DelayAsync = (d, _) => { lock (lsDelays) lsDelays.Add(d); return Task.CompletedTask; };
-        // Sweep overlaps the first pass; without a stub it sleeps real ScanFloor seconds
-        // while CDN rechecks advance a fake clock and StartAsync's finally awaits the sweep.
-        sut.LiveRefreshDelayAsync = (_, _) => Task.CompletedTask;
+        // Sweep overlaps the first pass; yield in the stub so WaitSweepDelayAsync does not
+        // starve CdnUnreachableRecheckLoop when tests advance a fake clock synchronously.
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Yield();
+        };
         sut.CdnRecheckDelayAsync = (d, _) =>
         {
             lock (recheckDelays) recheckDelays.Add(d);
@@ -395,9 +399,9 @@ public class CdnUnreachableBusinessRulesTests
     [Fact]
     public async Task Orchestrator_CdnStaysUnreachable_NoBackup_RechecksEvery30s_UntilGameNoLongerLive_NeverReportedOrDropped()
     {
+        // Arrange
         var kickOff = new DateTime(2026, 10, 31, 19, 0, 0, DateTimeKind.Utc);
-        // Start near the end of the live window so a handful of 30s rechecks finish the session
-        // (a 4h window of 30s steps with an overlapping sweep livelocks under CompletedTask delays).
+        // Start near the end of the live window so a handful of 30s rechecks finish the session.
         var now = kickOff + CdnReachabilityPolicy.MaxLiveWindow - TimeSpan.FromMinutes(2);
         var stream = CreateStream();
         var resolves = 0;
@@ -407,19 +411,174 @@ public class CdnUnreachableBusinessRulesTests
             clock: () => now,
             onRecheckDelay: d => now += d);
 
+        // Act
         var outcome = await sut.StartAsync(LiveGame(kickOff), _fixture.GetMock<IPlaybackLauncher>().Object);
 
-        // Viewer-first: while no backup exists, every recheck stays on the 30s floor
-        // (not 5/10 min) so a late-online page is not parked for ~10 minutes.
+        // Assert — while no backup exists, current recheck waits stay at FirstRecheckWithoutBackup
+        // until the live window closes, never reporting or dropping the row.
         Assert.NotEmpty(recheckDelays);
         Assert.All(recheckDelays, d => Assert.Equal(CdnReachabilityPolicy.FirstRecheckWithoutBackup, d));
         Assert.True(now > kickOff + CdnReachabilityPolicy.MaxLiveWindow);
-        // One recheck per wait that ended while the game was still live.
         Assert.Equal(recheckDelays.Count, resolves);
         Assert.Equal(1, outcome.CdnUnreachableStreamCount);
         Assert.False(outcome.LocalServiceUnavailable);
         Assert.True(outcome.NoWorkingStreams);
         lock (reports) Assert.Empty(reports);
+    }
+
+    [Fact]
+    public async Task Orchestrator_CdnUnreachable_NoBackupThenBackupJoins_SwitchesFrom30sToLadder()
+    {
+        // Arrange — one healthy stream (no backup yet), plus two CDN-deferred streams.
+        // Round 1 sees noBackup=true (30s). When one deferred row comes back Healthy,
+        // round 2 sees noBackup=false and moves to the 2/5/10-minute ladder (5m at attempt 1).
+        ResolverMocks();
+        var kickOff = DateTime.UtcNow.AddMinutes(-30);
+        var game = LiveGame(kickOff);
+        var north = CreateStream("https://streams.example.test/north", "Channel North");
+        var south = CreateStream("https://streams.example.test/south", "Channel South");
+        var east = CreateStream("https://streams.example.test/east", "Channel East");
+        var northHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, north)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn-north.example.test/live/index.m3u8")
+            .With(e => e.Referer, north.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var southHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, south)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn-south.example.test/live/index.m3u8")
+            .With(e => e.Referer, south.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        _fixture.Inject<IStreamSwitchingService>(_fixture.Create<StreamSwitchingService>());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, north).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, south).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, east).Create()
+            ]);
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken _, Action<int>? _) =>
+            {
+                if (rows.Count == 3)
+                    return Yield(northHealthy, CdnDeferred(south), CdnDeferred(east));
+                if (rows.Count == 1 && rows[0].Url == north.Url)
+                    return Yield(northHealthy);
+                return Yield(southHealthy, CdnDeferred(east));
+            });
+        var watching = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<IPlaybackLauncher>()
+            .Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<Func<Task>?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(watching.Task);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        var recheckDelays = new List<TimeSpan>();
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Yield();
+        };
+        sut.CdnRecheckDelayAsync = (d, ct) =>
+        {
+            lock (recheckDelays)
+            {
+                recheckDelays.Add(d);
+                if (recheckDelays.Count >= 2)
+                {
+                    watching.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+                    return Task.Delay(Timeout.Infinite, ct);
+                }
+            }
+
+            return Task.CompletedTask;
+        };
+
+        // Act
+        await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert — attempt 0 used 30s (noBackup=true); attempt 1 read the updated pool count and used 5m.
+        TimeSpan[] waits;
+        lock (recheckDelays) waits = recheckDelays.ToArray();
+        Assert.Equal([CdnReachabilityPolicy.FirstRecheckWithoutBackup, TimeSpan.FromMinutes(5)], waits);
+    }
+
+    [Fact]
+    public async Task Orchestrator_SolePageCdnOwned_ClearsAsDark_LaterSweepStillAsksAndRecovers()
+    {
+        // Arrange — sole catalog page is CDN-deferred on pass 1 (so 100% CDN-owned when the sweep starts).
+        // The CDN recheck clears it as dark (Failed). The sweep must have paused instead of exiting,
+        // and then ask the page again and recover playback once it turns Healthy.
+        ResolverMocks();
+        var kickOff = DateTime.UtcNow.AddMinutes(-30);
+        var game = LiveGame(kickOff);
+        var sole = CreateStream("https://streams.example.test/sole", "Channel North");
+        var soleFailed = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, sole)
+            .With(e => e.Status, StreamResolutionStatus.Failed)
+            .With(e => e.Referer, sole.Url)
+            .Create();
+        var soleHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, sole)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn-north.example.test/live/index.m3u8")
+            .With(e => e.Referer, sole.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var switching = _fixture.Create<StreamSwitchingService>();
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([_fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, sole).Create()]);
+        var callCount = 0;
+        var sweepAskedAfterDark = false;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> _, int batchSize, CancellationToken _, Action<int>? _) =>
+            {
+                var call = Interlocked.Increment(ref callCount);
+                if (call == 1)
+                    return Yield(CdnDeferred(sole));
+                if (call == 2)
+                    return Yield(soleFailed);
+                if (batchSize == LivePageRefreshPolicy.SlotsPerSweep)
+                    sweepAskedAfterDark = true;
+                return Yield(soleHealthy);
+            });
+        _fixture.GetMock<IPlaybackLauncher>()
+            .Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<Func<Task>?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .ReturnsAsync(PlaybackResult.SuccessResult("done"));
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.CdnRecheckDelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Yield();
+        };
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.True(sweepAskedAfterDark);
+        Assert.True(callCount >= 3);
+        Assert.True(outcome.PlaybackResult?.Success);
+        Assert.Single(switching.GetHealthyStreams());
     }
 
     [Fact]

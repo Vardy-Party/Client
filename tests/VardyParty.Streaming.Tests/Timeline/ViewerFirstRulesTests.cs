@@ -49,6 +49,13 @@ public class ViewerFirstRulesTests(ITestOutputHelper output)
     [Fact]
     public void NoOpenGaps()
     {
-        Assert.Empty(ViewerFirstScenarios.Gaps);
+        // Arrange
+        var gaps = ViewerFirstScenarios.Gaps;
+
+        // Act
+        var open = gaps.Select(g => g.Name).ToList();
+
+        // Assert
+        Assert.Empty(open);
     }
 }

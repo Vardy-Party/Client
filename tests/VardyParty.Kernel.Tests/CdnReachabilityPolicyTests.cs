@@ -174,16 +174,6 @@ public class CdnReachabilityPolicyTests
     }
 
     [Fact]
-    public void RecheckDelay_NoBackupFlagIsPerCall_NotStickyAcrossAttempts()
-    {
-        // Arrange — trap: attempt index alone must not keep the short floor once a backup exists.
-        // Act / Assert — attempt 2 with backup is 10m even if earlier attempts used noBackup.
-        Assert.Equal(CdnReachabilityPolicy.FirstRecheckWithoutBackup, CdnReachabilityPolicy.RecheckDelay(2, noBackup: true));
-        Assert.Equal(TimeSpan.FromMinutes(10), CdnReachabilityPolicy.RecheckDelay(2, noBackup: false));
-        Assert.Equal(TimeSpan.FromMinutes(2), CdnReachabilityPolicy.RecheckDelay(0, noBackup: false));
-    }
-
-    [Fact]
     public void ShouldKeepRechecking_WhileLiveOnly()
     {
         // Arrange

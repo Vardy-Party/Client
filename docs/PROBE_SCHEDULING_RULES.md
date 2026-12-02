@@ -68,7 +68,7 @@ Timeline tests: `tests/VardyParty.Streaming.Tests/Timeline/` (see "Timeline harn
 14. **Retry before switch.** A stalled stream is retried in place up to 3 times (reload the playlist, then a fresh resolve) before playback moves to the next channel. A confirmed-dead error switches at once.
     CURRENT: `PlaybackPolicy.ShouldRetrySameStream`, `NextSameStreamRetryStep`, `ClassifyPlaybackError`. Tested by `SameStreamRecoveryBusinessRulesTests`; this is outside the probe timeline.
 15. **Viewer-first live ask.** A **priority v2/MP ask** (`PriorityAskV2PagesAsync`) runs **alongside** the first pass (one slot, ScanFloor / kickoff-aware delays) so a catalog page that only gains a playlist at kickoff is found without waiting for every dead FB row. The full catalog sweep (`SweepNewlyOnlinePagesAsync`) still starts after the first pass and LocalService deferred requeues. While fewer than two streams work, delays use `ScanFloor` (30s), shortened to `UntilKickoff` when kickoff is sooner; a wait that began before kickoff wakes when kickoff lands. Sweep asks v2/MP seeds before FB. Pages owned by the CDN recheck stay on that loop; a page that answered "no playlist" (dark) is Failed and stays on the scan path for a later ask. The games API catalog does not grow mid-session — "v2 coming on" means LocalService starts returning content for a URL already in the frozen catalog.
-    CURRENT: `StreamResolutionOrchestrator.PriorityAskV2PagesAsync` + `SweepNewlyOnlinePagesAsync`; `LivePageRefreshPolicy.DelayBeforeNextSweep`, `PagesToAskAgain`, `WaitSweepDelayAsync` kickoff wake. Timeline setups: `ViewerFirstScenarios` / `ViewerFirstRulesTests`.
+    CURRENT: `StreamResolutionOrchestrator.PriorityAskV2PagesAsync` + `SweepNewlyOnlinePagesAsync`; `LivePageRefreshPolicy.DelayBeforeNextSweep`, `PagesToAskAgain`, `WaitSweepDelayAsync` kickoff wake. Orchestrator coverage: `StreamResolutionOrchestratorTests` (`PriorityAsk_*`, `Sweep_*`) and `LivePageRefreshPolicyTests`; policy-level timeline setups: `ViewerFirstScenarios` / `ViewerFirstRulesTests`.
 
 ## Acceptance: the viewer's experience (numbers PROPOSED, for Jon to set)
 
@@ -239,7 +239,7 @@ Viewer-first extensions (`ViewerFirstScenarios`):
 - TCP block forces `/play` and health to CDN unreachable until clear; dark pages answer no-playlist (scan path).
 
 What the harness does not model:
-- the orchestrator's live sweep overlapping the first pass (`SweepNewlyOnlinePagesAsync`); viewer-first sweep timing is covered by policy/orchestrator tests and documented in rule 15;
+- the orchestrator's `PriorityAskV2PagesAsync` overlapping the first pass (and the harness's `LiveSweep` re-implements the post-first-pass loop rather than calling `SweepNewlyOnlinePagesAsync`); those orchestrator loops, kickoff wake, `GameStillOpen` exit, and duplicate-pool skip are covered directly by `StreamResolutionOrchestratorTests` (`PriorityAsk_*`, `Sweep_*`) and `LivePageRefreshPolicyTests` (rule 15);
 - the player itself: first play is the moment the player would open, and a failed open is not modelled;
 - the `/play` timeout (65s), which is not on a `TimeProvider`. The `/mp` harvest timeout (330s) and the 30s deadlines are on `LocalLanPlayService.Time`.
 

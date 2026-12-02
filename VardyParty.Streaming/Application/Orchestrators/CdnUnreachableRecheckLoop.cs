@@ -36,6 +36,10 @@ internal static class CdnUnreachableRecheckLoop
     /// True while the viewer has no backup stream: the first recheck then waits
     /// <see cref="CdnReachabilityPolicy.FirstRecheckWithoutBackup"/> instead of 2 min. Null: never.
     /// </param>
+    /// <param name="inFlight">
+    /// Optional list mirroring rows currently inside <paramref name="resolve"/> so concurrent
+    /// sweeps still see them as CDN-owned until the round returns a verdict.
+    /// </param>
     public static async Task<bool> RunWhileSessionLiveAsync(
         List<StreamModel> pending,
         Func<List<StreamModel>, CancellationToken, IAsyncEnumerable<EnrichedStream>> resolve,
@@ -47,11 +51,12 @@ internal static class CdnUnreachableRecheckLoop
         Action<int, TimeSpan> onWaiting,
         ILogger logger,
         CancellationToken sessionToken,
-        Func<bool>? noBackup = null)
+        Func<bool>? noBackup = null,
+        List<StreamModel>? inFlight = null)
     {
         using var recheckCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
         var rounds = new RoundSignal();
-        var run = RunAsync(pending, resolve, accept, keepRechecking, delay, onWaiting, noBackup, rounds, logger, recheckCts.Token);
+        var run = RunAsync(pending, resolve, accept, keepRechecking, delay, onWaiting, noBackup, inFlight, rounds, logger, recheckCts.Token);
 
         while (!run.IsCompleted)
         {
@@ -82,6 +87,7 @@ internal static class CdnUnreachableRecheckLoop
         Func<TimeSpan, CancellationToken, Task> delay,
         Action<int, TimeSpan> onWaiting,
         Func<bool>? noBackup,
+        List<StreamModel>? inFlight,
         RoundSignal rounds,
         ILogger logger,
         CancellationToken cancellationToken)
@@ -119,6 +125,7 @@ internal static class CdnUnreachableRecheckLoop
                 {
                     rows = pending.ToList();
                     pending.Clear();
+                    inFlight?.AddRange(rows);
                 }
 
                 try
@@ -134,6 +141,15 @@ internal static class CdnUnreachableRecheckLoop
                 }
                 finally
                 {
+                    if (inFlight != null)
+                    {
+                        lock (pending)
+                        {
+                            foreach (var row in rows)
+                                inFlight.Remove(row);
+                        }
+                    }
+
                     rounds.Signal();
                 }
             }

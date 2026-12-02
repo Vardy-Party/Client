@@ -63,8 +63,10 @@ public class LivePageRefreshPolicyTests
     public void DelayBeforeNextSweep_Scanning_PastKickoff_StillUsesScanFloor(int working)
     {
         // Arrange — untilKickoff is Zero after kickoff; must not collapse to a zero delay hammer.
+        var untilKickoff = TimeSpan.Zero;
+
         // Act
-        var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(working, TimeSpan.Zero, viewerInPlayer: true);
+        var delay = LivePageRefreshPolicy.DelayBeforeNextSweep(working, untilKickoff, viewerInPlayer: true);
 
         // Assert
         Assert.Equal(LivePageRefreshPolicy.ScanFloor, delay);
@@ -83,13 +85,20 @@ public class LivePageRefreshPolicyTests
         Assert.Equal(LivePageRefreshPolicy.RestAfterBackup, delay);
     }
 
-    [Fact]
-    public void KeepScanning_IsStrictlyFewerThanTwo()
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    public void KeepScanning_IsStrictlyFewerThanTwo(int workingStreams, bool expected)
     {
-        Assert.True(LivePageRefreshPolicy.KeepScanning(0));
-        Assert.True(LivePageRefreshPolicy.KeepScanning(1));
-        Assert.False(LivePageRefreshPolicy.KeepScanning(2));
-        Assert.False(LivePageRefreshPolicy.KeepScanning(3));
+        // Arrange — threshold from LivePageRefreshPolicy (fewer than two playable streams).
+
+        // Act
+        var keepScanning = LivePageRefreshPolicy.KeepScanning(workingStreams);
+
+        // Assert
+        Assert.Equal(expected, keepScanning);
     }
 
     [Fact]

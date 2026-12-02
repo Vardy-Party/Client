@@ -27,6 +27,9 @@ public class StreamResolutionOrchestratorTests
         _fixture.GetMock<ILocalLanPlayService>()
             .SetupGet(x => x.UsesRemoteCompute)
             .Returns(false);
+        _fixture.GetMock<ILocalLanPlayService>()
+            .SetupGet(x => x.LastRemoteComputeError)
+            .Returns((string?)null);
     }
 
     [Fact]
@@ -1480,6 +1483,810 @@ public class StreamResolutionOrchestratorTests
 
         var outcome = await startTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(outcome.PlaybackResult?.Success);
+    }
+
+    [Fact]
+    public async Task PriorityAsk_ChipAlreadyInPoolFromFirstPass_IsNotReportedOrJoinedAgain()
+    {
+        // Arrange — pass 1 already joined chip Alpha on a v2 page while an FB row stays blocked.
+        // The priority ask resolves that v2 page again and sees Alpha with a fresh mirror URL;
+        // PoolAlreadyHas must skip it without adding a duplicate or sending a second working report.
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
+        var mpStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-alpha")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var fbStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-slow")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel Slow")
+            .Create();
+        var firstAlphaStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, mpStream.Url)
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, "Alpha")
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Alpha")
+            .Create();
+        var duplicateAlphaStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, mpStream.Url)
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, "Alpha")
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Alpha")
+            .Create();
+        var firstAlpha = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, firstAlphaStream)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn-alpha.example.test/live/index.m3u8")
+            .With(e => e.Referer, mpStream.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var duplicateAlpha = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, duplicateAlphaStream)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn-beta.example.test/other/index.m3u8")
+            .With(e => e.Referer, mpStream.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var fbFailed = FailedStream(fbStream.Url, "Channel Slow");
+        var switching = _fixture.Create<StreamSwitchingService>();
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpStream).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbStream).Create()
+            ]);
+        var workingReports = 0;
+        _fixture.GetMock<IStreamHealthService>()
+            .Setup(h => h.ReportHealthAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<StreamHealthReport>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, string, StreamHealthReport, CancellationToken>((_, _, _, r, _) =>
+            {
+                if (r.Status == "working" && string.Equals(r.StreamUrl, mpStream.Url, StringComparison.Ordinal))
+                    Interlocked.Increment(ref workingReports);
+            })
+            .Returns(Task.CompletedTask);
+
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var priorityAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var priorityProbeCount = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                if (rows.Count > 1)
+                    return YieldThenWait(firstAlpha, fbFailed, new TaskCompletionSource(), releaseFirstPass.Task, ct);
+
+                Interlocked.Increment(ref priorityProbeCount);
+                priorityAsked.TrySetResult();
+                return YieldRelease(duplicateAlpha);
+            });
+
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ArrangePlayer(playbackGate.Task);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(5);
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            if (Volatile.Read(ref priorityProbeCount) >= 1)
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return;
+            }
+
+            await AsyncWait.UntilAsync(() => switching.GetHealthyStreams().Count >= 1);
+            await Task.Yield();
+        };
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        try
+        {
+            await priorityAsked.Task.WaitAsync(AsyncWait.HangGuard);
+            await Task.Delay(AsyncWait.NegativeWindow);
+        }
+        finally
+        {
+            releaseFirstPass.TrySetResult();
+            playbackGate.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        }
+
+        await startTask.WaitAsync(AsyncWait.HangGuard);
+
+        // Assert — chip Alpha stayed a single pool row and was reported working once.
+        Assert.True(Volatile.Read(ref priorityProbeCount) >= 1);
+        Assert.Single(switching.GetHealthyStreams());
+        Assert.Same(firstAlpha, switching.GetHealthyStreams()[0]);
+        Assert.Equal(1, Volatile.Read(ref workingReports));
+    }
+
+    [Fact]
+    public async Task PriorityAsk_DarkV2PageComesOnlineDuringFirstPass_JoinsBeforeFirstPassEnds()
+    {
+        // Arrange — v2 page is dark on pass 1 while an FB row stays blocked; priority ask probes
+        // the v2 page again and finds HD healthy before pass 1 completes.
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
+        var mpStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-kickoff")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var fbStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-slow")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel Slow")
+            .Create();
+        var mpDark = FailedStream(mpStream.Url, string.Empty);
+        var mpHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, _fixture.Build<StreamModel>()
+                .With(s => s.Url, mpStream.Url)
+                .With(s => s.Source, "mp")
+                .With(s => s.ResolutionStrategy, "v2")
+                .With(s => s.PlayerStream, "HD")
+                .With(s => s.StreamStatus, string.Empty)
+                .With(s => s.Channel, "HD")
+                .Create())
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.test/hd/index.m3u8")
+            .With(e => e.Referer, mpStream.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var fbFailed = FailedStream(fbStream.Url, "Channel Slow");
+        var switching = _fixture.Create<StreamSwitchingService>();
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpStream).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbStream).Create()
+            ]);
+
+        var yieldedDark = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var playerOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+                rows.Count > 1
+                    ? YieldThenWait(mpDark, fbFailed, yieldedDark, releaseFirstPass.Task, ct)
+                    : YieldRelease(mpHealthy));
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Callback(() => playerOpened.TrySetResult())
+            .Returns(playbackGate.Task);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(1);
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            await yieldedDark.Task.WaitAsync(ct);
+            await Task.Yield();
+        };
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        bool joinedWhileFirstPassRunning;
+        try
+        {
+            await playerOpened.Task.WaitAsync(AsyncWait.HangGuard);
+            joinedWhileFirstPassRunning = !releaseFirstPass.Task.IsCompleted;
+        }
+        finally
+        {
+            releaseFirstPass.TrySetResult();
+            playbackGate.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        }
+
+        var outcome = await startTask.WaitAsync(AsyncWait.HangGuard);
+
+        // Assert
+        Assert.True(joinedWhileFirstPassRunning);
+        Assert.True(outcome.UserClosed);
+        var only = Assert.Single(switching.GetHealthyStreams());
+        Assert.Equal("HD", only.Stream?.PlayerStream);
+    }
+
+    [Fact]
+    public async Task PriorityAsk_StopsWhenFirstPassDoneCompletes()
+    {
+        // Arrange — priority ask enters WaitSweepDelayAsync while pass 1 is blocked; when pass 1
+        // finishes and completes firstPassDone, wakeEarly must cancel the ask wait without probing v2.
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
+        var mpStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-alpha")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var fbStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-north")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel North")
+            .Create();
+        var mpFailed = FailedStream(mpStream.Url, string.Empty);
+        var fbHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, fbStream)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.test/north/index.m3u8")
+            .With(e => e.Referer, fbStream.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        _fixture.Inject<IStreamSwitchingService>(_fixture.Create<StreamSwitchingService>());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpStream).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbStream).Create()
+            ]);
+
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var singlePageProbes = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                if (rows.Count > 1)
+                    return YieldThenWait(mpFailed, fbHealthy, new TaskCompletionSource(), releaseFirstPass.Task, ct);
+
+                Interlocked.Increment(ref singlePageProbes);
+                return YieldRelease(mpFailed);
+            });
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ArrangePlayer(playbackGate.Task);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(10);
+        var delayCalls = 0;
+        var priorityWaitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var priorityWaitCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref delayCalls) == 1)
+            {
+                using var reg = ct.Register(() => priorityWaitCancelled.TrySetResult());
+                priorityWaitStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return;
+            }
+
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        bool wokenWhilePlaybackOpen;
+        try
+        {
+            await priorityWaitStarted.Task.WaitAsync(AsyncWait.HangGuard);
+            releaseFirstPass.TrySetResult();
+            await priorityWaitCancelled.Task.WaitAsync(AsyncWait.HangGuard);
+            await Task.Delay(AsyncWait.NegativeWindow);
+            wokenWhilePlaybackOpen = priorityWaitCancelled.Task.IsCompleted && !playbackGate.Task.IsCompleted;
+        }
+        finally
+        {
+            releaseFirstPass.TrySetResult();
+            playbackGate.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        }
+
+        await startTask.WaitAsync(AsyncWait.HangGuard);
+
+        // Assert — firstPassDone woke the priority wait and ended the ask without probing v2.
+        Assert.True(wokenWhilePlaybackOpen);
+        Assert.Equal(0, Volatile.Read(ref singlePageProbes));
+    }
+
+    [Fact]
+    public async Task PriorityAsk_StopsWhenTwoStreamsWork()
+    {
+        // Arrange — priority ask starts while only one stream works, then a second healthy stream
+        // joins during pass 1; once two streams work, the ask stops without probing v2.
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
+        var mpStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-alpha")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var fbNorth = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-north")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel North")
+            .Create();
+        var fbSouth = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-south")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel South")
+            .Create();
+        var northHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, fbNorth)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.test/north/index.m3u8")
+            .With(e => e.Referer, fbNorth.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var southHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, fbSouth)
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.test/south/index.m3u8")
+            .With(e => e.Referer, fbSouth.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var switching = _fixture.Create<StreamSwitchingService>();
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpStream).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbNorth).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbSouth).Create()
+            ]);
+
+        var askInDelay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var twoJoined = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var priorityProbes = 0;
+
+        async IAsyncEnumerable<EnrichedStream> Pass1ThenHold(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            yield return northHealthy;
+            await askInDelay.Task.WaitAsync(ct);
+            yield return southHealthy;
+            await releaseFirstPass.Task.WaitAsync(ct);
+        }
+
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                if (rows.Count > 1)
+                    return Pass1ThenHold(ct);
+
+                Interlocked.Increment(ref priorityProbes);
+                return YieldRelease(FailedStream(mpStream.Url, string.Empty));
+            });
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ArrangePlayer(playbackGate.Task);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(10);
+        var delaySlices = 0;
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            if (Interlocked.Increment(ref delaySlices) == 1)
+            {
+                askInDelay.TrySetResult();
+                await twoJoined.Task.WaitAsync(ct);
+                return;
+            }
+
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        int slicesBeforeRelease;
+        try
+        {
+            await askInDelay.Task.WaitAsync(AsyncWait.HangGuard);
+            Assert.True(await AsyncWait.UntilAsync(() => switching.GetHealthyStreams().Count == 2));
+            twoJoined.TrySetResult();
+            await Task.Delay(AsyncWait.NegativeWindow);
+            slicesBeforeRelease = Volatile.Read(ref delaySlices);
+        }
+        finally
+        {
+            twoJoined.TrySetResult();
+            releaseFirstPass.TrySetResult();
+            playbackGate.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        }
+
+        await startTask.WaitAsync(AsyncWait.HangGuard);
+
+        // Assert — priority ask exited on the next check once two streams worked, without probing v2.
+        Assert.Equal(1, slicesBeforeRelease);
+        Assert.Equal(0, Volatile.Read(ref priorityProbes));
+    }
+
+    [Fact]
+    public async Task PriorityAsk_StopsWhenGameIsNoLongerOpen()
+    {
+        // Arrange — game starts inside the live window while pass 1 is blocked; once UtcNow passes
+        // MaxLiveWindow during the ask wait, GameStillOpen becomes false and the ask exits cleanly.
+        var (game, _) = BuildGameAndHealthyStream();
+        var kickOff = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
+        game.IsFinished = false;
+        game.Start = kickOff;
+        var currentNow = kickOff.AddHours(1);
+        var mpStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-alpha")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var fbStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-slow")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel Slow")
+            .Create();
+        var mpFailed = FailedStream(mpStream.Url, string.Empty);
+        var fbFailed = FailedStream(fbStream.Url, "Channel Slow");
+        _fixture.Inject<IStreamSwitchingService>(_fixture.Create<StreamSwitchingService>());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpStream).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbStream).Create()
+            ]);
+
+        var askInDelay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDelay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var singlePageProbes = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                if (rows.Count > 1)
+                    return YieldThenWait(mpFailed, fbFailed, new TaskCompletionSource(), releaseFirstPass.Task, ct);
+
+                Interlocked.Increment(ref singlePageProbes);
+                return YieldRelease(mpFailed);
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => currentNow;
+        var delaySlices = 0;
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            Interlocked.Increment(ref delaySlices);
+            askInDelay.TrySetResult();
+            await releaseDelay.Task.WaitAsync(ct);
+        };
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        try
+        {
+            await askInDelay.Task.WaitAsync(AsyncWait.HangGuard);
+            currentNow = kickOff + CdnReachabilityPolicy.MaxLiveWindow + TimeSpan.FromMinutes(1);
+            releaseDelay.TrySetResult();
+            await Task.Delay(AsyncWait.NegativeWindow);
+        }
+        finally
+        {
+            releaseDelay.TrySetResult();
+            releaseFirstPass.TrySetResult();
+        }
+
+        var outcome = await startTask.WaitAsync(AsyncWait.HangGuard);
+
+        // Assert
+        Assert.Equal(1, Volatile.Read(ref delaySlices));
+        Assert.Equal(0, Volatile.Read(ref singlePageProbes));
+        Assert.True(outcome.NoWorkingStreams);
+    }
+
+    [Fact]
+    public async Task PriorityAsk_WaitStartedBeforeKickoff_WakesImmediatelyAtKickoff()
+    {
+        // Arrange — scan wait begins 5 minutes before kickoff (kickoffWasAhead=true, ScanFloor=30s).
+        // After the first 1s slice advances UtcNow to kickoff, WaitSweepDelayAsync must wake
+        // immediately without consuming all 30 slices and ask the v2 page before pass 1 ends.
+        var (game, _) = BuildGameAndHealthyStream();
+        var kickOff = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
+        game.IsFinished = false;
+        game.Start = kickOff;
+        var currentNow = kickOff.AddMinutes(-5);
+        var mpStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-kickoff")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var fbStream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-slow")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel Slow")
+            .Create();
+        var mpDark = FailedStream(mpStream.Url, string.Empty);
+        var mpHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, _fixture.Build<StreamModel>()
+                .With(s => s.Url, mpStream.Url)
+                .With(s => s.Source, "mp")
+                .With(s => s.ResolutionStrategy, "v2")
+                .With(s => s.PlayerStream, "Kickoff HD")
+                .With(s => s.StreamStatus, string.Empty)
+                .With(s => s.Channel, "Kickoff HD")
+                .Create())
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.test/kickoff/index.m3u8")
+            .With(e => e.Referer, mpStream.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var fbFailed = FailedStream(fbStream.Url, "Channel Slow");
+        var switching = _fixture.Create<StreamSwitchingService>();
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpStream).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbStream).Create()
+            ]);
+
+        var pass1DarkYielded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var priorityAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                if (rows.Count > 1)
+                    return YieldThenWait(mpDark, fbFailed, pass1DarkYielded, releaseFirstPass.Task, ct);
+
+                priorityAsked.TrySetResult();
+                return YieldRelease(mpHealthy);
+            });
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ArrangePlayer(playbackGate.Task);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => currentNow;
+        var slicesBeforePriorityAsk = 0;
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            await pass1DarkYielded.Task.WaitAsync(ct);
+            if (!priorityAsked.Task.IsCompleted)
+            {
+                Interlocked.Increment(ref slicesBeforePriorityAsk);
+                currentNow = kickOff;
+                await Task.Yield();
+                return;
+            }
+
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        bool joinedBeforeFirstPassEnded;
+        try
+        {
+            await priorityAsked.Task.WaitAsync(AsyncWait.HangGuard);
+            Assert.True(await AsyncWait.UntilAsync(() => switching.GetHealthyStreams().Count == 1));
+            joinedBeforeFirstPassEnded = !releaseFirstPass.Task.IsCompleted;
+        }
+        finally
+        {
+            releaseFirstPass.TrySetResult();
+            playbackGate.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        }
+
+        await startTask.WaitAsync(AsyncWait.HangGuard);
+
+        // Assert — woke after 1 slice when kickoff landed rather than sitting through all 30 slices.
+        Assert.Equal(1, Volatile.Read(ref slicesBeforePriorityAsk));
+        Assert.True(joinedBeforeFirstPassEnded);
+    }
+
+    [Fact]
+    public async Task PriorityAsk_SkipsV2PageOwnedByCdnRecheckLoop()
+    {
+        // Arrange — pass 1 defers mp-cdn as CdnUnreachable (owned by cdnDeferred) and fails mp-online.
+        // The priority ask must ask mp-online and skip mp-cdn.
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
+        var mpCdn = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-cdn")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var mpOnline = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/mp-online")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+        var fbSlow = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-slow")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel Slow")
+            .Create();
+        var mpCdnDeferred = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, mpCdn)
+            .With(e => e.Status, StreamResolutionStatus.Deferred)
+            .With(e => e.DeferReason, StreamDeferReason.CdnUnreachable)
+            .With(e => e.Referer, mpCdn.Url)
+            .Create();
+        var mpOnlineDark = FailedStream(mpOnline.Url, string.Empty);
+        var mpOnlineHealthy = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, _fixture.Build<StreamModel>()
+                .With(s => s.Url, mpOnline.Url)
+                .With(s => s.Source, "mp")
+                .With(s => s.ResolutionStrategy, "v2")
+                .With(s => s.PlayerStream, "Backup HD")
+                .With(s => s.StreamStatus, string.Empty)
+                .With(s => s.Channel, "Backup HD")
+                .Create())
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.test/backup-hd/index.m3u8")
+            .With(e => e.Referer, mpOnline.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+        var fbFailed = FailedStream(fbSlow.Url, "Channel Slow");
+        var switching = _fixture.Create<StreamSwitchingService>();
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpCdn).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpOnline).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbSlow).Create()
+            ]);
+
+        var pass1DeferredMpCdn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var askedOnline = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var askedUrls = new List<string>();
+
+        async IAsyncEnumerable<EnrichedStream> Pass1ThenHold(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            yield return mpCdnDeferred;
+            yield return mpOnlineDark;
+            pass1DeferredMpCdn.TrySetResult();
+            await releaseFirstPass.Task.WaitAsync(ct);
+            yield return fbFailed;
+        }
+
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                if (rows.Count > 1)
+                    return Pass1ThenHold(ct);
+
+                lock (askedUrls)
+                    askedUrls.Add(rows[0].Url);
+                if (string.Equals(rows[0].Url, mpOnline.Url, StringComparison.Ordinal))
+                {
+                    askedOnline.TrySetResult();
+                    return YieldRelease(mpOnlineHealthy);
+                }
+
+                return YieldRelease(mpCdnDeferred);
+            });
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ArrangePlayer(playbackGate.Task);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(5);
+        sut.CdnRecheckDelayAsync = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            if (askedOnline.Task.IsCompleted)
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return;
+            }
+
+            await pass1DeferredMpCdn.Task.WaitAsync(ct);
+            await Task.Yield();
+        };
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        try
+        {
+            await askedOnline.Task.WaitAsync(AsyncWait.HangGuard);
+            Assert.True(await AsyncWait.UntilAsync(() => switching.GetHealthyStreams().Count == 1));
+        }
+        finally
+        {
+            releaseFirstPass.TrySetResult();
+            playbackGate.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        }
+
+        await startTask.WaitAsync(AsyncWait.HangGuard);
+
+        // Assert — mp-online was asked and joined; mp-cdn stayed out of the priority ask.
+        string[] snapshot;
+        lock (askedUrls) snapshot = askedUrls.ToArray();
+        Assert.Contains(mpOnline.Url, snapshot);
+        Assert.DoesNotContain(mpCdn.Url, snapshot);
     }
 
     private static int DelaysBetweenNorthPasses(List<string> events)

@@ -344,6 +344,7 @@ public class StreamResolutionOrchestrator(
         var priorityAsk = Task.CompletedTask;
         var deferred = new List<StreamModel>();
         var cdnDeferred = new List<StreamModel>();
+        var cdnInFlight = new List<StreamModel>();
 
         try
         {
@@ -416,11 +417,13 @@ public class StreamResolutionOrchestrator(
                 game,
                 orderedStreams,
                 cdnDeferred,
+                cdnInFlight,
                 () =>
                 {
                     lock (playbackLock)
                         return streamSwitchingService.CountSwitchable();
                 },
+                playbackLock,
                 OnSweepHealthy,
                 () => playbackTask,
                 probeGate,
@@ -505,6 +508,7 @@ public class StreamResolutionOrchestrator(
                 game,
                 orderedStreams,
                 cdnDeferred,
+                cdnInFlight,
                 () =>
                 {
                     lock (playbackLock)
@@ -533,7 +537,8 @@ public class StreamResolutionOrchestrator(
                     OnCdnRecheckWaiting,
                     logger,
                     enumerationCts.Token,
-                    noBackup: () => _healthyStreamCount < 2).ConfigureAwait(false);
+                    noBackup: () => _healthyStreamCount < 2,
+                    inFlight: cdnInFlight).ConfigureAwait(false);
                 if (viewerLeft)
                     return outcome;
 
@@ -1984,14 +1989,16 @@ public class StreamResolutionOrchestrator(
         Game game,
         IReadOnlyList<StreamModel> catalogRows,
         List<StreamModel> cdnWaiting,
+        List<StreamModel> cdnInFlight,
         Func<int> workingCount,
+        object playbackLock,
         Action<EnrichedStream> onHealthy,
         Func<Task<PlaybackResult?>?> playback,
         SemaphoreSlim probeGate,
         Task firstPassDone,
         CancellationToken cancellationToken)
     {
-        var mpPages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting))
+        var mpPages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting, cdnInFlight))
             .Where(p => p.RequiresV2StreamSelection)
             .ToList();
         if (mpPages.Count == 0)
@@ -2019,14 +2026,18 @@ public class StreamResolutionOrchestrator(
                             abandonWhenScanning: false,
                             sessionOpen: () => GameStillOpen(game),
                             untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()),
-                            wakeEarly: firstPassDone)
+                            wakeEarly: firstPassDone,
+                            stopWhenBackedUp: true)
                         .ConfigureAwait(false))
                     return;
 
-                if (firstPassDone.IsCompleted || PlaybackSessionEnded(playback()) || !GameStillOpen(game))
+                if (firstPassDone.IsCompleted
+                    || PlaybackSessionEnded(playback())
+                    || !GameStillOpen(game)
+                    || !LivePageRefreshPolicy.KeepScanning(workingCount()))
                     return;
 
-                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting))
+                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting, cdnInFlight))
                     .Where(p => p.RequiresV2StreamSelection)
                     .ToList();
                 // Do not exit the loop when every v2 page is temporarily with the CDN
@@ -2037,7 +2048,11 @@ public class StreamResolutionOrchestrator(
 
                 foreach (var page in pages)
                 {
-                    if (firstPassDone.IsCompleted || PlaybackSessionEnded(playback()) || cancellationToken.IsCancellationRequested)
+                    if (firstPassDone.IsCompleted
+                        || PlaybackSessionEnded(playback())
+                        || cancellationToken.IsCancellationRequested
+                        || !GameStillOpen(game)
+                        || !LivePageRefreshPolicy.KeepScanning(workingCount()))
                         return;
 
                     using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -2046,6 +2061,8 @@ public class StreamResolutionOrchestrator(
                     {
                         await probeGate.WaitAsync(pageCts.Token).ConfigureAwait(false);
                         acquired = true;
+                        if (IsCdnOwned(page, cdnWaiting, cdnInFlight))
+                            continue;
                         await foreach (var enriched in streamResolver
                                            .ResolveStreamsIncrementallyAsync(
                                                [page],
@@ -2054,6 +2071,8 @@ public class StreamResolutionOrchestrator(
                                            .ConfigureAwait(false))
                         {
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
+                                continue;
+                            if (PoolAlreadyHas(playbackLock, enriched.Stream))
                                 continue;
                             logger.LogInformation(
                                 "[StreamResolution] Priority v2/MP ask found {Stream}",
@@ -2090,6 +2109,7 @@ public class StreamResolutionOrchestrator(
         Game game,
         IReadOnlyList<StreamModel> catalogRows,
         List<StreamModel> cdnWaiting,
+        List<StreamModel> cdnInFlight,
         Func<int> workingCount,
         object playbackLock,
         Action<EnrichedStream> onHealthy,
@@ -2148,22 +2168,26 @@ public class StreamResolutionOrchestrator(
                 if (PlaybackSessionEnded(playback()) || cancellationToken.IsCancellationRequested || !GameStillOpen(game))
                     return;
 
-                var waiting = Snapshot(cdnWaiting);
+                var waiting = Snapshot(cdnWaiting, cdnInFlight);
                 var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, waiting);
                 if (pages.Count == 0)
                 {
-                    // Nothing to ask. If the CDN loop owns every remaining page, exit so
-                    // that loop can use probeGate (a CompletedTask delay seam otherwise
-                    // livelocks it). If nothing is waiting either, stop while still scanning.
+                    // Nothing to ask, and no CDN back-off to wait out: stop scanning.
+                    // Pages the CDN loop already owns stay out until that loop yields a verdict.
                     logger.LogInformation(
                         "[StreamResolution] Sweep has no page to ask ({Waiting} left with the CDN recheck)",
                         waiting.Count);
-                    if (waiting.Count > 0 || LivePageRefreshPolicy.KeepScanning(workingCount()))
+                    if (waiting.Count == 0 && LivePageRefreshPolicy.KeepScanning(workingCount()))
                         return;
 
+                    var sweepWorking = workingCount();
+                    var pause = LivePageRefreshPolicy.DelayBeforeNextSweep(
+                        sweepWorking,
+                        LivePageRefreshPolicy.UntilKickoff(game, UtcNow()),
+                        playback() is { IsCompleted: false });
                     if (!await WaitSweepDelayAsync(
-                            LivePageRefreshPolicy.RestAfterBackup, workingCount, playback, cancellationToken,
-                            abandonWhenScanning: true,
+                            pause, workingCount, playback, cancellationToken,
+                            abandonWhenScanning: !LivePageRefreshPolicy.KeepScanning(sweepWorking),
                             sessionOpen: () => GameStillOpen(game),
                             untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()))
                         .ConfigureAwait(false))
@@ -2206,6 +2230,8 @@ public class StreamResolutionOrchestrator(
                     {
                         await probeGate.WaitAsync(pageCts.Token).ConfigureAwait(false);
                         acquired = true;
+                        if (IsCdnOwned(page, cdnWaiting, cdnInFlight))
+                            continue;
                         await foreach (var enriched in streamResolver
                                            .ResolveStreamsIncrementallyAsync(
                                                [page],
@@ -2347,10 +2373,39 @@ public class StreamResolutionOrchestrator(
         }
     }
 
-    private static List<StreamModel> Snapshot(List<StreamModel> rows)
+    private static List<StreamModel> Snapshot(List<StreamModel> rows, List<StreamModel> inFlight)
     {
         lock (rows)
-            return rows.ToList();
+        {
+            if (inFlight.Count == 0)
+                return rows.ToList();
+            var combined = new List<StreamModel>(rows.Count + inFlight.Count);
+            combined.AddRange(rows);
+            combined.AddRange(inFlight);
+            return combined;
+        }
+    }
+
+    private static bool IsCdnOwned(StreamModel page, List<StreamModel> cdnWaiting, List<StreamModel> cdnInFlight)
+    {
+        var key = StreamHealthIdentity.NormalizeStreamUrl(page.Url);
+        if (key.Length == 0)
+            return false;
+
+        lock (cdnWaiting)
+            return ContainsUrl(cdnWaiting, key) || ContainsUrl(cdnInFlight, key);
+    }
+
+    private static bool ContainsUrl(List<StreamModel> list, string normalizedUrl)
+    {
+        foreach (var row in list)
+        {
+            if (!string.IsNullOrWhiteSpace(row.Url)
+                && string.Equals(StreamHealthIdentity.NormalizeStreamUrl(row.Url), normalizedUrl, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -2368,7 +2423,8 @@ public class StreamResolutionOrchestrator(
         bool abandonWhenScanning,
         Func<bool> sessionOpen,
         Func<TimeSpan>? untilKickoff = null,
-        Task? wakeEarly = null)
+        Task? wakeEarly = null,
+        bool stopWhenBackedUp = false)
     {
         // If this wait began before kickoff while still hunting, wake as soon as
         // kickoff lands so v2/MP pages can be asked without finishing ScanFloor.
@@ -2377,6 +2433,9 @@ public class StreamResolutionOrchestrator(
         while (remaining > TimeSpan.Zero)
         {
             if (cancellationToken.IsCancellationRequested || PlaybackSessionEnded(playback()) || !sessionOpen())
+                return false;
+
+            if (stopWhenBackedUp && !LivePageRefreshPolicy.KeepScanning(workingCount()))
                 return false;
 
             if (abandonWhenScanning && LivePageRefreshPolicy.KeepScanning(workingCount()))
@@ -2433,9 +2492,6 @@ public class StreamResolutionOrchestrator(
             }
 
             remaining -= slice;
-            // Let CDN rechecks and other probeGate waiters run when the delay seam
-            // completes synchronously (tests stub LiveRefreshDelayAsync to CompletedTask).
-            await Task.Yield();
         }
 
         return !PlaybackSessionEnded(playback()) && sessionOpen();
