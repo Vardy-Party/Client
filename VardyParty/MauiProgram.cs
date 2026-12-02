@@ -284,6 +284,8 @@ public static class MauiProgram
             builder.Services.AddSingleton<IDesktopPendingUpdateStore, FileDesktopPendingUpdateStore>();
             builder.Services.AddSingleton<IDesktopPackageApplier, MsixPackageManagerApplier>();
             builder.Services.AddSingleton<IDesktopUpdateService, GitHubDesktopUpdateService>();
+            builder.Services.AddSingleton<ILocalServicePackageApplier, LocalServiceMsixApplier>();
+            builder.Services.AddSingleton<ILocalServiceUpdateService, LocalServiceUpdateService>();
         }
 #endif
         builder.Services.AddSingleton<HomeHostPage>();

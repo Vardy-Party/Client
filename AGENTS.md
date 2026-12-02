@@ -32,6 +32,15 @@ Commit author for this repo is **Vardy-Party** (`vardyparty@jonbreen.uk`). Stage
 worktrees. Never delete files without an explicit yes. Do not merge or deploy
 unless asked. "Deploy" here means installing a build on Jon's devices.
 
+## LocalService same-machine updates (Windows / Linux desktop)
+
+The packaged Windows Client and the `vardyparty` Linux snap can offer an
+**Update Local Service** action when LocalService is discovered on this machine
+and the Auth0 API helper catalog (`GET /api/installers/helpers`) reports a newer
+R2 version. Windows applies the helper MSIX via `PackageManager`; Linux applies
+`vardyparty-local-service` with `pkexec snap install --dangerous --classic`.
+Remote LocalService hosts are never offered.
+
 ## M3U8-resolver / LocalService NuGet packages
 
 When restoring **LocalService** (or Client Streaming strategy packages), always use the

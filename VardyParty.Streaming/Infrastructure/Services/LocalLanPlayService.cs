@@ -198,6 +198,8 @@ public class LocalLanPlayService(
         return _cachedServiceVersion;
     }
 
+    public void InvalidateHealthCache() => InvalidateDiscoveryCache();
+
     private static bool SupportsPlayStreamQuery(IEnumerable<string> capabilities) =>
         capabilities.Any(c => string.Equals(c, "play.stream", StringComparison.OrdinalIgnoreCase));
 

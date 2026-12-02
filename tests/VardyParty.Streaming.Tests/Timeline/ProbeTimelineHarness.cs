@@ -1182,6 +1182,7 @@ internal static class ProbeTimelineHarness
             public Task<bool> SupportsComputeHostAsync(CancellationToken cancellationToken = default) => Inner.SupportsComputeHostAsync(cancellationToken);
             public string? DiscoveredServiceVersion => Inner.DiscoveredServiceVersion;
             public Task<string?> GetDiscoveredServiceVersionAsync(CancellationToken cancellationToken = default) => Inner.GetDiscoveredServiceVersionAsync(cancellationToken);
+            public void InvalidateHealthCache() => Inner.InvalidateHealthCache();
             public Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default) => Inner.IsAvailableAsync(cancellationToken);
             public bool UsesRemoteCompute => Inner.UsesRemoteCompute;
             public string? LastRemoteComputeError => Inner.LastRemoteComputeError;
