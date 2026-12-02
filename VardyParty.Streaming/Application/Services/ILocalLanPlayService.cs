@@ -41,6 +41,12 @@ public interface ILocalLanPlayService
     /// </summary>
     Task<string?> GetDiscoveredServiceVersionAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Forget cached discovery and <c>/health</c> payload so the next probe hits the network.
+    /// Call after applying a LocalService package before waiting for the new version.
+    /// </summary>
+    void InvalidateHealthCache();
+
     Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default);
 
     /// <summary>True when this device is paired to a remote compute host.</summary>

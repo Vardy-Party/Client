@@ -65,6 +65,7 @@ public sealed class HomeViewModelTests : IDisposable
             _selection,
             NullLogger<HomeViewModel>.Instance,
             new NullDesktopUpdateService(),
+            localServiceUpdates: null,
             remoteCompute: null,
             Microsoft.Extensions.Options.Options.Create(new GamesApiSettings
             {
@@ -983,7 +984,8 @@ public sealed class HomeViewModelTests : IDisposable
             _selection,
             NullLogger<HomeViewModel>.Instance,
             new NullDesktopUpdateService(),
-            remote);
+            localServiceUpdates: null,
+            remoteCompute: remote);
     }
 
     private sealed class SettingsRemote : IRemoteComputeController

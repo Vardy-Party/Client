@@ -108,6 +108,8 @@ public static class MauiProgram
             builder.Services.AddSingleton<IDesktopPendingUpdateStore, FileDesktopPendingUpdateStore>();
             builder.Services.AddSingleton<IDesktopPackageApplier, LinuxSnapSideloadApplier>();
             builder.Services.AddSingleton<IDesktopUpdateService, GitHubDesktopUpdateService>();
+            builder.Services.AddSingleton<ILocalServicePackageApplier, LocalServiceSnapApplier>();
+            builder.Services.AddSingleton<ILocalServiceUpdateService, LocalServiceUpdateService>();
         }
         builder.Services.AddSingleton<Pages.LinuxHomePage>();
 

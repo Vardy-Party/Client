@@ -119,7 +119,7 @@
                                     BackgroundColor="#34D399"
                                     StrokeThickness="0"
                                     StrokeShape="RoundRectangle 9"
-                                    IsVisible="{Binding HasUpdateAvailable}"
+                                    IsVisible="{Binding HasAnyUpdateAvailable}"
                                     InputTransparent="True">
                                 <Label Text="★"
                                        FontSize="10"
@@ -389,6 +389,14 @@
                             IsEnabled="{Binding UpdateIdle}"
                             BackgroundColor="#1C4A3A"
                             TextColor="#34D399"
+                            CornerRadius="10" />
+                    <Button Text="{Binding LocalServiceUpdateButtonLabel}"
+                            Clicked="OnLocalServiceUpdateClicked"
+                            Focused="OnMenuItemFocused"
+                            IsVisible="{Binding ShowLocalServiceUpdateButton}"
+                            IsEnabled="{Binding LocalServiceUpdateIdle}"
+                            BackgroundColor="#1C3A4A"
+                            TextColor="#7DD3FC"
                             CornerRadius="10" />
                     <Button Text="Sign out"
                             Clicked="OnSignOutClicked"
