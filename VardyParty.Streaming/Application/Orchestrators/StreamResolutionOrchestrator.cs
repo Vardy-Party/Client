@@ -521,7 +521,8 @@ public class StreamResolutionOrchestrator(
                 enumerationCts.Token);
 
             // CDN unreachable is never dead (Deferred): while fewer than two streams work,
-            // recheck every FirstRecheckWithoutBackup (30s); once a backup exists, 2/5/10 min.
+            // the first NoBackupBurstAttempts rechecks wait FirstRecheckWithoutBackup (30s), then
+            // the 2/5/10 min ladder applies (also once a backup exists).
             // A row that comes back Healthy joins the pool through Accept (appended, stable
             // numbering). Playback that is already running carries on meanwhile.
             if (cdnDeferred.Count > 0)

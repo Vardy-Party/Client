@@ -62,16 +62,25 @@ public static class CdnReachabilityPolicy
     public static readonly TimeSpan MaxLiveWindow = TimeSpan.FromHours(4);
 
     /// <summary>
-    /// The first recheck while the viewer has no backup stream (Jon, 13 Nov 2026: "Use a
-    /// shorter first CDN recheck while there's no backup"). 30s: long enough for the
-    /// transient causes (a connection reset, a TLS or routing blip, a CDN edge restarting)
-    /// to clear, the same order as the other waits a viewer already sits through (rule 7's
-    /// 30s), and only one extra request per deferred row per session, since every later
-    /// recheck keeps the 5/10-minute back-off. The risk Jon accepted: the 2-minute first
-    /// recheck was chosen after the 31 Oct 2026 IP block, so rechecking sooner could keep a
-    /// block alive or trip another one.
+    /// The short recheck wait while the viewer has no backup stream (Jon, 13 Nov 2026: "Use a
+    /// shorter first CDN recheck while there's no backup"; extended to a bounded burst on
+    /// 2 Dec 2026, Jon: "Option B - bounded 30s burst then ladder", see
+    /// <see cref="NoBackupBurstAttempts"/>). 30s: long enough for the transient causes
+    /// (a connection reset, a TLS or routing blip, a CDN edge restarting) to clear, and the
+    /// same order as the other waits a viewer already sits through (rule 7's 30s). The risk
+    /// Jon accepted: the 2-minute first recheck was chosen after the 31 Oct 2026 IP block,
+    /// so rechecking sooner could keep a block alive or trip another one; the bound caps
+    /// that to <see cref="NoBackupBurstAttempts"/> extra requests per deferred row.
     /// </summary>
     public static readonly TimeSpan FirstRecheckWithoutBackup = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How many consecutive rechecks (attempts 0 to 4, 2.5 minutes in all) wait
+    /// <see cref="FirstRecheckWithoutBackup"/> while the viewer has no backup stream. After
+    /// that burst the 2/5/10-minute <see cref="RecheckDelays"/> ladder applies even with no
+    /// backup, so a persistent IP block is not hammered every 30s for the whole live window.
+    /// </summary>
+    public const int NoBackupBurstAttempts = 5;
 
     /// <summary>The delay before recheck number <paramref name="attempt"/> (0-based).</summary>
     public static TimeSpan RecheckDelay(int attempt) =>
@@ -79,13 +88,22 @@ public static class CdnReachabilityPolicy
 
     /// <summary>
     /// The delay before recheck number <paramref name="attempt"/> (0-based).
-    /// While <paramref name="noBackup"/> (fewer than two playable streams), every attempt uses
-    /// <see cref="FirstRecheckWithoutBackup"/> so a page that only becomes reachable around
-    /// kickoff is not parked on the 5/10-minute ladder. Once a backup exists, the full
-    /// <see cref="RecheckDelays"/> back-off applies (IP-block caution).
+    /// While <paramref name="noBackup"/> (fewer than two playable streams), the first
+    /// <see cref="NoBackupBurstAttempts"/> attempts use <see cref="FirstRecheckWithoutBackup"/>
+    /// so a page that only becomes reachable around kickoff is not parked on the 5/10-minute
+    /// ladder; later attempts climb <see cref="RecheckDelays"/> from its first step (2 min)
+    /// even without a backup. Once a backup exists, the plain <see cref="RecheckDelays"/>
+    /// back-off applies by attempt number (IP-block caution).
     /// </summary>
-    public static TimeSpan RecheckDelay(int attempt, bool noBackup) =>
-        noBackup ? FirstRecheckWithoutBackup : RecheckDelay(attempt);
+    public static TimeSpan RecheckDelay(int attempt, bool noBackup)
+    {
+        if (!noBackup)
+            return RecheckDelay(attempt);
+
+        return attempt < NoBackupBurstAttempts
+            ? FirstRecheckWithoutBackup
+            : RecheckDelay(attempt - NoBackupBurstAttempts);
+    }
 
     /// <summary>
     /// Keep rechecking while the game is live: not finished and within

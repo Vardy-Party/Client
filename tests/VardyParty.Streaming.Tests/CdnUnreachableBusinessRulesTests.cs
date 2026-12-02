@@ -397,12 +397,14 @@ public class CdnUnreachableBusinessRulesTests
     }
 
     [Fact]
-    public async Task Orchestrator_CdnStaysUnreachable_NoBackup_RechecksEvery30s_UntilGameNoLongerLive_NeverReportedOrDropped()
+    public async Task Orchestrator_CdnStaysUnreachable_NoBackup_FiveThirtySecondRechecksThenTheLadder_UntilGameNoLongerLive_NeverReportedOrDropped()
     {
-        // Arrange
+        // Arrange — Jon, 2 Dec 2026, Option B: a bounded 30s burst (5 attempts) while there is no
+        // backup, then the 2/5/10-minute ladder even without one.
         var kickOff = new DateTime(2026, 10, 31, 19, 0, 0, DateTimeKind.Utc);
-        // Start near the end of the live window so a handful of 30s rechecks finish the session.
-        var now = kickOff + CdnReachabilityPolicy.MaxLiveWindow - TimeSpan.FromMinutes(2);
+        // Start 20 minutes before the live window closes: 5 x 30s + 2m + 5m + 10m ends 30s before it,
+        // and one more 10m wait carries the fake clock past it.
+        var now = kickOff + CdnReachabilityPolicy.MaxLiveWindow - TimeSpan.FromMinutes(20);
         var stream = CreateStream();
         var resolves = 0;
         var (sut, reports, recheckDelays, _) = Orchestrator(
@@ -414,10 +416,15 @@ public class CdnUnreachableBusinessRulesTests
         // Act
         var outcome = await sut.StartAsync(LiveGame(kickOff), _fixture.GetMock<IPlaybackLauncher>().Object);
 
-        // Assert — while no backup exists, current recheck waits stay at FirstRecheckWithoutBackup
-        // until the live window closes, never reporting or dropping the row.
-        Assert.NotEmpty(recheckDelays);
-        Assert.All(recheckDelays, d => Assert.Equal(CdnReachabilityPolicy.FirstRecheckWithoutBackup, d));
+        // Assert — the burst is bounded, then the ladder takes over without a backup; the row is
+        // never reported or dropped, and rechecking stops once the live window closes.
+        var burst = CdnReachabilityPolicy.FirstRecheckWithoutBackup;
+        Assert.Equal(
+            [
+                burst, burst, burst, burst, burst,
+                TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)
+            ],
+            recheckDelays);
         Assert.True(now > kickOff + CdnReachabilityPolicy.MaxLiveWindow);
         Assert.Equal(recheckDelays.Count, resolves);
         Assert.Equal(1, outcome.CdnUnreachableStreamCount);

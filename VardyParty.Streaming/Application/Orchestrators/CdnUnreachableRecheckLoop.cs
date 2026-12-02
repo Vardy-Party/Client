@@ -6,8 +6,9 @@ namespace VardyParty.Streaming;
 
 /// <summary>
 /// Rechecks rows whose CDN could not be reached (<see cref="StreamDeferReason.CdnUnreachable"/>)
-/// after a back-off: 2 min (30s for the first recheck while the viewer has no backup
-/// stream), then 5 min, then every 10 min, while the game is live
+/// after a back-off: 2 min, then 5 min, then every 10 min (the first
+/// <see cref="CdnReachabilityPolicy.NoBackupBurstAttempts"/> rechecks wait 30s while the viewer
+/// has no backup stream, then the same ladder applies), while the game is live
 /// (<see cref="CdnReachabilityPolicy"/>). Such a row is never reported as failed and
 /// never dropped. A recheck that comes back Healthy is accepted like any other row
 /// (so it is appended to the pool and keeps stable numbering); one that is now dead
@@ -33,8 +34,9 @@ internal static class CdnUnreachableRecheckLoop
     /// <param name="delay">The back-off wait (a test seam).</param>
     /// <param name="onWaiting">Called before each wait with the row count and the wait.</param>
     /// <param name="noBackup">
-    /// True while the viewer has no backup stream: the first recheck then waits
-    /// <see cref="CdnReachabilityPolicy.FirstRecheckWithoutBackup"/> instead of 2 min. Null: never.
+    /// True while the viewer has no backup stream: the first
+    /// <see cref="CdnReachabilityPolicy.NoBackupBurstAttempts"/> rechecks then wait
+    /// <see cref="CdnReachabilityPolicy.FirstRecheckWithoutBackup"/> instead of the ladder. Null: never.
     /// </param>
     /// <param name="inFlight">
     /// Optional list mirroring rows currently inside <paramref name="resolve"/> so concurrent
