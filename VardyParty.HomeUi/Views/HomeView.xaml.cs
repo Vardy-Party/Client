@@ -404,7 +404,7 @@ public partial class HomeView : ContentView
         {
             var file = await FilePicker.Default.PickAsync(new PickOptions
             {
-                PickerTitle = "Mullvad WireGuard configuration"
+                PickerTitle = "WireGuard configuration"
             });
             if (file is null)
             {

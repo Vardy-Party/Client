@@ -310,7 +310,7 @@
                                    TextColor="#9CA3AF"
                                    FontSize="13"
                                    IsVisible="{Binding HasVpnStatus}" />
-                            <Button Text="Choose Mullvad profile"
+                            <Button Text="Choose WireGuard profile"
                                     IsVisible="{Binding CanSupplyVpn}"
                                     Clicked="OnVpnProfileClicked"
                                     Focused="OnMenuItemFocused"

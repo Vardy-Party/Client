@@ -122,7 +122,7 @@ public sealed class VpnCoordinatorTests
         var directory = _fixture.GetMock<IVpnDirectory>();
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.Setup(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("The Mullvad tunnel program was not found."));
+            .ThrowsAsync(new InvalidOperationException("The WireGuard tunnel program was not found."));
         var sut = new VpnCoordinator(
             directory.Object,
             _fixture.GetMock<IVpnExitHost>().Object,
@@ -136,12 +136,40 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(sut.Enabled);
-        Assert.Equal("The Mullvad tunnel program was not found.", sut.Status);
+        Assert.Equal("The WireGuard tunnel program was not found.", sut.Status);
         Assert.DoesNotContain(secret, sut.Status, StringComparison.Ordinal);
         directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         directory.Verify(d => d.MarkReadyAsync(It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Refresh_AfterStartupFailure_PreservesErrorStatusUntilDisabled()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("The WireGuard tunnel program stopped."));
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Equal("The WireGuard tunnel program stopped.", sut.Status);
     }
 
     [Fact]
@@ -400,8 +428,21 @@ public sealed class VpnCoordinatorTests
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(conf, 25345, CancellationToken.None));
 
         // Assert
-        Assert.Equal("The Mullvad tunnel program was not found.", error.Message);
+        Assert.Equal("The WireGuard tunnel program was not found.", error.Message);
         Assert.DoesNotContain(secret, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WireProxyHost_BuildArguments_PassesSilentAndConfigFlags()
+    {
+        // Arrange
+        var configPath = Path.Combine(Path.GetTempPath(), "wireproxy.conf");
+
+        // Act
+        var args = WireProxyHost.BuildArguments(configPath);
+
+        // Assert
+        Assert.Equal(["-s", "-c", configPath], args);
     }
 
     [Fact]

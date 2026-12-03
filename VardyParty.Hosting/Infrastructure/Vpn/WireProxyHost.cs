@@ -24,13 +24,13 @@ public static class WireProxyConfig
     {
         if (string.IsNullOrWhiteSpace(conf) || !conf.Contains("[Interface]", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Mullvad profile is not a WireGuard configuration.");
+            throw new InvalidOperationException("Profile is not a WireGuard configuration.");
         }
 
         var body = conf.Trim().Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n');
         if (body.Contains("[http]", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Mullvad profile already contains a proxy section.");
+            throw new InvalidOperationException("WireGuard profile already contains a proxy section.");
         }
 
         return body + "\n\n[http]\nBindAddress = 127.0.0.1:" + httpPort + "\n";
@@ -58,13 +58,15 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
     public int HttpPort { get; private set; }
 
+    internal static string[] BuildArguments(string configPath) => ["-s", "-c", configPath];
+
     public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken)
     {
         await StopAsync().ConfigureAwait(false);
         var binary = ResolveBinary();
         if (binary is null)
         {
-            throw new InvalidOperationException("The Mullvad tunnel program was not found.");
+            throw new InvalidOperationException("The WireGuard tunnel program was not found.");
         }
 
         var bindPort = ChooseAvailablePort(httpPort);
@@ -95,17 +97,21 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             StartInfo = new ProcessStartInfo
             {
                 FileName = binary,
-                ArgumentList = { configPath },
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = false,
                 RedirectStandardOutput = false
             }
         };
+        foreach (var arg in BuildArguments(configPath))
+        {
+            process.StartInfo.ArgumentList.Add(arg);
+        }
+
         if (!process.Start())
         {
             await StopAsync().ConfigureAwait(false);
-            throw new InvalidOperationException("The Mullvad tunnel program did not start.");
+            throw new InvalidOperationException("The WireGuard tunnel program did not start.");
         }
 
         _process = process;
@@ -197,7 +203,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         {
             if (process.HasExited)
             {
-                throw new InvalidOperationException("The Mullvad tunnel program stopped.");
+                throw new InvalidOperationException("The WireGuard tunnel program stopped.");
             }
 
             if (await CanConnectLoopbackAsync(port, cancellationToken).ConfigureAwait(false))
@@ -207,7 +213,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
             if (DateTimeOffset.UtcNow >= deadline)
             {
-                throw new InvalidOperationException("The Mullvad tunnel program did not become ready.");
+                throw new InvalidOperationException("The WireGuard tunnel program did not become ready.");
             }
 
             await Task.Delay(ReadyPollInterval, cancellationToken).ConfigureAwait(false);

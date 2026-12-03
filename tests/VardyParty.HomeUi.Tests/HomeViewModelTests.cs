@@ -994,7 +994,7 @@ public sealed class HomeViewModelTests : IDisposable
         sut.NoteVpnProfileUnreadable();
 
         // Assert
-        Assert.Equal("The Mullvad profile could not be read.", sut.VpnStatus);
+        Assert.Equal("The WireGuard profile could not be read.", sut.VpnStatus);
         Assert.True(sut.HasVpnStatus);
         Assert.DoesNotContain("PrivateKey", sut.VpnStatus, StringComparison.Ordinal);
     }

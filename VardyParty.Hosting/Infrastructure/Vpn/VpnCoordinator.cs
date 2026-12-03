@@ -73,6 +73,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private string? _remoteExitHost;
     private int? _remoteExitPort;
     private string? _remoteTunnelToken;
+    private string? _lastError;
     private int _started;
 
     public VpnCoordinator(
@@ -125,7 +126,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (!CanSupply)
         {
-            SetStatus("This device cannot supply a Mullvad profile.");
+            SetStatus("This device cannot supply a WireGuard profile.");
             return;
         }
 
@@ -136,7 +137,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (string.IsNullOrWhiteSpace(_conf))
         {
-            SetStatus("Choose the Mullvad configuration.");
+            SetStatus("Choose a WireGuard profile.");
             ProfileRequested?.Invoke();
             return;
         }
@@ -148,7 +149,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         if (!CanSupply)
         {
-            SetStatus("This device cannot supply a Mullvad profile.");
+            SetStatus("This device cannot supply a WireGuard profile.");
             return;
         }
 
@@ -156,6 +157,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         var stored = false;
         try
         {
+            _lastError = null;
             await StopLocalTunnelAsync().ConfigureAwait(false);
             ClearExit();
             ClearRemoteTransport();
@@ -215,6 +217,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             ClearExit();
             ClearRemoteTransport();
             Enabled = false;
+            _lastError = ex.Message;
+            _logger.LogWarning(ex, "WireGuard VPN startup failed");
             SetStatus(ex.Message);
         }
         finally
@@ -274,9 +278,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 await StopLocalTunnelAsync().ConfigureAwait(false);
                 ClearExit();
                 ClearRemoteTransport();
-                SetEnabledState(false, "VPN is off.");
+                SetEnabledState(false, _lastError ?? "VPN is off.");
                 return;
             }
+
+            _lastError = null;
 
             var stillOurExit = _weAreExit
                 && _attachedToLocalService
@@ -463,6 +469,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             await StopLocalTunnelAsync().ConfigureAwait(false);
             ClearExit();
             ClearRemoteTransport();
+            _lastError = null;
             Enabled = false;
             SetStatus("VPN is off.");
         }

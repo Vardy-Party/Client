@@ -209,7 +209,7 @@ internal static class HttpConnectTunnel
             var statusLine = await ReadStatusLineAndDrainHeadersAsync(stream, cancellationToken).ConfigureAwait(false);
             if (!IsSuccessStatusLine(statusLine))
             {
-                throw new IOException("Mullvad tunnel rejected the connection.");
+                throw new IOException("WireGuard tunnel rejected the connection.");
             }
 
             return new OwnedTcpStream(stream, client);
@@ -254,7 +254,7 @@ internal static class HttpConnectTunnel
 
         if (matched != 4)
         {
-            throw new IOException("Mullvad tunnel closed before completing CONNECT.");
+            throw new IOException("WireGuard tunnel closed before completing CONNECT.");
         }
 
         var text = Encoding.ASCII.GetString(header, 0, length);

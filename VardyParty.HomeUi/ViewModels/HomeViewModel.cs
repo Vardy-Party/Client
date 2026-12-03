@@ -396,7 +396,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     public void NoteVpnProfileUnreadable()
     {
-        _vpnProfileNote = "The Mullvad profile could not be read.";
+        _vpnProfileNote = "The WireGuard profile could not be read.";
         Raise(nameof(VpnStatus));
         Raise(nameof(HasVpnStatus));
     }
