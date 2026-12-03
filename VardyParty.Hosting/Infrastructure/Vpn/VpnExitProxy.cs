@@ -12,30 +12,84 @@ public interface IVpnDialer
 
 public interface IVpnLanAddress
 {
-    string Select();
+    string Select(string serviceBaseUrl);
 }
 
-public sealed class FirstLanAddress : IVpnLanAddress
+public interface IVpnRouteTable
 {
-    public string Select()
+    IPAddress? LocalAddressToward(IPAddress remote);
+}
+
+/// <summary>
+/// The IPv4 address of the interface that would send a datagram to the local-service.
+/// Connecting a UDP socket does not transmit a packet.
+/// </summary>
+public sealed class UdpRouteTable : IVpnRouteTable
+{
+    public IPAddress? LocalAddressToward(IPAddress remote)
     {
-        foreach (var address in Dns.GetHostAddresses(Dns.GetHostName()))
+        if (remote.AddressFamily != AddressFamily.InterNetwork)
         {
-            if (address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address))
-            {
-                continue;
-            }
-
-            var bytes = address.GetAddressBytes();
-            if (bytes[0] == 169 && bytes[1] == 254)
-            {
-                continue;
-            }
-
-            return address.ToString();
+            return null;
         }
 
-        throw new InvalidOperationException("This device has no LAN address for the VPN exit.");
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        socket.Connect(remote, 9);
+        return (socket.LocalEndPoint as IPEndPoint)?.Address;
+    }
+}
+
+/// <summary>
+/// Advertises the interface that reaches the local-service. Only 10/8, 172.16/12,
+/// and 192.168/16 are accepted. Hostname order is not used.
+/// </summary>
+public sealed class RoutedLanAddress(IVpnRouteTable routes) : IVpnLanAddress
+{
+    public const string MissingMessage = "This device has no LAN address for the VPN exit.";
+
+    public string Select(string serviceBaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(serviceBaseUrl)
+            || !Uri.TryCreate(serviceBaseUrl, UriKind.Absolute, out var uri)
+            || !IPAddress.TryParse(uri.IdnHost, out var remote))
+        {
+            throw new InvalidOperationException(MissingMessage);
+        }
+
+        return Choose(routes.LocalAddressToward(remote));
+    }
+
+    public static string Choose(IPAddress? interfaceTowardService)
+    {
+        if (!IsPrivateV4(interfaceTowardService))
+        {
+            throw new InvalidOperationException(MissingMessage);
+        }
+
+        return interfaceTowardService!.ToString();
+    }
+
+    public static bool IsPrivateV4(IPAddress? address)
+    {
+        if (address is null
+            || address.AddressFamily != AddressFamily.InterNetwork
+            || IPAddress.IsLoopback(address))
+        {
+            return false;
+        }
+
+        var bytes = address.GetAddressBytes();
+        if (bytes[0] == 10)
+        {
+            return true;
+        }
+
+        if (bytes[0] == 172 && bytes[1] is >= 16 and <= 31)
+        {
+            return true;
+        }
+
+        return bytes[0] == 192 && bytes[1] == 168;
     }
 }
 
@@ -48,6 +102,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly IVpnDialer _dialer;
     private readonly CancellationTokenSource _stop = new();
+    private readonly TaskCompletionSource _tokenReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private string _token;
 
     private VpnExitProxy(TcpListener listener, string token, IVpnDialer dialer)
@@ -55,9 +110,22 @@ public sealed class VpnExitProxy : IAsyncDisposable
         _listener = listener;
         _token = token;
         _dialer = dialer;
+        if (!string.IsNullOrEmpty(token))
+        {
+            _tokenReady.TrySetResult();
+        }
     }
 
-    public void UseToken(string token) => _token = token;
+    public void UseToken(string token)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return;
+        }
+
+        _token = token;
+        _tokenReady.TrySetResult();
+    }
 
     public void Stop()
     {
@@ -85,6 +153,15 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
     private async Task AcceptLoopAsync()
     {
+        try
+        {
+            await _tokenReady.Task.WaitAsync(_stop.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
         while (!_stop.IsCancellationRequested)
         {
             TcpClient client;
@@ -171,6 +248,11 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
     internal static bool Authorized(string header, string token)
     {
+        if (string.IsNullOrEmpty(token))
+        {
+            return false;
+        }
+
         const string name = "proxy-authorization:";
         foreach (var line in header.Split("\r\n"))
         {

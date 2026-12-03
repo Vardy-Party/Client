@@ -7,6 +7,11 @@ using VardyParty.Streaming;
 
 namespace VardyParty.Hosting;
 
+public static class VpnProtocol
+{
+    public const string TunnelTokenHeader = "X-Vardy-Tunnel-Token";
+}
+
 public sealed record VpnSnapshot(
     bool Enabled,
     bool HasProfile,
@@ -29,7 +34,7 @@ public interface IVpnDirectory
 
     Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken);
 
-    Task MarkReadyAsync(bool ready, CancellationToken cancellationToken);
+    Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken);
 
     Task DisableAsync(CancellationToken cancellationToken);
 
@@ -78,10 +83,15 @@ public sealed class VpnHttpDirectory(
         return snapshot ?? throw new InvalidOperationException("local-service did not enable VPN.");
     }
 
-    public async Task MarkReadyAsync(bool ready, CancellationToken cancellationToken)
+    public async Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken)
     {
-        _ = await SendAsync<VpnSnapshot>(HttpMethod.Post, "/vpn/ready", new { ready }, cancellationToken)
-            .ConfigureAwait(false);
+        var snapshot = await SendAsync<VpnSnapshot>(
+            HttpMethod.Post,
+            "/vpn/ready",
+            new { ready },
+            cancellationToken,
+            tunnelToken).ConfigureAwait(false);
+        return snapshot?.ExitReady == true;
     }
 
     public async Task DisableAsync(CancellationToken cancellationToken)
@@ -93,7 +103,12 @@ public sealed class VpnHttpDirectory(
     public Task<string?> AccessTokenAsync(CancellationToken cancellationToken) =>
         tokens.GetAccessTokenAsync(cancellationToken);
 
-    private async Task<T?> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken cancellationToken)
+    private async Task<T?> SendAsync<T>(
+        HttpMethod method,
+        string path,
+        object? body,
+        CancellationToken cancellationToken,
+        string? tunnelToken = null)
     {
         var baseUrl = await lan.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(baseUrl))
@@ -112,6 +127,10 @@ public sealed class VpnHttpDirectory(
         using var request = new HttpRequestMessage(method, ServiceBaseUrl + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
+        if (!string.IsNullOrEmpty(tunnelToken))
+        {
+            request.Headers.TryAddWithoutValidation(VpnProtocol.TunnelTokenHeader, tunnelToken);
+        }
         if (body is not null)
         {
             request.Content = JsonContent.Create(body);

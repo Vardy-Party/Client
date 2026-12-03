@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -9,6 +11,7 @@ using Microsoft.Maui.Controls;
 using Moq;
 using VardyParty.Catalog;
 using VardyParty.HomeUi;
+using VardyParty.HomeUi.Views;
 using VardyParty.Kernel;
 using VardyParty.Ports;
 using VardyParty.Presentation;
@@ -981,6 +984,53 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.True(vpn.LastEnabled);
     }
 
+    [Fact]
+    public void UseVpn_WhenTheProfileCannotBeRead_SetsAStatusWithoutTheFile()
+    {
+        // Arrange
+        var sut = NewShell(new SettingsRemote(), new SettingsVpn());
+
+        // Act
+        sut.NoteVpnProfileUnreadable();
+
+        // Assert
+        Assert.Equal("The Mullvad profile could not be read.", sut.VpnStatus);
+        Assert.True(sut.HasVpnStatus);
+        Assert.DoesNotContain("PrivateKey", sut.VpnStatus, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UseVpn_ProfileFile_ReadsAConfFromTheStream()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(conf));
+
+        // Act
+        var text = await VpnProfileFile.ReadAsync(stream);
+
+        // Assert
+        Assert.Contains("[Interface]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("FullPath", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UseVpn_WhenTheCoordinatorAsksForAProfile_RaisesTheRequest()
+    {
+        // Arrange
+        var vpn = new SettingsVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var raised = 0;
+        sut.VpnProfileRequested += () => raised++;
+
+        // Act
+        vpn.AskForProfile();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(1, raised);
+    }
+
     private HomeViewModel NewShell(SettingsRemote remote, IVpnCoordinator? vpn = null)
     {
         var preferences = new InMemorySoundPreferencesStore();
@@ -1021,7 +1071,15 @@ public sealed class HomeViewModelTests : IDisposable
 
         public event Action? Changed { add { } remove { } }
 
-        public event Action? ProfileRequested { add { } remove { } }
+        private Action? _profileRequested;
+
+        public event Action? ProfileRequested
+        {
+            add => _profileRequested += value;
+            remove => _profileRequested -= value;
+        }
+
+        public void AskForProfile() => _profileRequested?.Invoke();
 
         public void Start()
         {

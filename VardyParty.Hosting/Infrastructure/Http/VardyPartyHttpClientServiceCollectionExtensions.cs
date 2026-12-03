@@ -35,7 +35,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .AddHttpMessageHandler<Auth0ApiTokenHandler>();
         services.AddHttpClient(VpnHttpDirectory.HttpName);
         services.TryAddSingleton<IVpnSupplyGate>(_ => new FixedVpnSupplyGate(true));
-        services.TryAddSingleton<IVpnLanAddress, FirstLanAddress>();
+        services.TryAddSingleton<IVpnRouteTable, UdpRouteTable>();
+        services.TryAddSingleton<IVpnLanAddress, RoutedLanAddress>();
         services.TryAddSingleton<IVpnDirectory, VpnHttpDirectory>();
         services.TryAddSingleton<IVpnExitHost, LanVpnExitHost>();
         services.TryAddSingleton<IVpnCarrierHost, VpnTunnelCarrier>();

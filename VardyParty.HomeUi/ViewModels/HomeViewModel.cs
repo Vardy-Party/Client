@@ -53,6 +53,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly ILocalServiceUpdateService _localServiceUpdates;
     private readonly IRemoteComputeController? _remote;
     private readonly IVpnCoordinator? _vpn;
+    private string? _vpnProfileNote;
     private readonly IReadOnlySet<string> _leagueAcronyms;
     private DesktopUpdateOffer? _offer;
     private LocalServiceUpdateOffer? _localServiceOffer;
@@ -388,15 +389,28 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public bool ShowVpn => _vpn is not null;
 
-    public string VpnStatus => _vpn?.Status ?? "";
+    public string VpnStatus => _vpnProfileNote ?? _vpn?.Status ?? "";
+
+    /// <summary>
+    /// The chosen file could not be read. The status line does not include the file.
+    /// </summary>
+    public void NoteVpnProfileUnreadable()
+    {
+        _vpnProfileNote = "The Mullvad profile could not be read.";
+        Raise(nameof(VpnStatus));
+        Raise(nameof(HasVpnStatus));
+    }
 
     public bool HasVpnStatus => VpnStatus.Length > 0;
 
     /// <summary>The settings view opens a configuration picker.</summary>
     public event Action? VpnProfileRequested;
 
-    public Task SupplyVpnProfileAsync(string conf) =>
-        _vpn?.SupplyProfileAsync(conf) ?? Task.CompletedTask;
+    public Task SupplyVpnProfileAsync(string conf)
+    {
+        _vpnProfileNote = null;
+        return _vpn?.SupplyProfileAsync(conf) ?? Task.CompletedTask;
+    }
 
     public bool DnsOverHttpsFallbackEnabled
     {
@@ -582,6 +596,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         {
             _pendingUpdateUi.Enqueue(() =>
             {
+                _vpnProfileNote = null;
                 Raise(nameof(UseVpnEnabled));
                 Raise(nameof(CanSupplyVpn));
                 Raise(nameof(VpnStatus));

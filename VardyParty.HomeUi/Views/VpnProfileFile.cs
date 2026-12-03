@@ -9,9 +9,21 @@ namespace VardyParty.HomeUi.Views;
 /// </summary>
 public static class VpnProfileFile
 {
-    public static async Task<string?> ReadAsync(string path)
+    public static async Task<string?> ReadAsync(Stream stream, CancellationToken cancellationToken = default)
     {
-        var bytes = await File.ReadAllBytesAsync(path);
+        using var copy = new MemoryStream();
+        await stream.CopyToAsync(copy, cancellationToken).ConfigureAwait(false);
+        return Read(copy.ToArray());
+    }
+
+    public static async Task<string?> ReadAsync(string path, CancellationToken cancellationToken = default)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return await ReadAsync(stream, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string? Read(byte[] bytes)
+    {
         var asText = System.Text.Encoding.UTF8.GetString(bytes);
         if (asText.Contains("[Interface]", StringComparison.OrdinalIgnoreCase))
         {

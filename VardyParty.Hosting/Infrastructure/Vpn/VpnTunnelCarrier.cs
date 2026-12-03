@@ -16,9 +16,37 @@ public sealed record VpnCarrierRequest(
 
 public interface IVpnCarrierHost
 {
+    bool IsConnected { get; }
+
+    bool Serves(string listenHost, int listenPort, string tunnelToken);
+
     Task StartAsync(VpnCarrierRequest request, CancellationToken cancellationToken);
 
     Task StopAsync();
+}
+
+/// <summary>
+/// One outstanding send on a <see cref="ClientWebSocket"/>. Text, binary, and
+/// the close frame share it.
+/// </summary>
+internal sealed class VpnSocketSendGate : IDisposable
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    public async Task RunAsync(Func<Task> send, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await send().ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public void Dispose() => _gate.Dispose();
 }
 
 /// <summary>
@@ -27,53 +55,141 @@ public interface IVpnCarrierHost
 /// </summary>
 public sealed class VpnTunnelCarrier : IVpnCarrierHost
 {
+    private readonly object _lifecycle = new();
     private CancellationTokenSource? _run;
     private Task? _task;
+    private VpnCarrierRequest? _request;
+    private bool _connected;
 
-    public Task StartAsync(VpnCarrierRequest request, CancellationToken cancellationToken)
+    public bool IsConnected
     {
-        _ = cancellationToken;
-        _run?.Cancel();
-        var run = new CancellationTokenSource();
-        _run = run;
-        _task = RunAsync(request, run.Token);
-        return Task.CompletedTask;
+        get
+        {
+            lock (_lifecycle)
+            {
+                return _connected && _run is not null && !_run.IsCancellationRequested;
+            }
+        }
+    }
+
+    public bool Serves(string listenHost, int listenPort, string tunnelToken)
+    {
+        lock (_lifecycle)
+        {
+            return _request is { } current
+                && string.Equals(current.ListenHost, listenHost, StringComparison.Ordinal)
+                && current.ListenPort == listenPort
+                && string.Equals(current.TunnelToken, tunnelToken, StringComparison.Ordinal);
+        }
+    }
+
+    public async Task StartAsync(VpnCarrierRequest request, CancellationToken cancellationToken)
+    {
+        Task? replaced;
+        lock (_lifecycle)
+        {
+            if (ConnectedUnsynchronized(request))
+            {
+                return;
+            }
+
+            replaced = DetachUnsynchronized();
+        }
+
+        await AwaitStopped(replaced).ConfigureAwait(false);
+
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lock (_lifecycle)
+        {
+            _request = request;
+            _run = run;
+            _task = RunAsync(request, run.Token, connected);
+        }
+
+        try
+        {
+            await connected.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await StopAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     public async Task StopAsync()
     {
+        Task? task;
+        lock (_lifecycle)
+        {
+            task = DetachUnsynchronized();
+        }
+
+        await AwaitStopped(task).ConfigureAwait(false);
+    }
+
+    private bool ConnectedUnsynchronized(VpnCarrierRequest request) =>
+        _connected
+        && _run is not null
+        && !_run.IsCancellationRequested
+        && _request is not null
+        && string.Equals(_request.ListenHost, request.ListenHost, StringComparison.Ordinal)
+        && _request.ListenPort == request.ListenPort
+        && string.Equals(_request.TunnelToken, request.TunnelToken, StringComparison.Ordinal);
+
+    private Task? DetachUnsynchronized()
+    {
         var run = _run;
+        var task = _task;
         _run = null;
+        _task = null;
+        _connected = false;
+        _request = null;
         if (run is not null)
         {
             run.Cancel();
             run.Dispose();
         }
 
-        var task = _task;
-        _task = null;
-        if (task is not null)
+        return task;
+    }
+
+    private static async Task AwaitStopped(Task? task)
+    {
+        if (task is null)
         {
-            try
-            {
-                await task.ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException)
-            {
-                // The tunnel closed.
-            }
+            return;
+        }
+
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or SocketException)
+        {
+            // The tunnel closed.
         }
     }
 
-    internal static async Task RunAsync(VpnCarrierRequest request, CancellationToken cancellationToken)
+    private async Task RunAsync(VpnCarrierRequest request, CancellationToken cancellationToken, TaskCompletionSource connected)
     {
         using var socket = new ClientWebSocket();
         socket.Options.SetRequestHeader("Authorization", "Bearer " + request.AccessToken);
         socket.Options.SetRequestHeader(LocalServiceConnection.HeaderName, request.ConnectionId);
-        await socket.ConnectAsync(request.TunnelUri, cancellationToken).ConfigureAwait(false);
+        socket.Options.SetRequestHeader(VpnProtocol.TunnelTokenHeader, request.TunnelToken);
+        using var send = new VpnSocketSendGate();
         var links = new Dictionary<int, TcpClient>();
+        var copies = new List<Task>();
         try
         {
+            await socket.ConnectAsync(request.TunnelUri, cancellationToken).ConfigureAwait(false);
+            lock (_lifecycle)
+            {
+                _connected = true;
+            }
+
+            connected.TrySetResult();
             var buffer = new byte[VpnRelayFrames.MaxPayload + 64];
             while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
             {
@@ -94,7 +210,7 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
                 var bytes = message.ToArray();
                 if (result.MessageType == WebSocketMessageType.Text)
                 {
-                    await HandleTextAsync(socket, request, links, Encoding.UTF8.GetString(bytes), cancellationToken)
+                    await HandleTextAsync(socket, send, request, links, copies, Encoding.UTF8.GetString(bytes), cancellationToken)
                         .ConfigureAwait(false);
                 }
                 else if (VpnRelayFrames.TryDecodeData(bytes, out var streamId, out var payload)
@@ -104,19 +220,39 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
                 }
             }
         }
+        catch (Exception ex)
+        {
+            connected.TrySetException(ex);
+        }
         finally
         {
+            lock (_lifecycle)
+            {
+                _connected = false;
+            }
+
             foreach (var client in links.Values)
             {
                 client.Dispose();
+            }
+
+            try
+            {
+                await Task.WhenAll(copies).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or WebSocketException or ObjectDisposedException)
+            {
+                // The copies end when the socket closes.
             }
         }
     }
 
     private static async Task HandleTextAsync(
         ClientWebSocket socket,
+        VpnSocketSendGate send,
         VpnCarrierRequest request,
         Dictionary<int, TcpClient> links,
+        List<Task> copies,
         string json,
         CancellationToken cancellationToken)
     {
@@ -156,7 +292,7 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         var port = frame.TryGetProperty("port", out var portEl) && portEl.TryGetInt32(out var parsed) ? parsed : 0;
         if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535)
         {
-            await SendTextAsync(socket, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
+            await SendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -175,22 +311,27 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
             if (!text.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) && !text.StartsWith("HTTP/1.0 200", StringComparison.Ordinal))
             {
                 client.Dispose();
-                await SendTextAsync(socket, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
+                await SendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             links[id] = client;
-            await SendTextAsync(socket, new { t = "opened", id }, cancellationToken).ConfigureAwait(false);
-            _ = CopyToSocketAsync(socket, id, stream, cancellationToken);
+            await SendTextAsync(socket, send, new { t = "opened", id }, cancellationToken).ConfigureAwait(false);
+            copies.Add(CopyToSocketAsync(socket, send, id, stream, cancellationToken));
         }
         catch (Exception ex) when (ex is SocketException or IOException)
         {
             client.Dispose();
-            await SendTextAsync(socket, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
+            await SendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private static async Task CopyToSocketAsync(ClientWebSocket socket, int id, NetworkStream stream, CancellationToken cancellationToken)
+    private static async Task CopyToSocketAsync(
+        ClientWebSocket socket,
+        VpnSocketSendGate send,
+        int id,
+        NetworkStream stream,
+        CancellationToken cancellationToken)
     {
         var buffer = new byte[VpnRelayFrames.MaxPayload];
         try
@@ -204,7 +345,9 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
                 }
 
                 var frame = VpnRelayFrames.EncodeData(id, buffer.AsSpan(0, read));
-                await socket.SendAsync(frame, WebSocketMessageType.Binary, true, cancellationToken).ConfigureAwait(false);
+                await send.RunAsync(
+                    () => socket.SendAsync(frame, WebSocketMessageType.Binary, true, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or WebSocketException)
@@ -214,17 +357,19 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
 
         try
         {
-            await SendTextAsync(socket, new { t = "close", id }, CancellationToken.None).ConfigureAwait(false);
+            await SendTextAsync(socket, send, new { t = "close", id }, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (WebSocketException)
+        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
         {
             // The websocket is already gone.
         }
     }
 
-    private static Task SendTextAsync(ClientWebSocket socket, object payload, CancellationToken cancellationToken)
+    private static Task SendTextAsync(ClientWebSocket socket, VpnSocketSendGate send, object payload, CancellationToken cancellationToken)
     {
         var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
-        return socket.SendAsync(bytes, WebSocketMessageType.Text, true, cancellationToken);
+        return send.RunAsync(
+            () => socket.SendAsync(bytes, WebSocketMessageType.Text, true, cancellationToken),
+            cancellationToken);
     }
 }

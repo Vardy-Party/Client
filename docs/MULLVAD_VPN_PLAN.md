@@ -27,23 +27,28 @@ sequenceDiagram
     participant LocalService
     Phone->>Mullvad: Scan the QR on the account page
     Mullvad-->>Phone: WireGuard profile
+    Phone->>Phone: Start wireproxy, then listen on the LAN interface that reaches the local-service
     Phone->>LocalService: PUT /vpn/profile with Auth0 Bearer
-    LocalService-->>Phone: Stored
-    Phone->>Phone: Open the tunnel
+    LocalService-->>Phone: Stored. The previous exit is off
     Phone->>LocalService: POST /vpn/enable
-    LocalService-->>Phone: This phone is the exit for every client
+    LocalService-->>Phone: Tunnel token
+    Phone->>LocalService: WebSocket /vpn/tunnel with the tunnel token
+    Phone->>LocalService: POST /vpn/ready with the tunnel token
+    LocalService-->>Phone: exitReady true. This phone is the exit for every client
 ```
 
 ```mermaid
 sequenceDiagram
     participant Desktop
     participant LocalService
-    Desktop->>Desktop: Use VPN on, drop the .conf
+    Desktop->>Desktop: Use VPN on, drop the .conf, start wireproxy
     Desktop->>LocalService: PUT /vpn/profile with Auth0 Bearer
-    LocalService-->>Desktop: Stored
-    Desktop->>Desktop: Open the tunnel and listen as the proxy
+    LocalService-->>Desktop: Stored. The previous exit is off
     Desktop->>LocalService: POST /vpn/enable
-    LocalService-->>Desktop: This desktop is the exit for every client
+    LocalService-->>Desktop: Tunnel token
+    Desktop->>LocalService: WebSocket /vpn/tunnel with the tunnel token
+    Desktop->>LocalService: POST /vpn/ready with the tunnel token
+    LocalService-->>Desktop: exitReady true. This desktop is the exit for every client
 ```
 
 A later supply replaces the stored profile. The previous exit device closes its tunnel.
@@ -55,14 +60,14 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 | Call | Who | Result |
 | --- | --- | --- |
 | `PUT /vpn/profile` | The desktop or phone that just loaded the profile | Stores the conf and turns the exit off until enable. The private key is not logged. |
-| `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy. Returns a tunnel token. Forces every client through that exit once the exit is ready. |
-| `POST /vpn/ready` | That exit device | Says the Mullvad tunnel is up. Ready is forgotten when the local-service restarts. |
-| `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and tunnel token. No private key. |
-| WebSocket `/vpn/tunnel` | Every watching client, header `X-Vardy-Connection` | The local-service sends `CONNECT` here. The client carries it to the exit. |
+| `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy. The address is the IPv4 interface that routes to the local-service, inside 10/8, 172.16/12, or 192.168/16. Returns a tunnel token. |
+| `POST /vpn/ready` | That exit device, after its `/vpn/tunnel` websocket is open | Header `X-Vardy-Tunnel-Token`. The device stays disabled unless the body says `exitReady` is true. Ready is forgotten when the local-service restarts. |
+| `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and tunnel token. No private key. A client with no tunnel token does not turn Use VPN on. |
+| WebSocket `/vpn/tunnel` | The exit and every watching client that has the tunnel token | Headers `Authorization`, `X-Vardy-Connection`, and `X-Vardy-Tunnel-Token`. The local-service sends `CONNECT` here. The client carries it to the exit. |
 | `POST /vpn/disable` | A signed-in client | Stops forcing VPN. The exit device closes the tunnel. The saved profile can stay. |
 | `DELETE /vpn/profile` | A signed-in client | Removes the stored conf. |
 
-The exit device runs wireproxy, found from `VARDY_WIREPROXY`, beside the app, or on `PATH`. The app does not download it. Its HTTP proxy stays on `127.0.0.1`. Other clients never open WireGuard. They present the tunnel token to the exit's CONNECT proxy. DNS-over-HTTPS stays off for those connections. The exit resolves with the profile `DNS` line.
+The exit device runs wireproxy, found from `VARDY_WIREPROXY`, beside the app, or on `PATH`. The app does not download it. Wireproxy is started before the profile is stored. A missing binary refuses enable and leaves the previous exit in place. Its HTTP proxy stays on `127.0.0.1`. Other clients never open WireGuard. They present the tunnel token to the exit's CONNECT proxy, which does not accept a connection until that token is set. DNS-over-HTTPS stays off for those connections. The exit resolves with the profile `DNS` line.
 
 ```mermaid
 sequenceDiagram

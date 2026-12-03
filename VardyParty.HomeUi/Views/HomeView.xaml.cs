@@ -101,12 +101,14 @@ public partial class HomeView : ContentView
         if (_wiredViewModel != null)
         {
             _wiredViewModel.WorkQueued -= OnWorkQueued;
+            _wiredViewModel.VpnProfileRequested -= OnVpnProfileRequested;
         }
 
         _wiredViewModel = vm;
         if (_wiredViewModel != null)
         {
             _wiredViewModel.WorkQueued += OnWorkQueued;
+            _wiredViewModel.VpnProfileRequested += OnVpnProfileRequested;
             SeedViewport(_wiredViewModel);
         }
 
@@ -387,9 +389,13 @@ public partial class HomeView : ContentView
 
     private void OnResetClicked(object? sender, EventArgs e) => ViewModel?.ResetLeaguesToDefaults();
 
-    private async void OnVpnProfileClicked(object? sender, EventArgs e)
+    private void OnVpnProfileRequested() => _ = PickVpnProfileAsync();
+
+    private async void OnVpnProfileClicked(object? sender, EventArgs e) => await PickVpnProfileAsync();
+
+    private async Task PickVpnProfileAsync()
     {
-        if (ViewModel is null)
+        if (ViewModel is null || !ViewModel.CanSupplyVpn)
         {
             return;
         }
@@ -405,17 +411,19 @@ public partial class HomeView : ContentView
                 return;
             }
 
-            var conf = await VpnProfileFile.ReadAsync(file.FullPath);
+            await using var stream = await file.OpenReadAsync();
+            var conf = await VpnProfileFile.ReadAsync(stream);
             if (string.IsNullOrWhiteSpace(conf))
             {
+                ViewModel.NoteVpnProfileUnreadable();
                 return;
             }
 
             await ViewModel.SupplyVpnProfileAsync(conf);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            System.Diagnostics.Debug.WriteLine("VPN profile was not read: " + ex.GetType().Name);
+            ViewModel?.NoteVpnProfileUnreadable();
         }
     }
 

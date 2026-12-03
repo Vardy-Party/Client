@@ -87,8 +87,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 ArgumentList = { configPath },
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardError = true,
-                RedirectStandardOutput = true
+                RedirectStandardError = false,
+                RedirectStandardOutput = false
             }
         };
         if (!process.Start())

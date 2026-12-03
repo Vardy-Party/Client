@@ -1,3 +1,4 @@
+using System.Net.WebSockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using VardyParty.Ports;
@@ -8,7 +9,7 @@ public sealed record VpnExitBinding(string Host, int Port);
 
 public interface IVpnExitHost
 {
-    Task<VpnExitBinding> StartAsync(IVpnDialer dialer, CancellationToken cancellationToken);
+    Task<VpnExitBinding> StartAsync(IVpnDialer dialer, string serviceBaseUrl, CancellationToken cancellationToken);
 
     void UseToken(string token);
 
@@ -19,12 +20,14 @@ public sealed class LanVpnExitHost(IVpnLanAddress lan) : IVpnExitHost
 {
     private VpnExitProxy? _proxy;
 
-    public Task<VpnExitBinding> StartAsync(IVpnDialer dialer, CancellationToken cancellationToken)
+    public Task<VpnExitBinding> StartAsync(IVpnDialer dialer, string serviceBaseUrl, CancellationToken cancellationToken)
     {
         _ = cancellationToken;
+        var host = lan.Select(serviceBaseUrl);
+        var address = System.Net.IPAddress.Parse(host);
         _proxy?.Stop();
-        _proxy = VpnExitProxy.Start(System.Net.IPAddress.Any, 0, "", dialer);
-        return Task.FromResult(new VpnExitBinding(lan.Select(), _proxy.LocalEndpoint.Port));
+        _proxy = VpnExitProxy.Start(address, 0, "", dialer);
+        return Task.FromResult(new VpnExitBinding(address.ToString(), _proxy.LocalEndpoint.Port));
     }
 
     public void UseToken(string token) => _proxy?.UseToken(token);
@@ -53,10 +56,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private readonly IVpnTunnelProgram _tunnel;
     private readonly IVpnSupplyGate _supply;
     private readonly ILogger<VpnCoordinator> _logger;
+    private const int WireProxyHttpPort = 25345;
     private readonly CancellationTokenSource _watch = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
     private string? _conf;
     private bool _weAreExit;
+    private string? _exitHost;
+    private int? _exitPort;
+    private string? _tunnelToken;
     private int _started;
 
     public VpnCoordinator(
@@ -128,12 +135,25 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var stored = false;
         try
         {
-            await StopExitAsync().ConfigureAwait(false);
-            var stored = await _directory.StoreAsync(conf, cancellationToken).ConfigureAwait(false);
-            await _tunnel.StartAsync(conf, 25345, cancellationToken).ConfigureAwait(false);
-            var binding = await _exit.StartAsync(new WireProxyDialer(25345), cancellationToken).ConfigureAwait(false);
+            await StopLocalTunnelAsync().ConfigureAwait(false);
+            ClearExit();
+            Enabled = false;
+            await _tunnel.StartAsync(conf, WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+            await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl))
+            {
+                throw new InvalidOperationException("local-service was not found.");
+            }
+
+            var binding = await _exit.StartAsync(
+                new WireProxyDialer(WireProxyHttpPort),
+                _directory.ServiceBaseUrl,
+                cancellationToken).ConfigureAwait(false);
+            var storedSnapshot = await _directory.StoreAsync(conf, cancellationToken).ConfigureAwait(false);
+            stored = true;
             var enabled = await _directory.EnableAsync(binding.Host, binding.Port, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(enabled.TunnelToken))
             {
@@ -141,32 +161,42 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             _exit.UseToken(enabled.TunnelToken);
-            await _directory.MarkReadyAsync(true, cancellationToken).ConfigureAwait(false);
-            _conf = conf;
-            _weAreExit = true;
-            Enabled = true;
-            await StartCarrierAsync(enabled, cancellationToken).ConfigureAwait(false);
-            _logger.LogInformation(
-                "VPN exit is {ExitDevice} via {ServerLabel}",
-                enabled.ExitDevice ?? stored.ExitDevice,
-                enabled.ServerLabel ?? stored.ServerLabel);
-            var device = enabled.ExitDevice ?? stored.ExitDevice;
-            SetStatus(string.IsNullOrWhiteSpace(device) ? "VPN is on." : "VPN is on. Exit is " + device + ".");
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
-        {
-            try
+            await StartCarrierAsync(binding.Host, binding.Port, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
+            var exitReady = await _directory.MarkReadyAsync(true, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
+            if (!exitReady)
             {
-                await _directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (InvalidOperationException)
-            {
-                // The profile was not enabled.
+                throw new InvalidOperationException("VPN exit is not ready.");
             }
 
-            await StopExitAsync().ConfigureAwait(false);
+            _conf = conf;
+            _weAreExit = true;
+            _exitHost = binding.Host;
+            _exitPort = binding.Port;
+            _tunnelToken = enabled.TunnelToken;
+            Enabled = true;
+            _logger.LogInformation(
+                "VPN exit is {ExitDevice} via {ServerLabel}",
+                enabled.ExitDevice ?? storedSnapshot.ExitDevice,
+                enabled.ServerLabel ?? storedSnapshot.ServerLabel);
+            SetStatus(ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            if (stored)
+            {
+                try
+                {
+                    await _directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException)
+                {
+                    // The profile was not enabled.
+                }
+            }
+
+            await StopLocalTunnelAsync().ConfigureAwait(false);
+            ClearExit();
             Enabled = false;
-            _weAreExit = false;
             SetStatus(ex.Message);
         }
         finally
@@ -177,49 +207,127 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
-        VpnSnapshot? snapshot;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (InvalidOperationException ex)
-        {
-            SetStatus(ex.Message);
-            return;
-        }
+            VpnSnapshot? snapshot;
+            try
+            {
+                snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                SetStatus(ex.Message);
+                return;
+            }
 
-        if (snapshot is null || !snapshot.Enabled)
-        {
-            if (!_weAreExit)
+            if (snapshot is null || !snapshot.Enabled)
+            {
+                await StopLocalTunnelAsync().ConfigureAwait(false);
+                ClearExit();
+                SetEnabledState(false, "VPN is off.");
+                return;
+            }
+
+            var stillOurExit = _weAreExit
+                && _exitPort is not null
+                && !string.IsNullOrWhiteSpace(_exitHost)
+                && !string.IsNullOrWhiteSpace(_tunnelToken)
+                && string.Equals(_exitHost, snapshot.ListenHost, StringComparison.Ordinal)
+                && _exitPort == snapshot.ListenPort;
+
+            if (_weAreExit && !stillOurExit)
+            {
+                await StopLocalTunnelAsync().ConfigureAwait(false);
+                ClearExit();
+            }
+
+            if (stillOurExit)
+            {
+                var healthy = snapshot.ExitReady
+                    && _carrier.IsConnected
+                    && _carrier.Serves(_exitHost!, _exitPort!.Value, _tunnelToken!);
+                if (healthy)
+                {
+                    SetEnabledState(true, ExitStatus(snapshot.ExitDevice));
+                    return;
+                }
+
+                await _carrier.StopAsync().ConfigureAwait(false);
+                await StartCarrierAsync(_exitHost!, _exitPort!.Value, _tunnelToken!, cancellationToken).ConfigureAwait(false);
+                var ready = await _directory.MarkReadyAsync(true, _tunnelToken!, cancellationToken).ConfigureAwait(false);
+                if (!ready)
+                {
+                    SetEnabledState(false, "VPN exit is not ready.");
+                    return;
+                }
+
+                SetEnabledState(true, ExitStatus(snapshot.ExitDevice));
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(snapshot.ListenHost)
+                || snapshot.ListenPort is null
+                || string.IsNullOrWhiteSpace(snapshot.TunnelToken))
             {
                 await _carrier.StopAsync().ConfigureAwait(false);
+                SetEnabledState(false, "This device has no tunnel token.");
+                return;
             }
 
-            if (!_weAreExit)
+            var sameSocket = _carrier.IsConnected
+                && _carrier.Serves(snapshot.ListenHost, snapshot.ListenPort.Value, snapshot.TunnelToken);
+            if (!sameSocket)
             {
-                Enabled = false;
+                await StartCarrierAsync(
+                    snapshot.ListenHost,
+                    snapshot.ListenPort.Value,
+                    snapshot.TunnelToken,
+                    cancellationToken).ConfigureAwait(false);
             }
 
-            return;
+            SetEnabledState(true, ExitStatus(snapshot.ExitDevice));
         }
-
-        Enabled = true;
-        if (_weAreExit || string.IsNullOrWhiteSpace(snapshot.ListenHost) || snapshot.ListenPort is null
-            || string.IsNullOrWhiteSpace(snapshot.TunnelToken))
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
-            return;
+            SetEnabledState(false, ex.Message);
         }
-
-        await StartCarrierAsync(snapshot, cancellationToken).ConfigureAwait(false);
-        if (!string.IsNullOrWhiteSpace(snapshot.ExitDevice))
+        finally
         {
-            SetStatus("VPN is on. Exit is " + snapshot.ExitDevice + ".");
+            _gate.Release();
         }
     }
 
     public void Dispose()
     {
         _watch.Cancel();
+        try
+        {
+            _tunnel.StopAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            // The tunnel process had already left.
+        }
+
+        try
+        {
+            _exit.StopAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            // The LAN proxy had already left.
+        }
+
+        try
+        {
+            _carrier.StopAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or WebSocketException)
+        {
+            // The carrier socket had already left.
+        }
+
         _watch.Dispose();
         _gate.Dispose();
     }
@@ -238,9 +346,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 _logger.LogInformation(ex, "VPN disable did not reach the local-service");
             }
 
-            await StopExitAsync().ConfigureAwait(false);
-            await _carrier.StopAsync().ConfigureAwait(false);
-            _weAreExit = false;
+            await StopLocalTunnelAsync().ConfigureAwait(false);
+            ClearExit();
             Enabled = false;
             SetStatus("VPN is off.");
         }
@@ -256,27 +363,56 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         await _exit.StopAsync().ConfigureAwait(false);
     }
 
-    private async Task StartCarrierAsync(VpnSnapshot snapshot, CancellationToken cancellationToken)
+    private async Task StopLocalTunnelAsync()
     {
-        if (string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl)
-            || string.IsNullOrWhiteSpace(snapshot.ListenHost)
-            || snapshot.ListenPort is null
-            || string.IsNullOrWhiteSpace(snapshot.TunnelToken))
+        await StopExitAsync().ConfigureAwait(false);
+        await _carrier.StopAsync().ConfigureAwait(false);
+    }
+
+    private void ClearExit()
+    {
+        _weAreExit = false;
+        _exitHost = null;
+        _exitPort = null;
+        _tunnelToken = null;
+    }
+
+    private async Task StartCarrierAsync(string listenHost, int listenPort, string tunnelToken, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl))
         {
-            return;
+            throw new InvalidOperationException("local-service was not found.");
+        }
+
+        if (string.IsNullOrWhiteSpace(listenHost) || listenPort is < 1 or > 65535 || string.IsNullOrWhiteSpace(tunnelToken))
+        {
+            throw new InvalidOperationException("This device has no tunnel token.");
         }
 
         var access = await _directory.AccessTokenAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(access))
         {
-            return;
+            throw new InvalidOperationException("Not signed in.");
         }
 
         var uri = new UriBuilder(_directory.ServiceBaseUrl) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri;
         await _carrier.StartAsync(
-            new VpnCarrierRequest(uri, access, _directory.ConnectionId, snapshot.ListenHost, snapshot.ListenPort.Value, snapshot.TunnelToken),
+            new VpnCarrierRequest(uri, access, _directory.ConnectionId, listenHost, listenPort, tunnelToken),
             cancellationToken).ConfigureAwait(false);
     }
+
+    private void SetEnabledState(bool enabled, string status)
+    {
+        var changed = Enabled != enabled || !string.Equals(Status, status, StringComparison.Ordinal);
+        Enabled = enabled;
+        if (changed)
+        {
+            SetStatus(status);
+        }
+    }
+
+    private static string ExitStatus(string? device) =>
+        string.IsNullOrWhiteSpace(device) ? "VPN is on." : "VPN is on. Exit is " + device + ".";
 
     private async Task WatchAsync(CancellationToken cancellationToken)
     {
