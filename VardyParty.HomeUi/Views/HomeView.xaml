@@ -283,17 +283,22 @@
                                     OnColor="#34D399"
                                     VerticalOptions="Center" />
                         </Grid>
-                        <Grid ColumnDefinitions="*,Auto">
-                            <Label Text="DNS over HTTPS"
-                                   TextColor="#E5E7EB"
-                                   FontSize="15"
-                                   VerticalOptions="Center" />
-                            <Switch Grid.Column="1"
-                                    IsToggled="{Binding DnsOverHttpsFallbackEnabled, Mode=TwoWay}"
-                                    Focused="OnMenuItemFocused"
-                                    OnColor="#34D399"
-                                    VerticalOptions="Center" />
-                        </Grid>
+                        <VerticalStackLayout Spacing="6" IsEnabled="{Binding DnsOverHttpsAvailable}">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <Label Text="DNS over HTTPS"
+                                       TextColor="#E5E7EB"
+                                       FontSize="15"
+                                       VerticalOptions="Center" />
+                                <Switch Grid.Column="1"
+                                        IsToggled="{Binding DnsOverHttpsFallbackEnabled, Mode=TwoWay}"
+                                        Focused="OnMenuItemFocused"
+                                        OnColor="#34D399"
+                                        VerticalOptions="Center" />
+                            </Grid>
+                            <Label Text="{Binding DnsOverHttpsNote}"
+                                   TextColor="#9CA3AF"
+                                   FontSize="13" />
+                        </VerticalStackLayout>
                         <VerticalStackLayout Spacing="6" IsVisible="{Binding ShowVpn}">
                             <Grid ColumnDefinitions="*,Auto">
                                 <Label Text="Use VPN"

@@ -368,8 +368,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    /// Settings: DNS over HTTPS (default ON). Prefer Cloudflare 1.1.1.1 for
-    /// internet lookups; fall back to system DNS if DoH misses.
+    /// Settings: DNS over HTTPS (default ON). Prefer the DoH resolver for
+    /// internet lookups; fall back to system DNS if DoH misses. Never used
+    /// for LAN names (they go straight to system DNS) or while VPN is on
+    /// (internet names resolve in the tunnel); <see cref="DnsOverHttpsAvailable"/>
+    /// drives the disabled state in settings.
     /// </summary>
     public bool UseVpnEnabled
     {
@@ -412,11 +415,35 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         return _vpn?.SupplyProfileAsync(conf) ?? Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Whether the DoH toggle applies right now. With VPN on, no hostname is
+    /// ever resolved by DoH (internet names go through the tunnel's DNS;
+    /// local names go straight to system DNS), so the control is disabled.
+    /// The stored preference is left untouched and reapplies when VPN is off.
+    /// </summary>
+    public bool DnsOverHttpsAvailable => _vpn is null || !_vpn.Enabled;
+
+    public string DnsOverHttpsNote => DnsOverHttpsAvailable
+        ? "Asks a DoH resolver for internet names; falls back to system DNS."
+        : "Not used while VPN is on (tunnel DNS for internet names).";
+
+    /// <summary>
+    /// The toggle's effective state. While VPN is on, DoH never runs (internet
+    /// names resolve in the tunnel; LAN names use system DNS), so the switch
+    /// is disabled *and* shows OFF; the stored preference itself is untouched
+    /// and reapplies as soon as VPN turns off.
+    /// </summary>
     public bool DnsOverHttpsFallbackEnabled
     {
-        get => _menu.DnsOverHttpsFallbackEnabled;
+        get => DnsOverHttpsAvailable && _menu.DnsOverHttpsFallbackEnabled;
         set
         {
+            if (!DnsOverHttpsAvailable)
+            {
+                Raise(nameof(DnsOverHttpsFallbackEnabled));
+                return;
+            }
+
             if (_menu.DnsOverHttpsFallbackEnabled == value) return;
             _menu.ToggleDnsOverHttpsFallback();
             Raise(nameof(DnsOverHttpsFallbackEnabled));
@@ -601,6 +628,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(CanSupplyVpn));
                 Raise(nameof(VpnStatus));
                 Raise(nameof(HasVpnStatus));
+                Raise(nameof(DnsOverHttpsAvailable));
+                Raise(nameof(DnsOverHttpsNote));
+                Raise(nameof(DnsOverHttpsFallbackEnabled));
             });
         }
 

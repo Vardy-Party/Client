@@ -1031,6 +1031,123 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.Equal(1, raised);
     }
 
+    [Fact]
+    public void DnsOverHttps_VpnOff_SeesAvailable_ToggleOn()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        var available = sut.DnsOverHttpsAvailable;
+        var note = sut.DnsOverHttpsNote;
+
+        // Assert — VPN off: the toggle applies and stays enabled.
+        Assert.True(available);
+        Assert.Contains("system DNS", note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DnsOverHttps_VpnOn_ShowsUnavailable_ExplanatoryNote()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        var available = sut.DnsOverHttpsAvailable;
+        var note = sut.DnsOverHttpsNote;
+
+        // Assert — VPN on: DoH never runs (tunnel DNS covers internet names).
+        Assert.False(available);
+        Assert.Contains("VPN", note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DnsOverHttps_VpnToggle_RaisesAvailability_OnFlush()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — the settings switch re-evaluates with the new VPN state.
+        Assert.False(sut.DnsOverHttpsAvailable);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsAvailable), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsNote), raised);
+    }
+
+    [Fact]
+    public void DnsOverHttps_VpnToggle_TurnsOff_A_AndRestoresOnFlipOff()
+    {
+        // Arrange — the stored preference is on before any VPN activity
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act — VPN on
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — switch turns off while disabled; stored pref untouched
+        Assert.False(sut.DnsOverHttpsFallbackEnabled);
+        Assert.False(sut.DnsOverHttpsAvailable);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsAvailable), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsFallbackEnabled), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsNote), raised);
+
+        // Act — VPN off again
+        raised.Clear();
+        vpn.Enabled = false;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — toggle re-enables at its original setting
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+        Assert.True(sut.DnsOverHttpsAvailable);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsFallbackEnabled), raised);
+    }
+
+    private sealed class DnsVpnFake : IVpnCoordinator
+    {
+        public bool Enabled { get; set; }
+
+        public bool CanSupply => true;
+
+        public string Status => "";
+
+        private Action? _changed;
+
+        public event Action? Changed
+        {
+            add => _changed += value;
+            remove => _changed -= value;
+        }
+
+        public void RaiseChanged() => _changed?.Invoke();
+
+        public event Action? ProfileRequested { add { } remove { } }
+
+        public void Start()
+        {
+        }
+
+        public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
     private HomeViewModel NewShell(SettingsRemote remote, IVpnCoordinator? vpn = null)
     {
         var preferences = new InMemorySoundPreferencesStore();
