@@ -324,6 +324,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             {
                 await StopLocalTunnelAsync().ConfigureAwait(false);
                 ClearExit();
+                _hasSeenEnabledExit = false;
                 ClearRemoteTransport();
                 SetEnabledState(false, _lastError ?? "VPN is off.");
                 return;
@@ -410,6 +411,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             else if (_hasSeenEnabledExit)
             {
                 _transport?.Use(FailClosedDialer.Instance);
+                // Drop the cached remote route so the next successful poll
+                // reinstalls the real dialer instead of early-returning.
+                _remoteExitHost = null;
+                _remoteExitPort = null;
+                _remoteTunnelToken = null;
                 SetEnabledState(true, "VPN is on. Exit check failed; traffic is blocked.");
             }
             else
@@ -575,6 +581,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _weAreExit = false;
         _attachedToLocalService = false;
+        _hasSeenEnabledExit = false;
         _activeLocalTunnelPort = 0;
         _exitHost = null;
         _exitPort = null;
@@ -661,7 +668,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     private async Task RestartLocalTunnelAfterCrashAsync()
     {
-        var delay = TimeSpan.FromSeconds(1);
         try
         {
             while (!_watch.IsCancellationRequested)
@@ -676,17 +682,54 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
                 try
                 {
-                    await _tunnel.StartAsync(_conf, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or OperationCanceledException)
-                {
-                    if (_watch.IsCancellationRequested)
+                    await _gate.WaitAsync(_watch.Token).ConfigureAwait(false);
+                    try
                     {
+                        await _tunnel.StartAsync(_conf, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
+                        var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
+                        _activeLocalTunnelPort = port;
+
+                        if (!Enabled || !_weAreExit)
+                        {
+                            await _tunnel.StopAsync().ConfigureAwait(false);
+                            return;
+                        }
+
+                        if (_attachedToLocalService)
+                        {
+                            try
+                            {
+                                // The LAN exit proxy must point at the new port.
+                                var (binding, _, enabled) = await AttachExitToLocalServiceAsync(_conf, port, _watch.Token).ConfigureAwait(false);
+                                _exitHost = binding.Host;
+                                _exitPort = binding.Port;
+                                _tunnelToken = enabled.TunnelToken;
+                            }
+                            catch (Exception ex) when (!_watch.IsCancellationRequested)
+                            {
+                                // Own tunnel still serves us; the next refresh
+                                // re-attaches once the service is reachable again.
+                                _logger.LogDebug(ex, "LAN exit re-attach after tunnel restart failed");
+                            }
+                        }
+
+                        _transport?.Use(new WireProxyDialer(port));
+                        SetStatus(_attachedToLocalService ? ExitStatus(null) : "VPN is on (this device).");
                         return;
                     }
-
+                    finally
+                    {
+                        _gate.Release();
+                    }
+                }
+                catch (Exception) when (_watch.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
                     _logger.LogDebug(ex, "WireGuard tunnel restart attempt failed");
-                    delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, 30));
+                    var delay = NextRestartDelay();
                     try
                     {
                         await Task.Delay(delay, _watch.Token).ConfigureAwait(false);
@@ -695,22 +738,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     {
                         return;
                     }
-
-                    continue;
                 }
-
-                var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
-                _activeLocalTunnelPort = port;
-
-                if (!Enabled || !_weAreExit)
-                {
-                    await _tunnel.StopAsync().ConfigureAwait(false);
-                    return;
-                }
-
-                _transport?.Use(new WireProxyDialer(port));
-                SetStatus(_attachedToLocalService ? "VPN is on." : "VPN is on (this device).");
-                return;
             }
         }
         finally
@@ -719,28 +747,56 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
     }
 
+    private int _restartStreak;
+    private DateTimeOffset _lastRestartUtc = DateTimeOffset.MinValue;
+
+    /// <summary>
+    /// Crash-streak backoff (1s, 2s, 4s… capped at 30s). A crash more than
+    /// 15 minutes after the last one restarts the streak.
+    /// </summary>
+    private TimeSpan NextRestartDelay()
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (now - _lastRestartUtc > TimeSpan.FromMinutes(15))
+        {
+            _restartStreak = 0;
+        }
+
+        _lastRestartUtc = now;
+        _restartStreak++;
+        return TimeSpan.FromSeconds(Math.Min(1 << Math.Min(_restartStreak - 1, 5), 30));
+    }
+
     private async Task WatchAsync(CancellationToken cancellationToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
         try
         {
+            // First poll immediately (not after 5s) to close the window where
+            // a watching client would be direct before knowing an exit is wanted.
+            await RefreshSafeAsync(cancellationToken).ConfigureAwait(false);
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                try
-                {
-                    await RefreshAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                {
-                    // One bad tick (e.g. an HttpClient timeout surfacing as
-                    // OperationCanceledException) must never end the poll loop.
-                    _logger.LogDebug(ex, "VPN directory poll failed; retrying on the next tick");
-                }
+                await RefreshSafeAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
         {
             // The app is closing.
+        }
+    }
+
+    private async Task RefreshSafeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RefreshAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // One bad tick (e.g. an HttpClient timeout surfacing as
+            // OperationCanceledException) must never end the poll loop.
+            _logger.LogDebug(ex, "VPN directory poll failed; retrying on the next tick");
         }
     }
 

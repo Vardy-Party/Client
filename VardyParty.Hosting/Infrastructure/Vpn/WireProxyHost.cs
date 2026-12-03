@@ -451,7 +451,6 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         public ulong JobMemoryLimit;
         public ulong PeakProcessMemoryUsed;
         public ulong PeakJobMemoryUsed;
-        public uint UiRestrictionsClass;
     }
 
     private static int ChooseAvailablePort(int preferredPort)

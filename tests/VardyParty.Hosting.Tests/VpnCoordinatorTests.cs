@@ -748,6 +748,84 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task Refresh_AfterFailClosed_RestoresRouteOnNextSuccess()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token"));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, "tunnel-token")).Returns(true);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token"));
+        await sut.RefreshAsync();
+
+        // Assert — the transient error must not permanently replace the
+        // working route with the blocking dialer.
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_AfterDisable_DirectoryErrorStaysDirect()
+    {
+        // Arrange — user turned VPN off after having been a watcher;
+        // the directory then errors. The fail-closed branch must not
+        // reinstall itself and block a device that wants VPN off.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token"));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        await sut.RefreshAsync();
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        await sut.SetEnabledAsync(false);
+        Assert.False(transport.IsActive);
+
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+    }
+
+    [Fact]
     public async Task SupplyProfile_WhenTunnelExitsUnexpectedly_RestartsIt()
     {
         // Arrange

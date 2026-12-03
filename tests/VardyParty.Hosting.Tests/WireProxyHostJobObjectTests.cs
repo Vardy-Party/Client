@@ -24,9 +24,9 @@ public sealed class WireProxyHostJobObjectTests
         var size = Marshal.SizeOf(type!);
 
         // Assert — BasicLimitInformation (64) + IO_COUNTERS (48) +
-        // four SIZE_T memory values (32) + UINT UiRestrictionsClass (4)
-        // = 148 bytes of fields, rounded up to 152 by 8-byte alignment,
-        // which is what C's sizeof yields and the driver expects.
-        Assert.Equal(152u, (uint)size);
+        // four SIZE_T memory values (32) = 144 bytes, matching
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION in winnt.h. (There is no
+        // UiRestrictionsClass field; that is a separate info class.)
+        Assert.Equal(144u, (uint)size);
     }
 }
