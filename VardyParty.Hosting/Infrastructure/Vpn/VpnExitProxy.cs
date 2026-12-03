@@ -99,6 +99,8 @@ public sealed class RoutedLanAddress(IVpnRouteTable routes) : IVpnLanAddress
 /// </summary>
 public sealed class VpnExitProxy : IAsyncDisposable
 {
+    private static readonly TimeSpan DialTimeout = TimeSpan.FromSeconds(15);
+
     private readonly TcpListener _listener;
     private readonly IVpnDialer _dialer;
     private readonly CancellationTokenSource _stop = new();
@@ -182,6 +184,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
     {
         using (client)
         {
+            client.NoDelay = true;
             var stream = client.GetStream();
             string header;
             try
@@ -202,7 +205,9 @@ public sealed class VpnExitProxy : IAsyncDisposable
             Stream upstream;
             try
             {
-                upstream = await _dialer.DialAsync(host, port, _stop.Token).ConfigureAwait(false);
+                using var dialCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                dialCts.CancelAfter(DialTimeout);
+                upstream = await _dialer.DialAsync(host, port, dialCts.Token).ConfigureAwait(false);
             }
             catch (Exception)
             {

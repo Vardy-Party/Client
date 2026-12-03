@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -834,6 +836,122 @@ public sealed class VpnCoordinatorTests
         public Mock<IVpnTunnelProgram> Tunnel { get; } = tunnel;
 
         public VpnCoordinator Sut { get; } = sut;
+    }
+
+    [Fact]
+    public async Task VpnTunnelCarrier_SlowOpen_DoesNotBlockParallelStream()
+    {
+        // Arrange
+        using var echo = new TcpListener(IPAddress.Loopback, 0);
+        echo.Start();
+        var echoPort = ((IPEndPoint)echo.LocalEndpoint).Port;
+        var echoTask = Task.Run(async () =>
+        {
+            using var client = await echo.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            var buf = new byte[64];
+            var read = await stream.ReadAsync(buf);
+            await stream.WriteAsync(buf.AsMemory(0, read));
+        });
+
+        var slowGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialer = new SplitDialer(echoPort, slowGate.Task);
+        await using var exitProxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "tok-123", dialer);
+
+        using var wsListener = new HttpListener();
+        int wsPort;
+        using (var probe = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            wsPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+
+        wsListener.Prefixes.Add($"http://127.0.0.1:{wsPort}/vpn/tunnel/");
+        wsListener.Start();
+
+        var serverSocketTcs = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptTask = Task.Run(async () =>
+        {
+            var ctx = await wsListener.GetContextAsync();
+            var wsCtx = await ctx.AcceptWebSocketAsync(null);
+            serverSocketTcs.TrySetResult(wsCtx.WebSocket);
+        });
+
+        var carrier = new VpnTunnelCarrier();
+        await carrier.StartAsync(
+            new VpnCarrierRequest(
+                new Uri($"ws://127.0.0.1:{wsPort}/vpn/tunnel/"),
+                "access-token",
+                "conn-1",
+                "127.0.0.1",
+                exitProxy.LocalEndpoint.Port,
+                "tok-123"),
+            CancellationToken.None);
+
+        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Act: open a stalled host first (id=1), then immediately open a fast host (id=2) and echo data.
+        var openSlow = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "open", id = 1, host = "slow.invalid", port = 443 }));
+        var openFast = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "open", id = 2, host = "fast.invalid", port = 443 }));
+        await serverSocket.SendAsync(openSlow, WebSocketMessageType.Text, true, CancellationToken.None);
+        await serverSocket.SendAsync(openFast, WebSocketMessageType.Text, true, CancellationToken.None);
+
+        var receiveBuf = new byte[1024];
+        var openedFast = false;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!openedFast)
+        {
+            var res = await serverSocket.ReceiveAsync(receiveBuf, deadline.Token);
+            if (res.MessageType == WebSocketMessageType.Text)
+            {
+                var json = Encoding.UTF8.GetString(receiveBuf, 0, res.Count);
+                if (json.Contains("\"opened\"", StringComparison.Ordinal) && json.Contains("\"id\":2", StringComparison.Ordinal))
+                {
+                    openedFast = true;
+                }
+            }
+        }
+
+        var payload = Encoding.UTF8.GetBytes("ping-vpn");
+        var dataFrame = VpnRelayFrames.EncodeData(2, payload);
+        await serverSocket.SendAsync(dataFrame, WebSocketMessageType.Binary, true, deadline.Token);
+
+        byte[]? echoed = null;
+        while (echoed is null)
+        {
+            var res = await serverSocket.ReceiveAsync(receiveBuf, deadline.Token);
+            if (res.MessageType == WebSocketMessageType.Binary
+                && VpnRelayFrames.TryDecodeData(receiveBuf.AsSpan(0, res.Count), out var streamId, out var body)
+                && streamId == 2)
+            {
+                echoed = body;
+            }
+        }
+
+        slowGate.TrySetResult();
+        await carrier.StopAsync();
+        await acceptTask;
+        await echoTask;
+
+        // Assert
+        Assert.True(openedFast);
+        Assert.Equal("ping-vpn", Encoding.UTF8.GetString(echoed));
+    }
+
+    private sealed class SplitDialer(int fastPort, Task slowGate) : IVpnDialer
+    {
+        public async Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken)
+        {
+            if (string.Equals(host, "slow.invalid", StringComparison.Ordinal))
+            {
+                await slowGate.WaitAsync(cancellationToken);
+                throw new IOException("stalled");
+            }
+
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, fastPort, cancellationToken);
+            return client.GetStream();
+        }
     }
 
     private sealed class StubRoute(IPAddress local) : IVpnRouteTable
