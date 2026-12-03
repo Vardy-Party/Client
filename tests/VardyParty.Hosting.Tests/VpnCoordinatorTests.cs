@@ -581,6 +581,154 @@ public sealed class VpnCoordinatorTests
         Assert.Equal(1, max);
     }
 
+    [Fact]
+    public async Task SupplyProfile_WithoutLocalService_RunsStandaloneAndActivatesClientTransport()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var transport = new VpnClientTransport();
+        var profileStore = new InMemoryVpnProfileStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            profileStore);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.Equal("VPN is on (this device).", sut.Status);
+        Assert.Equal(conf, await profileStore.LoadAsync());
+        tunnel.Verify(t => t.StopAsync(), Times.Once); // initial stop before start only
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenProfileIsStored_ReconnectsWithoutPrompting()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(conf);
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var transport = new VpnClientTransport();
+        var prompted = false;
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            profileStore);
+        sut.ProfileRequested += () => prompted = true;
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.False(prompted);
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        tunnel.Verify(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenWatchingClientSeesRemoteExit_ActivatesAndClearsClientTransport()
+    {
+        // Arrange
+        var enabled = true;
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => enabled
+                ? new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token")
+                : Snapshot(enabled: false, token: null));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+        var activeWhenOn = transport.IsActive;
+        enabled = false;
+        await sut.RefreshAsync();
+        var activeWhenOff = transport.IsActive;
+
+        // Assert
+        Assert.True(activeWhenOn);
+        Assert.False(activeWhenOff);
+    }
+
+    [Fact]
+    public async Task RemoteExitProxyDialer_AuthenticatesAndRelaysPayloadWithoutOverReading()
+    {
+        // Arrange
+        var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "tunnel-token", dialer);
+        var endpoint = proxy.LocalEndpoint;
+        var remoteDialer = new RemoteExitProxyDialer(endpoint.Address.ToString(), endpoint.Port, "tunnel-token");
+
+        // Act
+        await using var tunnelStream = await remoteDialer.DialAsync("stream.example", 443, CancellationToken.None);
+        using var accepted = await origin.AcceptTcpClientAsync();
+        await accepted.GetStream().WriteAsync(Encoding.ASCII.GetBytes("TLS-SERVER-HELLO"));
+        var reply = new byte[16];
+        var read = await tunnelStream.ReadAsync(reply);
+
+        // Assert
+        Assert.Equal("stream.example", dialer.Host);
+        Assert.Equal(443, dialer.Port);
+        Assert.Equal("TLS-SERVER-HELLO", Encoding.ASCII.GetString(reply, 0, read));
+        origin.Stop();
+    }
+
+    [Fact]
+    public async Task HttpConnectTunnel_ReadsHeadersExactlyAndLeavesPayloadIntact()
+    {
+        // Arrange
+        var raw = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\nX-Extra: yes\r\n\r\nPAYLOAD-BYTES");
+        using var stream = new MemoryStream(raw);
+
+        // Act
+        var status = await HttpConnectTunnel.ReadStatusLineAndDrainHeadersAsync(stream, CancellationToken.None);
+        var rest = new byte[13];
+        var read = await stream.ReadAsync(rest);
+
+        // Assert
+        Assert.Equal("HTTP/1.1 200 Connection Established", status);
+        Assert.Equal("PAYLOAD-BYTES", Encoding.ASCII.GetString(rest, 0, read));
+    }
+
     private async Task<ExitHarness> SupplyExitAsync()
     {
         var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";

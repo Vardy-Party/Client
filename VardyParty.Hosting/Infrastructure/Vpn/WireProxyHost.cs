@@ -1,10 +1,14 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace VardyParty.Hosting;
 
 public interface IVpnTunnelProgram
 {
+    int HttpPort { get; }
+
     Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken);
 
     Task StopAsync();
@@ -34,11 +38,15 @@ public static class WireProxyConfig
 }
 
 /// <summary>
-/// Starts wireproxy for this exit device. The binary is <c>VARDY_WIREPROXY</c>,
-/// beside the app, or on PATH. It is not downloaded.
+/// Starts the bundled userspace wireproxy binary for this device. Resolution order:
+/// explicit platform override (e.g. Android <c>nativeLibraryDir/libwireproxy.so</c>),
+/// <c>VARDY_WIREPROXY</c>, beside the app (<c>AppContext.BaseDirectory</c>), or PATH.
 /// </summary>
 public sealed class WireProxyHost : IVpnTunnelProgram
 {
+    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ReadyPollInterval = TimeSpan.FromMilliseconds(50);
+
     private readonly string? _binaryOverride;
     private Process? _process;
     private string? _directory;
@@ -59,7 +67,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             throw new InvalidOperationException("The Mullvad tunnel program was not found.");
         }
 
-        var config = WireProxyConfig.Build(conf, httpPort);
+        var bindPort = ChooseAvailablePort(httpPort);
+        var config = WireProxyConfig.Build(conf, bindPort);
         _directory = Path.Combine(Path.GetTempPath(), "vardy-vpn-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_directory);
         var configPath = Path.Combine(_directory, "wireproxy.conf");
@@ -69,7 +78,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             Access = FileAccess.Write,
             Share = FileShare.None
         };
-        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsAndroid())
         {
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
@@ -78,6 +87,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         {
             await stream.WriteAsync(Encoding.UTF8.GetBytes(config), cancellationToken).ConfigureAwait(false);
         }
+
+        EnsureExecutableOnUnix(binary);
 
         var process = new Process
         {
@@ -93,15 +104,21 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         };
         if (!process.Start())
         {
+            await StopAsync().ConfigureAwait(false);
             throw new InvalidOperationException("The Mullvad tunnel program did not start.");
         }
 
         _process = process;
-        HttpPort = httpPort;
-        await Task.Delay(200, cancellationToken).ConfigureAwait(false);
-        if (process.HasExited)
+        HttpPort = bindPort;
+
+        try
         {
-            throw new InvalidOperationException("The Mullvad tunnel program stopped.");
+            await WaitForListenerAsync(process, bindPort, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await StopAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
@@ -109,6 +126,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     {
         var process = _process;
         _process = null;
+        HttpPort = 0;
         if (process is not null)
         {
             try
@@ -143,11 +161,114 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         await Task.CompletedTask;
     }
 
+    private static int ChooseAvailablePort(int preferredPort)
+    {
+        if (preferredPort is > 0 and <= 65535 && IsLoopbackPortFree(preferredPort))
+        {
+            return preferredPort;
+        }
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    private static bool IsLoopbackPortFree(int port)
+    {
+        try
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, port);
+            listener.Start();
+            listener.Stop();
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task WaitForListenerAsync(Process process, int port, CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + ReadyTimeout;
+        while (true)
+        {
+            if (process.HasExited)
+            {
+                throw new InvalidOperationException("The Mullvad tunnel program stopped.");
+            }
+
+            if (await CanConnectLoopbackAsync(port, cancellationToken).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                throw new InvalidOperationException("The Mullvad tunnel program did not become ready.");
+            }
+
+            await Task.Delay(ReadyPollInterval, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> CanConnectLoopbackAsync(int port, CancellationToken cancellationToken)
+    {
+        using var probe = new TcpClient();
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(150));
+            await probe.ConnectAsync(IPAddress.Loopback, port, timeoutCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+    }
+
+    private static void EnsureExecutableOnUnix(string binary)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        try
+        {
+            var mode = File.GetUnixFileMode(binary);
+            if ((mode & UnixFileMode.UserExecute) == 0)
+            {
+                File.SetUnixFileMode(binary, mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // Read-only package locations already carry execute permissions.
+        }
+    }
+
     private string? ResolveBinary()
     {
         if (!string.IsNullOrWhiteSpace(_binaryOverride))
         {
-            return File.Exists(_binaryOverride) ? _binaryOverride : null;
+            if (File.Exists(_binaryOverride))
+            {
+                return _binaryOverride;
+            }
+
+            // Explicit test overrides must not accidentally fall back to a host PATH install.
+            if (!OperatingSystem.IsAndroid())
+            {
+                return null;
+            }
         }
 
         var fromEnv = Environment.GetEnvironmentVariable("VARDY_WIREPROXY");
@@ -185,54 +306,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 /// <summary>CONNECT to the local wireproxy HTTP listener.</summary>
 public sealed class WireProxyDialer(int httpPort) : IVpnDialer
 {
-    public async Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken)
-    {
-        var client = new System.Net.Sockets.TcpClient();
-        await client.ConnectAsync(System.Net.IPAddress.Loopback, httpPort, cancellationToken).ConfigureAwait(false);
-        var stream = client.GetStream();
-        var request = Encoding.ASCII.GetBytes(
-            "CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n\r\n");
-        await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
-        var header = new byte[256];
-        var read = await stream.ReadAsync(header, cancellationToken).ConfigureAwait(false);
-        var text = Encoding.ASCII.GetString(header, 0, read);
-        if (!text.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) && !text.StartsWith("HTTP/1.0 200", StringComparison.Ordinal))
-        {
-            client.Dispose();
-            throw new IOException("Mullvad tunnel rejected the connection.");
-        }
+    public int HttpPort { get; } = httpPort;
 
-        return new VpnOwnedStream(stream, client);
-    }
-
-    private sealed class VpnOwnedStream(Stream inner, System.Net.Sockets.TcpClient client) : Stream
-    {
-        public override bool CanRead => inner.CanRead;
-        public override bool CanSeek => false;
-        public override bool CanWrite => inner.CanWrite;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override void Flush() => inner.Flush();
-        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            inner.ReadAsync(buffer, offset, count, cancellationToken);
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            inner.ReadAsync(buffer, cancellationToken);
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            inner.WriteAsync(buffer, offset, count, cancellationToken);
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
-            inner.WriteAsync(buffer, cancellationToken);
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                inner.Dispose();
-                client.Dispose();
-            }
-            base.Dispose(disposing);
-        }
-    }
+    public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
+        HttpConnectTunnel.DialAsync("127.0.0.1", HttpPort, host, port, null, cancellationToken);
 }

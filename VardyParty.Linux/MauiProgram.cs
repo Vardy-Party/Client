@@ -76,6 +76,11 @@ public static class MauiProgram
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "VardyParty",
                 "remote-compute.json")));
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnProfileStore>(_ =>
+            new VardyParty.Hosting.FileVpnProfileStore(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "VardyParty",
+                "vpn-profile.conf")));
         builder.Services.AddVardyPartyHttpClients(apiSettings?.IgnoreSslCertificateErrors ?? false);
 
         builder.Services.AddSingleton<IHomeAssetLocator, LinuxHomeAssetLocator>();

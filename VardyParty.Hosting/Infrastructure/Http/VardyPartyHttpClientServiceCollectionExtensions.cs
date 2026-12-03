@@ -32,8 +32,12 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.TryAddSingleton<IRemoteComputeKeepAlive, NoopRemoteComputeKeepAlive>();
         services.AddSingleton<IRemoteComputePlay, RemoteComputePlayClient>();
         services.AddHttpClient<IRemoteComputeController, RemoteComputeController>()
-            .AddHttpMessageHandler<Auth0ApiTokenHandler>();
+            .AddHttpMessageHandler<Auth0ApiTokenHandler>()
+            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, ignoreSslCertificateErrors));
         services.AddHttpClient(VpnHttpDirectory.HttpName);
+        services.TryAddSingleton<VpnClientTransport>();
+        services.TryAddSingleton<IVpnClientTransport>(sp => sp.GetRequiredService<VpnClientTransport>());
+        services.TryAddSingleton<IVpnProfileStore, InMemoryVpnProfileStore>();
         services.TryAddSingleton<IVpnSupplyGate>(_ => new FixedVpnSupplyGate(true));
         services.TryAddSingleton<IVpnRouteTable, UdpRouteTable>();
         services.TryAddSingleton<IVpnLanAddress, RoutedLanAddress>();
@@ -47,11 +51,12 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddSingleton<IDnsOverHttpsClient>(sp => sp.GetRequiredService<CloudflareDnsOverHttpsClient>());
         services.AddSingleton<IHostNameResolver, SystemThenDohHostNameResolver>();
 
-        SocketsHttpHandler CreateHandler(IServiceProvider sp, bool ignoreSsl = false, bool useCookies = true) =>
-            DualStackSocketsHttpHandler.Create(
+        HttpMessageHandler CreateHandler(IServiceProvider sp, bool ignoreSsl = false, bool useCookies = true) =>
+            DualStackSocketsHttpHandler.CreateSwitchable(
                 ignoreSslCertificateErrors: ignoreSsl,
                 useCookies: useCookies,
-                hostNameResolver: sp.GetRequiredService<IHostNameResolver>());
+                hostNameResolver: sp.GetRequiredService<IHostNameResolver>(),
+                vpnTransport: sp.GetRequiredService<IVpnClientTransport>());
 
         services.AddHttpClient(Auth0HttpClients.Name)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));

@@ -294,6 +294,19 @@ public static class MauiProgram
         builder.Services.AddSingleton<Auth0AuthService>();
         builder.Services.AddSingleton<IAuthTokenProvider>(sp => sp.GetRequiredService<Auth0AuthService>());
         builder.Services.AddSingleton<IAuthLoginService>(sp => sp.GetRequiredService<Auth0AuthService>());
+#if ANDROID || WINDOWS
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnProfileStore, MauiVpnProfileStore>();
+#endif
+#if ANDROID
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnTunnelProgram>(_ =>
+        {
+            var nativeDir = global::Android.App.Application.Context.ApplicationInfo?.NativeLibraryDir;
+            var bundled = string.IsNullOrWhiteSpace(nativeDir)
+                ? null
+                : Path.Combine(nativeDir, "libwireproxy.so");
+            return new VardyParty.Hosting.WireProxyHost(bundled);
+        });
+#endif
         builder.Services.AddVardyPartyHttpClients(AllowIgnoreSslCertificateErrors(apiSettings));
         builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(_ => new VardyParty.Hosting.FixedVpnSupplyGate(!IsTv));
 

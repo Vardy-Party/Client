@@ -67,7 +67,12 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 | `POST /vpn/disable` | A signed-in client | Stops forcing VPN. The exit device closes the tunnel. The saved profile can stay. |
 | `DELETE /vpn/profile` | A signed-in client | Removes the stored conf. |
 
-The exit device runs wireproxy, found from `VARDY_WIREPROXY`, beside the app, or on `PATH`. The app does not download it. Wireproxy is started before the profile is stored. A missing binary refuses enable and leaves the previous exit in place. Its HTTP proxy stays on `127.0.0.1`. Other clients never open WireGuard. They present the tunnel token to the exit's CONNECT proxy, which does not accept a connection until that token is set. DNS-over-HTTPS stays off for those connections. The exit resolves with the profile `DNS` line.
+The client bundles the SHA-256-verified userspace `wireproxy` binary inside its Windows MSIX (`wireproxy.exe`), Linux package (`wireproxy`), and Android APK (`lib/<abi>/libwireproxy.so` with `android:extractNativeLibs="true"`), so no separate install is required. When **Use VPN** is on, all VardyParty Client internet requests (API, Auth0 refreshes, stream probes, and media playback on Windows, Android ExoPlayer, and Linux LibVLC) route through the active Mullvad tunnel without creating an OS-wide VPN. Loopback and private LAN hosts bypass the tunnel.
+
+- **Standalone (no local-service on LAN):** the client runs its bundled `wireproxy` locally on `127.0.0.1`, stores the profile in OS-protected storage, and routes its own internet traffic through Mullvad.
+- **With local-service on LAN:** the exit device also opens its LAN-facing authenticated CONNECT proxy (`VpnExitProxy`) and registers with `local-service`. Watching clients (including Android TV) route both `local-service` scrapes and their own internet HTTP/video traffic through that LAN exit proxy using the tunnel token, so every device shares one Mullvad exit IP.
+
+DNS-over-HTTPS stays off for tunneled connections. Hostnames are sent directly over `CONNECT` so the exit resolves DNS inside the WireGuard tunnel using the profile's `DNS` line. If the tunnel is unavailable while VPN is enabled, internet connections fail closed rather than falling back to the ISP network.
 
 ```mermaid
 sequenceDiagram
