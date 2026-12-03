@@ -1305,6 +1305,9 @@ public sealed class HomeViewModelTests : IDisposable
 
         public string Status { get; private set; } = "";
 
+
+        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+
         public event Action? Changed;
 
         public event Action? ProfileRequested { add { } remove { } }
@@ -1332,6 +1335,9 @@ public sealed class HomeViewModelTests : IDisposable
         public bool CanSupply => true;
 
         public string Status => "";
+
+
+        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
 
         private Action? _changed;
 
@@ -1393,6 +1399,9 @@ public sealed class HomeViewModelTests : IDisposable
         public bool CanSupply => true;
 
         public string Status => "";
+
+
+        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
 
         public event Action? Changed { add { } remove { } }
 

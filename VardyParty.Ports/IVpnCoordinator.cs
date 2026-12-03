@@ -1,6 +1,27 @@
 namespace VardyParty.Ports;
 
 /// <summary>
+/// Typed VPN connection state. <see cref="IVpnCoordinator.Status"/> stays the
+/// human text; this is what code and UI branch on.
+/// </summary>
+public enum VpnConnectionState
+{
+    /// <summary>VPN is off. Traffic goes direct.</summary>
+    Off,
+
+    /// <summary>VPN is on and traffic flows through a real tunnel or exit.</summary>
+    Connected,
+
+    /// <summary>
+    /// VPN is on but traffic is blocked while the tunnel or exit comes back
+    /// (the fail-closed dialer is installed). Only a device that already
+    /// routes through the exit can be reconnecting; a device that never
+    /// adopted one is direct and stays <see cref="Off"/>.
+    /// </summary>
+    Reconnecting,
+}
+
+/// <summary>
 /// Use VPN for every client of the local-service this device is signed in to.
 /// The device that supplies the Mullvad profile is the exit. Other devices,
 /// including Android TV, only carry connections to that exit.
@@ -13,6 +34,14 @@ public interface IVpnCoordinator
     bool CanSupply { get; }
 
     string Status { get; }
+
+    /// <summary>
+    /// <see cref="VpnConnectionState.Off"/> when VPN is off,
+    /// <see cref="VpnConnectionState.Reconnecting"/> while traffic is blocked
+    /// waiting for the tunnel or exit, otherwise <see cref="VpnConnectionState.Connected"/>.
+    /// <see cref="Changed"/> is raised on every transition.
+    /// </summary>
+    VpnConnectionState ConnectionState { get; }
 
     event Action? Changed;
 
@@ -33,6 +62,8 @@ public sealed class NullVpnCoordinator : IVpnCoordinator
     public bool CanSupply => false;
 
     public string Status => "";
+
+    public VpnConnectionState ConnectionState => VpnConnectionState.Off;
 
     public event Action? Changed { add { } remove { } }
 

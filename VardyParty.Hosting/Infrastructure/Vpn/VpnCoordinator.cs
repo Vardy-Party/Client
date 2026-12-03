@@ -103,7 +103,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     private bool _hasAdoptedExit;
     /// <summary>The route currently installed is the blocking dialer, not a tunnel.</summary>
-    private bool _failClosedInstalled;
+    private volatile bool _failClosedInstalled;
+    /// <summary>The <see cref="ConnectionState"/> subscribers were last told about.</summary>
+    private int _publishedState = (int)VpnConnectionState.Off;
     private long _changeCount;
     private int _restartInProgress;
     private int _started;
@@ -141,6 +143,22 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     public bool CanSupply => _supply.CanSupply;
 
     public string Status { get; private set; } = "";
+
+    /// <summary>
+    /// Derived from the facts instead of set at each call site, so no site can
+    /// be missed: off when not enabled; reconnecting whenever the fail-closed
+    /// dialer is installed (tunnel crash restart, displaced owner, and an
+    /// adopted device waiting for a token or failing its exit check); connected
+    /// once a real dialer is back. A never-adopted device never installs the
+    /// blocking dialer, so it is never reconnecting. Every transition raises
+    /// <see cref="Changed"/> (see <see cref="PublishStateIfMoved"/>).
+    /// </summary>
+    public VpnConnectionState ConnectionState =>
+        !Enabled
+            ? VpnConnectionState.Off
+            : _failClosedInstalled
+                ? VpnConnectionState.Reconnecting
+                : VpnConnectionState.Connected;
 
     public event Action? Changed;
 
@@ -435,17 +453,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 || string.IsNullOrWhiteSpace(snapshot.TunnelToken))
             {
                 await _carrier.StopAsync().ConfigureAwait(false);
-                ClearRemoteTransport();
                 if (_hasAdoptedExit)
                 {
                     // A device that already routes through the exit must not
                     // go direct because the exit is momentarily unreachable.
+                    // Swap the route straight to the blocking dialer: clearing
+                    // it first would leave a moment with no route (direct).
+                    ForgetRemoteExit();
                     UseRoute(FailClosedDialer.Instance);
                     SetEnabledState(true, "VPN is on. Waiting for a tunnel token; traffic is blocked.");
                 }
                 else
                 {
                     // Never adopted: nothing was routed, so stay direct and say why.
+                    ClearRemoteTransport();
                     SetEnabledState(false, "VPN exit is not available.");
                 }
 
@@ -697,12 +718,32 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _failClosedInstalled = dialer is FailClosedDialer;
         _transport?.Use(dialer);
+        PublishStateIfMoved();
     }
 
     private void ClearRoute()
     {
         _failClosedInstalled = false;
         _transport?.Clear();
+        PublishStateIfMoved();
+    }
+
+    /// <summary>
+    /// A route change moves <see cref="ConnectionState"/> without a status
+    /// line necessarily following, so tell subscribers here. The route is
+    /// already installed when this runs, so a Connected event never precedes
+    /// a working dialer and a Reconnecting event never precedes the block.
+    /// </summary>
+    private void PublishStateIfMoved()
+    {
+        var state = (int)ConnectionState;
+        if (Interlocked.Exchange(ref _publishedState, state) == state)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _changeCount);
+        Changed?.Invoke();
     }
 
     /// <summary>
@@ -725,11 +766,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             ? "A profile is stored but no device is supplying the exit."
             : "No WireGuard profile available from the local-service.";
 
-    private void ClearRemoteTransport()
+    /// <summary>Drop the cached remote exit so the next poll reinstalls its dialer.</summary>
+    private void ForgetRemoteExit()
     {
         _remoteExitHost = null;
         _remoteExitPort = null;
         _remoteTunnelToken = null;
+    }
+
+    private void ClearRemoteTransport()
+    {
+        ForgetRemoteExit();
         if (!_weAreExit)
         {
             ClearRoute();
@@ -914,6 +961,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void SetStatus(string status)
     {
         Status = status;
+        Interlocked.Exchange(ref _publishedState, (int)ConnectionState);
         Interlocked.Increment(ref _changeCount);
         Changed?.Invoke();
     }
