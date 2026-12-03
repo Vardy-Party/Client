@@ -43,6 +43,8 @@ public partial class LinuxHomePage : ContentPage
     private readonly SelectionState _selection;
     private readonly UiSoundService _sounds;
     private readonly MatchEventNotificationPolicy _notifications;
+    private readonly VpnReconnectToastPolicy _vpnReconnectToast;
+    private VpnReconnectToastBinding? _vpnReconnectBinding;
     private readonly IUiSoundPlayer _soundPlayer;
     private readonly MatchEventBus _matchEvents;
     private readonly Auth0Settings _auth0Settings;
@@ -115,7 +117,8 @@ public partial class LinuxHomePage : ContentPage
         MatchEventBus matchEvents,
         IOptions<Auth0Settings> auth0Settings,
         IVpnCoordinator vpn,
-        IGeoLocationProbe geoProbe)
+        IGeoLocationProbe geoProbe,
+        VpnReconnectToastPolicy vpnReconnectToast)
     {
         _logger = logger;
         _viewModel = viewModel;
@@ -132,6 +135,7 @@ public partial class LinuxHomePage : ContentPage
         _selection = selection;
         _sounds = sounds;
         _notifications = notifications;
+        _vpnReconnectToast = vpnReconnectToast;
         _soundPlayer = soundPlayer;
         _matchEvents = matchEvents;
         _auth0Settings = auth0Settings.Value;
@@ -1371,7 +1375,7 @@ public partial class LinuxHomePage : ContentPage
     /// </summary>
     private void OnMatchEventPublished(MatchEvent matchEvent)
     {
-        if (!_notifications.IsPlaybackActive)
+        if (!_notifications.IsPlaybackActive || _vpnReconnectToast.BlocksOtherToasts)
         {
             return;
         }
@@ -1439,6 +1443,7 @@ public partial class LinuxHomePage : ContentPage
             return _playbackChrome;
 
         _playbackChrome = new PlaybackChromePresenter(
+            toastBlock: _vpnReconnectToast,
             reportBadStream: async (reason, _) =>
                 await _orchestrator.ReportCurrentStreamAsBadAsync(reason),
             requestNext: () =>

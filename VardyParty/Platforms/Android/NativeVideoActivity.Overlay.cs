@@ -449,6 +449,18 @@ namespace VardyParty.Platforms.Android
                 Title = channel
             }, _streamSwitchInProgress);
 
+            // "VPN reconnecting" owns the screen: the stream toast is cancelled
+            // and blocked (never queued). The presenter has already declined to
+            // hold it; keep this head from showing it on its own.
+            if (chrome.IsStreamToastBlocked)
+            {
+                _lastToastIndex = index;
+                _lastToastTotal = total;
+                RemoveCallback(_streamToastHandler, _streamToastRunnable);
+                _streamToastView.Visibility = global::Android.Views.ViewStates.Gone;
+                return;
+            }
+
             var toastText = chrome.StreamToast?.Text
                 ?? PlayerOverlayFormatter.FormatStreamToast(index, total, resolution, sourceLabel, channel);
             ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(toastText, chrome.StreamToast?.SourceLabel ?? sourceLabel));

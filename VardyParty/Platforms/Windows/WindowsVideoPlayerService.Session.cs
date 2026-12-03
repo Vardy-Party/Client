@@ -261,6 +261,7 @@ namespace VardyParty.Platforms.Windows
                     switchingService = _host._switchingService;
                     streamResolutionOrchestrator = _host._services.GetRequiredService<IStreamResolutionOrchestrator>();
                     chrome = new PlaybackChromePresenter(
+                        toastBlock: ResolveVpnToastPolicy(),
                         reportBadStream: async (reason, _) =>
                             await streamResolutionOrchestrator.ReportCurrentStreamAsBadAsync(reason),
                         requestNext: _onNextStreamRequested,

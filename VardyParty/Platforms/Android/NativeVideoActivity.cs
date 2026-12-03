@@ -96,6 +96,7 @@ namespace VardyParty.Platforms.Android
             if (_chrome != null) return _chrome;
 
             _chrome = new PlaybackChromePresenter(
+                toastBlock: VpnToastPolicy,
                 reportBadStream: async (reason, _) =>
                 {
                     if (_orchestrator is null)
@@ -823,6 +824,7 @@ namespace VardyParty.Platforms.Android
             SubscribeToGamesSnapshot();
             SubscribeToStreamSwitching();
             InitializeMatchToast(root, density);
+            InitializeVpnReconnectToast(root, density);
 
             if (!string.IsNullOrEmpty(_m3u8Url))
             {
@@ -1285,6 +1287,7 @@ namespace VardyParty.Platforms.Android
                 _healthReportTimer?.Dispose();
                 _healthReportTimer = null;
                 RemoveCallback(_overlayHandler, _overlayHideRunnable);
+                VpnReconnectToastOnDestroy();
                 MatchToastOnDestroy();
                 DisposeSubscriptions();
                 _switchBack?.Stop();

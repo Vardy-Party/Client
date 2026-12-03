@@ -27,7 +27,8 @@ public partial class LinuxHomePage
         }
 
         _playerChromeWired = true;
-        EnsurePlaybackChrome();
+        var chrome = EnsurePlaybackChrome();
+        AttachVpnReconnectToast(chrome);
         _chromeSubscriptions.Add(_switching.HealthyStreamsUpdated.Subscribe(_ =>
             Dispatcher.Dispatch(RefreshPlayerChromeFromSwitching)));
         _chromeSubscriptions.Add(_switching.CurrentStreamIndexChanged.Subscribe(_ =>
@@ -51,6 +52,31 @@ public partial class LinuxHomePage
         NextStreamButton.GestureRecognizers.Add(hover);
         PreviousStreamButton.GestureRecognizers.Add(hover);
         FullscreenMenuButton.GestureRecognizers.Add(hover);
+    }
+
+    /// <summary>
+    /// "VPN reconnecting" toast. Policy and the show/cancel/restore sequence
+    /// are shared (<see cref="VpnReconnectToastBinding"/>); this head only
+    /// renders the Border and cancels its own match-event toast. The page
+    /// lives for the process, so the binding does too; it is kept with the
+    /// other chrome subscriptions.
+    /// </summary>
+    private void AttachVpnReconnectToast(PlaybackChromePresenter chrome)
+    {
+        VpnReconnectToastLabel.Text = VpnReconnectToastPolicy.Text;
+        _vpnReconnectBinding = new VpnReconnectToastBinding(
+            _vpnReconnectToast,
+            chrome,
+            setToastVisible: visible => VpnReconnectToast.IsVisible = visible,
+            cancelMatchToast: () => _playbackToast.Cancel(),
+            runOnUi: action =>
+            {
+                if (Dispatcher.IsDispatchRequired)
+                    Dispatcher.Dispatch(action);
+                else
+                    action();
+            });
+        _chromeSubscriptions.Add(_vpnReconnectBinding);
     }
 
     private void ResetPlayerChrome()

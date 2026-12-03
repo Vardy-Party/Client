@@ -155,6 +155,8 @@ namespace VardyParty.Platforms.Android
             RunOnUiThread(() =>
             {
                 if (_matchToastView == null) return;
+                // Published just before the reconnecting toast went up: drop it.
+                if (VpnToastPolicy?.BlocksOtherToasts == true) return;
                 if (_matchToastQueue.Count >= MatchToastMaxQueued)
                 {
                     _matchToastQueue.Dequeue(); // drop-oldest, same as the homepage toast

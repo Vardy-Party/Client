@@ -337,6 +337,7 @@ namespace VardyParty.Platforms.Windows
                     nativeWindow.Content = playerGrid;
                 playerOverlayAttached = true;
                 if (matchEventHandler == null) InitializeMatchToastOverlay();
+                InitializeVpnReconnectToastOverlay();
                 _host._logger.LogInformation("Player grid set as window content");
             }
 
@@ -349,6 +350,7 @@ namespace VardyParty.Platforms.Windows
                     nativeWindow.Content = restored;
                 }
 
+                TeardownVpnReconnectToastOverlay();
                 TeardownMatchToastOverlay();
                 playerOverlayAttached = false;
             }
