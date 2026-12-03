@@ -116,12 +116,14 @@ public static class SampleGames
         alpha.Add(new Game
         {
             Href = "sample/alpha-4",
-            Home = "Late Kickoff Town", Away = "Newly Added FC",
+            Home = "Late Kickoff Town",
+            Away = "Newly Added FC",
             League = "League Alpha",
             Start = DateTime.UtcNow.AddMinutes(-2),
             IsInProgress = true,
             Minute = 2,
-            HomeScore = 0, AwayScore = 0,
+            HomeScore = 0,
+            AwayScore = 0,
             StatusText = "2'",
         });
 
