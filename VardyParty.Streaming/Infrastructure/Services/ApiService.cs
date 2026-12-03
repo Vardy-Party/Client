@@ -229,6 +229,16 @@ public class ApiService(
                     await Task.Delay(delay);
                     delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
                 }
+                catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
+                {
+                    // Not an empty night: nothing answered. An empty board here
+                    // is what the homepage renders as "no games" while the
+                    // service is simply unreachable (for example a blocked
+                    // VPN route). Surface it so the caller keeps its board
+                    // and shows a banner.
+                    logger.LogError(ex, "[Api] Games API unreachable after {Attempt} attempts", attempt);
+                    throw new ApiUnreachableException("Games API could not be reached after all retries", ex);
+                }
                 catch (Exception ex)
                 {
                     logger.LogError(ex, "[Api] Failed to fetch games");
@@ -239,6 +249,10 @@ public class ApiService(
         catch (ApiSystemDownException)
         {
             // Re-throw to allow caller to handle
+            throw;
+        }
+        catch (ApiUnreachableException)
+        {
             throw;
         }
         catch (ApiUnauthorizedException)

@@ -1151,6 +1151,129 @@ public sealed class HomeViewModelTests : IDisposable
     }
 
     [Fact]
+    public void ServiceError_WhenTheGamesServiceIsUnreachable_AndVpnIsOn_ShowsTheVpnWording()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(HomeViewModel.UnreachableWhileVpnOn, sut.ErrorMessage);
+        Assert.True(sut.HasError);
+        Assert.Contains("VPN", sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenTheGamesServiceIsUnreachable_AndVpnIsOff_ShowsTheGenericWording()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(GamesServiceBanner.Unreachable, sut.ErrorMessage);
+        Assert.DoesNotContain("VPN", sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenNoVpnCoordinatorExists_ShowsTheGenericWording()
+    {
+        // Arrange
+        var sut = NewShell(new SettingsRemote(), vpn: null);
+
+        // Act
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(GamesServiceBanner.Unreachable, sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenVpnTurnsOffWhileTheBannerIsUp_RewordsItInPlace()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+        Assert.Equal(HomeViewModel.UnreachableWhileVpnOn, sut.ErrorMessage);
+
+        // Act
+        vpn.Enabled = false;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(GamesServiceBanner.Unreachable, sut.ErrorMessage);
+        Assert.True(sut.HasError);
+    }
+
+    [Fact]
+    public void ServiceError_WhenVpnTurnsOnWhileTheBannerIsUp_RewordsItInPlace()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Act
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(HomeViewModel.UnreachableWhileVpnOn, sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenTheServiceRecovers_ClearsTheBanner_AndAVpnChangeDoesNotBringItBack()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Act
+        sut.SetServiceError(null);
+        sut.FlushPendingApply();
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(string.Empty, sut.ErrorMessage);
+        Assert.False(sut.HasError);
+    }
+
+    [Fact]
+    public void ServiceError_ForAnyOtherMessage_IsNeverReworded_WhateverTheVpnState()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var message = _fixture.Create<string>();
+
+        // Act
+        sut.SetServiceError(message);
+        sut.FlushPendingApply();
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(message, sut.ErrorMessage);
+    }
+
+    [Fact]
     public async Task UseVpn_WhenTheProbeLeavesVpnOff_ReRaisesTheSwitch()
     {
         // Arrange — a device that cannot supply (Android TV): turning the

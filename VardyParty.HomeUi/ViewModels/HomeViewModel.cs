@@ -645,10 +645,42 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(DnsOverHttpsNote));
                 Raise(nameof(DnsOverHttpsFallbackEnabled));
                 Raise(nameof(DnsOverHttpsOpacity));
+                RefreshUnreachableBannerForVpn();
             });
         }
 
         NotifyWorkQueued();
+    }
+
+    /// <summary>
+    /// Shown instead of <see cref="GamesServiceBanner.Unreachable"/> while VPN
+    /// is on. The catalog knows nothing about the VPN; this layer does.
+    /// </summary>
+    public const string UnreachableWhileVpnOn =
+        "Can't reach the games service while VPN is on. Check the VPN exit or turn VPN off.";
+
+    /// <summary>
+    /// The banner text for a service error. Only the catalog's generic
+    /// "unreachable" text is reworded, and only while VPN is on; every other
+    /// message passes through unchanged.
+    /// </summary>
+    private string ResolveServiceBanner(string serviceError) =>
+        serviceError == GamesServiceBanner.Unreachable && _vpn?.Enabled == true
+            ? UnreachableWhileVpnOn
+            : serviceError;
+
+    /// <summary>
+    /// VPN was turned on or off while the unreachable banner is up: reword it
+    /// in place (no error sound; the banner did not newly appear).
+    /// </summary>
+    private void RefreshUnreachableBannerForVpn()
+    {
+        if (_serviceError != GamesServiceBanner.Unreachable)
+        {
+            return;
+        }
+
+        ErrorMessage = ResolveServiceBanner(_serviceError);
     }
 
     private void OnVpnProfileRequested()
@@ -1015,7 +1047,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
             if (hasLan || hasService)
             {
-                var banner = !string.IsNullOrWhiteSpace(_serviceError) ? _serviceError : _lanWarning;
+                var banner = !string.IsNullOrWhiteSpace(_serviceError) ? ResolveServiceBanner(_serviceError) : _lanWarning;
                 if (banner.Length > 0 && _errorMessage.Length == 0)
                 {
                     _sounds.Play(UiSound.Error);
