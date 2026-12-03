@@ -295,6 +295,7 @@ public static class MauiProgram
         builder.Services.AddSingleton<IAuthTokenProvider>(sp => sp.GetRequiredService<Auth0AuthService>());
         builder.Services.AddSingleton<IAuthLoginService>(sp => sp.GetRequiredService<Auth0AuthService>());
         builder.Services.AddVardyPartyHttpClients(AllowIgnoreSslCertificateErrors(apiSettings));
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(_ => new VardyParty.Hosting.FixedVpnSupplyGate(!IsTv));
 
         // Configure logging for all builds to diagnose startup issues
         builder.Logging

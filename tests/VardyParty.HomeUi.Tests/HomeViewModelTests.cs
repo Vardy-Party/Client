@@ -965,7 +965,23 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.False(remote.ShareEnabled);
     }
 
-    private HomeViewModel NewShell(SettingsRemote remote)
+    [Fact]
+    public async Task UseVpn_WhenTurnedOn_AsksTheCoordinator()
+    {
+        // Arrange
+        var vpn = new SettingsVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.UseVpnEnabled = true;
+        await vpn.EnableCompleted.Task;
+
+        // Assert
+        Assert.Equal(1, vpn.EnableCalls);
+        Assert.True(vpn.LastEnabled);
+    }
+
+    private HomeViewModel NewShell(SettingsRemote remote, IVpnCoordinator? vpn = null)
     {
         var preferences = new InMemorySoundPreferencesStore();
         var sounds = new UiSoundService(new NullUiSoundPlayer(), preferences);
@@ -985,7 +1001,42 @@ public sealed class HomeViewModelTests : IDisposable
             NullLogger<HomeViewModel>.Instance,
             new NullDesktopUpdateService(),
             localServiceUpdates: null,
-            remoteCompute: remote);
+            remoteCompute: remote,
+            vpn: vpn);
+    }
+
+    private sealed class SettingsVpn : IVpnCoordinator
+    {
+        public int EnableCalls { get; private set; }
+
+        public bool LastEnabled { get; private set; }
+
+        public TaskCompletionSource EnableCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Enabled => false;
+
+        public bool CanSupply => true;
+
+        public string Status => "";
+
+        public event Action? Changed { add { } remove { } }
+
+        public event Action? ProfileRequested { add { } remove { } }
+
+        public void Start()
+        {
+        }
+
+        public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+        {
+            EnableCalls++;
+            LastEnabled = enabled;
+            EnableCompleted.TrySetResult();
+            return Task.CompletedTask;
+        }
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class SettingsRemote : IRemoteComputeController

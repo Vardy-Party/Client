@@ -33,6 +33,14 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddSingleton<IRemoteComputePlay, RemoteComputePlayClient>();
         services.AddHttpClient<IRemoteComputeController, RemoteComputeController>()
             .AddHttpMessageHandler<Auth0ApiTokenHandler>();
+        services.AddHttpClient(VpnHttpDirectory.HttpName);
+        services.TryAddSingleton<IVpnSupplyGate>(_ => new FixedVpnSupplyGate(true));
+        services.TryAddSingleton<IVpnLanAddress, FirstLanAddress>();
+        services.TryAddSingleton<IVpnDirectory, VpnHttpDirectory>();
+        services.TryAddSingleton<IVpnExitHost, LanVpnExitHost>();
+        services.TryAddSingleton<IVpnCarrierHost, VpnTunnelCarrier>();
+        services.TryAddSingleton<IVpnTunnelProgram, WireProxyHost>();
+        services.TryAddSingleton<IVpnCoordinator, VpnCoordinator>();
         services.TryAddSingleton<IDnsOverHttpsEndpoint, CloudflareDnsOverHttpsEndpoint>();
         services.AddSingleton<CloudflareDnsOverHttpsClient>();
         services.AddSingleton<IDnsOverHttpsClient>(sp => sp.GetRequiredService<CloudflareDnsOverHttpsClient>());

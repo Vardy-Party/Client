@@ -294,6 +294,32 @@
                                     OnColor="#34D399"
                                     VerticalOptions="Center" />
                         </Grid>
+                        <VerticalStackLayout Spacing="6" IsVisible="{Binding ShowVpn}">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <Label Text="Use VPN"
+                                       TextColor="#E5E7EB"
+                                       FontSize="15"
+                                       VerticalOptions="Center" />
+                                <Switch Grid.Column="1"
+                                        IsToggled="{Binding UseVpnEnabled, Mode=TwoWay}"
+                                        Focused="OnMenuItemFocused"
+                                        OnColor="#34D399"
+                                        VerticalOptions="Center" />
+                            </Grid>
+                            <Label Text="{Binding VpnStatus}"
+                                   TextColor="#9CA3AF"
+                                   FontSize="13"
+                                   IsVisible="{Binding HasVpnStatus}" />
+                            <Button Text="Choose Mullvad profile"
+                                    IsVisible="{Binding CanSupplyVpn}"
+                                    Clicked="OnVpnProfileClicked"
+                                    Focused="OnMenuItemFocused"
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
+                        </VerticalStackLayout>
                         <Grid ColumnDefinitions="*,Auto">
                             <Label Text="Share stream health data"
                                    TextColor="#E5E7EB"

@@ -387,6 +387,38 @@ public partial class HomeView : ContentView
 
     private void OnResetClicked(object? sender, EventArgs e) => ViewModel?.ResetLeaguesToDefaults();
 
+    private async void OnVpnProfileClicked(object? sender, EventArgs e)
+    {
+        if (ViewModel is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var file = await FilePicker.Default.PickAsync(new PickOptions
+            {
+                PickerTitle = "Mullvad WireGuard configuration"
+            });
+            if (file is null)
+            {
+                return;
+            }
+
+            var conf = await VpnProfileFile.ReadAsync(file.FullPath);
+            if (string.IsNullOrWhiteSpace(conf))
+            {
+                return;
+            }
+
+            await ViewModel.SupplyVpnProfileAsync(conf);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine("VPN profile was not read: " + ex.GetType().Name);
+        }
+    }
+
     private void OnUpdateClicked(object? sender, EventArgs e) => ViewModel?.RequestUpdate();
 
     private void OnLocalServiceUpdateClicked(object? sender, EventArgs e) =>

@@ -52,6 +52,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly IDesktopUpdateService _updates;
     private readonly ILocalServiceUpdateService _localServiceUpdates;
     private readonly IRemoteComputeController? _remote;
+    private readonly IVpnCoordinator? _vpn;
     private readonly IReadOnlySet<string> _leagueAcronyms;
     private DesktopUpdateOffer? _offer;
     private LocalServiceUpdateOffer? _localServiceOffer;
@@ -95,7 +96,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         IDesktopUpdateService updates,
         ILocalServiceUpdateService? localServiceUpdates = null,
         IRemoteComputeController? remoteCompute = null,
-        Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null)
+        Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null,
+        IVpnCoordinator? vpn = null)
     {
         _leagueFilter = leagueFilter ?? throw new ArgumentNullException(nameof(leagueFilter));
         _menu = menu ?? throw new ArgumentNullException(nameof(menu));
@@ -109,10 +111,18 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _updates = updates ?? throw new ArgumentNullException(nameof(updates));
         _localServiceUpdates = localServiceUpdates ?? new NullLocalServiceUpdateService();
         _remote = remoteCompute;
+        _vpn = vpn;
         _leagueAcronyms = LeagueDisplayName.AcronymSet(gamesApi?.Value?.LeagueAcronyms);
         if (_remote is not null)
         {
             _remote.Changed += OnRemoteComputeChanged;
+        }
+
+        if (_vpn is not null)
+        {
+            _vpn.Changed += OnVpnChanged;
+            _vpn.ProfileRequested += OnVpnProfileRequested;
+            _vpn.Start();
         }
 
         Toast = new MatchEventToastViewModel(Layout);
@@ -360,6 +370,34 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// Settings: DNS over HTTPS (default ON). Prefer Cloudflare 1.1.1.1 for
     /// internet lookups; fall back to system DNS if DoH misses.
     /// </summary>
+    public bool UseVpnEnabled
+    {
+        get => _vpn?.Enabled ?? false;
+        set
+        {
+            if (_vpn is null || _vpn.Enabled == value)
+            {
+                return;
+            }
+
+            _ = ObserveVpnAsync(() => _vpn.SetEnabledAsync(value));
+        }
+    }
+
+    public bool CanSupplyVpn => _vpn?.CanSupply ?? false;
+
+    public bool ShowVpn => _vpn is not null;
+
+    public string VpnStatus => _vpn?.Status ?? "";
+
+    public bool HasVpnStatus => VpnStatus.Length > 0;
+
+    /// <summary>The settings view opens a configuration picker.</summary>
+    public event Action? VpnProfileRequested;
+
+    public Task SupplyVpnProfileAsync(string conf) =>
+        _vpn?.SupplyProfileAsync(conf) ?? Task.CompletedTask;
+
     public bool DnsOverHttpsFallbackEnabled
     {
         get => _menu.DnsOverHttpsFallbackEnabled;
@@ -525,6 +563,44 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public void RedeemRemoteCompute() => _ = ObserveRemoteAsync(() =>
         _remote?.RedeemAsync(_remoteGuestCode) ?? Task.CompletedTask);
+
+    private async Task ObserveVpnAsync(Func<Task> work)
+    {
+        try
+        {
+            await work().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "VPN settings failed");
+        }
+    }
+
+    private void OnVpnChanged()
+    {
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(() =>
+            {
+                Raise(nameof(UseVpnEnabled));
+                Raise(nameof(CanSupplyVpn));
+                Raise(nameof(VpnStatus));
+                Raise(nameof(HasVpnStatus));
+            });
+        }
+
+        NotifyWorkQueued();
+    }
+
+    private void OnVpnProfileRequested()
+    {
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(() => VpnProfileRequested?.Invoke());
+        }
+
+        NotifyWorkQueued();
+    }
 
     private async Task ObserveRemoteAsync(Func<Task> work)
     {
