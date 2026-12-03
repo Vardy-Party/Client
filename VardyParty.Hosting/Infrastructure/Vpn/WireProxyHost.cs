@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace VardyParty.Hosting;
 
-public interface IVpnTunnelProgram
+public interface IVpnTunnelProgram : IDisposable
 {
     int HttpPort { get; }
 
@@ -47,21 +48,56 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ReadyPollInterval = TimeSpan.FromMilliseconds(50);
 
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JobObjectLimitKillOnJobClose = 0x2000;
+
     private readonly string? _binaryOverride;
+    private readonly object _lifecycle = new();
     private Process? _process;
     private string? _directory;
+    private CancellationTokenSource? _watchdogCts;
+    private IntPtr _jobHandle;
+    private int _stopped;
 
     public WireProxyHost(string? binaryOverride = null)
     {
         _binaryOverride = binaryOverride;
+        // Belt-and-braces on top of the Windows Job Object: if the host
+        // process exits normally, cancel the watchdog so the child is torn
+        // down even when Dispose is never reached.
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => CancelWatchdog();
     }
 
     public int HttpPort { get; private set; }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            StopAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            // The tunnel process had already left.
+        }
+
+        lock (_lifecycle)
+        {
+            _watchdogCts?.Dispose();
+            _watchdogCts = null;
+        }
+    }
 
     internal static string[] BuildArguments(string configPath) => ["-s", "-c", configPath];
 
     public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken)
     {
+        Interlocked.Exchange(ref _stopped, 0);
         await StopAsync().ConfigureAwait(false);
         var binary = ResolveBinary();
         if (binary is null)
@@ -126,13 +162,22 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             await StopAsync().ConfigureAwait(false);
             throw;
         }
+
+        StartWatchdog();
     }
 
     public async Task StopAsync()
     {
-        var process = _process;
-        _process = null;
-        HttpPort = 0;
+        Process? process;
+        lock (_lifecycle)
+        {
+            process = _process;
+            _process = null;
+            HttpPort = 0;
+        }
+
+        CancelWatchdog();
+
         if (process is not null)
         {
             try
@@ -150,6 +195,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             process.Dispose();
         }
 
+        CloseJobHandle();
+
         var directory = _directory;
         _directory = null;
         if (directory is not null && Directory.Exists(directory))
@@ -165,6 +212,227 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         }
 
         await Task.CompletedTask;
+    }
+
+    private void StartWatchdog()
+    {
+        Process? process;
+        lock (_lifecycle)
+        {
+            process = _process;
+        }
+
+        if (process is null)
+        {
+            return;
+        }
+
+        CancellationTokenSource watchdog;
+        lock (_lifecycle)
+        {
+            _watchdogCts?.Cancel();
+            _watchdogCts?.Dispose();
+            watchdog = new CancellationTokenSource();
+            _watchdogCts = watchdog;
+        }
+
+        AssignToKillOnCloseJob(process);
+
+        try
+        {
+            process.EnableRaisingEvents = true;
+            process.Exited += (_, _) => CancelWatchdog();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            // The process had already left.
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(Timeout.Infinite, watchdog.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled by StopAsync/Dispose, the process exit handler,
+                // or AppDomain.ProcessExit.
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
+
+            // Only the current generation owns teardown; a restart replaces
+            // the CTS so a stale watchdog can never kill the new process.
+            var isCurrent = false;
+            lock (_lifecycle)
+            {
+                if (ReferenceEquals(_watchdogCts, watchdog))
+                {
+                    isCurrent = true;
+                    _watchdogCts = null;
+                }
+            }
+
+            if (!isCurrent)
+            {
+                watchdog.Dispose();
+                return;
+            }
+
+            Process? owned;
+            lock (_lifecycle)
+            {
+                owned = ReferenceEquals(_process, process) ? _process : null;
+                if (ReferenceEquals(_process, process))
+                {
+                    _process = null;
+                    HttpPort = 0;
+                }
+            }
+
+            CloseJobHandle();
+            watchdog.Dispose();
+
+            if (owned is not null)
+            {
+                try
+                {
+                    if (!owned.HasExited)
+                    {
+                        owned.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // The process had already left.
+                }
+
+                owned.Dispose();
+            }
+        });
+    }
+
+    private void CancelWatchdog()
+    {
+        try
+        {
+            lock (_lifecycle)
+            {
+                _watchdogCts?.Cancel();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+    }
+
+    private void CloseJobHandle()
+    {
+        IntPtr handle;
+        lock (_lifecycle)
+        {
+            handle = _jobHandle;
+            _jobHandle = IntPtr.Zero;
+        }
+
+        if (handle != IntPtr.Zero)
+        {
+            // Closing the last job handle kills every assigned process when
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is set.
+            CloseHandle(handle);
+        }
+    }
+
+    private void AssignToKillOnCloseJob(Process process)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        CloseJobHandle();
+
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var limits = new ExtendedLimitInformation
+        {
+            BasicLimitInformation = new BasicLimitInformation
+            {
+                LimitFlags = JobObjectLimitKillOnJobClose
+            }
+        };
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref limits, (uint)Marshal.SizeOf<ExtendedLimitInformation>())
+            || !AssignProcessToJobObject(job, process.Handle))
+        {
+            CloseHandle(job);
+            return;
+        }
+
+        lock (_lifecycle)
+        {
+            _jobHandle = job;
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref ExtendedLimitInformation info, uint infoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public ulong MinWorkingSetSize;
+        public ulong MaxWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public ulong Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExtendedLimitInformation
+    {
+        public BasicLimitInformation BasicLimitInformation;
+        public IoCounters IoInfo;
+        public ulong PerProcessUserTimeLimit;
+        public ulong PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public ulong MinWorkingSetSize;
+        public ulong MaxWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public ulong Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
     }
 
     private static int ChooseAvailablePort(int preferredPort)

@@ -370,6 +370,18 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // The tunnel process had already left.
         }
 
+        if (_tunnel is IDisposable disposableTunnel)
+        {
+            try
+            {
+                disposableTunnel.Dispose();
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
+            {
+                // The tunnel process had already left.
+            }
+        }
+
         try
         {
             _exit.StopAsync().GetAwaiter().GetResult();
