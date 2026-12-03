@@ -3,29 +3,28 @@ using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
+using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
 
 /// <summary>
-/// Cloudflare DNS-over-HTTPS (1.1.1.1) using the JSON API. Connects to the
-/// literal address so resolution works when system DNS cannot name hosts.
+/// DNS-over-HTTPS using the JSON API. Connects to the endpoint's literal
+/// address so resolution works when system DNS cannot name hosts.
 /// </summary>
 public sealed class CloudflareDnsOverHttpsClient : IDnsOverHttpsClient, IDisposable
 {
-    public static readonly IPAddress ResolverAddress = IPAddress.Parse("1.1.1.1");
-    public const string ResolverHostName = "cloudflare-dns.com";
-
     private readonly HttpClient _http;
     private readonly ILogger<CloudflareDnsOverHttpsClient>? _logger;
 
-    public CloudflareDnsOverHttpsClient(ILogger<CloudflareDnsOverHttpsClient>? logger = null)
-        : this(CreateResolverHttpClient(), logger)
+    public CloudflareDnsOverHttpsClient(IDnsOverHttpsEndpoint endpoint, ILogger<CloudflareDnsOverHttpsClient>? logger = null)
+        : this(CreateResolverHttpClient(endpoint), logger)
     {
     }
 
     internal CloudflareDnsOverHttpsClient(HttpClient http, ILogger<CloudflareDnsOverHttpsClient>? logger = null)
     {
-        _http = http ?? throw new ArgumentNullException(nameof(http));
+        ArgumentNullException.ThrowIfNull(http);
+        _http = http;
         _logger = logger;
     }
 
@@ -83,12 +82,13 @@ public sealed class CloudflareDnsOverHttpsClient : IDnsOverHttpsClient, IDisposa
         }
     }
 
-    private static HttpClient CreateResolverHttpClient()
+    private static HttpClient CreateResolverHttpClient(IDnsOverHttpsEndpoint endpoint)
     {
+        ArgumentNullException.ThrowIfNull(endpoint);
         var handler = new SocketsHttpHandler
         {
             ConnectTimeout = TimeSpan.FromSeconds(5),
-            ConnectCallback = static async (context, cancellationToken) =>
+            ConnectCallback = async (context, cancellationToken) =>
             {
                 var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
                 {
@@ -96,7 +96,7 @@ public sealed class CloudflareDnsOverHttpsClient : IDnsOverHttpsClient, IDisposa
                 };
                 try
                 {
-                    await socket.ConnectAsync(new IPEndPoint(ResolverAddress, 443), cancellationToken)
+                    await socket.ConnectAsync(new IPEndPoint(endpoint.Address, 443), cancellationToken)
                         .ConfigureAwait(false);
                     return new NetworkStream(socket, ownsSocket: true);
                 }
@@ -110,7 +110,7 @@ public sealed class CloudflareDnsOverHttpsClient : IDnsOverHttpsClient, IDisposa
 
         var http = new HttpClient(handler)
         {
-            BaseAddress = new Uri($"https://{ResolverHostName}/"),
+            BaseAddress = new Uri($"https://{endpoint.Host}/"),
             Timeout = TimeSpan.FromSeconds(8)
         };
         http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/dns-json");
