@@ -44,6 +44,20 @@ public sealed class LanVpnExitHost(IVpnLanAddress lan) : IVpnExitHost
 }
 
 /// <summary>
+/// Dialer that refuses every connection. Installed when VPN is on but no exit
+/// is currently available (watching client still has no tunnel token, or the
+/// local wireproxy is being restarted) so callers fail closed rather than
+/// dialing direct over the local network.
+/// </summary>
+public sealed class FailClosedDialer : IVpnDialer
+{
+    public static readonly FailClosedDialer Instance = new();
+
+    public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
+        throw new IOException("VPN tunnel is not connected.");
+}
+
+/// <summary>
 /// Runs the in-app Mullvad WireGuard tunnel for this device's own internet
 /// connections (API, playlists, video segments) and, when a local-service is
 /// reachable on the LAN, supplies the profile and acts as the LAN exit so
@@ -74,6 +88,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private int? _remoteExitPort;
     private string? _remoteTunnelToken;
     private string? _lastError;
+    /// <summary>Next time a standalone device may retry a deferred exit attach (60s backoff).</summary>
+    private DateTimeOffset _nextDeferredAttachUtc = DateTimeOffset.MinValue;
+    /// <summary>Realized a watcher has seen an enabled exit, so outages must fail closed, never direct.</summary>
+    private bool _hasSeenEnabledExit;
+    private int _restartInProgress;
     private int _started;
 
     public VpnCoordinator(
@@ -94,6 +113,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _transport = transport;
         _profileStore = profileStore ?? new InMemoryVpnProfileStore();
         _logger = logger ?? NullLogger<VpnCoordinator>.Instance;
+        _tunnel.ExitedUnexpectedly += OnTunnelExitedUnexpectedly;
     }
 
     public bool Enabled { get; private set; }
@@ -236,27 +256,54 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // keep local VPN active, and attach to local-service if it appears on the LAN.
             if (_weAreExit && !_attachedToLocalService)
             {
-                if (!string.IsNullOrWhiteSpace(_conf)
-                    && _activeLocalTunnelPort > 0
-                    && await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
+                if (DateTimeOffset.UtcNow < _nextDeferredAttachUtc
+                    || string.IsNullOrWhiteSpace(_conf)
+                    || _activeLocalTunnelPort <= 0)
                 {
-                    try
+                    return;
+                }
+
+                if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                // Never take over a live exit owned by another device.
+                try
+                {
+                    var current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+                    if (current is { Enabled: true, ExitReady: true, ListenHost: { Length: > 0 } })
                     {
-                        var (binding, storedSnapshot, enabled) = await AttachExitToLocalServiceAsync(
-                            _conf,
-                            _activeLocalTunnelPort,
-                            cancellationToken).ConfigureAwait(false);
-                        _attachedToLocalService = true;
-                        _exitHost = binding.Host;
-                        _exitPort = binding.Port;
-                        _tunnelToken = enabled.TunnelToken;
-                        SetEnabledState(true, ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
+                        _nextDeferredAttachUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                        return;
                     }
-                    catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
-                    {
-                        // Keep standalone client VPN running even if local-service attach fails transiently.
-                        _logger.LogDebug(ex, "Deferred attach to local-service did not succeed; staying in standalone VPN mode");
-                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+                {
+                    _nextDeferredAttachUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                    return;
+                }
+
+                // Reserve before attaching so a failure backs off instead of
+                // repeating a store/enable/disable cycle on every 5s tick.
+                _nextDeferredAttachUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                try
+                {
+                    var (binding, storedSnapshot, enabled) = await AttachExitToLocalServiceAsync(
+                        _conf,
+                        _activeLocalTunnelPort,
+                        cancellationToken).ConfigureAwait(false);
+                    _nextDeferredAttachUtc = DateTimeOffset.MinValue;
+                    _attachedToLocalService = true;
+                    _exitHost = binding.Host;
+                    _exitPort = binding.Port;
+                    _tunnelToken = enabled.TunnelToken;
+                    SetEnabledState(true, ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+                {
+                    // Keep standalone client VPN running even if local-service attach fails transiently.
+                    _logger.LogDebug(ex, "Deferred attach to local-service did not succeed; staying in standalone VPN mode");
                 }
 
                 return;
@@ -283,6 +330,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             _lastError = null;
+            _hasSeenEnabledExit = true;
 
             var stillOurExit = _weAreExit
                 && _attachedToLocalService
@@ -314,7 +362,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 var ready = await _directory.MarkReadyAsync(true, _tunnelToken!, cancellationToken).ConfigureAwait(false);
                 if (!ready)
                 {
-                    SetEnabledState(false, "VPN exit is not ready.");
+                    // Our local tunnel is up and routed; only the directory
+                    // announcement is still pending, so stay "on".
+                    SetEnabledState(true, "VPN is on. Exit is not ready yet.");
                     return;
                 }
 
@@ -328,7 +378,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             {
                 await _carrier.StopAsync().ConfigureAwait(false);
                 ClearRemoteTransport();
-                SetEnabledState(false, "This device has no tunnel token.");
+                // The exit is enabled but unreachable for us; fail closed
+                // rather than letting this client go direct.
+                _transport?.Use(FailClosedDialer.Instance);
+                SetEnabledState(true, "VPN is on. Waiting for a tunnel token; traffic is blocked.");
                 return;
             }
 
@@ -348,8 +401,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
-            ClearRemoteTransport();
-            SetEnabledState(false, ex.Message);
+            // A transient directory error must never send a watcher direct:
+            // keep the last working route, or fail closed once an exit is known.
+            if (_remoteExitHost is not null)
+            {
+                SetStatus($"VPN is on. {ex.Message} (retrying)");
+            }
+            else if (_hasSeenEnabledExit)
+            {
+                _transport?.Use(FailClosedDialer.Instance);
+                SetEnabledState(true, "VPN is on. Exit check failed; traffic is blocked.");
+            }
+            else
+            {
+                SetStatus(ex.Message);
+            }
         }
         finally
         {
@@ -360,6 +426,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     public void Dispose()
     {
         _watch.Cancel();
+        _tunnel.ExitedUnexpectedly -= OnTunnelExitedUnexpectedly;
         _transport?.Clear();
         try
         {
@@ -577,6 +644,81 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private static string ExitStatus(string? device) =>
         string.IsNullOrWhiteSpace(device) ? "VPN is on." : "VPN is on. Exit is " + device + ".";
 
+    private void OnTunnelExitedUnexpectedly()
+    {
+        if (Interlocked.Exchange(ref _restartInProgress, 1) == 1)
+        {
+            return;
+        }
+
+        _ = RestartLocalTunnelAfterCrashAsync();
+    }
+
+    /// <summary>
+    /// The tunnel process died on its own. Restart it with backoff, failing
+    /// closed (no dialer resolves, nothing goes direct) while we retry. The
+    /// user turning VPN off is the stop condition.
+    /// </summary>
+    private async Task RestartLocalTunnelAfterCrashAsync()
+    {
+        var delay = TimeSpan.FromSeconds(1);
+        try
+        {
+            while (!_watch.IsCancellationRequested)
+            {
+                if (!Enabled || !_weAreExit || string.IsNullOrWhiteSpace(_conf))
+                {
+                    return;
+                }
+
+                _transport?.Use(FailClosedDialer.Instance);
+                SetStatus("VPN is reconnecting.");
+
+                try
+                {
+                    await _tunnel.StartAsync(_conf, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or OperationCanceledException)
+                {
+                    if (_watch.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    _logger.LogDebug(ex, "WireGuard tunnel restart attempt failed");
+                    delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, 30));
+                    try
+                    {
+                        await Task.Delay(delay, _watch.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    continue;
+                }
+
+                var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
+                _activeLocalTunnelPort = port;
+
+                if (!Enabled || !_weAreExit)
+                {
+                    await _tunnel.StopAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                _transport?.Use(new WireProxyDialer(port));
+                SetStatus(_attachedToLocalService ? "VPN is on." : "VPN is on (this device).");
+                return;
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _restartInProgress, 0);
+        }
+    }
+
     private async Task WatchAsync(CancellationToken cancellationToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
@@ -584,7 +726,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                await RefreshAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await RefreshAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // One bad tick (e.g. an HttpClient timeout surfacing as
+                    // OperationCanceledException) must never end the poll loop.
+                    _logger.LogDebug(ex, "VPN directory poll failed; retrying on the next tick");
+                }
             }
         }
         catch (OperationCanceledException)

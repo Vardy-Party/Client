@@ -115,6 +115,9 @@ namespace VardyParty.Platforms.Windows
                     try { healthyStreamsSubscription?.Dispose(); } catch { }
                     try { currentIndexSubscription?.Dispose(); } catch { }
                     try { gamesSubscription?.Dispose(); } catch { }
+                    try { if (geoProbeUpdatedHandler is not null) geoProbe?.Updated -= geoProbeUpdatedHandler; } catch { }
+                    geoProbeUpdatedHandler = null;
+                    geoProbe = null;
                     try { streamInfoHideTimer?.Stop(); } catch { }
                     StopTickerScroll();
                     if (naturalVideoSizeChangedHandler != null)

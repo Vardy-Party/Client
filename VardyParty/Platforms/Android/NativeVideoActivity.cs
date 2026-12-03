@@ -275,6 +275,8 @@ namespace VardyParty.Platforms.Android
         private IDisposable? _healthySub;
         private IDisposable? _indexSub;
         private IDisposable? _gamesSub;
+        private VardyParty.Ports.IGeoLocationProbe? _geoProbe;
+        private Action? _geoProbeUpdatedHandler;
         private readonly object _gamesLock = new();
         private Dictionary<string, List<Game>>? _latestGamesByLeague;
         private string _currentLeague = string.Empty;
@@ -871,6 +873,14 @@ namespace VardyParty.Platforms.Android
 
                 UpdateOverlayFromCurrentStream();
                 SyncHealthyStreamCount();
+
+                try
+                {
+                    _geoProbe = ResolveGeoProbe();
+                    _geoProbeUpdatedHandler = () => RunOnUiThread(() => UpdateOverlayFromCurrentStream());
+                    _geoProbe?.Updated += _geoProbeUpdatedHandler;
+                }
+                catch (Exception ex) { LogIgnored("SubscribeGeoProbe", ex); }
             }
             catch (Exception ex)
             {
@@ -1225,6 +1235,9 @@ namespace VardyParty.Platforms.Android
             _indexSub = null;
             try { _gamesSub?.Dispose(); } catch { }
             _gamesSub = null;
+            try { if (_geoProbeUpdatedHandler is not null) _geoProbe?.Updated -= _geoProbeUpdatedHandler; } catch { }
+            _geoProbeUpdatedHandler = null;
+            _geoProbe = null;
         }
 
         private void ReportPlaybackClosed(string message)

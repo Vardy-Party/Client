@@ -12,6 +12,41 @@ namespace VardyParty.Platforms.Windows
     {
         private sealed partial class PlayerSession
         {
+            /// <summary>
+            /// VPN state for the video-info overlay ("VPN: On/Off"). Null when the
+            /// coordinator cannot be resolved — the overlay then omits the line.
+            /// </summary>
+            private static bool? ReadVpnEnabled()
+            {
+                try
+                {
+                    var vpn = VardyParty.AppServiceProvider.ServiceProvider
+                        ?.GetService(typeof(VardyParty.Ports.IVpnCoordinator))
+                        as VardyParty.Ports.IVpnCoordinator;
+                    return vpn?.Enabled;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            private static VardyParty.Ports.IGeoLocationProbe? ResolveGeoProbe()
+            {
+                try
+                {
+                    return VardyParty.AppServiceProvider.ServiceProvider
+                        ?.GetService(typeof(VardyParty.Ports.IGeoLocationProbe))
+                        as VardyParty.Ports.IGeoLocationProbe;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            private static string? ReadGeoLabel() => ResolveGeoProbe()?.Current?.Label;
+
             private void UpdateInfo()
             {
                 MainThread.BeginInvokeOnMainThread(() =>
@@ -68,7 +103,9 @@ namespace VardyParty.Platforms.Windows
                         // Live HLS leaves BufferingProgress at 0 while playing — use ranges.
                         BufferPercent = ReadPlaybackBufferPercent(session),
                         M3u8Url = currentPlaybackUrl,
-                        RefererUrl = _refererUrl
+                        RefererUrl = _refererUrl,
+                        VpnEnabled = ReadVpnEnabled(),
+                        Location = ReadGeoLabel()
                     };
 
                     var model = PlayerChromeText.FromPlayback(
@@ -419,6 +456,8 @@ namespace VardyParty.Platforms.Windows
                 streamInfoHideTimer?.Stop();
                 streamInfoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
                 infoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+                // Kick the geo probe; the Updated handler re-runs UpdateInfo when it lands.
+                _ = ResolveGeoProbe()?.EnsureFreshAsync();
                 UpdateInfo();
                 RefreshDismissSurface();
                 try { playerGrid.Focus(Microsoft.UI.Xaml.FocusState.Programmatic); } catch { }
@@ -629,7 +668,9 @@ namespace VardyParty.Platforms.Windows
                         SourceLabel = current?.Stream?.CatalogSourceBadgeLabel,
                         Resolution = measured,
                         ProbedResolution = current?.Health?.GetProbedResolution(),
-                        Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current?.Stream)
+                        Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current?.Stream),
+                        VpnEnabled = ReadVpnEnabled(),
+                        Location = ReadGeoLabel()
                     };
                     chrome.ApplyOverlayInfo(overlay, streamSwitchInProgress);
                     chrome.NotifyHealthyCount(total);

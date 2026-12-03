@@ -121,6 +121,8 @@ namespace VardyParty.Platforms.Windows
             private PlaybackPoolCommandActions pool = null!;
             private IDisposable? healthyStreamsSubscription;
             private IDisposable? currentIndexSubscription;
+            private Action? geoProbeUpdatedHandler;
+            private VardyParty.Ports.IGeoLocationProbe? geoProbe;
             private TypedEventHandler<MediaPlaybackSession, object>? playbackStateChangedHandler;
             private TypedEventHandler<MediaPlaybackSession, object>? naturalVideoSizeChangedHandler;
             private TypedEventHandler<MediaPlaybackSession, object>? positionChangedHandler;
@@ -978,6 +980,14 @@ namespace VardyParty.Platforms.Windows
                         }
                         catch (Exception ex) { _host.LogIgnored("SubscribeStreamSwitching", ex); }
                     }
+
+                    try
+                    {
+                        geoProbe = ResolveGeoProbe();
+                        geoProbeUpdatedHandler = UpdateInfo;
+                        geoProbe?.Updated += geoProbeUpdatedHandler;
+                    }
+                    catch (Exception ex) { _host.LogIgnored("SubscribeGeoProbe", ex); }
 
                     try
                     {

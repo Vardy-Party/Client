@@ -36,6 +36,8 @@ public partial class LinuxHomePage : ContentPage
     private readonly IStreamSwitchingService _switching;
     private readonly IAuthTokenProvider _authTokens;
     private readonly IAuthLoginService _authLogin;
+    private readonly IVpnCoordinator _vpn;
+    private readonly IGeoLocationProbe _geoProbe;
     private readonly ILocalLanServiceAvailabilityMonitor _lanMonitor;
     private readonly ILocalLanPlayService _localLan;
     private readonly SelectionState _selection;
@@ -111,7 +113,9 @@ public partial class LinuxHomePage : ContentPage
         MatchEventNotificationPolicy notifications,
         IUiSoundPlayer soundPlayer,
         MatchEventBus matchEvents,
-        IOptions<Auth0Settings> auth0Settings)
+        IOptions<Auth0Settings> auth0Settings,
+        IVpnCoordinator vpn,
+        IGeoLocationProbe geoProbe)
     {
         _logger = logger;
         _viewModel = viewModel;
@@ -121,6 +125,8 @@ public partial class LinuxHomePage : ContentPage
         _switching = switching;
         _authTokens = authTokens;
         _authLogin = authLogin;
+        _vpn = vpn;
+        _geoProbe = geoProbe;
         _lanMonitor = lanMonitor;
         _localLan = localLan;
         _selection = selection;
@@ -1326,27 +1332,27 @@ public partial class LinuxHomePage : ContentPage
         // cancel the orchestrator's fresh-playlist retry.
         if (HomeFindingStreamsPolicy.PlaybackHideShouldCancelResolution(_videoPlayer.LastPlaybackResult))
         {
-        var findingActive = HomeFindingStreamsPolicy.IsFindingActive(
-            _resolveOverlayOpen,
-            _isResolvingStreams,
-            _resolutionStartClaimed,
-            _resolutionTask is { IsCompleted: false })
-            || ResolveOverlay.IsVisible;
-        if (HomeFindingStreamsPolicy.PlaybackLeaveShouldStopFinding(findingActive))
-        {
-            CancelStreamDiscoveryFromUser(playCancelSound: false);
-        }
-        else
-        {
-            try
+            var findingActive = HomeFindingStreamsPolicy.IsFindingActive(
+                _resolveOverlayOpen,
+                _isResolvingStreams,
+                _resolutionStartClaimed,
+                _resolutionTask is { IsCompleted: false })
+                || ResolveOverlay.IsVisible;
+            if (HomeFindingStreamsPolicy.PlaybackLeaveShouldStopFinding(findingActive))
             {
-                _resolutionCts?.Cancel();
+                CancelStreamDiscoveryFromUser(playCancelSound: false);
             }
-            catch (Exception ex)
+            else
             {
-                _logger.LogDebug(ex, "[LinuxHome] Cancel of resolution CTS after close failed");
+                try
+                {
+                    _resolutionCts?.Cancel();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "[LinuxHome] Cancel of resolution CTS after close failed");
+                }
             }
-        }
         }
 
         Dispatcher.Dispatch(() =>

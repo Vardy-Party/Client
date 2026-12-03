@@ -10,6 +10,9 @@ public interface IVpnTunnelProgram : IDisposable
 {
     int HttpPort { get; }
 
+    /// <summary>Raised when the tunnel process exits while running (not via StopAsync).</summary>
+    event Action? ExitedUnexpectedly;
+
     Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken);
 
     Task StopAsync();
@@ -69,6 +72,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     }
 
     public int HttpPort { get; private set; }
+
+    public event Action? ExitedUnexpectedly;
 
     public void Dispose()
     {
@@ -214,6 +219,24 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         await Task.CompletedTask;
     }
 
+    private void OnProcessExited(Process process)
+    {
+        CancelWatchdog();
+
+        // StopAsync and the watchdog clear _process first, so a deliberate stop
+        // must not look like a crash. Only the still-current process counts.
+        bool unexpected;
+        lock (_lifecycle)
+        {
+            unexpected = ReferenceEquals(_process, process);
+        }
+
+        if (unexpected)
+        {
+            ExitedUnexpectedly?.Invoke();
+        }
+    }
+
     private void StartWatchdog()
     {
         Process? process;
@@ -241,7 +264,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         try
         {
             process.EnableRaisingEvents = true;
-            process.Exited += (_, _) => CancelWatchdog();
+            process.Exited += (_, _) => OnProcessExited(process);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
@@ -424,15 +447,11 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     {
         public BasicLimitInformation BasicLimitInformation;
         public IoCounters IoInfo;
-        public ulong PerProcessUserTimeLimit;
-        public ulong PerJobUserTimeLimit;
-        public uint LimitFlags;
-        public ulong MinWorkingSetSize;
-        public ulong MaxWorkingSetSize;
-        public uint ActiveProcessLimit;
-        public ulong Affinity;
-        public uint PriorityClass;
-        public uint SchedulingClass;
+        public ulong ProcessMemoryLimit;
+        public ulong JobMemoryLimit;
+        public ulong PeakProcessMemoryUsed;
+        public ulong PeakJobMemoryUsed;
+        public uint UiRestrictionsClass;
     }
 
     private static int ChooseAvailablePort(int preferredPort)

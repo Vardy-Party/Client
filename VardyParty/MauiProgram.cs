@@ -308,7 +308,10 @@ public static class MauiProgram
         });
 #endif
         builder.Services.AddVardyPartyHttpClients(AllowIgnoreSslCertificateErrors(apiSettings));
-        builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(_ => new VardyParty.Hosting.FixedVpnSupplyGate(!IsTv));
+        // iOS and Mac Catalyst cannot run the tunnel program, so they never supply.
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(
+            _ => new VardyParty.Hosting.FixedVpnSupplyGate(
+                !IsTv && !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()));
 
         // Configure logging for all builds to diagnose startup issues
         builder.Logging
