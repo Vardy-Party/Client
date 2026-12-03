@@ -348,6 +348,10 @@ public static class MauiProgram
         // Start LAN local-service availability monitoring at startup.
         app.Services.GetService<ILocalLanServiceAvailabilityMonitor>()?.Start();
 
+        // Start the VPN watcher once for the process (not from a view model
+        // constructor). The first poll runs immediately.
+        app.Services.GetService<VardyParty.Ports.IVpnCoordinator>()?.Start();
+
         return app;
     }
 }

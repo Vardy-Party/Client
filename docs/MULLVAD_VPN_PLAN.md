@@ -8,7 +8,17 @@ A Mullvad account holds five keys. Each key can be live on one device. This plan
 
 ## Supply the profile
 
-Android scans the QR code on the Mullvad account page. Windows, Linux, and Mac drop the `.conf`. Android TV does not supply a profile.
+Android scans the QR code on the Mullvad account page. Windows and Linux drop the `.conf`. Android TV does not supply a profile.
+
+Which head does what:
+
+| Head | Supplies the profile | Watches the exit and routes its own traffic |
+| --- | --- | --- |
+| Windows | Yes | Yes |
+| Linux | Yes | Yes |
+| Android phone | Yes | Yes |
+| Android TV | No (cannot scan or drop a file) | Yes |
+| iOS and Mac Catalyst | No. No tunnel program is bundled and the sandbox forbids one | No. `IOSVideoPlayerService` uses `NSUrlSessionHandler`, which never sees the VPN transport, so media would bypass the exit. These heads are not shipped as a product today |
 
 The private key is stored on the local-service and on the exit device. It is not written to logs. `GET /vpn` does not return it.
 
@@ -62,9 +72,9 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 | `PUT /vpn/profile` | The desktop or phone that just loaded the profile | Stores the conf and turns the exit off until enable. The private key is not logged. |
 | `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy. The address is the IPv4 interface that routes to the local-service, inside 10/8, 172.16/12, or 192.168/16. Returns a tunnel token. |
 | `POST /vpn/ready` | That exit device, after its `/vpn/tunnel` websocket is open | Header `X-Vardy-Tunnel-Token`. The device stays disabled unless the body says `exitReady` is true. Ready is forgotten when the local-service restarts. |
-| `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and tunnel token. No private key. A client with no tunnel token does not turn Use VPN on. |
+| `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and tunnel token. No private key. A never-adopted client that gets no tunnel token stays direct and shows `VPN exit is not available.` (see [When traffic is blocked and when it is direct](#when-traffic-is-blocked-and-when-it-is-direct)). |
 | WebSocket `/vpn/tunnel` | The exit and every watching client that has the tunnel token | Headers `Authorization`, `X-Vardy-Connection`, and `X-Vardy-Tunnel-Token`. The local-service sends `CONNECT` here. The client carries it to the exit. |
-| `POST /vpn/disable` | A signed-in client | Stops forcing VPN. The exit device closes the tunnel. The saved profile can stay. |
+| `POST /vpn/disable` | Any signed-in client, including one that cannot supply | Stops forcing VPN for every device of the local-service. The exit device closes the tunnel. The saved profile can stay. |
 | `DELETE /vpn/profile` | A signed-in client | Removes the stored conf. |
 
 The client bundles the SHA-256-verified userspace `wireproxy` binary inside its Windows MSIX (`wireproxy.exe`), Linux package (`wireproxy`), and Android APK (`lib/<abi>/libwireproxy.so` with `android:extractNativeLibs="true"`), so no separate install is required. When **Use VPN** is on, all VardyParty Client internet requests (API, Auth0 refreshes, stream probes, and media playback on Windows, Android ExoPlayer, and Linux LibVLC) route through the active Mullvad tunnel without creating an OS-wide VPN. Loopback and private LAN hosts bypass the tunnel.
@@ -72,7 +82,36 @@ The client bundles the SHA-256-verified userspace `wireproxy` binary inside its 
 - **Standalone (no local-service on LAN):** the client runs its bundled `wireproxy` locally on `127.0.0.1`, stores the profile in OS-protected storage, and routes its own internet traffic through Mullvad.
 - **With local-service on LAN:** the exit device also opens its LAN-facing authenticated CONNECT proxy (`VpnExitProxy`) and registers with `local-service`. Watching clients (including Android TV) route both `local-service` scrapes and their own internet HTTP/video traffic through that LAN exit proxy using the tunnel token, so every device shares one Mullvad exit IP.
 
-DNS-over-HTTPS stays off for tunneled connections. Hostnames are sent directly over `CONNECT` so the exit resolves DNS inside the WireGuard tunnel using the profile's `DNS` line. If the tunnel is unavailable while VPN is enabled, internet connections fail closed rather than falling back to the ISP network.
+DNS-over-HTTPS stays off for tunneled connections. Hostnames are sent directly over `CONNECT` so the exit resolves DNS inside the WireGuard tunnel using the profile's `DNS` line. If the tunnel is unavailable on a device that is committed to the exit, its internet connections fail closed rather than falling back to the ISP network (rules below).
+
+## When traffic is blocked and when it is direct
+
+Fail closed has one rule, stated once:
+
+> Fail closed applies to the **exit owner** and to any device that has **routed through the exit in this process** (an *adopted* device). A device that has never adopted an exit stays direct, does not turn Use VPN on, and shows `VPN exit is not available.`
+
+The code keeps this as one latch, `_hasAdoptedExit` in `VpnCoordinator`. It is set where the route is installed (a watcher installs the remote exit dialer, or an owner finishes supplying) and reset when VPN is turned off, an authoritative `enabled: false` snapshot arrives, or the exit is cleared. A displaced owner (another device became the exit) keeps the latch, so a device that was routing the household through Mullvad never silently goes direct.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Direct: app starts (latch clear)
+    Direct --> Adopted: complete enabled snapshot, route installed
+    Direct --> Direct: incomplete snapshot or directory error (status only)
+    Adopted --> Adopted: transient directory or carrier error (keep the last route)
+    Adopted --> Blocked: enabled snapshot without a tunnel token
+    Blocked --> Adopted: next complete snapshot restores the route
+    Adopted --> Direct: Use VPN turned off, or an authoritative off snapshot
+    Blocked --> Direct: Use VPN turned off, or an authoritative off snapshot
+```
+
+| Situation | Never-adopted device | Adopted device or exit owner |
+| --- | --- | --- |
+| Enabled snapshot with no tunnel token | Direct. `Enabled` stays false. `VPN exit is not available.` | Blocked. `VPN is on. Waiting for a tunnel token; traffic is blocked.` |
+| `GET /vpn` fails or times out | Direct. The error text is the status. | Watcher keeps its last route and says `(retrying)`. The owner keeps its tunnel dialer. A watcher whose route was already dropped is blocked. |
+| Tunnel process dies (owner) | Not applicable | Blocked while it restarts (`VPN is reconnecting.`), with backoff of 1s, 2s, 4s and up to 30s before every attempt. The failure streak resets only after the process stayed up for 30s. |
+| Another device becomes the exit (owner displaced) | Not applicable | Blocked straight away, then routed through the new exit when its snapshot is complete. |
+
+**Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
 
 ```mermaid
 sequenceDiagram
@@ -86,6 +125,17 @@ sequenceDiagram
 ```
 
 ## Android TV
+
+Android TV cannot supply a profile. Its **Use VPN** switch probes the local-service (the same call the 5s poll makes) and reports the result truthfully:
+
+| Probe result | Switch and status |
+| --- | --- |
+| Complete enabled snapshot | The TV adopts the exit. On, `VPN is on. Exit is <device>.` |
+| Off, and no profile stored | Off. `No WireGuard profile available from the local-service.` |
+| Off, and a profile stored | Off. `A profile is stored but no device is supplying the exit.` |
+| The local-service answers with an error, or not at all | Off. The directory's own message. |
+
+The switch is always notified after the probe, even when nothing changed, so it snaps back to off instead of staying on while VPN is off. Turning the switch on never supplies a profile and never adopts by itself: only a complete snapshot does.
 
 Two tunnels:
 
@@ -136,3 +186,18 @@ flowchart TD
 ## Turn VPN off
 
 `POST /vpn/disable` stops forcing clients through the exit. The exit device closes the Mullvad tunnel. The stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again.
+
+Off is a **household** setting: Use VPN means "send every device of this local-service through one exit", so turning it off from any signed-in device, including an Android TV that cannot supply a profile and cannot turn the exit back on, disables the shared exit for every device. The device that asked also clears its own route and latch straight away. A per-device "off for me only" would need a per-device opt-out latch in the coordinator; it is not part of this plan.
+
+## Bundled wireproxy
+
+The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of the upstream project). `Directory.WireProxy.targets` downloads it at build time into `%TEMP%/vardyparty-wireproxy-v<version>` and packages it with the Windows MSIX, the Linux package and snap, and the Android APK.
+
+- The version, download URLs and per-platform SHA-256 values are pinned together in `Directory.WireProxy.targets`. Bump them in the same change and refresh every hash.
+- Extraction needs `tar` on the build machine.
+- Pass `-p:BundleWireProxy=false` for an offline build. The app then resolves the program from `VARDY_WIREPROXY`, beside the app, or on `PATH`.
+- At runtime the config (which holds the private key) is written to a per-run folder named `vardy-vpn-<process id>-<guid>` with owner-only permissions on Unix. On Windows the Job Object (kill on close) takes the process tree down with the app, even after a crash. A start sweeps folders left behind by processes that no longer exist.
+
+## Location in the video overlay
+
+The overlay shows an exit location. `GeoLocationProbe` asks `ipapi.co` for the public IP's city, region and country, through the VPN-aware HTTP transport, at most once every 10 minutes. With VPN on that is the exit's location; with VPN off it is the ISP's, and the vendor sees the device's real IP. A failure is silent. The result is dropped whenever the tunnel toggles so an old exit is never shown.

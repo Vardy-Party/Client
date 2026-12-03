@@ -1123,6 +1123,85 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.Contains(nameof(HomeViewModel.DnsOverHttpsFallbackEnabled), raised);
     }
 
+    [Fact]
+    public void DnsOverHttps_WhileVpnIsOn_IgnoresToggles_AndThePreferenceReappearsWhenVpnTurnsOff()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act — the user flips the dimmed switch while VPN is on
+        sut.DnsOverHttpsFallbackEnabled = false;
+        var shownWhileOn = sut.DnsOverHttpsFallbackEnabled;
+        vpn.Enabled = false;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — the toggle was ignored (the switch is told to snap back),
+        // so the stored preference is still on once VPN is off.
+        Assert.False(shownWhileOn);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsFallbackEnabled), raised);
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+    }
+
+    [Fact]
+    public async Task UseVpn_WhenTheProbeLeavesVpnOff_ReRaisesTheSwitch()
+    {
+        // Arrange — a device that cannot supply (Android TV): turning the
+        // switch on probes the local-service, finds no exit, and Enabled stays
+        // false. The two-way-bound switch must be told to snap back.
+        var vpn = new ProbingVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act
+        sut.UseVpnEnabled = true;
+        await vpn.ProbeCompleted.Task;
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.False(sut.UseVpnEnabled);
+        Assert.Contains(nameof(HomeViewModel.UseVpnEnabled), raised);
+        Assert.Equal("No WireGuard profile available from the local-service.", sut.VpnStatus);
+    }
+
+    private sealed class ProbingVpn : IVpnCoordinator
+    {
+        public TaskCompletionSource ProbeCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Enabled => false;
+
+        public bool CanSupply => false;
+
+        public string Status { get; private set; } = "";
+
+        public event Action? Changed;
+
+        public event Action? ProfileRequested { add { } remove { } }
+
+        public void Start()
+        {
+        }
+
+        public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+        {
+            Status = "No WireGuard profile available from the local-service.";
+            Changed?.Invoke();
+            ProbeCompleted.TrySetResult();
+            return Task.CompletedTask;
+        }
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
     private sealed class DnsVpnFake : IVpnCoordinator
     {
         public bool Enabled { get; set; }

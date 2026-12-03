@@ -136,11 +136,21 @@ public sealed class VpnHttpDirectory(
             request.Content = JsonContent.Create(body);
         }
 
-        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        string text;
+        try
         {
-            throw new InvalidOperationException(ErrorMessage(text, response.StatusCode));
+            using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException(ErrorMessage(text, response.StatusCode));
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // HttpClient reports its own timeout as a cancellation. Surface it
+            // as a network failure so callers do not mistake it for shutdown.
+            throw new HttpRequestException("local-service did not respond in time.");
         }
 
         if (string.IsNullOrWhiteSpace(text))
@@ -148,11 +158,21 @@ public sealed class VpnHttpDirectory(
             return default;
         }
 
-        return JsonSerializer.Deserialize<T>(text, new JsonSerializerOptions
+        try
         {
-            PropertyNameCaseInsensitive = true
-        });
+            return JsonSerializer.Deserialize<T>(text, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            // A captive portal or proxy answered with something that is not JSON.
+            throw new InvalidOperationException("local-service returned an invalid VPN response.");
+        }
     }
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
 
     private static string ErrorMessage(string body, System.Net.HttpStatusCode status)
     {

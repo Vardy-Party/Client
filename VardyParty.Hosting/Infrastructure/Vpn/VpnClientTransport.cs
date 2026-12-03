@@ -34,6 +34,18 @@ public sealed class VpnClientTransport : IVpnClientTransport
         }
     }
 
+    /// <summary>The dialer connections currently use (null when direct). For tests.</summary>
+    internal IVpnDialer? CurrentDialer
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _dialer;
+            }
+        }
+    }
+
     public event Action? Changed;
 
     public void Use(IVpnDialer dialer)

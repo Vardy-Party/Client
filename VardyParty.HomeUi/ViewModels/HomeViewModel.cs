@@ -123,7 +123,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         {
             _vpn.Changed += OnVpnChanged;
             _vpn.ProfileRequested += OnVpnProfileRequested;
-            _vpn.Start();
+            // The coordinator is started once by the head at startup (MauiProgram /
+            // Linux App); a view model only consumes it.
         }
 
         Toast = new MatchEventToastViewModel(Layout);
@@ -368,11 +369,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    /// Settings: DNS over HTTPS (default ON). Prefer the DoH resolver for
-    /// internet lookups; fall back to system DNS if DoH misses. Never used
-    /// for LAN names (they go straight to system DNS) or while VPN is on
-    /// (internet names resolve in the tunnel); <see cref="DnsOverHttpsAvailable"/>
-    /// drives the dimmed state in settings.
+    /// Settings: the "Use VPN" switch. Turning it on from a device that can
+    /// supply a profile starts that device's tunnel (the coordinator asks for a
+    /// profile first if it has none). From a device that cannot supply, such as
+    /// Android TV, it probes the local-service and adopts the exit another
+    /// device runs, or shows why there is none; the switch always snaps back
+    /// when VPN stays off. Turning it off disables the shared exit for every
+    /// device of the local-service, whichever device asks.
     /// </summary>
     public bool UseVpnEnabled
     {
@@ -435,10 +438,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         : "Not used while VPN is on (tunnel DNS for internet names).";
 
     /// <summary>
-    /// The toggle's effective state. While VPN is on, DoH never runs (internet
-    /// names resolve in the tunnel; LAN names use system DNS), so the switch
-    /// is dimmed, shows OFF, and ignores toggles; the stored preference
-    /// itself is untouched and reapplies as soon as VPN turns off.
+    /// Settings: DNS over HTTPS (default ON). Prefer the DoH resolver for
+    /// internet lookups; fall back to system DNS if DoH misses. Never used
+    /// for LAN names (they go straight to system DNS) or while VPN is on
+    /// (internet names resolve in the tunnel). While VPN is on, the switch is
+    /// dimmed (<see cref="DnsOverHttpsAvailable"/>), shows OFF, and ignores
+    /// toggles; the stored preference itself is untouched and reapplies as
+    /// soon as VPN turns off.
     /// </summary>
     public bool DnsOverHttpsFallbackEnabled
     {

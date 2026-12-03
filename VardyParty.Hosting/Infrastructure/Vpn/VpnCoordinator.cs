@@ -90,10 +90,26 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private string? _lastError;
     /// <summary>Next time a standalone device may retry a deferred exit attach (60s backoff).</summary>
     private DateTimeOffset _nextDeferredAttachUtc = DateTimeOffset.MinValue;
-    /// <summary>Realized a watcher has seen an enabled exit, so outages must fail closed, never direct.</summary>
-    private bool _hasSeenEnabledExit;
+    /// <summary>
+    /// True once this device is committed to an exit in this process: it owns
+    /// the exit, or it installed a route through another device's exit. Outages
+    /// then fail closed (nothing goes direct). A device that has never adopted
+    /// an exit is direct by definition: it stays off, shows why, and never
+    /// escalates to <see cref="Enabled"/> on the strength of a snapshot alone.
+    /// Set where the route is installed (<see cref="UseRemoteTransportIfChanged"/>
+    /// and the end of supply), reset in <see cref="ClearExit"/>. The latch is
+    /// per process: after a restart a device is never-adopted until its first
+    /// complete snapshot.
+    /// </summary>
+    private bool _hasAdoptedExit;
+    /// <summary>The route currently installed is the blocking dialer, not a tunnel.</summary>
+    private bool _failClosedInstalled;
+    private long _changeCount;
     private int _restartInProgress;
     private int _started;
+    private Task _watchTask = Task.CompletedTask;
+    private readonly TimeSpan _pollInterval;
+    private readonly TunnelRestartBackoff _restartBackoff = new();
 
     public VpnCoordinator(
         IVpnDirectory directory,
@@ -103,7 +119,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         IVpnSupplyGate? supply = null,
         ILogger<VpnCoordinator>? logger = null,
         VpnClientTransport? transport = null,
-        IVpnProfileStore? profileStore = null)
+        IVpnProfileStore? profileStore = null,
+        TimeSpan? pollInterval = null)
     {
         _directory = directory;
         _exit = exit;
@@ -113,6 +130,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _transport = transport;
         _profileStore = profileStore ?? new InMemoryVpnProfileStore();
         _logger = logger ?? NullLogger<VpnCoordinator>.Instance;
+        _pollInterval = pollInterval is { } interval && interval > TimeSpan.Zero
+            ? interval
+            : TimeSpan.FromSeconds(5);
         _tunnel.ExitedUnexpectedly += OnTunnelExitedUnexpectedly;
     }
 
@@ -133,9 +153,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             return;
         }
 
-        _ = WatchAsync(_watch.Token);
+        _watchTask = WatchAsync(_watch.Token);
     }
 
+    /// <summary>
+    /// Turns Use VPN on or off. Off disables the shared exit for every device
+    /// of the local-service (household meaning), whichever device asks. On is
+    /// device-dependent: a supplier starts its own tunnel (prompting for a
+    /// profile if it has none); a device that cannot supply, such as Android
+    /// TV, probes the local-service and adopts the exit another device runs,
+    /// or reports why there is none.
+    /// </summary>
     public async Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
     {
         if (!enabled)
@@ -146,7 +174,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (!CanSupply)
         {
-            SetStatus("This device cannot supply a WireGuard profile.");
+            await ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -190,12 +218,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
 
             // Route this device's own internet traffic through the local Mullvad tunnel immediately.
-            _transport?.Use(new WireProxyDialer(boundPort));
+            UseRoute(new WireProxyDialer(boundPort));
 
             var hasLocalService = await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
             if (!hasLocalService)
             {
                 _weAreExit = true;
+                _hasAdoptedExit = true;
                 _attachedToLocalService = false;
                 Enabled = true;
                 _logger.LogInformation("VPN is on in standalone mode on this device (no local-service found)");
@@ -208,6 +237,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             stored = true;
 
             _weAreExit = true;
+            _hasAdoptedExit = true;
             _attachedToLocalService = true;
             _exitHost = binding.Host;
             _exitPort = binding.Port;
@@ -247,7 +277,36 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
     }
 
-    public async Task RefreshAsync(CancellationToken cancellationToken = default)
+    public Task RefreshAsync(CancellationToken cancellationToken = default) =>
+        RefreshCoreAsync(userRequestedOn: false, cancellationToken);
+
+    /// <summary>
+    /// The user asked to turn VPN on from a device that cannot supply a
+    /// profile. Probe the local-service exactly as the poll does, then make
+    /// sure the switch hears about the outcome even when neither
+    /// <see cref="Enabled"/> nor <see cref="Status"/> moved (otherwise the
+    /// two-way-bound switch would stay on while VPN is off).
+    /// </summary>
+    private async Task ProbeForExitAsync(CancellationToken cancellationToken)
+    {
+        var before = Interlocked.Read(ref _changeCount);
+        try
+        {
+            await RefreshCoreAsync(userRequestedOn: true, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "VPN probe from a device that cannot supply failed");
+            SetStatus("VPN exit is not available.");
+        }
+
+        if (Interlocked.Read(ref _changeCount) == before)
+        {
+            Changed?.Invoke();
+        }
+    }
+
+    private async Task RefreshCoreAsync(bool userRequestedOn, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -309,29 +368,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 return;
             }
 
-            VpnSnapshot? snapshot;
-            try
-            {
-                snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (InvalidOperationException ex)
-            {
-                SetStatus(ex.Message);
-                return;
-            }
+            var snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
 
             if (snapshot is null || !snapshot.Enabled)
             {
                 await StopLocalTunnelAsync().ConfigureAwait(false);
                 ClearExit();
-                _hasSeenEnabledExit = false;
                 ClearRemoteTransport();
-                SetEnabledState(false, _lastError ?? "VPN is off.");
+                SetEnabledState(
+                    false,
+                    _lastError ?? (userRequestedOn ? NoExitAvailableStatus(snapshot) : "VPN is off."));
                 return;
             }
 
             _lastError = null;
-            _hasSeenEnabledExit = true;
 
             var stillOurExit = _weAreExit
                 && _attachedToLocalService
@@ -341,14 +391,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 && string.Equals(_exitHost, snapshot.ListenHost, StringComparison.Ordinal)
                 && _exitPort == snapshot.ListenPort;
 
-            if (_weAreExit && !stillOurExit)
+            var wasExitOwner = _weAreExit;
+            if (wasExitOwner && !stillOurExit)
             {
-                await StopLocalTunnelAsync().ConfigureAwait(false);
+                // Displaced owner: another device is now the exit. This device
+                // was routing the household through Mullvad, so it must not go
+                // direct while its own tunnel stops and the new route is built.
+                UseRoute(FailClosedDialer.Instance);
+                await StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
                 ClearExit();
+                _hasAdoptedExit = true;
             }
 
             if (stillOurExit)
             {
+                RestoreOwnerRouteIfBlocked();
                 var healthy = snapshot.ExitReady
                     && _carrier.IsConnected
                     && _carrier.Serves(_exitHost!, _exitPort!.Value, _tunnelToken!);
@@ -379,10 +436,19 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             {
                 await _carrier.StopAsync().ConfigureAwait(false);
                 ClearRemoteTransport();
-                // The exit is enabled but unreachable for us; fail closed
-                // rather than letting this client go direct.
-                _transport?.Use(FailClosedDialer.Instance);
-                SetEnabledState(true, "VPN is on. Waiting for a tunnel token; traffic is blocked.");
+                if (_hasAdoptedExit)
+                {
+                    // A device that already routes through the exit must not
+                    // go direct because the exit is momentarily unreachable.
+                    UseRoute(FailClosedDialer.Instance);
+                    SetEnabledState(true, "VPN is on. Waiting for a tunnel token; traffic is blocked.");
+                }
+                else
+                {
+                    // Never adopted: nothing was routed, so stay direct and say why.
+                    SetEnabledState(false, "VPN exit is not available.");
+                }
+
                 return;
             }
 
@@ -402,15 +468,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
-            // A transient directory error must never send a watcher direct:
-            // keep the last working route, or fail closed once an exit is known.
-            if (_remoteExitHost is not null)
+            // A transient directory or carrier error must never send a device
+            // that routes through an exit direct. Only an authoritative "off"
+            // snapshot or the user's own Off clears the route.
+            if (_weAreExit || _remoteExitHost is not null)
             {
+                // Exit owner (keeps its tunnel dialer) or adopted watcher
+                // (keeps its last route): status only.
                 SetStatus($"VPN is on. {ex.Message} (retrying)");
             }
-            else if (_hasSeenEnabledExit)
+            else if (_hasAdoptedExit)
             {
-                _transport?.Use(FailClosedDialer.Instance);
+                // Adopted, but the route was dropped (incomplete snapshot or an
+                // earlier failure). Fail closed until the exit answers again.
+                UseRoute(FailClosedDialer.Instance);
                 // Drop the cached remote route so the next successful poll
                 // reinstalls the real dialer instead of early-returning.
                 _remoteExitHost = null;
@@ -420,6 +491,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
             else
             {
+                // Never adopted: stay direct, report the reason, leave Enabled alone.
                 SetStatus(ex.Message);
             }
         }
@@ -471,6 +543,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         catch (Exception ex) when (ex is IOException or InvalidOperationException or WebSocketException)
         {
             // The carrier socket had already left.
+        }
+
+        // Let a poll that is mid-refresh finish (it observes the cancelled
+        // token) before the gate it holds is disposed.
+        try
+        {
+            _watchTask.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (AggregateException)
+        {
+            // The loop only ends by cancellation.
         }
 
         _watch.Dispose();
@@ -570,9 +653,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         await _exit.StopAsync().ConfigureAwait(false);
     }
 
-    private async Task StopLocalTunnelAsync()
+    private async Task StopLocalTunnelAsync(bool clearRoute = true)
     {
-        _transport?.Clear();
+        if (clearRoute)
+        {
+            ClearRoute();
+        }
+
         await StopExitAsync().ConfigureAwait(false);
         await _carrier.StopAsync().ConfigureAwait(false);
     }
@@ -581,7 +668,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _weAreExit = false;
         _attachedToLocalService = false;
-        _hasSeenEnabledExit = false;
+        _hasAdoptedExit = false;
         _activeLocalTunnelPort = 0;
         _exitHost = null;
         _exitPort = null;
@@ -590,9 +677,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     private void UseRemoteTransportIfChanged(string listenHost, int listenPort, string tunnelToken)
     {
+        // Routing through the exit is what adopts it (see _hasAdoptedExit).
+        _hasAdoptedExit = true;
         if (string.Equals(_remoteExitHost, listenHost, StringComparison.Ordinal)
             && _remoteExitPort == listenPort
-            && string.Equals(_remoteTunnelToken, tunnelToken, StringComparison.Ordinal))
+            && string.Equals(_remoteTunnelToken, tunnelToken, StringComparison.Ordinal)
+            && !_failClosedInstalled)
         {
             return;
         }
@@ -600,8 +690,40 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _remoteExitHost = listenHost;
         _remoteExitPort = listenPort;
         _remoteTunnelToken = tunnelToken;
-        _transport?.Use(new RemoteExitProxyDialer(listenHost, listenPort, tunnelToken));
+        UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, tunnelToken));
     }
+
+    private void UseRoute(IVpnDialer dialer)
+    {
+        _failClosedInstalled = dialer is FailClosedDialer;
+        _transport?.Use(dialer);
+    }
+
+    private void ClearRoute()
+    {
+        _failClosedInstalled = false;
+        _transport?.Clear();
+    }
+
+    /// <summary>
+    /// Self-heal for the exit owner: if a blocking dialer was left installed,
+    /// put the tunnel dialer back. Not while a crash restart is running (that
+    /// loop owns the route and the port is not valid yet).
+    /// </summary>
+    private void RestoreOwnerRouteIfBlocked()
+    {
+        if (_failClosedInstalled
+            && Volatile.Read(ref _restartInProgress) == 0
+            && _activeLocalTunnelPort > 0)
+        {
+            UseRoute(new WireProxyDialer(_activeLocalTunnelPort));
+        }
+    }
+
+    private static string NoExitAvailableStatus(VpnSnapshot? snapshot) =>
+        snapshot is { HasProfile: true }
+            ? "A profile is stored but no device is supplying the exit."
+            : "No WireGuard profile available from the local-service.";
 
     private void ClearRemoteTransport()
     {
@@ -610,7 +732,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _remoteTunnelToken = null;
         if (!_weAreExit)
         {
-            _transport?.Clear();
+            ClearRoute();
         }
     }
 
@@ -677,14 +799,30 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     return;
                 }
 
-                _transport?.Use(FailClosedDialer.Instance);
+                UseRoute(FailClosedDialer.Instance);
                 SetStatus("VPN is reconnecting.");
+
+                // Back off before every attempt, not only after failed starts,
+                // so a tunnel that becomes ready and dies again cannot spin.
+                try
+                {
+                    await Task.Delay(_restartBackoff.NextDelay(DateTimeOffset.UtcNow), _watch.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
 
                 try
                 {
                     await _gate.WaitAsync(_watch.Token).ConfigureAwait(false);
                     try
                     {
+                        if (!Enabled || !_weAreExit)
+                        {
+                            return;
+                        }
+
                         await _tunnel.StartAsync(_conf, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
                         var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
                         _activeLocalTunnelPort = port;
@@ -713,7 +851,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                             }
                         }
 
-                        _transport?.Use(new WireProxyDialer(port));
+                        UseRoute(new WireProxyDialer(port));
+                        _restartBackoff.MarkStarted(DateTimeOffset.UtcNow);
                         SetStatus(_attachedToLocalService ? ExitStatus(null) : "VPN is on (this device).");
                         return;
                     }
@@ -728,16 +867,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 }
                 catch (Exception ex)
                 {
+                    // Keep retrying (the loop backs off before the next attempt).
                     _logger.LogDebug(ex, "WireGuard tunnel restart attempt failed");
-                    var delay = NextRestartDelay();
-                    try
-                    {
-                        await Task.Delay(delay, _watch.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        return;
-                    }
                 }
             }
         }
@@ -747,29 +878,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
     }
 
-    private int _restartStreak;
-    private DateTimeOffset _lastRestartUtc = DateTimeOffset.MinValue;
-
-    /// <summary>
-    /// Crash-streak backoff (1s, 2s, 4s… capped at 30s). A crash more than
-    /// 15 minutes after the last one restarts the streak.
-    /// </summary>
-    private TimeSpan NextRestartDelay()
-    {
-        var now = DateTimeOffset.UtcNow;
-        if (now - _lastRestartUtc > TimeSpan.FromMinutes(15))
-        {
-            _restartStreak = 0;
-        }
-
-        _lastRestartUtc = now;
-        _restartStreak++;
-        return TimeSpan.FromSeconds(Math.Min(1 << Math.Min(_restartStreak - 1, 5), 30));
-    }
-
     private async Task WatchAsync(CancellationToken cancellationToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        using var timer = new PeriodicTimer(_pollInterval);
         try
         {
             // First poll immediately (not after 5s) to close the window where
@@ -803,6 +914,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void SetStatus(string status)
     {
         Status = status;
+        Interlocked.Increment(ref _changeCount);
         Changed?.Invoke();
     }
 }

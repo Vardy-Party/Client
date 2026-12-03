@@ -3,6 +3,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace VardyParty.Hosting;
 
@@ -54,7 +56,12 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     private const int JobObjectExtendedLimitInformation = 9;
     private const uint JobObjectLimitKillOnJobClose = 0x2000;
 
+    private const string WorkDirectoryPrefix = "vardy-vpn-";
+
     private readonly string? _binaryOverride;
+    private readonly string _workRoot;
+    private readonly ILogger _logger;
+    private readonly EventHandler _processExitHandler;
     private readonly object _lifecycle = new();
     private Process? _process;
     private string? _directory;
@@ -62,13 +69,22 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     private IntPtr _jobHandle;
     private int _stopped;
 
-    public WireProxyHost(string? binaryOverride = null)
+    /// <param name="binaryOverride">Explicit path to the tunnel program (for example the Android native library).</param>
+    /// <param name="logger">Receives Job Object failures. The profile is never logged.</param>
+    /// <param name="workRoot">
+    /// Folder that holds the per-run directory with the private-key config.
+    /// Defaults to the shared temp root; a head can pass an app-private folder.
+    /// </param>
+    public WireProxyHost(string? binaryOverride = null, ILogger<WireProxyHost>? logger = null, string? workRoot = null)
     {
         _binaryOverride = binaryOverride;
-        // Belt-and-braces on top of the Windows Job Object: if the host
-        // process exits normally, cancel the watchdog so the child is torn
-        // down even when Dispose is never reached.
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => CancelWatchdog();
+        _logger = (ILogger?)logger ?? NullLogger.Instance;
+        _workRoot = string.IsNullOrWhiteSpace(workRoot) ? Path.GetTempPath() : workRoot;
+        // Graceful-exit teardown only (not a hard-kill guarantee; the Windows
+        // Job Object is that): if the host process exits normally, wake the
+        // watchdog so the child is stopped even when Dispose is never reached.
+        _processExitHandler = (_, _) => CancelWatchdog();
+        AppDomain.CurrentDomain.ProcessExit += _processExitHandler;
     }
 
     public int HttpPort { get; private set; }
@@ -81,6 +97,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         {
             return;
         }
+
+        AppDomain.CurrentDomain.ProcessExit -= _processExitHandler;
 
         try
         {
@@ -112,7 +130,16 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         var bindPort = ChooseAvailablePort(httpPort);
         var config = WireProxyConfig.Build(conf, bindPort);
-        _directory = Path.Combine(Path.GetTempPath(), "vardy-vpn-" + Guid.NewGuid().ToString("N"));
+        SweepStaleWorkDirectories(
+            _workRoot,
+            Environment.ProcessId,
+            CurrentProcessStartUtc(),
+            IsProcessAlive,
+            _logger);
+        _directory = Path.Combine(
+            _workRoot,
+            WorkDirectoryPrefix + Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + "-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_directory);
         var configPath = Path.Combine(_directory, "wireproxy.conf");
         var options = new FileStreamOptions
@@ -379,10 +406,30 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         CloseJobHandle();
 
-        var job = CreateJobObject(IntPtr.Zero, null);
+        var job = CreateKillOnCloseJob(process, _logger);
         if (job == IntPtr.Zero)
         {
             return;
+        }
+
+        lock (_lifecycle)
+        {
+            _jobHandle = job;
+        }
+    }
+
+    /// <summary>
+    /// Creates a Windows Job Object with kill-on-close and assigns the process
+    /// to it. Returns the job handle (closing it kills the process tree), or
+    /// <see cref="IntPtr.Zero"/> after logging the Win32 error. Never throws.
+    /// </summary>
+    internal static IntPtr CreateKillOnCloseJob(Process process, ILogger logger)
+    {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            logger.LogWarning("Could not create the tunnel Job Object (Win32 error {Error})", Marshal.GetLastWin32Error());
+            return IntPtr.Zero;
         }
 
         var limits = new ExtendedLimitInformation
@@ -392,16 +439,115 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 LimitFlags = JobObjectLimitKillOnJobClose
             }
         };
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref limits, (uint)Marshal.SizeOf<ExtendedLimitInformation>())
-            || !AssignProcessToJobObject(job, process.Handle))
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref limits, (uint)Marshal.SizeOf<ExtendedLimitInformation>()))
         {
+            logger.LogWarning("Could not configure the tunnel Job Object (Win32 error {Error})", Marshal.GetLastWin32Error());
             CloseHandle(job);
-            return;
+            return IntPtr.Zero;
         }
 
-        lock (_lifecycle)
+        if (!AssignProcessToJobObject(job, process.Handle))
         {
-            _jobHandle = job;
+            logger.LogWarning("Could not assign the tunnel process to its Job Object (Win32 error {Error})", Marshal.GetLastWin32Error());
+            CloseHandle(job);
+            return IntPtr.Zero;
+        }
+
+        return job;
+    }
+
+    /// <summary>Closes a handle returned by <see cref="CreateKillOnCloseJob"/>.</summary>
+    internal static void CloseJob(IntPtr job)
+    {
+        if (job != IntPtr.Zero)
+        {
+            CloseHandle(job);
+        }
+    }
+
+    /// <summary>
+    /// Removes <c>vardy-vpn-*</c> directories left by a process that was
+    /// killed before it could delete its private-key config. A directory named
+    /// for a process id is stale when that process is gone; a legacy
+    /// directory without an id is stale when it predates this process.
+    /// Never touches this process's own directories. Never throws.
+    /// </summary>
+    internal static void SweepStaleWorkDirectories(
+        string root,
+        int currentProcessId,
+        DateTime currentProcessStartUtc,
+        Func<int, bool> isProcessAlive,
+        ILogger logger)
+    {
+        try
+        {
+            if (!Directory.Exists(root))
+            {
+                return;
+            }
+
+            foreach (var directory in Directory.EnumerateDirectories(root, WorkDirectoryPrefix + "*"))
+            {
+                try
+                {
+                    var suffix = Path.GetFileName(directory)[WorkDirectoryPrefix.Length..];
+                    var dash = suffix.IndexOf('-', StringComparison.Ordinal);
+                    bool stale;
+                    if (dash > 0 && int.TryParse(suffix.AsSpan(0, dash), out var ownerId))
+                    {
+                        stale = ownerId != currentProcessId && !isProcessAlive(ownerId);
+                    }
+                    else
+                    {
+                        stale = Directory.GetLastWriteTimeUtc(directory) < currentProcessStartUtc;
+                    }
+
+                    if (stale)
+                    {
+                        Directory.Delete(directory, recursive: true);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogDebug(ex, "Could not remove a stale tunnel work directory");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogDebug(ex, "Could not scan for stale tunnel work directories");
+        }
+    }
+
+    private static DateTime CurrentProcessStartUtc()
+    {
+        try
+        {
+            using var current = Process.GetCurrentProcess();
+            return current.StartTime.ToUniversalTime();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            // Without a start time no legacy directory counts as stale.
+            return DateTime.MinValue;
+        }
+    }
+
+    private static bool IsProcessAlive(int processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            return !process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // Cannot tell; keep the directory.
+            return true;
         }
     }
 
@@ -434,10 +580,10 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         public long PerProcessUserTimeLimit;
         public long PerJobUserTimeLimit;
         public uint LimitFlags;
-        public ulong MinWorkingSetSize;
-        public ulong MaxWorkingSetSize;
+        public nuint MinWorkingSetSize;
+        public nuint MaxWorkingSetSize;
         public uint ActiveProcessLimit;
-        public ulong Affinity;
+        public nuint Affinity;
         public uint PriorityClass;
         public uint SchedulingClass;
     }
@@ -447,10 +593,10 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     {
         public BasicLimitInformation BasicLimitInformation;
         public IoCounters IoInfo;
-        public ulong ProcessMemoryLimit;
-        public ulong JobMemoryLimit;
-        public ulong PeakProcessMemoryUsed;
-        public ulong PeakJobMemoryUsed;
+        public nuint ProcessMemoryLimit;
+        public nuint JobMemoryLimit;
+        public nuint PeakProcessMemoryUsed;
+        public nuint PeakJobMemoryUsed;
     }
 
     private static int ChooseAvailablePort(int preferredPort)

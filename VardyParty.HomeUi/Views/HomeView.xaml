@@ -298,6 +298,7 @@
                                        VerticalOptions="Center" />
                                 <Switch Grid.Column="1"
                                         IsToggled="{Binding DnsOverHttpsFallbackEnabled, Mode=TwoWay}"
+                                        SemanticProperties.Hint="{Binding DnsOverHttpsNote}"
                                         Focused="OnMenuItemFocused"
                                         OnColor="#34D399"
                                         VerticalOptions="Center" />
