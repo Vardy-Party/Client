@@ -217,7 +217,10 @@
                             SemanticProperties.Hint="Close menu" />
                 </Grid>
 
-                <ScrollView Grid.Row="1">
+                <!-- Scrollbar hidden (matches the rows/strip ScrollViews):
+                     the Android overlay scrollbar paints over the switches. -->
+                <ScrollView Grid.Row="1"
+                            VerticalScrollBarVisibility="Never">
                     <VerticalStackLayout Spacing="10">
                         <Label Text="Leagues"
                                FontSize="16"
@@ -283,7 +286,11 @@
                                     OnColor="#34D399"
                                     VerticalOptions="Center" />
                         </Grid>
-                        <VerticalStackLayout Spacing="6" IsEnabled="{Binding DnsOverHttpsAvailable}">
+                        <!-- VPN on: DoH must stay focusable so TV D-pad can
+                             reach it and scroll the drawer; IsEnabled=false would
+                             remove it from the focus chain entirely. The row is
+                             visually dimmed and the ViewModel ignores toggles. -->
+                        <VerticalStackLayout Spacing="6" Opacity="{Binding DnsOverHttpsOpacity}">
                             <Grid ColumnDefinitions="*,Auto">
                                 <Label Text="DNS over HTTPS"
                                        TextColor="#E5E7EB"

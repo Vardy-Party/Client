@@ -1041,10 +1041,12 @@ public sealed class HomeViewModelTests : IDisposable
         // Act
         var available = sut.DnsOverHttpsAvailable;
         var note = sut.DnsOverHttpsNote;
+        var opacity = sut.DnsOverHttpsOpacity;
 
         // Assert — VPN off: the toggle applies and stays enabled.
         Assert.True(available);
         Assert.Contains("system DNS", note, StringComparison.Ordinal);
+        Assert.Equal(1.0, opacity);
     }
 
     [Fact]
@@ -1057,10 +1059,13 @@ public sealed class HomeViewModelTests : IDisposable
         // Act
         var available = sut.DnsOverHttpsAvailable;
         var note = sut.DnsOverHttpsNote;
+        var opacity = sut.DnsOverHttpsOpacity;
 
         // Assert — VPN on: DoH never runs (tunnel DNS covers internet names).
+        // The row is dimmed but still focusable for the TV D-pad chain.
         Assert.False(available);
         Assert.Contains("VPN", note, StringComparison.Ordinal);
+        Assert.Equal(0.45, opacity);
     }
 
     [Fact]
@@ -1081,6 +1086,7 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.False(sut.DnsOverHttpsAvailable);
         Assert.Contains(nameof(HomeViewModel.DnsOverHttpsAvailable), raised);
         Assert.Contains(nameof(HomeViewModel.DnsOverHttpsNote), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsOpacity), raised);
     }
 
     [Fact]

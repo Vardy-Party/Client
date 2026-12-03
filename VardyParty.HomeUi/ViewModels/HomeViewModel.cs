@@ -372,7 +372,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// internet lookups; fall back to system DNS if DoH misses. Never used
     /// for LAN names (they go straight to system DNS) or while VPN is on
     /// (internet names resolve in the tunnel); <see cref="DnsOverHttpsAvailable"/>
-    /// drives the disabled state in settings.
+    /// drives the dimmed state in settings.
     /// </summary>
     public bool UseVpnEnabled
     {
@@ -423,6 +423,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     public bool DnsOverHttpsAvailable => _vpn is null || !_vpn.Enabled;
 
+    /// <summary>
+    /// Visual weight for the DoH row. While VPN is on the row is dimmed but
+    /// stays focusable: onto TV, disabling it would rip it out of the D-pad
+    /// focus chain, making it unreachable and blocking the drawer scroll.
+    /// </summary>
+    public double DnsOverHttpsOpacity => DnsOverHttpsAvailable ? 1.0 : 0.45;
+
     public string DnsOverHttpsNote => DnsOverHttpsAvailable
         ? "Asks a DoH resolver for internet names; falls back to system DNS."
         : "Not used while VPN is on (tunnel DNS for internet names).";
@@ -430,8 +437,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>
     /// The toggle's effective state. While VPN is on, DoH never runs (internet
     /// names resolve in the tunnel; LAN names use system DNS), so the switch
-    /// is disabled *and* shows OFF; the stored preference itself is untouched
-    /// and reapplies as soon as VPN turns off.
+    /// is dimmed, shows OFF, and ignores toggles; the stored preference
+    /// itself is untouched and reapplies as soon as VPN turns off.
     /// </summary>
     public bool DnsOverHttpsFallbackEnabled
     {
@@ -631,6 +638,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(DnsOverHttpsAvailable));
                 Raise(nameof(DnsOverHttpsNote));
                 Raise(nameof(DnsOverHttpsFallbackEnabled));
+                Raise(nameof(DnsOverHttpsOpacity));
             });
         }
 
