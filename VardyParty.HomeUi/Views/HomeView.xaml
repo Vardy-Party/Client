@@ -85,6 +85,76 @@
                         <Label Text="{Binding Subtitle}"
                                FontSize="{Binding Layout.PageSubtitleFontSize}"
                                TextColor="#8A93A6" />
+                        <!-- VPN chip (every head: Android/TV, Windows, Linux share this
+                             view). Driven by IVpnCoordinator.ConnectionState via
+                             VpnIndicator, NOT the Use VPN switch: green check only while
+                             Connected; amber warning while blocked/reconnecting; muted
+                             when off. Glyph + wording differ too, so it is not colour
+                             alone. Non-focusable: it never joins the TV D-pad chain. -->
+                        <Border x:Name="VpnChip"
+                                Margin="0,4,0,0"
+                                Padding="8,2"
+                                HorizontalOptions="Start"
+                                BackgroundColor="#1C2333"
+                                Stroke="#2B3448"
+                                StrokeThickness="1"
+                                StrokeShape="RoundRectangle 999"
+                                InputTransparent="True"
+                                IsVisible="{Binding ShowVpnIndicator}"
+                                SemanticProperties.Description="{Binding VpnIndicatorText}">
+                            <Border.Triggers>
+                                <DataTrigger TargetType="Border"
+                                             Binding="{Binding VpnIndicatorIsConnected}"
+                                             Value="True">
+                                    <Setter Property="BackgroundColor" Value="#1C4A3A" />
+                                    <Setter Property="Stroke" Value="#34D399" />
+                                </DataTrigger>
+                                <DataTrigger TargetType="Border"
+                                             Binding="{Binding VpnIndicatorIsNotConnected}"
+                                             Value="True">
+                                    <Setter Property="BackgroundColor" Value="#3A2F12" />
+                                    <Setter Property="Stroke" Value="#FDE68A" />
+                                </DataTrigger>
+                            </Border.Triggers>
+                            <HorizontalStackLayout Spacing="6">
+                                <Label Text="{Binding VpnIndicatorGlyph}"
+                                       FontSize="{Binding Layout.PageSubtitleFontSize}"
+                                       FontAttributes="Bold"
+                                       TextColor="#9CA3AF"
+                                       VerticalOptions="Center">
+                                    <Label.Triggers>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#34D399" />
+                                        </DataTrigger>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsNotConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#FDE68A" />
+                                        </DataTrigger>
+                                    </Label.Triggers>
+                                </Label>
+                                <Label Text="{Binding VpnIndicatorText}"
+                                       FontSize="{Binding Layout.PageSubtitleFontSize}"
+                                       FontAttributes="Bold"
+                                       TextColor="#9CA3AF"
+                                       VerticalOptions="Center">
+                                    <Label.Triggers>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#A7F3D0" />
+                                        </DataTrigger>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsNotConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#FDE68A" />
+                                        </DataTrigger>
+                                    </Label.Triggers>
+                                </Label>
+                            </HorizontalStackLayout>
+                        </Border>
                     </VerticalStackLayout>
                     <HorizontalStackLayout Grid.Column="2"
                                            Spacing="18"

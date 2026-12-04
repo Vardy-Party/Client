@@ -1295,6 +1295,94 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.Equal("No WireGuard profile available from the local-service.", sut.VpnStatus);
     }
 
+    private Mock<IVpnCoordinator> CoordinatorIn(VpnConnectionState state, bool enabled)
+    {
+        var vpn = _fixture.GetMock<IVpnCoordinator>();
+        vpn.SetupGet(v => v.ConnectionState).Returns(state);
+        vpn.SetupGet(v => v.Enabled).Returns(enabled);
+        vpn.SetupGet(v => v.Status).Returns("");
+        return vpn;
+    }
+
+    [Theory]
+    [InlineData(VpnConnectionState.Connected, true, false)]
+    [InlineData(VpnConnectionState.Reconnecting, false, true)]
+    [InlineData(VpnConnectionState.Off, false, false)]
+    public void VpnIndicator_FollowsTheCoordinatorState(
+        VpnConnectionState state, bool connected, bool notConnected)
+    {
+        // Arrange
+        var vpn = CoordinatorIn(state, enabled: state != VpnConnectionState.Off);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var indicator = sut.VpnIndicatorState;
+
+        // Assert
+        Assert.True(sut.ShowVpnIndicator);
+        Assert.Equal(connected, sut.VpnIndicatorIsConnected);
+        Assert.Equal(notConnected, sut.VpnIndicatorIsNotConnected);
+        Assert.Equal(VpnIndicator.From(state), indicator);
+        Assert.Equal(indicator.Text, sut.VpnIndicatorText);
+        Assert.Equal(indicator.Glyph, sut.VpnIndicatorGlyph);
+    }
+
+    [Fact]
+    public void VpnIndicator_WhenTheSwitchIsOnButTheTunnelIsBlocked_ReadsNotConnected()
+    {
+        // Arrange — the user asked for VPN (Enabled), but traffic is blocked
+        // while the exit comes back. The switch must not make the chip optimistic.
+        var vpn = CoordinatorIn(VpnConnectionState.Reconnecting, enabled: true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var switchOn = sut.UseVpnEnabled;
+        var connected = sut.VpnIndicatorIsConnected;
+
+        // Assert
+        Assert.True(switchOn);
+        Assert.False(connected);
+        Assert.True(sut.VpnIndicatorIsNotConnected);
+    }
+
+    [Fact]
+    public void VpnIndicator_WhenTheCoordinatorChanges_RaisesTheChipPropertiesOnFlush()
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Reconnecting, enabled: true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act
+        vpn.SetupGet(v => v.ConnectionState).Returns(VpnConnectionState.Connected);
+        vpn.Raise(v => v.Changed += null);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorState), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorText), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorGlyph), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorIsConnected), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorIsNotConnected), raised);
+        Assert.True(sut.VpnIndicatorIsConnected);
+    }
+
+    [Fact]
+    public void VpnIndicator_WithoutACoordinator_IsHiddenAndNeverConnected()
+    {
+        // Arrange
+        var sut = NewShell(new SettingsRemote(), vpn: null);
+
+        // Act
+        var shown = sut.ShowVpnIndicator;
+
+        // Assert
+        Assert.False(shown);
+        Assert.False(sut.VpnIndicatorIsConnected);
+        Assert.Equal(VpnIndicatorKind.Off, sut.VpnIndicatorState.Kind);
+    }
+
     private sealed class ProbingVpn : IVpnCoordinator
     {
         public TaskCompletionSource ProbeCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

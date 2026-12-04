@@ -216,3 +216,15 @@ The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of th
 ## Location in the video overlay
 
 The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks `ipapi.co` for the public IP's city, region and country, through the VPN-aware HTTP transport, at most once every 10 minutes and only when `IVpnCoordinator.ConnectionState` is `VpnConnectionState.Connected`. When VPN is off, `EnsureFreshAsync` returns without making a network request so the device's real ISP IP is never sent to `ipapi.co`. A failure is silent. Turning VPN off clears the cached result immediately (and discards any in-flight response), switching the tunnel drops the old result so a stale exit is never shown, and `PlayerChromeText` omits the `Location:` row whenever VPN is not on.
+
+## VPN indicator on the home screen
+
+The home header shows a small chip under the subtitle on every head (Android and Android TV, Windows, Linux all host the same `HomeView`). It is drawn from `IVpnCoordinator.ConnectionState` through the pure mapping `VpnIndicator.From` in `VardyParty.Presentation`, never from the **Use VPN** switch. The switch is what the user asked for; the state is what the coordinator reports.
+
+| `ConnectionState` | Chip | Meaning |
+| --- | --- | --- |
+| `Connected` | green, `✓ VPN connected` | A real tunnel or exit is the installed route and the blocking dialer is not. This is the coordinator's existing success path (tunnel up and, for a watcher, the exit dialer installed). |
+| `Reconnecting` | amber, `⚠ VPN not connected · reconnecting` | Traffic is blocked while the tunnel or exit comes back (exit not ready, waiting for a token, tunnel restart, exit check failed). |
+| `Off` | muted, `○ VPN off` | VPN is off, or this device never adopted an exit (`VPN exit is not available.`), so traffic goes direct. |
+
+Only `Connected` is drawn as connected, and the chip claims no more than the coordinator measures: there is no extra network probe behind it. The route is installed before `Changed` is raised for `Connected` and the block is installed before it is raised for `Reconnecting` (`VpnCoordinator.PublishStateIfMoved`), so the chip does not show connected ahead of a working dialer. Each look differs by glyph and wording as well as colour. The chip is not focusable, so it never joins the Android TV D-pad chain. The same state also drives the "VPN reconnecting" toast over the picture (`VpnReconnectToastPolicy`).

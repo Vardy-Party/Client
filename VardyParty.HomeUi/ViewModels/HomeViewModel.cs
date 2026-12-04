@@ -411,6 +411,26 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public bool HasVpnStatus => VpnStatus.Length > 0;
 
+    /// <summary>
+    /// The homepage VPN chip. Driven by the coordinator's
+    /// <see cref="IVpnCoordinator.ConnectionState"/>, never by the "Use VPN"
+    /// switch (<see cref="UseVpnEnabled"/>), so it reads connected only while a
+    /// real tunnel or exit carries traffic. See <see cref="VpnIndicator"/>.
+    /// </summary>
+    public VpnIndicator VpnIndicatorState =>
+        VpnIndicator.From(_vpn?.ConnectionState ?? VpnConnectionState.Off);
+
+    /// <summary>The chip exists wherever the VPN feature does (every head).</summary>
+    public bool ShowVpnIndicator => ShowVpn;
+
+    public string VpnIndicatorGlyph => VpnIndicatorState.Glyph;
+
+    public string VpnIndicatorText => VpnIndicatorState.Text;
+
+    public bool VpnIndicatorIsConnected => VpnIndicatorState.IsConnected;
+
+    public bool VpnIndicatorIsNotConnected => VpnIndicatorState.IsNotConnected;
+
     /// <summary>The settings view opens a configuration picker.</summary>
     public event Action? VpnProfileRequested;
 
@@ -643,6 +663,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(CanSupplyVpn));
                 Raise(nameof(VpnStatus));
                 Raise(nameof(HasVpnStatus));
+                RaiseVpnIndicator();
                 Raise(nameof(DnsOverHttpsAvailable));
                 Raise(nameof(DnsOverHttpsNote));
                 Raise(nameof(DnsOverHttpsFallbackEnabled));
@@ -652,6 +673,16 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
 
         NotifyWorkQueued();
+    }
+
+    private void RaiseVpnIndicator()
+    {
+        Raise(nameof(VpnIndicatorState));
+        Raise(nameof(ShowVpnIndicator));
+        Raise(nameof(VpnIndicatorGlyph));
+        Raise(nameof(VpnIndicatorText));
+        Raise(nameof(VpnIndicatorIsConnected));
+        Raise(nameof(VpnIndicatorIsNotConnected));
     }
 
     /// <summary>
