@@ -127,6 +127,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             // Linux App); a view model only consumes it.
         }
 
+        Layout.PropertyChanged += OnLayoutPropertyChanged;
+
         Toast = new MatchEventToastViewModel(Layout);
 
         _leagueFilter.Changed += OnFilterChanged;
@@ -395,6 +397,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public bool CanSupplyVpn => _vpn?.CanSupply ?? false;
 
+    /// <summary>
+    /// Whether the user may be asked for a WireGuard file. A head that cannot
+    /// take a file (Android TV) supplies from the local-service profile
+    /// instead, so this never shows a picker there even though the TV can
+    /// supply the tunnel.
+    /// </summary>
+    public bool ShowVpnProfilePicker => CanSupplyVpn && !Layout.IsTv;
+
     public bool ShowVpn => _vpn is not null;
 
     public string VpnStatus => _vpnProfileNote ?? _vpn?.Status ?? "";
@@ -657,6 +667,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private void OnLayoutPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(Layout.IsTv))
+        {
+            Raise(nameof(ShowVpnProfilePicker));
+        }
+    }
+
     private void OnVpnChanged()
     {
         lock (_pendingLock)
@@ -666,6 +684,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 _vpnProfileNote = null;
                 Raise(nameof(UseVpnEnabled));
                 Raise(nameof(CanSupplyVpn));
+                Raise(nameof(ShowVpnProfilePicker));
                 Raise(nameof(VpnStatus));
                 Raise(nameof(HasVpnStatus));
                 RaiseVpnIndicator();

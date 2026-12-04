@@ -39,17 +39,36 @@ public interface IVpnDirectory
 
     Task DisableAsync(CancellationToken cancellationToken);
 
+    /// <summary>
+    /// The stored WireGuard conf, for a device that is about to run the tunnel
+    /// itself (Android TV takes the profile from the local-service rather than
+    /// picking a file). Contains the private key: never log the result.
+    /// A null result means the local-service holds no profile.
+    /// </summary>
+    Task<string?> FetchProfileAsync(CancellationToken cancellationToken);
+
     Task<string?> AccessTokenAsync(CancellationToken cancellationToken);
 }
+
+public sealed record VpnProfileResponse(string? Conf, string? ExitDevice, string? ServerLabel);
 
 public interface IVpnSupplyGate
 {
     bool CanSupply { get; }
+
+    /// <summary>
+    /// Whether the user may be asked to hand over a profile file (picker).
+    /// A head that cannot be handed a file (Android TV) supplies from the
+    /// local-service profile instead and never prompts.
+    /// </summary>
+    bool CanPromptForProfile { get; }
 }
 
-public sealed class FixedVpnSupplyGate(bool canSupply) : IVpnSupplyGate
+public sealed class FixedVpnSupplyGate(bool canSupply, bool canPromptForProfile = true) : IVpnSupplyGate
 {
     public bool CanSupply { get; } = canSupply;
+
+    public bool CanPromptForProfile { get; } = canPromptForProfile;
 }
 
 public sealed class VpnHttpDirectory(
@@ -99,6 +118,24 @@ public sealed class VpnHttpDirectory(
     {
         _ = await SendAsync<VpnSnapshot>(HttpMethod.Post, "/vpn/disable", new { }, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    public async Task<string?> FetchProfileAsync(CancellationToken cancellationToken)
+    {
+        VpnProfileResponse? body;
+        try
+        {
+            body = await SendAsync<VpnProfileResponse>(HttpMethod.Get, "/vpn/profile", null, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+        {
+            // The local-service holds no profile, or the hallway failed: the
+            // caller falls back to its own profile or the picker, never errors.
+            return null;
+        }
+
+        return string.IsNullOrWhiteSpace(body?.Conf) ? null : body.Conf;
     }
 
     public Task<string?> AccessTokenAsync(CancellationToken cancellationToken) =>

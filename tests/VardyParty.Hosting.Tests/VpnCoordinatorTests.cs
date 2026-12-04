@@ -1392,6 +1392,69 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task SetEnabled_WhenDeviceStoreIsEmpty_FetchesServiceProfileAndSupplies()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var profileStore = new InMemoryVpnProfileStore();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(conf);
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.True(sut.Enabled);
+        tunnel.Verify(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal(conf, await profileStore.LoadAsync());
+        directory.Verify(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenPromptIsDisabledAndNoProfileExists_DoesNotAskForAProfile()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+        var profileStore = new InMemoryVpnProfileStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true, false),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+        var prompted = false;
+        sut.ProfileRequested += () => prompted = true;
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.False(prompted);
+        Assert.Equal("No WireGuard profile available from the local-service.", sut.Status);
+        Assert.False(sut.Enabled);
+        Assert.Null(await profileStore.LoadAsync());
+    }
+
+    [Fact]
     public async Task Refresh_WhenWatchingClientSeesRemoteExit_ActivatesAndClearsClientTransport()
     {
         // Arrange

@@ -310,8 +310,11 @@ public static class MauiProgram
 #endif
         builder.Services.AddVardyPartyHttpClients(AllowIgnoreSslCertificateErrors(apiSettings));
         // iOS and Mac Catalyst cannot run the tunnel program, so they never supply.
+        // Android TV supplies with the bundled libwireproxy.so, taking the profile
+        // from the local-service (GET /vpn/profile) instead of a file picker.
         builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(
             _ => new VardyParty.Hosting.FixedVpnSupplyGate(
+                !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst(),
                 !IsTv && !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()));
 
         // Configure logging for all builds to diagnose startup issues

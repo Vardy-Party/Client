@@ -400,6 +400,11 @@ public partial class HomeView : ContentView
             return;
         }
 
+        if (IsTelevision())
+        {
+            return;
+        }
+
         try
         {
             var file = await FilePicker.Default.PickAsync(new PickOptions

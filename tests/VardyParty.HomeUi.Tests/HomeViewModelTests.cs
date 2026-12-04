@@ -1384,6 +1384,40 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.Equal(VpnIndicatorKind.Off, sut.VpnIndicatorState.Kind);
     }
 
+    [Fact]
+    public void ShowVpnProfilePicker_WhenCanSupplyOnDesktop_IsTrue()
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Off, enabled: false);
+        vpn.SetupGet(v => v.CanSupply).Returns(true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var shown = sut.ShowVpnProfilePicker;
+
+        // Assert
+        Assert.True(sut.CanSupplyVpn);
+        Assert.False(sut.Layout.IsTv);
+        Assert.True(shown);
+    }
+
+    [Fact]
+    public void ShowVpnProfilePicker_WhenCanSupplyOnTelevision_IsFalse()
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Off, enabled: false);
+        vpn.SetupGet(v => v.CanSupply).Returns(true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        sut.SetViewport(1920, 1080, isTelevision: true);
+
+        // Assert
+        Assert.True(sut.CanSupplyVpn);
+        Assert.True(sut.Layout.IsTv);
+        Assert.False(sut.ShowVpnProfilePicker);
+    }
+
     private sealed class ProbingVpn : IVpnCoordinator
     {
         public TaskCompletionSource ProbeCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

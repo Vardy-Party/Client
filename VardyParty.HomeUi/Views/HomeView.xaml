@@ -397,7 +397,7 @@
                                    FontSize="13"
                                    IsVisible="{Binding HasVpnStatus}" />
                             <Button Text="Choose WireGuard profile"
-                                    IsVisible="{Binding CanSupplyVpn}"
+                                    IsVisible="{Binding ShowVpnProfilePicker}"
                                     Clicked="OnVpnProfileClicked"
                                     Focused="OnMenuItemFocused"
                                     BackgroundColor="Transparent"

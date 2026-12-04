@@ -1,6 +1,6 @@
 # Mullvad VPN through the local-service
 
-One Mullvad profile is live at a time. The desktop or phone that supplies it is the exit device and keeps the WireGuard tunnel up. The profile is stored on the local-service. Every Auth0-signed-in client of that local-service, including Android TV, uses that exit while **Use VPN** is on.
+One Mullvad profile is live at a time. The device that supplies it (a desktop, a phone, or Android TV) is the exit device and keeps the WireGuard tunnel up. The profile is stored on the local-service. Every Auth0-signed-in client of that local-service, including Android TV, uses that exit while **Use VPN** is on.
 
 > **Stop-gap note:** This single shared profile is a stop-gap until there is a profile per Auth0 user or profile management.
 
@@ -10,7 +10,7 @@ A Mullvad account holds five keys. Each key can be live on one device. This plan
 
 ## Supply the profile
 
-Android scans the QR code on the Mullvad account page. Windows and Linux drop the `.conf`. Android TV does not supply a profile.
+An Android phone scans the QR code on the Mullvad account page. Windows and Linux drop the `.conf`. Android TV runs the tunnel itself with the profile fetched via `GET /vpn/profile` and never shows a picker. iOS and Mac Catalyst do not supply.
 
 Which head does what:
 
@@ -19,7 +19,7 @@ Which head does what:
 | Windows | Yes | Yes |
 | Linux | Yes | Yes |
 | Android phone | Yes | Yes |
-| Android TV | No (cannot scan or drop a file) | Yes |
+| Android TV | Yes. Runs the tunnel itself with the profile from `GET /vpn/profile`. Never shows a picker | Yes |
 | iOS and Mac Catalyst | No. No tunnel program is bundled and the sandbox forbids one | No. `IOSVideoPlayerService` uses `NSUrlSessionHandler`, which never sees the VPN transport, so media would bypass the exit. These heads are not shipped as a product today |
 
 The private key is stored on the local-service and on the exit device. It is not written to logs. `GET /vpn` does not return it.
@@ -71,7 +71,8 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 
 | Call | Who | Result |
 | --- | --- | --- |
-| `PUT /vpn/profile` | The desktop or phone that just loaded the profile | Stores the conf and turns the exit off until enable. The private key is not logged. |
+| `PUT /vpn/profile` | The device supplying the profile (desktop, phone, or Android TV) | Stores the conf and turns the exit off until enable. The private key is not logged. |
+| `GET /vpn/profile` | A signed-in client (Bearer), including Android TV, when it is about to run the tunnel | `{conf, exitDevice, serverLabel}`. `404` with `{"error":"WireGuard profile is not stored"}` when none is stored. `503` when the stored profile cannot be read. The conf is never logged. |
 | `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy. The address is the IPv4 interface that routes to the local-service, inside 10/8, 172.16/12, or 192.168/16. Returns a tunnel token. |
 | `POST /vpn/ready` | That exit device, after its `/vpn/tunnel` websocket is open | Header `X-Vardy-Tunnel-Token`. The device stays disabled unless the body says `exitReady` is true. Ready is forgotten when the local-service restarts. |
 | `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and tunnel token. No private key. A never-adopted client that gets no tunnel token stays direct and shows `VPN exit is not available.` (see [When traffic is blocked and when it is direct](#when-traffic-is-blocked-and-when-it-is-direct)). |
@@ -141,23 +142,22 @@ sequenceDiagram
 
 ## Android TV
 
-Android TV cannot supply a profile. Its **Use VPN** switch probes the local-service (the same call the 5s poll makes) and reports the result truthfully:
+Android TV runs the tunnel itself with the profile fetched via `GET /vpn/profile`. It never shows a picker. The TV bundles `libwireproxy.so` and supplies through the same `VpnCoordinator` path as a desktop or phone (`WireProxyHost`). iOS and Mac Catalyst stay excluded: they do not supply and they do not route.
 
-| Probe result | Switch and status |
+Turning **Use VPN** on is the only place a profile is supplied. The 5s poll only adopts and watches an exit that is already live.
+
+| What the TV finds | Switch and status |
 | --- | --- |
-| Complete enabled snapshot | The TV adopts the exit. On, `VPN is on. Exit is <device>.` |
-| Off, and no profile stored | Off. `No WireGuard profile available from the local-service.` |
-| Off, and a profile stored | Off. `A profile is stored but no device is supplying the exit.` |
-| The local-service answers with an error, or not at all | Off. The directory's own message. |
+| Another device already owns a live exit | Adopts that exit. On, `VPN is on. Exit is <device>.` The TV does not take the exit over. |
+| No live exit, and a profile on this device or from `GET /vpn/profile` | Starts the tunnel and becomes the LAN exit. |
+| No profile on this device and none from the local-service | Off. `No WireGuard profile available from the local-service.` No picker is raised. |
 
-The switch is always notified after the probe, even when nothing changed, so it snaps back to off instead of staying on while VPN is off. Turning the switch on never supplies a profile and never adopts by itself: only a complete snapshot does.
-
-Two tunnels:
+When the TV is watching an exit another device runs, there are two tunnels:
 
 1. The TV tunnel, from the Android TV to the exit device. The local-service sends the hostname `CONNECT` along this tunnel.
 2. The Mullvad tunnel, from the exit device to Mullvad. One profile, so every client of that local-service shares this exit.
 
-Calls between the TV and the local-service stay ordinary Auth0 HTTP on the LAN. A second Android TV adds a tunnel of its own to the same exit device and still uses that one Mullvad tunnel.
+When the TV itself is the exit, the Mullvad tunnel runs on the TV and the local-service reaches it on the LAN exit proxy. Calls between the TV and the local-service stay ordinary Auth0 HTTP on the LAN. A second client adds a tunnel of its own to that same exit and still uses that one Mullvad tunnel.
 
 ```mermaid
 sequenceDiagram

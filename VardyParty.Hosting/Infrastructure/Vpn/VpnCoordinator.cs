@@ -61,8 +61,10 @@ public sealed class FailClosedDialer : IVpnDialer
 /// Runs the in-app Mullvad WireGuard tunnel for this device's own internet
 /// connections (API, playlists, video segments) and, when a local-service is
 /// reachable on the LAN, supplies the profile and acts as the LAN exit so
-/// local-service scrapes and non-exit LAN devices (such as Android TV) share
-/// the exact same Mullvad exit IP. The private key is never logged.
+/// local-service scrapes and watching clients share the exact same Mullvad
+/// exit IP. Android TV supplies from the profile the local-service already
+/// holds (<c>GET /vpn/profile</c>) and never asks for a file. The private key
+/// is never logged.
 /// </summary>
 public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 {
@@ -185,10 +187,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// exit; any other device (e.g. Android TV) only detaches its own route
     /// and persists "off", leaving the shared exit up for the other devices.
     /// The persisted opt-out stops the 5s poll from silently re-adopting.
-    /// On is device-dependent: a supplier starts its own tunnel (prompting for
-    /// a profile if it has none); a device that cannot supply, such as Android
-    /// TV, probes the local-service and adopts the exit another device runs,
-    /// or reports why there is none.
+    /// On is device-dependent: a supplier starts its own tunnel. With no
+    /// profile on this device it takes the one the local-service holds
+    /// (<c>GET /vpn/profile</c>). A head that can prompt asks for a file when
+    /// neither store has one; Android TV cannot prompt and reports that no
+    /// profile is available. A device that cannot supply probes the
+    /// local-service and adopts the exit another device runs, or reports why
+    /// there is none. The 5s poll only adopts and watches; supply happens here.
     /// </summary>
     public async Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
     {
@@ -234,8 +239,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (string.IsNullOrWhiteSpace(_conf))
         {
-            SetStatus("Choose a WireGuard profile.");
-            ProfileRequested?.Invoke();
+            _conf = await FetchProfileFromServiceAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(_conf))
+        {
+            if (_supply.CanPromptForProfile)
+            {
+                SetStatus("Choose a WireGuard profile.");
+                ProfileRequested?.Invoke();
+            }
+            else
+            {
+                SetStatus(NoExitAvailableStatus(snapshot));
+            }
+
             return;
         }
 
@@ -637,6 +655,31 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         _watch.Dispose();
         _gate.Dispose();
+    }
+
+    /// <summary>
+    /// The device store is empty. Take the conf the local-service already
+    /// holds and keep a copy on this device. The conf is never logged.
+    /// A null result means there is nothing to supply.
+    /// </summary>
+    private async Task<string?> FetchProfileFromServiceAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var conf = await _directory.FetchProfileAsync(cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(conf))
+            {
+                return null;
+            }
+
+            await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+            return conf;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException)
+        {
+            _logger.LogDebug(ex, "VPN profile could not be read from the local-service");
+            return null;
+        }
     }
 
     private async Task<bool> TryProbeLocalServiceAsync(CancellationToken cancellationToken)
