@@ -22,9 +22,10 @@ public enum VpnConnectionState
 }
 
 /// <summary>
-/// Use VPN for every client of the local-service this device is signed in to.
-/// The device that supplies the Mullvad profile is the exit. Other devices,
-/// including Android TV, only carry connections to that exit.
+/// Use VPN for this device. The device that supplies the Mullvad profile is
+/// the exit. Other devices, including Android TV, only carry connections to
+/// that exit. Turning off is per-Client: only the exit owner stops the shared
+/// exit; any other device detaches itself and persists "off".
 /// </summary>
 public interface IVpnCoordinator
 {

@@ -73,6 +73,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private readonly IVpnSupplyGate _supply;
     private readonly VpnClientTransport? _transport;
     private readonly IVpnProfileStore _profileStore;
+    private readonly IVpnUsePreferencesStore? _usePreferences;
+    private bool _useVpn;
     private readonly ILogger<VpnCoordinator> _logger;
     private const int WireProxyHttpPort = 25345;
     private readonly CancellationTokenSource _watch = new();
@@ -122,7 +124,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         ILogger<VpnCoordinator>? logger = null,
         VpnClientTransport? transport = null,
         IVpnProfileStore? profileStore = null,
-        TimeSpan? pollInterval = null)
+        TimeSpan? pollInterval = null,
+        IVpnUsePreferencesStore? usePreferences = null)
     {
         _directory = directory;
         _exit = exit;
@@ -131,6 +134,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _supply = supply ?? new FixedVpnSupplyGate(true);
         _transport = transport;
         _profileStore = profileStore ?? new InMemoryVpnProfileStore();
+        _usePreferences = usePreferences;
+        _useVpn = usePreferences?.LoadUseVpn() ?? true;
         _logger = logger ?? NullLogger<VpnCoordinator>.Instance;
         _pollInterval = pollInterval is { } interval && interval > TimeSpan.Zero
             ? interval
@@ -175,10 +180,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     }
 
     /// <summary>
-    /// Turns Use VPN on or off. Off disables the shared exit for every device
-    /// of the local-service (household meaning), whichever device asks. On is
-    /// device-dependent: a supplier starts its own tunnel (prompting for a
-    /// profile if it has none); a device that cannot supply, such as Android
+    /// Turns Use VPN on or off for this device. Off is per-Client: the exit
+    /// owner (the supplier attached to the local-service) stops the shared
+    /// exit; any other device (e.g. Android TV) only detaches its own route
+    /// and persists "off", leaving the shared exit up for the other devices.
+    /// The persisted opt-out stops the 5s poll from silently re-adopting.
+    /// On is device-dependent: a supplier starts its own tunnel (prompting for
+    /// a profile if it has none); a device that cannot supply, such as Android
     /// TV, probes the local-service and adopts the exit another device runs,
     /// or reports why there is none.
     /// </summary>
@@ -189,6 +197,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             await DisableAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
+
+        // Explicit ON clears a persisted opt-out before probing/supplying, so
+        // the poll below is allowed to adopt.
+        SetUseVpn(true);
 
         if (!CanSupply)
         {
@@ -218,6 +230,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             SetStatus("This device cannot supply a WireGuard profile.");
             return;
         }
+
+        SetUseVpn(true);
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var stored = false;
@@ -388,6 +402,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
             var snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
 
+            if (!_useVpn)
+            {
+                // This device opted out (persisted). Do not adopt the exit and
+                // do not tear anything down — stay off. Still read the
+                // snapshot so the status can say that a profile is available
+                // to use, instead of the bare "VPN is off.".
+                _lastError = null;
+                SetEnabledState(false, OffStatus(snapshot));
+                return;
+            }
+
             if (snapshot is null || !snapshot.Enabled)
             {
                 await StopLocalTunnelAsync().ConfigureAwait(false);
@@ -395,7 +420,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 ClearRemoteTransport();
                 SetEnabledState(
                     false,
-                    _lastError ?? (userRequestedOn ? NoExitAvailableStatus(snapshot) : "VPN is off."));
+                    _lastError ?? (userRequestedOn ? NoExitAvailableStatus(snapshot) : OffStatus(snapshot)));
                 return;
             }
 
@@ -492,7 +517,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // A transient directory or carrier error must never send a device
             // that routes through an exit direct. Only an authoritative "off"
             // snapshot or the user's own Off clears the route.
-            if (_weAreExit || _remoteExitHost is not null)
+            if (!_useVpn && !_weAreExit)
+            {
+                // Opted out by choice: a directory hiccup is not news here. The
+                // profile text stays "off" either way.
+                SetEnabledState(false, "VPN is off.");
+            }
+            else if (_weAreExit || _remoteExitHost is not null)
             {
                 // Exit owner (keeps its tunnel dialer) or adopted watcher
                 // (keeps its last route): status only.
@@ -643,28 +674,68 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_attachedToLocalService || !_weAreExit)
-            {
-                try
-                {
-                    await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    _logger.LogInformation(ex, "VPN disable did not reach the local-service");
-                }
-            }
+            // ONLY the supplier that is the exit of the local-service stops the
+            // shared exit. Any other device (e.g. Android TV watching the exit)
+            // only turns itself off: it detaches its own route, persists the
+            // opt-out, and never asks the local-service to disable the exit
+            // the other devices are still using.
+            // Per-Client: every off persists "do not use VPN on this device",
+            // including the owner. A later exit supplied by another device must
+            // not silently switch this device back on.
+            var isExitOwner = _weAreExit && _attachedToLocalService;
+            SetUseVpn(false);
 
-            await StopLocalTunnelAsync().ConfigureAwait(false);
-            ClearExit();
-            ClearRemoteTransport();
+            // Publish the local off state FIRST. The DoH row, the Use-VPN
+            // switch and the status line all read from Enabled/Status via
+            // Changed, so they update immediately instead of after the slow
+            // server disable and the WebSocket carrier stop below.
             _lastError = null;
             Enabled = false;
+            ClearRoute();
             SetStatus("VPN is off.");
+
+            try
+            {
+                if (isExitOwner)
+                {
+                    try
+                    {
+                        await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        _logger.LogInformation(ex, "VPN disable did not reach the local-service");
+                    }
+                }
+
+                await StopLocalTunnelAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                ClearExit();
+                ClearRemoteTransport();
+            }
+
+            // Idempotent: only re-publishes if something above moved it.
+            SetEnabledState(false, "VPN is off.");
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private void SetUseVpn(bool enabled)
+    {
+        _useVpn = enabled;
+        try
+        {
+            _usePreferences?.SaveUseVpn(enabled);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            // Persistence failure must never block the VPN toggle.
+            _logger.LogDebug(ex, "VPN Use preference could not be saved");
         }
     }
 
@@ -765,6 +836,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         snapshot is { HasProfile: true }
             ? "A profile is stored but no device is supplying the exit."
             : "No WireGuard profile available from the local-service.";
+
+    private static string OffStatus(VpnSnapshot? snapshot) =>
+        snapshot is { HasProfile: true }
+            ? "VPN is off. A profile is available to use."
+            : "VPN is off.";
 
     /// <summary>Drop the cached remote exit so the next poll reinstalls its dialer.</summary>
     private void ForgetRemoteExit()

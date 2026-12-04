@@ -374,8 +374,10 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// profile first if it has none). From a device that cannot supply, such as
     /// Android TV, it probes the local-service and adopts the exit another
     /// device runs, or shows why there is none; the switch always snaps back
-    /// when VPN stays off. Turning it off disables the shared exit for every
-    /// device of the local-service, whichever device asks.
+    /// when VPN stays off. Turning it off is per-Client: only the exit owner
+    /// disables the shared exit; any other device just detaches its own route
+    /// and persists "off" (which also flips the DoH row back on immediately
+    /// via <see cref="DnsOverHttpsAvailable"/>).
     /// </summary>
     public bool UseVpnEnabled
     {

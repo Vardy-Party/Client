@@ -38,6 +38,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.TryAddSingleton<VpnClientTransport>();
         services.TryAddSingleton<IVpnClientTransport>(sp => sp.GetRequiredService<VpnClientTransport>());
         services.TryAddSingleton<IVpnProfileStore, InMemoryVpnProfileStore>();
+        services.TryAddSingleton<IVpnUsePreferencesStore, InMemoryVpnUsePreferencesStore>();
         services.TryAddSingleton<IVpnSupplyGate>(_ => new FixedVpnSupplyGate(true));
         services.TryAddSingleton<IVpnRouteTable, UdpRouteTable>();
         services.TryAddSingleton<IVpnLanAddress, RoutedLanAddress>();

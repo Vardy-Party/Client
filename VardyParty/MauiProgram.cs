@@ -248,6 +248,7 @@ public static class MauiProgram
 #if ANDROID || WINDOWS
         builder.Services.AddSingleton<VardyParty.Ports.ISoundPreferencesStore, MauiSoundPreferencesStore>();
         builder.Services.AddSingleton<VardyParty.Ports.IDnsPreferencesStore, MauiDnsPreferencesStore>();
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnUsePreferencesStore, MauiVpnUsePreferencesStore>();
         builder.Services.AddSingleton<VardyParty.Ports.IStreamHealthDataCollectionPreferencesStore, MauiStreamHealthDataCollectionPreferencesStore>();
         builder.Services.AddSingleton<VardyParty.Ports.IStreamHealthClientEnvironment, MauiStreamHealthClientEnvironment>();
         builder.Services.AddSingleton<VardyParty.Ports.IRemoteComputePreferences, MauiRemoteComputePreferences>();

@@ -81,6 +81,11 @@ public static class MauiProgram
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "VardyParty",
                 "vpn-profile.conf")));
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnUsePreferencesStore>(_ =>
+            new VardyParty.Ports.FileVpnUsePreferencesStore(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "VardyParty",
+                "vpn-use-preferences.json")));
         builder.Services.AddVardyPartyHttpClients(apiSettings?.IgnoreSslCertificateErrors ?? false);
 
         builder.Services.AddSingleton<IHomeAssetLocator, LinuxHomeAssetLocator>();

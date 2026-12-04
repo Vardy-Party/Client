@@ -187,7 +187,7 @@ flowchart TD
 
 `POST /vpn/disable` stops forcing clients through the exit. The exit device closes the Mullvad tunnel. The stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again.
 
-Off is a **household** setting: Use VPN means "send every device of this local-service through one exit", so turning it off from any signed-in device, including an Android TV that cannot supply a profile and cannot turn the exit back on, disables the shared exit for every device. The device that asked also clears its own route and latch straight away. A per-device "off for me only" would need a per-device opt-out latch in the coordinator; it is not part of this plan.
+Off is **per-Client**, not household. Turning **Use VPN** off on a device that is watching the exit (e.g. Android TV) only detaches its own route, stays at `VPN is off.` (or `VPN is off. A profile is available to use.` when the local-service holds a profile), flips the DoH row back on immediately, persists "off" for that device, and never calls `POST /vpn/disable` — the shared exit stays up for the other devices. Turning the same switch on again re-adopts the still-live exit. Only the exit owner stops the shared exit: `POST /vpn/disable` stops forcing clients through the exit, the exit device closes the Mullvad tunnel, and the stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again. The persisted per-device opt-out also survives an app restart: a device that turned VPN off does not silently re-adopt when the next complete snapshot arrives.
 
 ## Bundled wireproxy
 

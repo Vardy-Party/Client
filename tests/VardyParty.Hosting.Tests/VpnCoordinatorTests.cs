@@ -193,7 +193,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(ctx.Sut.Enabled);
-        Assert.Equal("VPN is off.", ctx.Sut.Status);
+        Assert.Equal("VPN is off. A profile is available to use.", ctx.Sut.Status);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
         ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
         ctx.Carrier.Verify(c => c.StopAsync(), Times.Once);
@@ -469,6 +469,32 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(sut.Enabled);
+        Assert.Equal("VPN is off. A profile is available to use.", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenVpnIsOff_AndNoProfileIsStored_SaysJustOff()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
         Assert.Equal("VPN is off.", sut.Status);
     }
 
@@ -644,9 +670,10 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public async Task SetEnabled_WhenAWatcherTurnsOff_DisablesTheSharedExitAndClearsTheTransport()
+    public async Task SetEnabled_WhenAWatcherTurnsOff_DoesNotDisableTheSharedExit()
     {
-        // Arrange
+        // Arrange — per-Client semantics: a watcher detaches only itself; the
+        // shared exit stays up for every other device.
         var (sut, transport, directory, carrier) = NewAdoptedWatcher();
         await sut.RefreshAsync();
         Assert.True(transport.IsActive);
@@ -654,12 +681,133 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.SetEnabledAsync(false);
 
-        // Assert — household semantics: Off from any device disables the exit.
-        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        // Assert
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
         Assert.False(transport.IsActive);
         Assert.False(sut.Enabled);
         Assert.Equal("VPN is off.", sut.Status);
         sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenAWatcherTurnsOff_PersistsTheOptOut()
+    {
+        // Arrange
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var (sut, _, _, _) = NewAdoptedWatcher(prefs);
+        await sut.RefreshAsync();
+
+        // Act
+        await sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.False(prefs.LoadUseVpn());
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AfterOptOut_DoesNotReAdoptWhileTheExitIsUp()
+    {
+        // Arrange — the watcher opted out, but the exit is still advertising a
+        // complete enabled snapshot. The poll must not re-adopt it.
+        var (sut, transport, directory, carrier) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        await sut.SetEnabledAsync(false);
+        directory.Invocations.Clear();
+        carrier.Invocations.Clear();
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.Equal("VPN is off. A profile is available to use.", sut.Status);
+        // Read once only to name the available profile; the exit is not adopted.
+        directory.Verify(d => d.GetAsync(It.IsAny<CancellationToken>()), Times.Once);
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetEnabled_True_AfterOptOut_ReAdoptsAndClearsIt()
+    {
+        // Arrange
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var (sut, transport, _, _) = NewAdoptedWatcher(prefs);
+        await sut.RefreshAsync();
+        await sut.SetEnabledAsync(false);
+        Assert.False(prefs.LoadUseVpn());
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert — explicit ON re-adopts the still-live exit and clears the opt-out.
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.True(prefs.LoadUseVpn());
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheDevicePersistedOptOut_StaysOffAcrossRestart()
+    {
+        // Arrange — new process, remembered "off".
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        prefs.SaveUseVpn(false);
+        var (sut, transport, _, carrier) = NewAdoptedWatcher(prefs);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.Equal("VPN is off. A profile is available to use.", sut.Status);
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenTheExitOwnerTurnsOff_DisablesTheSharedExit()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetEnabledAsync(false);
+
+        // Assert — only the owner stops the shared exit.
+        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        Assert.False(ctx.Sut.Enabled);
+        Assert.Equal("VPN is off.", ctx.Sut.Status);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Disable_WhenTheServerDisableIsSlow_PublishesOffFirst()
+    {
+        // Arrange — the DoH row reads Enabled via Changed; it must flip before
+        // the slow local-service disable above completes.
+        var ctx = await SupplyExitAsync();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ctx.Directory.Setup(d => d.DisableAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => gate.Task);
+
+        // Act — start (do not await) the off: it must be visible immediately.
+        var task = ctx.Sut.SetEnabledAsync(false);
+        Assert.False(ctx.Sut.Enabled);
+        Assert.Equal("VPN is off.", ctx.Sut.Status);
+        Assert.False(task.IsCompleted);
+
+        // Assert
+        gate.SetResult();
+        await task;
+        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        Assert.False(ctx.Sut.Enabled);
+        ctx.Sut.Dispose();
     }
 
     [Fact]
@@ -1612,7 +1760,8 @@ public sealed class VpnCoordinatorTests
     /// A device that cannot supply and that sees a complete, enabled snapshot
     /// from another device's exit. Dispose the coordinator at the end of the test.
     /// </summary>
-    private (VpnCoordinator Sut, VpnClientTransport Transport, Mock<IVpnDirectory> Directory, Mock<IVpnCarrierHost> Carrier) NewAdoptedWatcher()
+    private (VpnCoordinator Sut, VpnClientTransport Transport, Mock<IVpnDirectory> Directory, Mock<IVpnCarrierHost> Carrier) NewAdoptedWatcher(
+        IVpnUsePreferencesStore? usePreferences = null)
     {
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
@@ -1635,7 +1784,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            usePreferences: usePreferences);
         return (sut, transport, directory, carrier);
     }
 
