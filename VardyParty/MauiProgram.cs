@@ -301,11 +301,15 @@ public static class MauiProgram
 #if ANDROID
         builder.Services.AddSingleton<VardyParty.Hosting.IVpnTunnelProgram>(_ =>
         {
-            var nativeDir = global::Android.App.Application.Context.ApplicationInfo?.NativeLibraryDir;
+            var context = global::Android.App.Application.Context;
+            var nativeDir = context.ApplicationInfo?.NativeLibraryDir;
             var bundled = string.IsNullOrWhiteSpace(nativeDir)
                 ? null
                 : Path.Combine(nativeDir, "libwireproxy.so");
-            return new VardyParty.Hosting.WireProxyHost(bundled);
+            // Stage the tunnel under FilesDir: Android SELinux lets the app exec
+            // from private storage, not from the extracted native-library folder.
+            var filesDir = context.FilesDir?.AbsolutePath;
+            return new VardyParty.Hosting.WireProxyHost(bundled, workRoot: filesDir);
         });
 #endif
         builder.Services.AddVardyPartyHttpClients(AllowIgnoreSslCertificateErrors(apiSettings));

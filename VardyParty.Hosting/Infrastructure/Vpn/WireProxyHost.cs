@@ -118,6 +118,27 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
     internal static string[] BuildArguments(string configPath) => ["-s", "-c", configPath];
 
+    /// <summary>
+    /// On Android the extracted <c>libwireproxy.so</c> under the native library
+    /// directory is executable from a shell but SELinux denies the same path
+    /// when the app forks it. Copy it into the per-run work directory (app
+    /// private storage) and exec that copy instead. Other platforms keep the
+    /// resolved path.
+    /// </summary>
+    internal static string PrepareLaunchBinary(string sourceBinary, string workDirectory, bool stageBesideConfig)
+    {
+        if (!stageBesideConfig)
+        {
+            return sourceBinary;
+        }
+
+        Directory.CreateDirectory(workDirectory);
+        var staged = Path.Combine(workDirectory, "wireproxy");
+        File.Copy(sourceBinary, staged, overwrite: true);
+        EnsureExecutableOnUnix(staged);
+        return staged;
+    }
+
     public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken)
     {
         Interlocked.Exchange(ref _stopped, 0);
@@ -141,6 +162,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             WorkDirectoryPrefix + Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             + "-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_directory);
+        binary = PrepareLaunchBinary(binary, _directory, OperatingSystem.IsAndroid());
         var configPath = Path.Combine(_directory, "wireproxy.conf");
         var options = new FileStreamOptions
         {
@@ -160,6 +182,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         EnsureExecutableOnUnix(binary);
 
+        var stderr = new StringBuilder(capacity: 512);
         var process = new Process
         {
             StartInfo = new ProcessStartInfo
@@ -167,8 +190,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 FileName = binary,
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardError = false,
-                RedirectStandardOutput = false
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
             }
         };
         foreach (var arg in BuildArguments(configPath))
@@ -176,18 +199,46 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             process.StartInfo.ArgumentList.Add(arg);
         }
 
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (string.IsNullOrEmpty(e.Data))
+            {
+                return;
+            }
+
+            lock (stderr)
+            {
+                if (stderr.Length >= 2_000)
+                {
+                    return;
+                }
+
+                stderr.AppendLine(SanitizeTunnelOutput(e.Data));
+            }
+        };
+        process.OutputDataReceived += (_, _) => { };
+
         if (!process.Start())
         {
             await StopAsync().ConfigureAwait(false);
             throw new InvalidOperationException("The WireGuard tunnel program did not start.");
         }
 
+        process.BeginErrorReadLine();
+        process.BeginOutputReadLine();
+
         _process = process;
         HttpPort = bindPort;
 
         try
         {
-            await WaitForListenerAsync(process, bindPort, cancellationToken).ConfigureAwait(false);
+            await WaitForListenerAsync(process, bindPort, () =>
+            {
+                lock (stderr)
+                {
+                    return stderr.ToString();
+                }
+            }, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -628,14 +679,18 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         }
     }
 
-    private static async Task WaitForListenerAsync(Process process, int port, CancellationToken cancellationToken)
+    private static async Task WaitForListenerAsync(
+        Process process,
+        int port,
+        Func<string> stderrSnapshot,
+        CancellationToken cancellationToken)
     {
         var deadline = DateTimeOffset.UtcNow + ReadyTimeout;
         while (true)
         {
             if (process.HasExited)
             {
-                throw new InvalidOperationException("The WireGuard tunnel program stopped.");
+                throw new InvalidOperationException(StoppedMessage(process, stderrSnapshot()));
             }
 
             if (await CanConnectLoopbackAsync(port, cancellationToken).ConfigureAwait(false))
@@ -650,6 +705,63 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
             await Task.Delay(ReadyPollInterval, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    internal static string StoppedMessage(Process process, string? stderr)
+    {
+        var detail = FormatExitDetail(process, stderr);
+        return string.IsNullOrWhiteSpace(detail)
+            ? "The WireGuard tunnel program stopped."
+            : "The WireGuard tunnel program stopped. " + detail;
+    }
+
+    internal static string FormatExitDetail(Process process, string? stderr)
+    {
+        string? code = null;
+        try
+        {
+            code = "exit " + process.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch (InvalidOperationException)
+        {
+            // The process handle is already gone.
+        }
+
+        var text = SanitizeTunnelOutput(stderr)?.Trim();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return code ?? "";
+        }
+
+        if (text.Length > 240)
+        {
+            text = text[..240].TrimEnd() + "…";
+        }
+
+        return string.IsNullOrWhiteSpace(code) ? text : code + ": " + text;
+    }
+
+    /// <summary>
+    /// Drop anything that looks like a WireGuard private key so stderr never
+    /// reaches the status line or logs with secrets.
+    /// </summary>
+    internal static string? SanitizeTunnelOutput(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].Contains("PrivateKey", StringComparison.OrdinalIgnoreCase))
+            {
+                lines[i] = "PrivateKey = [redacted]";
+            }
+        }
+
+        return string.Join('\n', lines);
     }
 
     private static async Task<bool> CanConnectLoopbackAsync(int port, CancellationToken cancellationToken)
@@ -674,7 +786,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
     private static void EnsureExecutableOnUnix(string binary)
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() && !OperatingSystem.IsAndroid())
         {
             return;
         }
