@@ -319,7 +319,8 @@ public static class MauiProgram
             .ClearProviders()
             .AddDebug()
             .AddConsole()
-            .SetMinimumLevel(LogLevel.Information);
+            .SetMinimumLevel(LogLevel.Information)
+            .AddFilter("System.Net.Http", LogLevel.Warning);
 
 #if WINDOWS
         var windowsLogDir = Path.Combine(

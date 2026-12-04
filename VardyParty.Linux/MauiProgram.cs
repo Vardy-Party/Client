@@ -45,6 +45,7 @@ public static class MauiProgram
             "VardyParty",
             "logs")));
         builder.Logging.SetMinimumLevel(LogLevel.Information);
+        builder.Logging.AddFilter("System.Net.Http", LogLevel.Warning);
 
         builder.Services.AddSingleton<ILeagueFilterPreferencesStore, InMemoryLeagueFilterPreferencesStore>();
         builder.Services.AddVardyParty();
