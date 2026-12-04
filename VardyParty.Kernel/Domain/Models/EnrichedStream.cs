@@ -61,6 +61,18 @@ public class EnrichedStream
     public StreamDeferReason DeferReason { get; set; }
 
     /// <summary>
+    /// True on a <see cref="StreamResolutionStatus.Failed"/> row whose page LocalService
+    /// loaded cleanly and found no player and no stream chips (<c>/mp</c> reason
+    /// <c>no-player</c>). Unlike a transient miss, the orchestrator does not ask that
+    /// page again this session. Never set for infrastructure failures (CDN unreachable,
+    /// 5xx, timeouts), which stay Deferred and keep retrying.
+    /// </summary>
+    public bool ConfirmedEmpty { get; private set; }
+
+    /// <summary>Records the confirmed-empty verdict (see <see cref="ConfirmedEmpty"/>).</summary>
+    public void MarkConfirmedEmpty() => ConfirmedEmpty = true;
+
+    /// <summary>
     /// Returns the quality label shown in the player UI if metadata is available
     /// (e.g., "1080p 60fps"). Never includes bitrate.
     /// </summary>

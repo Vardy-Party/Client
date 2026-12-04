@@ -923,4 +923,119 @@ public sealed class MpHarvestSessionTests
         Assert.True(harvest.IsCompleted);
         Assert.Equal(MpPlayEvent.ReasonNoPlayer, harvest.Reason);
     }
+
+    [Fact]
+    public async Task Apply_NoPlayer_NoChipsNoPlaylist_IsConfirmedEmpty()
+    {
+        // Arrange
+        var harvest = new MpHarvestSession();
+        var seed = harvest.WaitForAsync(null, CancellationToken.None);
+
+        // Act
+        harvest.Apply(new MpPlayEvent
+        {
+            Type = "error",
+            StatusCode = 404,
+            Error = "MP page has no player.",
+            Reason = MpPlayEvent.ReasonNoPlayer
+        });
+
+        // Assert
+        Assert.Null(await seed);
+        Assert.True(harvest.IsConfirmedEmpty);
+    }
+
+    [Fact]
+    public void IsConfirmedEmpty_WhileTheHarvestIsStillRunning_IsFalse()
+    {
+        // Arrange
+        var harvest = new MpHarvestSession();
+
+        // Act
+        var confirmedEmpty = harvest.IsConfirmedEmpty;
+
+        // Assert
+        Assert.False(confirmedEmpty);
+    }
+
+    [Theory]
+    [InlineData(MpPlayEvent.ReasonCaptchaUnsolved, 503)]
+    [InlineData(MpPlayEvent.ReasonCaptchaRunCap, 503)]
+    [InlineData(null, 404)]
+    public async Task Apply_EndedOnAnyOtherMiss_IsNotConfirmedEmpty(string? reason, int statusCode)
+    {
+        // Arrange - only no-player is a verdict on the page; captcha and a plain miss can clear.
+        var harvest = new MpHarvestSession();
+        var seed = harvest.WaitForAsync(null, CancellationToken.None);
+
+        // Act
+        harvest.Apply(new MpPlayEvent
+        {
+            Type = "error",
+            StatusCode = statusCode,
+            Error = "MP page did not yield a playlist.",
+            Reason = reason
+        });
+
+        // Assert
+        Assert.Null(await seed);
+        Assert.False(harvest.IsConfirmedEmpty);
+    }
+
+    [Fact]
+    public async Task Apply_ServerErrorWithNoReason_IsInfrastructureNotConfirmedEmpty()
+    {
+        // Arrange
+        var harvest = new MpHarvestSession();
+        var seed = harvest.WaitForAsync(null, CancellationToken.None);
+
+        // Act
+        harvest.Apply(new MpPlayEvent { Type = "error", StatusCode = 500, Error = "mp play execution failed" });
+
+        // Assert
+        await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => seed);
+        Assert.False(harvest.IsConfirmedEmpty);
+    }
+
+    [Fact]
+    public void Apply_NoPlayerAfterChipsWereListed_IsNotConfirmedEmpty()
+    {
+        // Arrange - the page did list chips, so it is not empty.
+        var harvest = new MpHarvestSession();
+        harvest.Apply(new MpPlayEvent { Type = "chips", Streams = ["Chip A", "Chip B"] });
+
+        // Act
+        harvest.Apply(new MpPlayEvent
+        {
+            Type = "error",
+            StatusCode = 404,
+            Error = "MP page has no player.",
+            Reason = MpPlayEvent.ReasonNoPlayer
+        });
+
+        // Assert
+        Assert.True(harvest.IsCompleted);
+        Assert.False(harvest.IsConfirmedEmpty);
+    }
+
+    [Fact]
+    public void Apply_NoPlayerAfterAPlaylistWasCaptured_IsNotConfirmedEmpty()
+    {
+        // Arrange - a captured playlist means the page played something.
+        var harvest = new MpHarvestSession();
+        harvest.Apply(new MpPlayEvent { Type = "chip", Label = "Chip A", Url = "https://cdn.example.com/live/a.m3u8" });
+
+        // Act
+        harvest.Apply(new MpPlayEvent
+        {
+            Type = "error",
+            StatusCode = 404,
+            Error = "MP page has no player.",
+            Reason = MpPlayEvent.ReasonNoPlayer
+        });
+
+        // Assert
+        Assert.True(harvest.HasPlaylist);
+        Assert.False(harvest.IsConfirmedEmpty);
+    }
 }

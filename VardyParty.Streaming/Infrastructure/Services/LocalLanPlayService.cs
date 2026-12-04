@@ -1013,7 +1013,12 @@ public class LocalLanPlayService(
         return await HandOverAsync(harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>A labeled wait on the harvest, logged as a <c>[probe-timing]</c> chip handover.</summary>
+    /// <summary>
+    /// A labeled wait on the harvest, logged as a <c>[probe-timing]</c> chip handover.
+    /// A page LocalService confirmed empty (<c>no-player</c>, no chips, no playlist) answers
+    /// with an empty response flagged <see cref="M3U8Response.ConfirmedEmpty"/> instead of a
+    /// bare <c>null</c>, so the resolver can tell it from a transient miss.
+    /// </summary>
     private async Task<M3U8Response?> HandOverAsync(
         MpHarvestSession harvest,
         string streamUrl,
@@ -1021,6 +1026,14 @@ public class LocalLanPlayService(
         CancellationToken cancellationToken)
     {
         var response = await harvest.WaitForAsync(label, cancellationToken).ConfigureAwait(false);
+        if (response is null && harvest.IsConfirmedEmpty)
+        {
+            logger.LogInformation(
+                "[LocalLanPlay] {Page} is confirmed empty (reason {Reason}); no player and no chips",
+                ProbeTimingLog.Host(streamUrl), harvest.Reason);
+            return M3U8Response.ForConfirmedEmptyPage();
+        }
+
         if (!string.IsNullOrWhiteSpace(label) && response is not null)
         {
             Timing.Log(logger, "chip-handover",

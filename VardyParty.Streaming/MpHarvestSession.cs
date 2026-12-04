@@ -127,6 +127,20 @@ public sealed class MpHarvestSession
     public string? Reason => _reason;
 
     /// <summary>
+    /// The harvest ended on LocalService's <see cref="MpPlayEvent.ReasonNoPlayer"/> verdict
+    /// with no chips listed and no playlist captured: the page loaded cleanly and has
+    /// nothing to play. Scoped to <c>no-player</c> only. Captcha reasons, 5xx, timeouts and
+    /// an unreachable service are not confirmed-empty (they are transient or infrastructure)
+    /// and a harvest that faulted is never confirmed-empty.
+    /// </summary>
+    public bool IsConfirmedEmpty =>
+        _done
+        && _fault is null
+        && string.Equals(_reason, MpPlayEvent.ReasonNoPlayer, StringComparison.Ordinal)
+        && !HasPlaylist
+        && Streams.Count == 0;
+
+    /// <summary>
     /// Set when the harvest ended on infrastructure (service unreachable, our
     /// timeout, a 5xx, MP disabled). Waiters without a playlist throw it
     /// instead of seeing <c>null</c>, which would read as "no playlist".
