@@ -241,20 +241,26 @@ namespace VardyParty.Platforms.Android
         public IDataSource CreateDataSource() => new ManagedHttpDataSource(_http, _headers);
 
         /// <summary>
-        /// Prefer managed DoH-aware HTTP when the fallback preference is on;
-        /// otherwise the existing header-injecting Android data source.
+        /// Prefer managed HTTP when DoH fallback or VPN is on. When VPN is on,
+        /// never fall back to the Java data source (which bypasses the tunnel).
         /// </summary>
         public static IDataSourceFactory CreateForPlayback(
             IDictionary<string, string?> headers,
-            bool dnsOverHttpsFallbackEnabled)
+            bool dnsOverHttpsFallbackEnabled,
+            bool vpnEnabled = false)
         {
-            if (!dnsOverHttpsFallbackEnabled)
+            if (!dnsOverHttpsFallbackEnabled && !vpnEnabled)
                 return new HeaderInjectingDataSourceFactory(headers);
 
             var services = VardyParty.AppServiceProvider.ServiceProvider;
             var factory = services?.GetService(typeof(IHttpClientFactory)) as IHttpClientFactory;
             if (factory is null)
+            {
+                if (vpnEnabled)
+                    throw new InvalidOperationException("VPN media HTTP client is unavailable.");
+
                 return new HeaderInjectingDataSourceFactory(headers);
+            }
 
             var http = factory.CreateClient(PlaybackHttpClients.Media);
             return new ManagedHttpDataSourceFactory(http, headers);

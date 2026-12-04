@@ -66,17 +66,64 @@ public sealed class PlaybackChromePresenter
     private readonly Func<Task>? _requestNext;
     private readonly Func<Task>? _requestPrevious;
     private readonly Action? _cleanupPool;
+    private readonly VpnReconnectToastPolicy? _toastBlock;
 
+    /// <param name="toastBlock">
+    /// While this policy's "VPN reconnecting" toast is visible, the stream
+    /// toast is neither requested nor shown (see <see cref="ApplyToastBlock"/>).
+    /// </param>
     public PlaybackChromePresenter(
         Func<string, CancellationToken, Task>? reportBadStream = null,
         Func<Task>? requestNext = null,
         Func<Task>? requestPrevious = null,
-        Action? cleanupPool = null)
+        Action? cleanupPool = null,
+        VpnReconnectToastPolicy? toastBlock = null)
     {
         _reportBadStream = reportBadStream;
         _requestNext = requestNext;
         _requestPrevious = requestPrevious;
         _cleanupPool = cleanupPool;
+        _toastBlock = toastBlock;
+    }
+
+    /// <summary>
+    /// Another toast (the "VPN reconnecting" one) owns the screen, so the
+    /// stream toast must not show. Chrome only: the switch / recovery state
+    /// itself is untouched.
+    /// </summary>
+    public bool IsStreamToastBlocked => _toastBlock?.BlocksOtherToasts == true;
+
+    /// <summary>
+    /// Hosts call this (on the UI thread) when
+    /// <see cref="VpnReconnectToastPolicy.VisibilityChanged"/> fires. Blocking
+    /// cancels a visible stream toast outright (even one held while awaiting
+    /// playable content); unblocking brings back a toast that is still owed
+    /// because the stream is still opening / recovering / switching / in error.
+    /// A toast that merely auto-hid is not re-shown.
+    /// </summary>
+    public void ApplyToastBlock()
+    {
+        if (IsStreamToastBlocked)
+        {
+            if (!IsStreamToastVisible)
+            {
+                return;
+            }
+
+            IsStreamToastVisible = false;
+            StreamToastDismissed?.Invoke(this, EventArgs.Empty);
+            RaiseStateChanged();
+            return;
+        }
+
+        if (ShouldHoldStreamToast
+            && StreamToast is { Total: > 0 }
+            && !IsStreamToastVisible)
+        {
+            IsStreamToastVisible = true;
+            StreamToastRequested?.Invoke(this, StreamToast);
+            RaiseStateChanged();
+        }
     }
 
     public bool IsMenuVisible { get; private set; }
@@ -110,9 +157,11 @@ public sealed class PlaybackChromePresenter
 
     /// <summary>
     /// While awaiting playable content, hosts must keep switch feedback visible
-    /// (no auto-hide). Video-info still suppresses the toast layer.
+    /// (no auto-hide). Video-info still suppresses the toast layer, and so
+    /// does the "VPN reconnecting" toast (<see cref="IsStreamToastBlocked"/>).
     /// </summary>
-    public bool ShouldHoldStreamToast => IsAwaitingPlayableContent && !IsVideoInfoVisible;
+    public bool ShouldHoldStreamToast =>
+        IsAwaitingPlayableContent && !IsVideoInfoVisible && !IsStreamToastBlocked;
 
     public event EventHandler? StateChanged;
     public event EventHandler<StreamToastModel>? StreamToastRequested;
@@ -128,7 +177,8 @@ public sealed class PlaybackChromePresenter
 
         if (ShouldHoldStreamToast
             && StreamToast is { Total: > 0 }
-            && !IsStreamToastVisible)
+            && !IsStreamToastVisible
+            && !IsStreamToastBlocked)
         {
             IsStreamToastVisible = true;
             StreamToastRequested?.Invoke(this, StreamToast);
@@ -191,7 +241,7 @@ public sealed class PlaybackChromePresenter
         // playable content. Height/name-only updates refresh Text in place
         // (via StateChanged) without re-requesting the toast, so the 10s timer
         // keeps running. Do not re-show a toast that already auto-hid.
-        if (info.Total > 0 && !IsVideoInfoVisible)
+        if (info.Total > 0 && !IsVideoInfoVisible && !IsStreamToastBlocked)
         {
             if (indexChanged || ShouldHoldStreamToast)
             {

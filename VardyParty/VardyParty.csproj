@@ -551,4 +551,6 @@
         <Message Text="[LOCAL BUILD] Synced patched appsettings.json into $(_MauiAssetAppSettings)" Importance="high" />
     </Target>
 
+    <Import Project="..\Directory.WireProxy.targets" />
+
 </Project>

@@ -210,17 +210,18 @@ public class ApiService(
                     throw;
                 }
                 catch (HttpRequestException ex) when (attempt <= _maxRetries &&
-                                                      ex.StatusCode == HttpStatusCode.InternalServerError)
+                                                      IsSystemDownStatus(ex.StatusCode))
                 {
-                    logger.LogWarning(ex, "[Api] Attempt {Attempt} failed with HTTP 500, retrying...", attempt);
+                    logger.LogWarning(ex, "[Api] Attempt {Attempt} failed with HTTP {StatusCode}, retrying...", attempt, (int)ex.StatusCode!.Value);
                     lastException = ex;
                     await Task.Delay(delay);
                     delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
                 }
-                catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.InternalServerError)
+                catch (HttpRequestException ex) when (IsSystemDownStatus(ex.StatusCode))
                 {
-                    logger.LogError(ex, "[Api] Failed to fetch games after {Attempt} attempts - HTTP 500", attempt);
-                    throw new ApiSystemDownException("Games API returned HTTP 500 after all retries", ex);
+                    var code = (int)ex.StatusCode!.Value;
+                    logger.LogError(ex, "[Api] Failed to fetch games after {Attempt} attempts - HTTP {StatusCode}", attempt, code);
+                    throw new ApiSystemDownException($"Games API returned HTTP {code} after all retries", ex);
                 }
                 catch (Exception ex) when (attempt <= _maxRetries)
                 {
@@ -228,6 +229,16 @@ public class ApiService(
                     lastException = ex;
                     await Task.Delay(delay);
                     delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
+                }
+                catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
+                {
+                    // Not an empty night: nothing answered. An empty board here
+                    // is what the homepage renders as "no games" while the
+                    // service is simply unreachable (for example a blocked
+                    // VPN route). Surface it so the caller keeps its board
+                    // and shows a banner.
+                    logger.LogError(ex, "[Api] Games API unreachable after {Attempt} attempts", attempt);
+                    throw new ApiUnreachableException("Games API could not be reached after all retries", ex);
                 }
                 catch (Exception ex)
                 {
@@ -239,6 +250,10 @@ public class ApiService(
         catch (ApiSystemDownException)
         {
             // Re-throw to allow caller to handle
+            throw;
+        }
+        catch (ApiUnreachableException)
+        {
             throw;
         }
         catch (ApiUnauthorizedException)
@@ -328,6 +343,12 @@ public class ApiService(
             }
         }
     }
+
+    private static bool IsSystemDownStatus(HttpStatusCode? statusCode) =>
+        statusCode is HttpStatusCode.InternalServerError
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout;
 
     /// <summary>
     /// The games API emits Z-suffixed UTC timestamps, so <see cref="Game.Start"/>

@@ -161,6 +161,18 @@ public class EnrichedGameService(
                 logger.LogError(ex, "[Enriched] API system is down");
                 _errorSubject.OnNext("The system is down right now. Try again later");
             }
+            catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
+            {
+                // Nothing answered (connect/socket failure, timeout, or a
+                // blocked VPN route). Same rule as unauthorized/forbidden:
+                // keep the last good board, never publish an empty one, and
+                // say so. The next successful fetch clears the banner.
+                logger.LogWarning(ex, "[Enriched] Games API unreachable; leaving the current board in place");
+                lock (_publishLock)
+                {
+                    _errorSubject.OnNext(GamesServiceBanner.Unreachable);
+                }
+            }
             catch (Exception ex)
             {
                 logger.LogError(ex, "[Enriched] Background API fetch failed");

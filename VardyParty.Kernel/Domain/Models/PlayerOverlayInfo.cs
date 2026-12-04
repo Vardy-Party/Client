@@ -23,4 +23,8 @@ public class PlayerOverlayInfo
     public string? M3u8Url { get; init; }
     public string? RefererUrl { get; init; }
     public string? Title { get; init; }
+    /// <summary>Whether client traffic is routed through the WireGuard exit. Null when unknown.</summary>
+    public bool? VpnEnabled { get; init; }
+    /// <summary>Exit location from the geo probe, e.g. <c>Marseille, France</c>; null until a probe lands.</summary>
+    public string? Location { get; init; }
 }

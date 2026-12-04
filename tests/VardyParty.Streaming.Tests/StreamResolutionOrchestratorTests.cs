@@ -2676,6 +2676,165 @@ public class StreamResolutionOrchestratorTests
         Assert.Null(second.ResolvedM3U8Url);
     }
 
+    [Fact]
+    public async Task Sweep_ConfirmedEmptyV2Page_IsAskedOnce_AndStartAsyncEndsWithNoWorkingStreams()
+    {
+        // Arrange — one v2/MP page. LocalService loaded it cleanly and found no player and no chips.
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 18, 0, 0, DateTimeKind.Utc);
+        var mpPage = BuildMpPage("https://streams.example.test/mp-alpha");
+        var confirmedEmpty = FailedStream(mpPage.Url, string.Empty);
+        confirmedEmpty.MarkConfirmedEmpty();
+        ArrangeCommon(game, mpPage);
+        var firstRowAccepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolverCalls = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> _, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                Interlocked.Increment(ref resolverCalls);
+                return YieldThenWait(confirmedEmpty, null, firstRowAccepted, releaseFirstPass.Task, ct);
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddHours(1);
+        // Every live-ask wait holds until the first pass has accepted the verdict, so the
+        // priority ask cannot race it; the sweeps then run with no wait at all.
+        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        {
+            await firstRowAccepted.Task.WaitAsync(ct);
+            releaseFirstPass.TrySetResult();
+        };
+
+        // Act — no cancel token: the session must end by itself.
+        var outcome = await sut
+            .StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object)
+            .WaitAsync(AsyncWait.HangGuard);
+
+        // Assert — the page was asked once (the first pass), never re-asked by either live ask.
+        Assert.True(outcome.NoWorkingStreams);
+        Assert.Equal(1, Volatile.Read(ref resolverCalls));
+    }
+
+    [Fact]
+    public async Task Sweep_PlainFailedV2Page_StaysOnTheScanPathAndIsAskedAgain()
+    {
+        // Arrange — the same v2/MP page, but the miss is not a confirmed-empty verdict
+        // (a transient or unexplained miss). The sweep must keep asking it.
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 18, 0, 0, DateTimeKind.Utc);
+        var mpPage = BuildMpPage("https://streams.example.test/mp-alpha");
+        var plainMiss = FailedStream(mpPage.Url, string.Empty);
+        ArrangeCommon(game, mpPage);
+        var resolverCalls = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns(() =>
+            {
+                Interlocked.Increment(ref resolverCalls);
+                return YieldRelease(plainMiss);
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddHours(1);
+        sut.LiveRefreshDelayAsync = (_, _) => Task.CompletedTask;
+        using var stop = new CancellationTokenSource();
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, stop.Token);
+        var askedAgain = await AsyncWait.UntilAsync(() => Volatile.Read(ref resolverCalls) >= 3);
+        stop.Cancel();
+        // Cancelling can land while the first pass is still enumerating, which surfaces as a cancel.
+        await Record.ExceptionAsync(() => startTask.WaitAsync(AsyncWait.HangGuard));
+
+        // Assert
+        Assert.True(askedAgain, "an unflagged miss must keep being re-asked");
+    }
+
+    [Fact]
+    public async Task PriorityAsk_ConfirmedEmptyV2Page_IsNotAskedAgain_WhileOtherPagesKeepScanning()
+    {
+        // Arrange — the first pass is held on an FB row. The priority ask probes the v2/MP page once,
+        // and LocalService answers "no player, no chips".
+        var (game, _) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 18, 0, 0, DateTimeKind.Utc);
+        var mpPage = BuildMpPage("https://streams.example.test/mp-alpha");
+        var fbPage = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/fb-north")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, "Channel North")
+            .Create();
+        var mpConfirmedEmpty = FailedStream(mpPage.Url, string.Empty);
+        mpConfirmedEmpty.MarkConfirmedEmpty();
+        var fbFailed = FailedStream(fbPage.Url, "Channel North");
+        _fixture.Inject<IStreamSwitchingService>(_fixture.Create<StreamSwitchingService>());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, mpPage).Create(),
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, fbPage).Create()
+            ]);
+        var mpAsks = 0;
+        var fbAsks = 0;
+        var releaseFirstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mpVerdictConsumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                if (rows.Count > 1)
+                    return YieldThenWait(fbFailed, null, new TaskCompletionSource(), releaseFirstPass.Task, ct);
+
+                if (rows[0].Url == mpPage.Url)
+                {
+                    Interlocked.Increment(ref mpAsks);
+                    // Signals once the orchestrator has consumed (and recorded) the verdict.
+                    return YieldThenWait(mpConfirmedEmpty, null, mpVerdictConsumed, Task.CompletedTask, ct);
+                }
+
+                Interlocked.Increment(ref fbAsks);
+                return YieldRelease(fbFailed);
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddHours(1);
+        sut.LiveRefreshDelayAsync = (_, _) => Task.CompletedTask;
+        using var stop = new CancellationTokenSource();
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, stop.Token);
+        await mpVerdictConsumed.Task.WaitAsync(AsyncWait.HangGuard);
+        releaseFirstPass.TrySetResult();
+        var sweepKeptScanning = await AsyncWait.UntilAsync(() => Volatile.Read(ref fbAsks) >= 3);
+        stop.Cancel();
+        await Record.ExceptionAsync(() => startTask.WaitAsync(AsyncWait.HangGuard));
+
+        // Assert — the confirmed-empty page was asked once, by the priority ask. The sweeps went on asking the
+        // other page, so only the verdict stopped the v2/MP page.
+        Assert.True(sweepKeptScanning, "the sweep stopped asking the other page");
+        Assert.Equal(1, Volatile.Read(ref mpAsks));
+    }
+
+    private StreamModel BuildMpPage(string url) =>
+        _fixture.Build<StreamModel>()
+            .With(s => s.Url, url)
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .With(s => s.Channel, string.Empty)
+            .Create();
+
     private (Game Game, EnrichedStream Enriched) BuildGameAndHealthyStream()
     {
         var game = _fixture.Build<Game>()

@@ -248,6 +248,7 @@ public static class MauiProgram
 #if ANDROID || WINDOWS
         builder.Services.AddSingleton<VardyParty.Ports.ISoundPreferencesStore, MauiSoundPreferencesStore>();
         builder.Services.AddSingleton<VardyParty.Ports.IDnsPreferencesStore, MauiDnsPreferencesStore>();
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnUsePreferencesStore, MauiVpnUsePreferencesStore>();
         builder.Services.AddSingleton<VardyParty.Ports.IStreamHealthDataCollectionPreferencesStore, MauiStreamHealthDataCollectionPreferencesStore>();
         builder.Services.AddSingleton<VardyParty.Ports.IStreamHealthClientEnvironment, MauiStreamHealthClientEnvironment>();
         builder.Services.AddSingleton<VardyParty.Ports.IRemoteComputePreferences, MauiRemoteComputePreferences>();
@@ -294,14 +295,32 @@ public static class MauiProgram
         builder.Services.AddSingleton<Auth0AuthService>();
         builder.Services.AddSingleton<IAuthTokenProvider>(sp => sp.GetRequiredService<Auth0AuthService>());
         builder.Services.AddSingleton<IAuthLoginService>(sp => sp.GetRequiredService<Auth0AuthService>());
+#if ANDROID || WINDOWS
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnProfileStore, MauiVpnProfileStore>();
+#endif
+#if ANDROID
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnTunnelProgram>(_ =>
+        {
+            var nativeDir = global::Android.App.Application.Context.ApplicationInfo?.NativeLibraryDir;
+            var bundled = string.IsNullOrWhiteSpace(nativeDir)
+                ? null
+                : Path.Combine(nativeDir, "libwireproxy.so");
+            return new VardyParty.Hosting.WireProxyHost(bundled);
+        });
+#endif
         builder.Services.AddVardyPartyHttpClients(AllowIgnoreSslCertificateErrors(apiSettings));
+        // iOS and Mac Catalyst cannot run the tunnel program, so they never supply.
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(
+            _ => new VardyParty.Hosting.FixedVpnSupplyGate(
+                !IsTv && !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()));
 
         // Configure logging for all builds to diagnose startup issues
         builder.Logging
             .ClearProviders()
             .AddDebug()
             .AddConsole()
-            .SetMinimumLevel(LogLevel.Information);
+            .SetMinimumLevel(LogLevel.Information)
+            .AddFilter("System.Net.Http", LogLevel.Warning);
 
 #if WINDOWS
         var windowsLogDir = Path.Combine(
@@ -330,6 +349,10 @@ public static class MauiProgram
 
         // Start LAN local-service availability monitoring at startup.
         app.Services.GetService<ILocalLanServiceAvailabilityMonitor>()?.Start();
+
+        // Start the VPN watcher once for the process (not from a view model
+        // constructor). The first poll runs immediately.
+        app.Services.GetService<VardyParty.Ports.IVpnCoordinator>()?.Start();
 
         return app;
     }

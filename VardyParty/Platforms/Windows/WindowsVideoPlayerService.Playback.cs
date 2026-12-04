@@ -115,6 +115,9 @@ namespace VardyParty.Platforms.Windows
                     try { healthyStreamsSubscription?.Dispose(); } catch { }
                     try { currentIndexSubscription?.Dispose(); } catch { }
                     try { gamesSubscription?.Dispose(); } catch { }
+                    try { if (geoProbeUpdatedHandler is not null) geoProbe?.Updated -= geoProbeUpdatedHandler; } catch { }
+                    geoProbeUpdatedHandler = null;
+                    geoProbe = null;
                     try { streamInfoHideTimer?.Stop(); } catch { }
                     StopTickerScroll();
                     if (naturalVideoSizeChangedHandler != null)
@@ -1029,8 +1032,10 @@ namespace VardyParty.Platforms.Windows
                     try
                     {
                         chrome.SetContentState(PlaybackChromeContentState.Switching);
-                        ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(message, null));
-                        if (!chrome.IsVideoInfoVisible)
+                        // "VPN reconnecting" owns the screen: this status toast is dropped, not delayed.
+                        if (!VpnToastBlocksOtherToasts)
+                            ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(message, null));
+                        if (!chrome.IsVideoInfoVisible && !VpnToastBlocksOtherToasts)
                         {
                             streamInfoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
                             streamInfoHideTimer?.Stop();

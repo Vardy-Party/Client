@@ -105,6 +105,55 @@ public class LocalLanPlayServiceMpInfrastructureTests
     }
 
     [Fact]
+    public async Task MpNdjsonNoPlayer_IsAConfirmedEmptyPage_FlaggedOnTheResponse()
+    {
+        // Arrange - LocalService loaded the page and found no player and no chips.
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""")),
+            out _);
+
+        // Act
+        var result = await ResolveMp(service);
+
+        // Assert - an empty answer the resolver can tell from a transient miss.
+        Assert.NotNull(result);
+        Assert.True(result.ConfirmedEmpty);
+        Assert.True(string.IsNullOrWhiteSpace(result.Url));
+    }
+
+    [Theory]
+    [InlineData("""{"type":"error","statusCode":503,"error":"MP blocked by captcha: still challenged","reason":"captcha-unsolved"}""")]
+    [InlineData("""{"type":"error","statusCode":404,"error":"M3U8 not captured from MP page."}""")]
+    public async Task MpNdjsonOtherMisses_AreNotConfirmedEmpty(string errorLine)
+    {
+        // Arrange - a captcha or a plain not-captured miss can clear on a later ask.
+        var service = CreateService((_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK, errorLine)), out _);
+
+        // Act
+        var result = await ResolveMp(service);
+
+        // Assert
+        Assert.True(result is null || !result.ConfirmedEmpty);
+    }
+
+    [Fact]
+    public async Task MpNdjson500_IsStillInfrastructure_NotConfirmedEmpty()
+    {
+        // Arrange
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"error","statusCode":500,"error":"mp play execution failed"}""")),
+            out _);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
+
+        // Assert - transient failures keep their Deferred / retry path.
+        Assert.Equal(LocalServiceUnavailableReason.ServiceError, ex.Reason);
+    }
+
+    [Fact]
     public async Task Mp404_IsAGenuineMiss_Null()
     {
         var service = CreateService(

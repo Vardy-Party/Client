@@ -70,6 +70,41 @@ namespace VardyParty.Platforms.Android
             }
         }
 
+        /// <summary>
+        /// VPN state for the video-info overlay. Null when the coordinator cannot
+        /// be resolved — the overlay then omits the line.
+        /// </summary>
+        private static bool? ReadVpnEnabled()
+        {
+            try
+            {
+                var vpn = VardyParty.AppServiceProvider.ServiceProvider
+                    ?.GetService(typeof(VardyParty.Ports.IVpnCoordinator))
+                    as VardyParty.Ports.IVpnCoordinator;
+                return vpn?.Enabled;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static VardyParty.Ports.IGeoLocationProbe? ResolveGeoProbe()
+        {
+            try
+            {
+                return VardyParty.AppServiceProvider.ServiceProvider
+                    ?.GetService(typeof(VardyParty.Ports.IGeoLocationProbe))
+                    as VardyParty.Ports.IGeoLocationProbe;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string? ReadGeoLabel() => ResolveGeoProbe()?.Current?.Label;
+
         private PlayerOverlayInfo? BuildOverlayInfoFromCurrentStream()
         {
             try
@@ -109,7 +144,9 @@ namespace VardyParty.Platforms.Android
                         _videoWidth is > 0 && _videoHeight is > 0
                             ? $"{_videoWidth}x{_videoHeight}"
                             : probedResolution),
-                    Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current.Stream)
+                    Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current.Stream),
+                    VpnEnabled = ReadVpnEnabled(),
+                    Location = ReadGeoLabel()
                 };
             }
             catch (Exception ex)
@@ -339,6 +376,8 @@ namespace VardyParty.Platforms.Android
                     _streamToastView.Visibility = global::Android.Views.ViewStates.Gone;
             }
             catch (Exception ex) { LogIgnored("DismissStreamToast", ex); }
+            // Kick the geo probe; the Updated handler re-renders when it lands.
+            _ = ResolveGeoProbe()?.EnsureFreshAsync();
             EnsureChrome().ShowVideoInfo();
         }
 
@@ -409,6 +448,18 @@ namespace VardyParty.Platforms.Android
                 SourceLabel = sourceLabel,
                 Title = channel
             }, _streamSwitchInProgress);
+
+            // "VPN reconnecting" owns the screen: the stream toast is cancelled
+            // and blocked (never queued). The presenter has already declined to
+            // hold it; keep this head from showing it on its own.
+            if (chrome.IsStreamToastBlocked)
+            {
+                _lastToastIndex = index;
+                _lastToastTotal = total;
+                RemoveCallback(_streamToastHandler, _streamToastRunnable);
+                _streamToastView.Visibility = global::Android.Views.ViewStates.Gone;
+                return;
+            }
 
             var toastText = chrome.StreamToast?.Text
                 ?? PlayerOverlayFormatter.FormatStreamToast(index, total, resolution, sourceLabel, channel);

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -9,6 +11,7 @@ using Microsoft.Maui.Controls;
 using Moq;
 using VardyParty.Catalog;
 using VardyParty.HomeUi;
+using VardyParty.HomeUi.Views;
 using VardyParty.Kernel;
 using VardyParty.Ports;
 using VardyParty.Presentation;
@@ -965,7 +968,489 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.False(remote.ShareEnabled);
     }
 
-    private HomeViewModel NewShell(SettingsRemote remote)
+    [Fact]
+    public async Task UseVpn_WhenTurnedOn_AsksTheCoordinator()
+    {
+        // Arrange
+        var vpn = new SettingsVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.UseVpnEnabled = true;
+        await vpn.EnableCompleted.Task;
+
+        // Assert
+        Assert.Equal(1, vpn.EnableCalls);
+        Assert.True(vpn.LastEnabled);
+    }
+
+    [Fact]
+    public void UseVpn_WhenTheProfileCannotBeRead_SetsAStatusWithoutTheFile()
+    {
+        // Arrange
+        var sut = NewShell(new SettingsRemote(), new SettingsVpn());
+
+        // Act
+        sut.NoteVpnProfileUnreadable();
+
+        // Assert
+        Assert.Equal("The WireGuard profile could not be read.", sut.VpnStatus);
+        Assert.True(sut.HasVpnStatus);
+        Assert.DoesNotContain("PrivateKey", sut.VpnStatus, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UseVpn_ProfileFile_ReadsAConfFromTheStream()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(conf));
+
+        // Act
+        var text = await VpnProfileFile.ReadAsync(stream);
+
+        // Assert
+        Assert.Contains("[Interface]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("FullPath", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UseVpn_WhenTheCoordinatorAsksForAProfile_RaisesTheRequest()
+    {
+        // Arrange
+        var vpn = new SettingsVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var raised = 0;
+        sut.VpnProfileRequested += () => raised++;
+
+        // Act
+        vpn.AskForProfile();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(1, raised);
+    }
+
+    [Fact]
+    public void DnsOverHttps_VpnOff_SeesAvailable_ToggleOn()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        var available = sut.DnsOverHttpsAvailable;
+        var note = sut.DnsOverHttpsNote;
+        var opacity = sut.DnsOverHttpsOpacity;
+
+        // Assert — VPN off: the toggle applies and stays enabled.
+        Assert.True(available);
+        Assert.Contains("system DNS", note, StringComparison.Ordinal);
+        Assert.Equal(1.0, opacity);
+    }
+
+    [Fact]
+    public void DnsOverHttps_VpnOn_ShowsUnavailable_ExplanatoryNote()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        var available = sut.DnsOverHttpsAvailable;
+        var note = sut.DnsOverHttpsNote;
+        var opacity = sut.DnsOverHttpsOpacity;
+
+        // Assert — VPN on: DoH never runs (tunnel DNS covers internet names).
+        // The row is dimmed but still focusable for the TV D-pad chain.
+        Assert.False(available);
+        Assert.Contains("VPN", note, StringComparison.Ordinal);
+        Assert.Equal(0.45, opacity);
+    }
+
+    [Fact]
+    public void DnsOverHttps_VpnToggle_RaisesAvailability_OnFlush()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — the settings switch re-evaluates with the new VPN state.
+        Assert.False(sut.DnsOverHttpsAvailable);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsAvailable), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsNote), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsOpacity), raised);
+    }
+
+    [Fact]
+    public void DnsOverHttps_VpnToggle_TurnsOff_A_AndRestoresOnFlipOff()
+    {
+        // Arrange — the stored preference is on before any VPN activity
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act — VPN on
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — switch turns off while disabled; stored pref untouched
+        Assert.False(sut.DnsOverHttpsFallbackEnabled);
+        Assert.False(sut.DnsOverHttpsAvailable);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsAvailable), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsFallbackEnabled), raised);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsNote), raised);
+
+        // Act — VPN off again
+        raised.Clear();
+        vpn.Enabled = false;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — toggle re-enables at its original setting
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+        Assert.True(sut.DnsOverHttpsAvailable);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsFallbackEnabled), raised);
+    }
+
+    [Fact]
+    public void DnsOverHttps_WhileVpnIsOn_IgnoresToggles_AndThePreferenceReappearsWhenVpnTurnsOff()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act — the user flips the dimmed switch while VPN is on
+        sut.DnsOverHttpsFallbackEnabled = false;
+        var shownWhileOn = sut.DnsOverHttpsFallbackEnabled;
+        vpn.Enabled = false;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert — the toggle was ignored (the switch is told to snap back),
+        // so the stored preference is still on once VPN is off.
+        Assert.False(shownWhileOn);
+        Assert.Contains(nameof(HomeViewModel.DnsOverHttpsFallbackEnabled), raised);
+        Assert.True(sut.DnsOverHttpsFallbackEnabled);
+    }
+
+    [Fact]
+    public void ServiceError_WhenTheGamesServiceIsUnreachable_AndVpnIsOn_ShowsTheVpnWording()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(HomeViewModel.UnreachableWhileVpnOn, sut.ErrorMessage);
+        Assert.True(sut.HasError);
+        Assert.Contains("VPN", sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenTheGamesServiceIsUnreachable_AndVpnIsOff_ShowsTheGenericWording()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(GamesServiceBanner.Unreachable, sut.ErrorMessage);
+        Assert.DoesNotContain("VPN", sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenNoVpnCoordinatorExists_ShowsTheGenericWording()
+    {
+        // Arrange
+        var sut = NewShell(new SettingsRemote(), vpn: null);
+
+        // Act
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(GamesServiceBanner.Unreachable, sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenVpnTurnsOffWhileTheBannerIsUp_RewordsItInPlace()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+        Assert.Equal(HomeViewModel.UnreachableWhileVpnOn, sut.ErrorMessage);
+
+        // Act
+        vpn.Enabled = false;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(GamesServiceBanner.Unreachable, sut.ErrorMessage);
+        Assert.True(sut.HasError);
+    }
+
+    [Fact]
+    public void ServiceError_WhenVpnTurnsOnWhileTheBannerIsUp_RewordsItInPlace()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = false };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Act
+        vpn.Enabled = true;
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(HomeViewModel.UnreachableWhileVpnOn, sut.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServiceError_WhenTheServiceRecovers_ClearsTheBanner_AndAVpnChangeDoesNotBringItBack()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Act
+        sut.SetServiceError(null);
+        sut.FlushPendingApply();
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(string.Empty, sut.ErrorMessage);
+        Assert.False(sut.HasError);
+    }
+
+    [Fact]
+    public void ServiceError_ForAnyOtherMessage_IsNeverReworded_WhateverTheVpnState()
+    {
+        // Arrange
+        var vpn = new DnsVpnFake { Enabled = true };
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var message = _fixture.Create<string>();
+
+        // Act
+        sut.SetServiceError(message);
+        sut.FlushPendingApply();
+        vpn.RaiseChanged();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(message, sut.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task UseVpn_WhenTheProbeLeavesVpnOff_ReRaisesTheSwitch()
+    {
+        // Arrange — a device that cannot supply (Android TV): turning the
+        // switch on probes the local-service, finds no exit, and Enabled stays
+        // false. The two-way-bound switch must be told to snap back.
+        var vpn = new ProbingVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act
+        sut.UseVpnEnabled = true;
+        await vpn.ProbeCompleted.Task;
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.False(sut.UseVpnEnabled);
+        Assert.Contains(nameof(HomeViewModel.UseVpnEnabled), raised);
+        Assert.Equal("No WireGuard profile available from the local-service.", sut.VpnStatus);
+    }
+
+    private Mock<IVpnCoordinator> CoordinatorIn(VpnConnectionState state, bool enabled)
+    {
+        var vpn = _fixture.GetMock<IVpnCoordinator>();
+        vpn.SetupGet(v => v.ConnectionState).Returns(state);
+        vpn.SetupGet(v => v.Enabled).Returns(enabled);
+        vpn.SetupGet(v => v.Status).Returns("");
+        return vpn;
+    }
+
+    [Theory]
+    [InlineData(VpnConnectionState.Connected, true, false)]
+    [InlineData(VpnConnectionState.Reconnecting, false, true)]
+    [InlineData(VpnConnectionState.Off, false, false)]
+    public void VpnIndicator_FollowsTheCoordinatorState(
+        VpnConnectionState state, bool connected, bool notConnected)
+    {
+        // Arrange
+        var vpn = CoordinatorIn(state, enabled: state != VpnConnectionState.Off);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var indicator = sut.VpnIndicatorState;
+
+        // Assert
+        Assert.True(sut.ShowVpnIndicator);
+        Assert.Equal(connected, sut.VpnIndicatorIsConnected);
+        Assert.Equal(notConnected, sut.VpnIndicatorIsNotConnected);
+        Assert.Equal(VpnIndicator.From(state), indicator);
+        Assert.Equal(indicator.Text, sut.VpnIndicatorText);
+        Assert.Equal(indicator.Glyph, sut.VpnIndicatorGlyph);
+    }
+
+    [Fact]
+    public void VpnIndicator_WhenTheSwitchIsOnButTheTunnelIsBlocked_ReadsNotConnected()
+    {
+        // Arrange — the user asked for VPN (Enabled), but traffic is blocked
+        // while the exit comes back. The switch must not make the chip optimistic.
+        var vpn = CoordinatorIn(VpnConnectionState.Reconnecting, enabled: true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var switchOn = sut.UseVpnEnabled;
+        var connected = sut.VpnIndicatorIsConnected;
+
+        // Assert
+        Assert.True(switchOn);
+        Assert.False(connected);
+        Assert.True(sut.VpnIndicatorIsNotConnected);
+    }
+
+    [Fact]
+    public void VpnIndicator_WhenTheCoordinatorChanges_RaisesTheChipPropertiesOnFlush()
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Reconnecting, enabled: true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+        var raised = new List<string>();
+        sut.PropertyChanged += (_, e) => raised.Add(e.PropertyName ?? "");
+
+        // Act
+        vpn.SetupGet(v => v.ConnectionState).Returns(VpnConnectionState.Connected);
+        vpn.Raise(v => v.Changed += null);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorState), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorText), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorGlyph), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorIsConnected), raised);
+        Assert.Contains(nameof(HomeViewModel.VpnIndicatorIsNotConnected), raised);
+        Assert.True(sut.VpnIndicatorIsConnected);
+    }
+
+    [Fact]
+    public void VpnIndicator_WithoutACoordinator_IsHiddenAndNeverConnected()
+    {
+        // Arrange
+        var sut = NewShell(new SettingsRemote(), vpn: null);
+
+        // Act
+        var shown = sut.ShowVpnIndicator;
+
+        // Assert
+        Assert.False(shown);
+        Assert.False(sut.VpnIndicatorIsConnected);
+        Assert.Equal(VpnIndicatorKind.Off, sut.VpnIndicatorState.Kind);
+    }
+
+    private sealed class ProbingVpn : IVpnCoordinator
+    {
+        public TaskCompletionSource ProbeCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Enabled => false;
+
+        public bool CanSupply => false;
+
+        public string Status { get; private set; } = "";
+
+
+        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+
+        public event Action? Changed;
+
+        public event Action? ProfileRequested { add { } remove { } }
+
+        public void Start()
+        {
+        }
+
+        public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+        {
+            Status = "No WireGuard profile available from the local-service.";
+            Changed?.Invoke();
+            ProbeCompleted.TrySetResult();
+            return Task.CompletedTask;
+        }
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class DnsVpnFake : IVpnCoordinator
+    {
+        public bool Enabled { get; set; }
+
+        public bool CanSupply => true;
+
+        public string Status => "";
+
+
+        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+
+        private Action? _changed;
+
+        public event Action? Changed
+        {
+            add => _changed += value;
+            remove => _changed -= value;
+        }
+
+        public void RaiseChanged() => _changed?.Invoke();
+
+        public event Action? ProfileRequested { add { } remove { } }
+
+        public void Start()
+        {
+        }
+
+        public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
+    private HomeViewModel NewShell(SettingsRemote remote, IVpnCoordinator? vpn = null)
     {
         var preferences = new InMemorySoundPreferencesStore();
         var sounds = new UiSoundService(new NullUiSoundPlayer(), preferences);
@@ -985,7 +1470,53 @@ public sealed class HomeViewModelTests : IDisposable
             NullLogger<HomeViewModel>.Instance,
             new NullDesktopUpdateService(),
             localServiceUpdates: null,
-            remoteCompute: remote);
+            remoteCompute: remote,
+            vpn: vpn);
+    }
+
+    private sealed class SettingsVpn : IVpnCoordinator
+    {
+        public int EnableCalls { get; private set; }
+
+        public bool LastEnabled { get; private set; }
+
+        public TaskCompletionSource EnableCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Enabled => false;
+
+        public bool CanSupply => true;
+
+        public string Status => "";
+
+
+        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+
+        public event Action? Changed { add { } remove { } }
+
+        private Action? _profileRequested;
+
+        public event Action? ProfileRequested
+        {
+            add => _profileRequested += value;
+            remove => _profileRequested -= value;
+        }
+
+        public void AskForProfile() => _profileRequested?.Invoke();
+
+        public void Start()
+        {
+        }
+
+        public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+        {
+            EnableCalls++;
+            LastEnabled = enabled;
+            EnableCompleted.TrySetResult();
+            return Task.CompletedTask;
+        }
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class SettingsRemote : IRemoteComputeController

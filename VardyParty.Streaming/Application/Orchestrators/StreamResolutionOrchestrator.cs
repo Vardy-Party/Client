@@ -345,6 +345,10 @@ public class StreamResolutionOrchestrator(
         var deferred = new List<StreamModel>();
         var cdnDeferred = new List<StreamModel>();
         var cdnInFlight = new List<StreamModel>();
+        // Pages LocalService confirmed empty (/mp reason no-player: page loaded, no player,
+        // no chips). A verdict on the page, not a transient miss: neither live ask re-asks
+        // them this session (docs/STREAM_PLAYBACK_RULES.md, "Confirmed-empty /mp pages").
+        var confirmedEmpty = new List<StreamModel>();
 
         try
         {
@@ -375,6 +379,7 @@ public class StreamResolutionOrchestrator(
                 switch (enrichedStream.Status)
                 {
                     case StreamResolutionStatus.Failed:
+                        NoteConfirmedEmpty(confirmedEmpty, enrichedStream);
                         _ = ReportHealthAsync(game, enrichedStream.Stream, "failed", enrichedStream.ErrorMessage,
                             enrichedStream.Health, cancellationToken);
                         break;
@@ -418,6 +423,7 @@ public class StreamResolutionOrchestrator(
                 orderedStreams,
                 cdnDeferred,
                 cdnInFlight,
+                confirmedEmpty,
                 () =>
                 {
                     lock (playbackLock)
@@ -509,6 +515,7 @@ public class StreamResolutionOrchestrator(
                 orderedStreams,
                 cdnDeferred,
                 cdnInFlight,
+                confirmedEmpty,
                 () =>
                 {
                     lock (playbackLock)
@@ -1991,6 +1998,7 @@ public class StreamResolutionOrchestrator(
         IReadOnlyList<StreamModel> catalogRows,
         List<StreamModel> cdnWaiting,
         List<StreamModel> cdnInFlight,
+        List<StreamModel> confirmedEmpty,
         Func<int> workingCount,
         object playbackLock,
         Action<EnrichedStream> onHealthy,
@@ -1999,7 +2007,8 @@ public class StreamResolutionOrchestrator(
         Task firstPassDone,
         CancellationToken cancellationToken)
     {
-        var mpPages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting, cdnInFlight))
+        var mpPages = LivePageRefreshPolicy.PagesToAskAgain(
+                catalogRows, Snapshot(cdnWaiting, cdnInFlight), Snapshot(confirmedEmpty, []))
             .Where(p => p.RequiresV2StreamSelection)
             .ToList();
         if (mpPages.Count == 0)
@@ -2038,14 +2047,28 @@ public class StreamResolutionOrchestrator(
                     || !LivePageRefreshPolicy.KeepScanning(workingCount()))
                     return;
 
-                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting, cdnInFlight))
+                var cdnOwned = Snapshot(cdnWaiting, cdnInFlight);
+                var pages = LivePageRefreshPolicy.PagesToAskAgain(
+                        catalogRows, cdnOwned, Snapshot(confirmedEmpty, []))
                     .Where(p => p.RequiresV2StreamSelection)
                     .ToList();
-                // Do not exit the loop when every v2 page is temporarily with the CDN
-                // recheck (or otherwise unaskable): keep waiting until firstPassDone so a
-                // page that leaves cdnWaiting mid-pass can still be asked.
                 if (pages.Count == 0)
+                {
+                    // Every v2 page is confirmed empty and none is with the CDN recheck:
+                    // nothing can become askable, so stop instead of idling to the end of
+                    // the first pass.
+                    if (cdnOwned.Count == 0)
+                    {
+                        logger.LogInformation(
+                            "[StreamResolution] Priority v2/MP ask stopped: every v2/MP page is confirmed empty");
+                        return;
+                    }
+
+                    // Do not exit the loop when every v2 page is temporarily with the CDN
+                    // recheck (or otherwise unaskable): keep waiting until firstPassDone so a
+                    // page that leaves cdnWaiting mid-pass can still be asked.
                     continue;
+                }
 
                 foreach (var page in pages)
                 {
@@ -2071,6 +2094,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            NoteConfirmedEmpty(confirmedEmpty, enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
                             if (PoolAlreadyHas(playbackLock, enriched.Stream))
@@ -2111,6 +2135,7 @@ public class StreamResolutionOrchestrator(
         IReadOnlyList<StreamModel> catalogRows,
         List<StreamModel> cdnWaiting,
         List<StreamModel> cdnInFlight,
+        List<StreamModel> confirmedEmpty,
         Func<int> workingCount,
         object playbackLock,
         Action<EnrichedStream> onHealthy,
@@ -2170,11 +2195,13 @@ public class StreamResolutionOrchestrator(
                     return;
 
                 var waiting = Snapshot(cdnWaiting, cdnInFlight);
-                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, waiting);
+                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, waiting, Snapshot(confirmedEmpty, []));
                 if (pages.Count == 0)
                 {
                     // Nothing to ask, and no CDN back-off to wait out: stop scanning.
                     // Pages the CDN loop already owns stay out until that loop yields a verdict.
+                    // Confirmed-empty pages are never asked again, so a catalog of only those
+                    // ends here and StartAsync reports "No working streams found".
                     logger.LogInformation(
                         "[StreamResolution] Sweep has no page to ask ({Waiting} left with the CDN recheck)",
                         waiting.Count);
@@ -2241,6 +2268,7 @@ public class StreamResolutionOrchestrator(
                                            .ConfigureAwait(false))
                         {
                             verdicts.Add(enriched);
+                            NoteConfirmedEmpty(confirmedEmpty, enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
                             if (PoolAlreadyHas(playbackLock, enriched.Stream))
@@ -2372,6 +2400,32 @@ public class StreamResolutionOrchestrator(
                     string.Join(", ", update.Restore.Select(SweepRowLabel)));
             }
         }
+    }
+
+    /// <summary>
+    /// Remembers a page LocalService confirmed empty (<see cref="EnrichedStream.ConfirmedEmpty"/>
+    /// on a Failed row) so neither live ask re-asks it this session. Transient and
+    /// infrastructure outcomes never carry the flag and are not recorded.
+    /// </summary>
+    private void NoteConfirmedEmpty(List<StreamModel> confirmedEmpty, EnrichedStream enriched)
+    {
+        if (enriched is not { ConfirmedEmpty: true, Status: StreamResolutionStatus.Failed, Stream: { } page })
+            return;
+
+        var key = StreamHealthIdentity.NormalizeStreamUrl(page.Url);
+        if (key.Length == 0)
+            return;
+
+        lock (confirmedEmpty)
+        {
+            if (ContainsUrl(confirmedEmpty, key))
+                return;
+            confirmedEmpty.Add(page);
+        }
+
+        logger.LogInformation(
+            "[StreamResolution] {Page} is confirmed empty (no player, no chips); it will not be asked again this session",
+            SweepPageLabel(page));
     }
 
     private static List<StreamModel> Snapshot(List<StreamModel> rows, List<StreamModel> inFlight)
