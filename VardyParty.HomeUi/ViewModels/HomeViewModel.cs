@@ -420,8 +420,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     public VpnIndicator VpnIndicatorState =>
         VpnIndicator.From(_vpn?.ConnectionState ?? VpnConnectionState.Off);
 
-    /// <summary>The chip exists wherever the VPN feature does (every head).</summary>
-    public bool ShowVpnIndicator => ShowVpn;
+    /// <summary>
+    /// The chip is drawn only while Use VPN is on (the coordinator is
+    /// committed: a tunnel is supplying or an exit is adopted). While off —
+    /// or when the probe found no exit and the switch snapped back — the
+    /// header shows no chip at all; the status row still explains why.
+    /// </summary>
+    public bool ShowVpnIndicator => _vpn?.Enabled ?? false;
 
     public string VpnIndicatorGlyph => VpnIndicatorState.Glyph;
 

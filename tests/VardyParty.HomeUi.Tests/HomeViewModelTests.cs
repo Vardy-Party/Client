@@ -1305,21 +1305,21 @@ public sealed class HomeViewModelTests : IDisposable
     }
 
     [Theory]
-    [InlineData(VpnConnectionState.Connected, true, false)]
-    [InlineData(VpnConnectionState.Reconnecting, false, true)]
-    [InlineData(VpnConnectionState.Off, false, false)]
-    public void VpnIndicator_FollowsTheCoordinatorState(
-        VpnConnectionState state, bool connected, bool notConnected)
+    [InlineData(VpnConnectionState.Connected, true, true, true, false)]
+    [InlineData(VpnConnectionState.Reconnecting, true, true, false, true)]
+    [InlineData(VpnConnectionState.Off, false, false, false, false)]
+    public void VpnIndicator_FollowsTheCoordinatorStateAndUseVpn(
+        VpnConnectionState state, bool enabled, bool visible, bool connected, bool notConnected)
     {
         // Arrange
-        var vpn = CoordinatorIn(state, enabled: state != VpnConnectionState.Off);
+        var vpn = CoordinatorIn(state, enabled);
         var sut = NewShell(new SettingsRemote(), vpn.Object);
 
         // Act
         var indicator = sut.VpnIndicatorState;
 
         // Assert
-        Assert.True(sut.ShowVpnIndicator);
+        Assert.Equal(visible, sut.ShowVpnIndicator);
         Assert.Equal(connected, sut.VpnIndicatorIsConnected);
         Assert.Equal(notConnected, sut.VpnIndicatorIsNotConnected);
         Assert.Equal(VpnIndicator.From(state), indicator);
@@ -1341,6 +1341,7 @@ public sealed class HomeViewModelTests : IDisposable
 
         // Assert
         Assert.True(switchOn);
+        Assert.True(sut.ShowVpnIndicator);
         Assert.False(connected);
         Assert.True(sut.VpnIndicatorIsNotConnected);
     }

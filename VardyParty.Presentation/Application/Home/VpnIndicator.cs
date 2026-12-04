@@ -5,7 +5,11 @@ namespace VardyParty.Presentation;
 /// <summary>How the homepage VPN chip is drawn. Exactly one of three looks.</summary>
 public enum VpnIndicatorKind
 {
-    /// <summary>VPN is off. Traffic goes direct. Muted.</summary>
+    /// <summary>
+    /// VPN is off. Traffic goes direct. Muted. Kept for the pure mapping, but
+    /// the header chip is not rendered while off: it shows only while Use VPN
+    /// is on, so this look never reaches the screen.
+    /// </summary>
     Off,
 
     /// <summary>

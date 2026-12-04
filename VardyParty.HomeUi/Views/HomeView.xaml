@@ -85,14 +85,21 @@
                         <Label Text="{Binding Subtitle}"
                                FontSize="{Binding Layout.PageSubtitleFontSize}"
                                TextColor="#8A93A6" />
-                        <!-- VPN chip (every head: Android/TV, Windows, Linux share this
-                             view). Driven by IVpnCoordinator.ConnectionState via
-                             VpnIndicator, NOT the Use VPN switch: green check only while
-                             Connected; amber warning while blocked/reconnecting; muted
-                             when off. Glyph + wording differ too, so it is not colour
-                             alone. Non-focusable: it never joins the TV D-pad chain. -->
+                    </VerticalStackLayout>
+                    <HorizontalStackLayout Grid.Column="2"
+                                           Spacing="18"
+                                           VerticalOptions="Center">
+                        <!-- VPN chip (every head: Android/TV, Windows, Linux share
+                             this view). Sits left of the clock + menu. Only shown
+                             while Use VPN is on (HomeViewModel.ShowVpnIndicator);
+                             what it says comes from the coordinator's
+                             ConnectionState via VpnIndicator, never from the
+                             switch: green check only while Connected; amber
+                             warning while blocked/reconnecting. Glyph + wording
+                             differ too, so it is not colour alone. Non-focusable:
+                             it never joins the TV D-pad chain. -->
                         <Border x:Name="VpnChip"
-                                Margin="0,4,0,0"
+                                VerticalOptions="Center"
                                 Padding="8,2"
                                 HorizontalOptions="Start"
                                 BackgroundColor="#1C2333"
@@ -155,10 +162,6 @@
                                 </Label>
                             </HorizontalStackLayout>
                         </Border>
-                    </VerticalStackLayout>
-                    <HorizontalStackLayout Grid.Column="2"
-                                           Spacing="18"
-                                           VerticalOptions="Center">
                         <!-- Android TV only: wall clock in the same h:mm tt form as
                              same-day kick-off chips, so unstarted games are easy to
                              compare. Hidden on phone/desktop via Layout.IsTv. -->
