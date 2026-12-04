@@ -377,6 +377,26 @@ namespace VardyParty.Streaming.Tests
             Assert.Empty(all);
         }
 
+        [Theory]
+        [InlineData(System.Net.HttpStatusCode.InternalServerError)]
+        [InlineData(System.Net.HttpStatusCode.BadGateway)]
+        [InlineData(System.Net.HttpStatusCode.ServiceUnavailable)]
+        [InlineData(System.Net.HttpStatusCode.GatewayTimeout)]
+        public async Task GetAllGamesAsync_ServerOutageStatus_RetriesAndThrowsApiSystemDown(System.Net.HttpStatusCode statusCode)
+        {
+            // Arrange
+            var handler = new FakeHttpMessageHandler("""{"error":"origin failure"}""", statusCode);
+            var api = CreateGamesApi(handler, maxRetries: 1);
+
+            // Act
+            var thrown = await Assert.ThrowsAsync<ApiSystemDownException>(
+                () => api.GetAllGamesAsync(forceRefresh: true));
+
+            // Assert
+            Assert.Equal(2, handler.RequestCount);
+            Assert.IsType<HttpRequestException>(thrown.InnerException);
+        }
+
         private ApiService CreateGamesApi(HttpMessageHandler handler, int maxRetries)
         {
             var client = new HttpClient(handler) { BaseAddress = new Uri("https://test.local/") };

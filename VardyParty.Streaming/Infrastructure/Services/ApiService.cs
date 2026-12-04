@@ -210,17 +210,18 @@ public class ApiService(
                     throw;
                 }
                 catch (HttpRequestException ex) when (attempt <= _maxRetries &&
-                                                      ex.StatusCode == HttpStatusCode.InternalServerError)
+                                                      IsSystemDownStatus(ex.StatusCode))
                 {
-                    logger.LogWarning(ex, "[Api] Attempt {Attempt} failed with HTTP 500, retrying...", attempt);
+                    logger.LogWarning(ex, "[Api] Attempt {Attempt} failed with HTTP {StatusCode}, retrying...", attempt, (int)ex.StatusCode!.Value);
                     lastException = ex;
                     await Task.Delay(delay);
                     delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
                 }
-                catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.InternalServerError)
+                catch (HttpRequestException ex) when (IsSystemDownStatus(ex.StatusCode))
                 {
-                    logger.LogError(ex, "[Api] Failed to fetch games after {Attempt} attempts - HTTP 500", attempt);
-                    throw new ApiSystemDownException("Games API returned HTTP 500 after all retries", ex);
+                    var code = (int)ex.StatusCode!.Value;
+                    logger.LogError(ex, "[Api] Failed to fetch games after {Attempt} attempts - HTTP {StatusCode}", attempt, code);
+                    throw new ApiSystemDownException($"Games API returned HTTP {code} after all retries", ex);
                 }
                 catch (Exception ex) when (attempt <= _maxRetries)
                 {
@@ -342,6 +343,12 @@ public class ApiService(
             }
         }
     }
+
+    private static bool IsSystemDownStatus(HttpStatusCode? statusCode) =>
+        statusCode is HttpStatusCode.InternalServerError
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout;
 
     /// <summary>
     /// The games API emits Z-suffixed UTC timestamps, so <see cref="Game.Start"/>

@@ -213,7 +213,7 @@ public static partial class PlayerChromeText
             Title = string.IsNullOrWhiteSpace(title) ? null : title.Trim(),
             Buffer = buffer.HasValue ? $"Buffer {buffer}%" : null,
             VpnEnabled = overlay?.VpnEnabled,
-            Location = overlay?.Location,
+            Location = overlay?.VpnEnabled == true ? overlay.Location : null,
             SourceUrl = StripQuery(sourceUrl ?? overlay?.M3u8Url ?? current?.ResolvedM3U8Url),
             RefererHost = RefererHost(refererUrl ?? overlay?.RefererUrl)
         };
@@ -339,7 +339,7 @@ public static partial class PlayerChromeText
         if (model.VpnEnabled is { } vpnEnabled)
             lines.Add(vpnEnabled ? "VPN: On" : "VPN: Off");
 
-        if (!string.IsNullOrWhiteSpace(model.Location))
+        if (model.VpnEnabled == true && !string.IsNullOrWhiteSpace(model.Location))
             lines.Add($"Location: {model.Location.Trim()}");
 
         var codecParts = new List<string>();

@@ -208,6 +208,25 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             return;
         }
 
+        // Check whether another device is already supplying a live exit before
+        // loading or supplying our own profile so turning a capable client back
+        // on re-adopts the shared exit instead of taking it over.
+        VpnSnapshot? snapshot = null;
+        try
+        {
+            snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            // No local-service reachable; fall back to local profile / standalone mode.
+        }
+
+        if (HasLiveExit(snapshot))
+        {
+            await ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(_conf))
         {
             _conf = await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
@@ -363,7 +382,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 try
                 {
                     var current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
-                    if (current is { Enabled: true, ExitReady: true, ListenHost: { Length: > 0 } })
+                    if (HasLiveExit(current))
                     {
                         _nextDeferredAttachUtc = DateTimeOffset.UtcNow.AddMinutes(1);
                         return;
@@ -438,7 +457,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             if (wasExitOwner && !stillOurExit)
             {
                 // Displaced owner: another device is now the exit. This device
-                // was routing the household through Mullvad, so it must not go
+                // was routing through Mullvad, so it must not go
                 // direct while its own tunnel stops and the new route is built.
                 UseRoute(FailClosedDialer.Instance);
                 await StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
@@ -450,6 +469,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             {
                 RestoreOwnerRouteIfBlocked();
                 var healthy = snapshot.ExitReady
+                    && snapshot.CarrierConnected != false
                     && _carrier.IsConnected
                     && _carrier.Serves(_exitHost!, _exitPort!.Value, _tunnelToken!);
                 if (healthy)
@@ -473,7 +493,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(snapshot.ListenHost)
+            if (!snapshot.ExitReady
+                || string.IsNullOrWhiteSpace(snapshot.ListenHost)
                 || snapshot.ListenPort is null
                 || string.IsNullOrWhiteSpace(snapshot.TunnelToken))
             {
@@ -486,7 +507,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     // it first would leave a moment with no route (direct).
                     ForgetRemoteExit();
                     UseRoute(FailClosedDialer.Instance);
-                    SetEnabledState(true, "VPN is on. Waiting for a tunnel token; traffic is blocked.");
+                    SetEnabledState(
+                        true,
+                        string.IsNullOrWhiteSpace(snapshot.TunnelToken)
+                            ? "VPN is on. Waiting for a tunnel token; traffic is blocked."
+                            : "VPN is on. Exit is not ready yet; traffic is blocked.");
                 }
                 else
                 {
@@ -499,9 +524,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             var sameSocket = _carrier.IsConnected
-                && _carrier.Serves(snapshot.ListenHost, snapshot.ListenPort.Value, snapshot.TunnelToken);
+                && _carrier.Serves(snapshot.ListenHost, snapshot.ListenPort.Value, snapshot.TunnelToken)
+                && snapshot.CarrierConnected != false;
             if (!sameSocket)
             {
+                await _carrier.StopAsync().ConfigureAwait(false);
                 await StartCarrierAsync(
                     snapshot.ListenHost,
                     snapshot.ListenPort.Value,
@@ -831,6 +858,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             UseRoute(new WireProxyDialer(_activeLocalTunnelPort));
         }
     }
+
+    private static bool HasLiveExit(VpnSnapshot? snapshot) =>
+        snapshot is { Enabled: true, ExitReady: true }
+        && !string.IsNullOrWhiteSpace(snapshot.ListenHost)
+        && snapshot.ListenPort is >= 1 and <= 65535
+        && !string.IsNullOrWhiteSpace(snapshot.TunnelToken);
 
     private static string NoExitAvailableStatus(VpnSnapshot? snapshot) =>
         snapshot is { HasProfile: true }

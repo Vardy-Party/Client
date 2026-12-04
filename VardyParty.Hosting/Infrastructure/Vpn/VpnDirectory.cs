@@ -20,7 +20,8 @@ public sealed record VpnSnapshot(
     string? ServerLabel,
     string? ListenHost,
     int? ListenPort,
-    string? TunnelToken);
+    string? TunnelToken,
+    bool? CarrierConnected = null);
 
 public interface IVpnDirectory
 {

@@ -57,6 +57,8 @@ internal sealed class VpnSocketSendGate : IDisposable
 public sealed class VpnTunnelCarrier : IVpnCarrierHost
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
+    internal static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(15);
+    internal static readonly TimeSpan KeepAliveTimeout = TimeSpan.FromSeconds(15);
 
     private readonly object _lifecycle = new();
     private CancellationTokenSource? _run;
@@ -175,12 +177,19 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         }
     }
 
-    private async Task RunAsync(VpnCarrierRequest request, CancellationToken cancellationToken, TaskCompletionSource connected)
+    internal static void ConfigureSocket(ClientWebSocket socket, VpnCarrierRequest request)
     {
-        using var socket = new ClientWebSocket();
+        socket.Options.KeepAliveInterval = KeepAliveInterval;
+        socket.Options.KeepAliveTimeout = KeepAliveTimeout;
         socket.Options.SetRequestHeader("Authorization", "Bearer " + request.AccessToken);
         socket.Options.SetRequestHeader(LocalServiceConnection.HeaderName, request.ConnectionId);
         socket.Options.SetRequestHeader(VpnProtocol.TunnelTokenHeader, request.TunnelToken);
+    }
+
+    private async Task RunAsync(VpnCarrierRequest request, CancellationToken cancellationToken, TaskCompletionSource connected)
+    {
+        using var socket = new ClientWebSocket();
+        ConfigureSocket(socket, request);
         using var send = new VpnSocketSendGate();
         var links = new ConcurrentDictionary<int, Stream>();
         var pendingOpens = new ConcurrentDictionary<int, CancellationTokenSource>();
@@ -188,7 +197,19 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         var nextTaskId = 0;
         try
         {
-            await socket.ConnectAsync(request.TunnelUri, cancellationToken).ConfigureAwait(false);
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                connectCts.CancelAfter(ConnectTimeout);
+                try
+                {
+                    await socket.ConnectAsync(request.TunnelUri, connectCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new WebSocketException("VPN carrier connection timed out.", ex);
+                }
+            }
+
             lock (_lifecycle)
             {
                 _connected = true;

@@ -6,10 +6,11 @@ using VardyParty.Ports;
 namespace VardyParty.Hosting;
 
 /// <summary>
-/// Cached public-IP geolocation. The HTTP call goes through the VPN-aware
-/// transport (see <c>VardyPartyHttpClientServiceCollectionExtensions</c>), so
-/// the returned location is the exit location — VPN exit when the tunnel is
-/// on, ISP when it is off. Fail-silent: any error just leaves the old value
+/// Cached public-IP geolocation for the active Mullvad exit. The HTTP call goes
+/// through the VPN-aware transport (see <c>VardyPartyHttpClientServiceCollectionExtensions</c>)
+/// and only runs while <see cref="IVpnCoordinator.ConnectionState"/> is
+/// <see cref="VpnConnectionState.Connected"/> so the device's real ISP IP is
+/// never sent when VPN is off. Fail-silent: any error just leaves the old value
 /// (or null) and waits out the cache TTL before retrying.
 /// </summary>
 public sealed class GeoLocationProbe : IGeoLocationProbe
@@ -24,6 +25,7 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
 
     private readonly IHttpClientFactory _factory;
+    private readonly IVpnCoordinator _coordinator;
     private readonly ILogger<GeoLocationProbe> _logger;
     private readonly object _gate = new();
     private GeoLocation? _current;
@@ -31,21 +33,19 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
     private Task? _inFlight;
     private long _generation;
 
-    public GeoLocationProbe(IHttpClientFactory factory, IVpnClientTransport vpn, ILogger<GeoLocationProbe> logger)
+    public GeoLocationProbe(
+        IHttpClientFactory factory,
+        IVpnClientTransport vpn,
+        IVpnCoordinator coordinator,
+        ILogger<GeoLocationProbe> logger)
     {
         _factory = factory;
+        _coordinator = coordinator;
         _logger = logger;
-        // A tunnel toggle changes the exit — drop the old location so the next
-        // overlay refresh re-probes instead of showing the previous exit.
-        vpn.Changed += () =>
-        {
-            lock (_gate)
-            {
-                _current = null;
-                _probedAt = DateTimeOffset.MinValue;
-                _generation++;
-            }
-        };
+        // A tunnel dialer change switches the exit — drop the old location so
+        // the next overlay refresh re-probes instead of showing the previous exit.
+        vpn.Changed += ResetCachedLocation;
+        coordinator.Changed += OnCoordinatorChanged;
     }
 
     public GeoLocation? Current
@@ -63,8 +63,18 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
 
     public Task EnsureFreshAsync(CancellationToken cancellationToken = default)
     {
+        if (_coordinator.ConnectionState != VpnConnectionState.Connected)
+        {
+            return Task.CompletedTask;
+        }
+
         lock (_gate)
         {
+            if (_coordinator.ConnectionState != VpnConnectionState.Connected)
+            {
+                return Task.CompletedTask;
+            }
+
             if (_inFlight is not null)
                 return _inFlight;
 
@@ -82,6 +92,31 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
         }
     }
 
+    private void OnCoordinatorChanged()
+    {
+        if (_coordinator.ConnectionState == VpnConnectionState.Off)
+        {
+            ResetCachedLocation();
+        }
+    }
+
+    private void ResetCachedLocation()
+    {
+        bool hadLocation;
+        lock (_gate)
+        {
+            hadLocation = _current is not null;
+            _current = null;
+            _probedAt = DateTimeOffset.MinValue;
+            _generation++;
+        }
+
+        if (hadLocation)
+        {
+            Updated?.Invoke();
+        }
+    }
+
     private async Task ProbeAndStoreAsync(long generation, CancellationToken cancellationToken)
     {
         try
@@ -89,9 +124,10 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
             var result = await ProbeAsync(cancellationToken);
             lock (_gate)
             {
-                // A tunnel toggle during the request bumps the generation; the
-                // result describes the old exit and must not be shown.
-                if (generation == _generation)
+                // A tunnel toggle or VPN turn-off during the request bumps the
+                // generation; the result describes an old or non-VPN exit and
+                // must not be shown.
+                if (generation == _generation && _coordinator.ConnectionState == VpnConnectionState.Connected)
                 {
                     if (result is not null)
                         _current = result;

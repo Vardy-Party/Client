@@ -80,6 +80,22 @@ public sealed class VpnHttpDirectoryTests
         Assert.Equal(48732, snapshot.ListenPort);
     }
 
+    [Fact]
+    public async Task GetAsync_WhenTheBodyIncludesCarrierConnected_ReadsIt()
+    {
+        // Arrange
+        var sut = NewSut(_ => Task.FromResult(Reply(
+            HttpStatusCode.OK,
+            "{\"enabled\":true,\"hasProfile\":true,\"exitReady\":true,\"listenHost\":\"192.0.2.20\",\"listenPort\":48732,\"tunnelToken\":\"tunnel-token\",\"carrierConnected\":false}")));
+
+        // Act
+        var snapshot = await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(snapshot);
+        Assert.Equal(false, snapshot!.CarrierConnected);
+    }
+
     private VpnHttpDirectory NewSut(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();

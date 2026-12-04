@@ -1,24 +1,28 @@
 using System;
-using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AutoFixture;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using VardyParty.Ports;
+using VardyParty.TestSupport;
 using Xunit;
 
 namespace VardyParty.Hosting.Tests;
 
 public sealed class GeoLocationProbeTests
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     [Fact]
-    public async Task EnsureFreshAsync_ParsesCityRegionCountry()
+    public async Task EnsureFreshAsync_WhenVpnIsConnected_ParsesCityRegionCountry()
     {
         // Arrange
         var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"Marseille\",\"region\":\"Provence\",\"country_name\":\"France\"}"));
-        var probe = NewProbe(handler);
+        var (probe, _, _) = NewProbe(handler);
 
         // Act
         await probe.EnsureFreshAsync();
@@ -31,10 +35,90 @@ public sealed class GeoLocationProbeTests
     }
 
     [Fact]
+    public async Task EnsureFreshAsync_WhenVpnIsOff_MakesNoRequest()
+    {
+        // Arrange
+        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"London\",\"country_name\":\"United Kingdom\"}"));
+        var (probe, _, _) = NewProbe(handler, VpnConnectionState.Off);
+
+        // Act
+        await probe.EnsureFreshAsync();
+
+        // Assert
+        Assert.Equal(0, handler.Requests);
+        Assert.Null(probe.Current);
+    }
+
+    [Fact]
+    public async Task EnsureFreshAsync_WhenVpnIsReconnecting_MakesNoRequest()
+    {
+        // Arrange
+        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"London\",\"country_name\":\"United Kingdom\"}"));
+        var (probe, _, _) = NewProbe(handler, VpnConnectionState.Reconnecting);
+
+        // Act
+        await probe.EnsureFreshAsync();
+
+        // Assert
+        Assert.Equal(0, handler.Requests);
+        Assert.Null(probe.Current);
+    }
+
+    [Fact]
+    public async Task CoordinatorChanged_WhenVpnTurnsOff_ClearsCachedLocationAndRaisesUpdated()
+    {
+        // Arrange
+        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lyon\",\"country_name\":\"France\"}"));
+        var state = VpnConnectionState.Connected;
+        var (probe, _, coordinator) = NewProbe(handler, () => state);
+        await probe.EnsureFreshAsync();
+        Assert.Equal("Lyon, France", probe.Current?.Label);
+        var updatesAfterClear = 0;
+        probe.Updated += () => Interlocked.Increment(ref updatesAfterClear);
+
+        // Act
+        state = VpnConnectionState.Off;
+        coordinator.Raise(c => c.Changed += null);
+        await probe.EnsureFreshAsync();
+
+        // Assert
+        Assert.Null(probe.Current);
+        Assert.Equal(1, updatesAfterClear);
+        Assert.Equal(1, handler.Requests);
+    }
+
+    [Fact]
+    public async Task EnsureFreshAsync_WhenVpnTurnsOffMidRequest_DiscardsResult()
+    {
+        // Arrange
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new AsyncStubHandler(async (_, ct) =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return Json("{\"city\":\"Paris\",\"country_name\":\"France\"}");
+        });
+        var state = VpnConnectionState.Connected;
+        var (probe, _, coordinator) = NewProbe(handler, () => state);
+
+        // Act
+        var inFlight = probe.EnsureFreshAsync();
+        await started.Task;
+        state = VpnConnectionState.Off;
+        coordinator.Raise(c => c.Changed += null);
+        release.SetResult();
+        await inFlight;
+
+        // Assert
+        Assert.Null(probe.Current);
+    }
+
+    [Fact]
     public async Task EnsureFreshAsync_ErrorPayloadLeavesCurrentNull()
     {
         // Arrange
-        var probe = NewProbe(new StubHandler(respond: _ => Json("{\"error\":true,\"reason\":\"Rate limited\"}")));
+        var (probe, _, _) = NewProbe(new StubHandler(respond: _ => Json("{\"error\":true,\"reason\":\"Rate limited\"}")));
 
         // Act
         await probe.EnsureFreshAsync();
@@ -48,7 +132,7 @@ public sealed class GeoLocationProbeTests
     {
         // Arrange
         var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lyon\",\"country_name\":\"France\"}"));
-        var probe = NewProbe(handler);
+        var (probe, _, _) = NewProbe(handler);
         await probe.EnsureFreshAsync();
         Assert.Equal(1, handler.Requests);
 
@@ -66,7 +150,7 @@ public sealed class GeoLocationProbeTests
     {
         // Arrange
         var handler = new StubHandler(respond: _ => Json("{\"city\":\"Nice\",\"country_name\":\"France\"}"));
-        var probe = NewProbe(handler);
+        var (probe, _, _) = NewProbe(handler);
 
         // Act
         var first = probe.EnsureFreshAsync();
@@ -82,7 +166,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_NetworkFailure_RaisesUpdatedAndKeepsNull()
     {
         // Arrange
-        var probe = NewProbe(new ThrowingHandler());
+        var (probe, _, _) = NewProbe(new ThrowingHandler());
         var raised = 0;
         probe.Updated += () => Interlocked.Increment(ref raised);
 
@@ -100,13 +184,12 @@ public sealed class GeoLocationProbeTests
     {
         // Arrange
         var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lille\",\"country_name\":\"France\"}"));
-        var vpn = new StubTransport();
-        var probe = NewProbe(handler, vpn);
+        var (probe, vpn, _) = NewProbe(handler);
         await probe.EnsureFreshAsync();
         Assert.Equal("Lille, France", probe.Current?.Label);
 
         // Act
-        vpn.RaiseChanged();
+        vpn.Raise(t => t.Changed += null);
         await probe.EnsureFreshAsync();
 
         // Assert
@@ -117,7 +200,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_Success_RaisesUpdated()
     {
         // Arrange
-        var probe = NewProbe(new StubHandler(respond: _ => Json("{\"city\":\"Metz\",\"country_name\":\"France\"}")));
+        var (probe, _, _) = NewProbe(new StubHandler(respond: _ => Json("{\"city\":\"Metz\",\"country_name\":\"France\"}")));
         var raised = 0;
         probe.Updated += () => Interlocked.Increment(ref raised);
 
@@ -129,31 +212,35 @@ public sealed class GeoLocationProbeTests
         Assert.Equal("Metz, France", probe.Current?.Label);
     }
 
-    private static GeoLocationProbe NewProbe(HttpMessageHandler handler, StubTransport? vpn = null) =>
-        new(new StubFactory(handler), vpn ?? new StubTransport(), NullLogger<GeoLocationProbe>.Instance);
+    private (GeoLocationProbe Probe, Mock<IVpnClientTransport> Vpn, Mock<IVpnCoordinator> Coordinator) NewProbe(
+        HttpMessageHandler handler,
+        VpnConnectionState state = VpnConnectionState.Connected) =>
+        NewProbe(handler, () => state);
+
+    private (GeoLocationProbe Probe, Mock<IVpnClientTransport> Vpn, Mock<IVpnCoordinator> Coordinator) NewProbe(
+        HttpMessageHandler handler,
+        Func<VpnConnectionState> readState)
+    {
+        var factory = _fixture.GetMock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(GeoLocationProbe.HttpName))
+            .Returns(() => new HttpClient(handler, disposeHandler: false));
+        var vpn = _fixture.GetMock<IVpnClientTransport>();
+        var coordinator = _fixture.GetMock<IVpnCoordinator>();
+        coordinator.SetupGet(c => c.ConnectionState).Returns(readState);
+        var probe = new GeoLocationProbe(
+            factory.Object,
+            vpn.Object,
+            coordinator.Object,
+            NullLogger<GeoLocationProbe>.Instance);
+        return (probe, vpn, coordinator);
+    }
 
     private static HttpResponseMessage Json(string body) =>
         new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
-    private sealed class StubFactory : IHttpClientFactory
+    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
     {
-        private readonly HttpMessageHandler _handler;
-
-        public StubFactory(HttpMessageHandler handler) => _handler = handler;
-
-        public HttpClient CreateClient(string name)
-        {
-            Assert.Equal(GeoLocationProbe.HttpName, name);
-            return new HttpClient(_handler, disposeHandler: false);
-        }
-    }
-
-    private sealed class StubHandler : HttpMessageHandler
-    {
-        private readonly Func<HttpRequestMessage, HttpResponseMessage> _respond;
         private int _requests;
-
-        public StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) => _respond = respond;
 
         public int Requests => Volatile.Read(ref _requests);
 
@@ -162,34 +249,23 @@ public sealed class GeoLocationProbeTests
             CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _requests);
-            return Task.FromResult(_respond(request));
+            return Task.FromResult(respond(request));
         }
+    }
+
+    private sealed class AsyncStubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            respond(request, cancellationToken);
     }
 
     private sealed class ThrowingHandler : HttpMessageHandler
     {
-        private int _requests;
-
-        public int Requests => Volatile.Read(ref _requests);
-
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
-            CancellationToken cancellationToken)
-        {
-            Interlocked.Increment(ref _requests);
+            CancellationToken cancellationToken) =>
             throw new HttpRequestException("no network");
-        }
-    }
-
-    private sealed class StubTransport : IVpnClientTransport
-    {
-        public bool IsActive => false;
-
-        public event Action? Changed;
-
-        public Task<Stream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
-
-        public void RaiseChanged() => Changed?.Invoke();
     }
 }

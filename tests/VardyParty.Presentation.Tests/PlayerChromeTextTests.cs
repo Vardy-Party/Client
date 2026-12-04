@@ -425,7 +425,48 @@ public class PlayerChromeTextTests
     }
 
     [Fact]
-    public void FromPlayback_CarriesLocationFromOverlay()
+    public void FromPlayback_CarriesLocationFromOverlayWhenVpnIsOn()
+    {
+        // Arrange
+        var overlay = new PlayerOverlayInfo { Index = 1, Total = 1, VpnEnabled = true, Location = "Stockholm, Stockholm, Sweden" };
+
+        // Act
+        var model = PlayerChromeText.FromPlayback(
+            overlay,
+            current: null,
+            playbackState: "Playing",
+            title: null,
+            sourceUrl: null,
+            refererUrl: null,
+            bufferPercent: 50);
+
+        // Assert
+        Assert.Equal("Stockholm, Stockholm, Sweden", model.Location);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public void FormatVideoInfoDetail_OmitsLocationWhenVpnIsNotOn(bool? vpnEnabled)
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel
+        {
+            VpnEnabled = vpnEnabled,
+            Location = "Stockholm, Stockholm, Sweden"
+        };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model);
+        var full = PlayerChromeText.FormatVideoInfo(model);
+
+        // Assert
+        Assert.DoesNotContain("Location:", detail);
+        Assert.DoesNotContain("Location:", full);
+    }
+
+    [Fact]
+    public void FromPlayback_WhenVpnIsOff_DropsLocation()
     {
         // Arrange
         var overlay = new PlayerOverlayInfo { Index = 1, Total = 1, VpnEnabled = false, Location = "London, England, United Kingdom" };
@@ -439,9 +480,11 @@ public class PlayerChromeTextTests
             sourceUrl: null,
             refererUrl: null,
             bufferPercent: 50);
+        var full = PlayerChromeText.FormatVideoInfo(model);
 
         // Assert
-        Assert.Equal("London, England, United Kingdom", model.Location);
+        Assert.Null(model.Location);
+        Assert.DoesNotContain("Location:", full);
     }
 
     [Fact]
