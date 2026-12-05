@@ -502,8 +502,12 @@ namespace VardyParty.Platforms.Windows
 
             private void ApplyMenuButtonChrome()
             {
-                if (menuButton is null) return;
+                if (menuButton is null || menuPanel is null || menuButtonHotZone is null) return;
                 menuButton.Opacity = chrome.IsMenuVisible || isPointerNearMenuButton ? 1 : 0;
+                // Open menu must sit above the 120×120 hot zone (same z otherwise later
+                // children win hits and Video Info / Scores under the zone stay dead).
+                Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(menuPanel, chrome.IsMenuVisible ? 120 : 110);
+                Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(menuButtonHotZone, 110);
             }
 
             private void ShowMenuButtonChrome()

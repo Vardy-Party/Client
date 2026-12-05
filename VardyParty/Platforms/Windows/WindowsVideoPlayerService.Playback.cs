@@ -1038,12 +1038,22 @@ namespace VardyParty.Platforms.Windows
                             SyncChromeContentStateFromPlayback();
 
                         // "VPN reconnecting" owns the screen: this status toast is dropped, not delayed.
+                        // Raw status does not set chrome.IsStreamToastVisible — do not route through
+                        // ApplyStreamToastHoldVisuals (that collapses when neither flag is set).
                         if (!chrome.IsVideoInfoVisible && !VpnToastBlocksOtherToasts)
                         {
                             ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(message, null));
                             streamInfoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
-                            // Hold while still switching; arm auto-hide once Playing again.
-                            ApplyStreamToastHoldVisuals();
+                            if (chrome.ShouldHoldStreamToast)
+                            {
+                                streamInfoHideTimer?.Stop();
+                            }
+                            else
+                            {
+                                EnsureStreamInfoHideTimer();
+                                streamInfoHideTimer!.Stop();
+                                streamInfoHideTimer.Start();
+                            }
                         }
                         ApplyNextButtonChrome();
                         UpdateInfo();

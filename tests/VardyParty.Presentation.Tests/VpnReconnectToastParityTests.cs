@@ -153,11 +153,14 @@ public class VpnReconnectToastParityTests
         var source = File.ReadAllText(Path.Combine(
             RepoRoot(), "VardyParty", "Platforms", "Windows", "WindowsVideoPlayerService.Playback.cs"));
 
-        // Act
-        var guarded = Regex.Matches(source, "VpnToastBlocksOtherToasts").Count;
+        // Act — one guard wraps paint + visibility + hold/auto-hide for switch status
+        var guarded = Regex.IsMatch(
+            source,
+            @"if\s*\(\s*!chrome\.IsVideoInfoVisible\s*&&\s*!VpnToastBlocksOtherToasts\s*\)\s*\{[^}]*ApplyStreamToastText[^}]*streamInfoPanel\.Visibility",
+            RegexOptions.Singleline);
 
         // Assert
-        Assert.True(guarded >= 2, "Windows ShowSwitchStatus does not honour the reconnecting block");
+        Assert.True(guarded, "Windows ShowSwitchStatus does not honour the reconnecting block");
     }
 
     [Fact]
