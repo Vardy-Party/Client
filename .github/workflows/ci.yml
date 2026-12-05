@@ -144,6 +144,10 @@ jobs:
       # VardyParty.HomeUi / VardyParty.Linux are excluded: HomeUi is built
       # through the VardyParty head, and Linux needs the maui-tizen workload;
       # the build-linux job covers both.
+      # BundleWireProxy=false: the Android wireproxy .so is built from source
+      # (cgo + a patched Go toolchain for armeabi-v7a, pinned to the Windows
+      # build's SHA-256), which is packaging, not analysis; Build Android covers
+      # the arm64 bundle.
       - name: Run analyzers (warnings as errors)
         run: |
           set -euo pipefail
@@ -152,7 +156,8 @@ jobs:
             dotnet build "$proj" -c Release \
               /p:TreatWarningsAsErrors=true \
               /p:EnforceCodeStyleInBuild=true \
-              /p:AndroidKeyStore=false
+              /p:AndroidKeyStore=false \
+              /p:BundleWireProxy=false
             echo "::endgroup::"
           done < <(find . -name "*.csproj" -not -name "*Tests.csproj" \
             -not -name "VardyParty.HomeUi.csproj" -not -name "VardyParty.Linux.csproj" \
