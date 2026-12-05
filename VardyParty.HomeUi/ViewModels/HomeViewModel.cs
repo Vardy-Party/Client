@@ -407,6 +407,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public bool ShowVpn => _vpn is not null;
 
+    /// <summary>
+    /// Manual hop diagnostics only while Use VPN is on. Hidden when the
+    /// switch is off so TV D-pad does not land on a no-op (self-test already
+    /// runs automatically on CONNECT / VPN failures).
+    /// </summary>
+    public bool ShowVpnDiagnostics => ShowVpn && UseVpnEnabled;
+
     public string VpnStatus => _vpnProfileNote ?? _vpn?.Status ?? "";
 
     /// <summary>
@@ -453,6 +460,16 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     {
         _vpnProfileNote = null;
         return _vpn?.SupplyProfileAsync(conf) ?? Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Menu: run hop diagnostics and paint the result onto
+    /// <see cref="VpnStatus"/> (including CONNECT failures HTTP retried past).
+    /// </summary>
+    public Task RunVpnDiagnosticsAsync()
+    {
+        _vpnProfileNote = null;
+        return _vpn?.RunDiagnosticsAsync() ?? Task.CompletedTask;
     }
 
     /// <summary>
@@ -685,6 +702,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(UseVpnEnabled));
                 Raise(nameof(CanSupplyVpn));
                 Raise(nameof(ShowVpnProfilePicker));
+                Raise(nameof(ShowVpnDiagnostics));
                 Raise(nameof(VpnStatus));
                 Raise(nameof(HasVpnStatus));
                 RaiseVpnIndicator();

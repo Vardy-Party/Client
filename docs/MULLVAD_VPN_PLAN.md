@@ -63,7 +63,7 @@ sequenceDiagram
     LocalService-->>Desktop: exitReady true. This desktop is the exit for every client
 ```
 
-A later supply replaces the stored profile. The previous exit device closes its tunnel.
+While the profile is **enabled** (or a live exit is ready), LocalService refuses another Client's `PUT /vpn/profile` with `409` and `{error:"exit profile is in use", exitDevice}` unless `takeover: true`. `POST /vpn/enable` refuses only while `exitReady` (so the exit owner can rotate listen host/token after a tunnel restart). Clients probe `GET /vpn` before starting `wireproxy`: adopt a live exit, or wait fail-closed if enabled but not ready — never start a second Mullvad process on a claimed profile. Caller-cancelled CONNECTs (handler rotate / request abort) must not latch the reconnecting toast.
 
 ## API
 
@@ -71,13 +71,14 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 
 | Call | Who | Result |
 | --- | --- | --- |
-| `PUT /vpn/profile` | The device supplying the profile (desktop, phone, or Android TV) | Stores the conf and turns the exit off until enable. The private key is not logged. |
+| `PUT /vpn/profile` | The device supplying the profile (desktop, phone, or Android TV) | Stores the conf and turns the exit off until enable. `409` when another Client already holds a live exit unless `takeover: true`. The private key is not logged. |
 | `GET /vpn/profile` | A signed-in client (Bearer), including Android TV, when it is about to run the tunnel | `{conf, exitDevice, serverLabel}`. `404` with `{"error":"WireGuard profile is not stored"}` when none is stored. `503` when the stored profile cannot be read. The conf is never logged. |
-| `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy. The address is the IPv4 interface that routes to the local-service, inside 10/8, 172.16/12, or 192.168/16. Returns a tunnel token. |
+| `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy (and optional `takeover`). The address is the IPv4 interface that routes to the local-service, inside 10/8, 172.16/12, or 192.168/16. Returns a tunnel token. `409` when a live exit is already owned unless `takeover: true`. |
 | `POST /vpn/ready` | That exit device, after its `/vpn/tunnel` websocket is open | Header `X-Vardy-Tunnel-Token`. The device stays disabled unless the body says `exitReady` is true. Ready is forgotten when the local-service restarts. |
 | `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and tunnel token. No private key. A never-adopted client that gets no tunnel token stays direct and shows `VPN exit is not available.` (see [When traffic is blocked and when it is direct](#when-traffic-is-blocked-and-when-it-is-direct)). |
 | WebSocket `/vpn/tunnel` | The exit and every watching client that has the tunnel token | Headers `Authorization`, `X-Vardy-Connection`, and `X-Vardy-Tunnel-Token`. The local-service sends `CONNECT` here. The client carries it to the exit. |
 | `POST /vpn/disable` | Any signed-in client, including one that cannot supply | Stops forcing VPN for every device of the local-service. The exit device closes the tunnel. The saved profile can stay. |
+| `POST /vpn/self-test` | Any signed-in client (same `X-Vardy-Connection` as its `/vpn/tunnel`) | Walks each hop LocalService needs to fetch through that client's VPN tunnel (same path as `/play` and `/mp`), then probes a public IP. Returns `{ok, viaVpn, failedHop, error, ip, city, region, country, hops[]}`. Stops at the first broken hop so `failedHop` is precise (`vpn.enabled`, `profile.readable`, `conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`). `conf.valid` unseals the stored WireGuard file, parses it as a single Mullvad peer (PrivateKey / Address / DNS / PublicKey / Endpoint), and checks labels match — never returns the private key. The Client calls it automatically when VPN fails (including tunnel CONNECT timeouts that HTTP retries past) and from the **Run VPN diagnostics** menu button; result goes onto `VpnStatus` only (and also validates the conf this device feeds wireproxy as `conf.local`). |
 | `DELETE /vpn/profile` | A signed-in client | Removes the stored conf. |
 
 The client bundles the SHA-256-verified userspace `wireproxy` binary inside its Windows MSIX (`wireproxy.exe`), Linux package (`wireproxy`), and Android APK (`lib/<abi>/libwireproxy.so` with `android:extractNativeLibs="true"`), so no separate install is required. When **Use VPN** is on, all VardyParty Client internet requests (API, Auth0 refreshes, stream probes, and media playback on Windows, Android ExoPlayer, and Linux LibVLC) route through the active Mullvad tunnel without creating an OS-wide VPN. Loopback and private LAN hosts bypass the tunnel.
@@ -215,7 +216,7 @@ The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of th
 
 ## Location in the video overlay
 
-The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks `ipapi.co` for the public IP's city, region and country, through the VPN-aware HTTP transport, at most once every 10 minutes and only when `IVpnCoordinator.ConnectionState` is `VpnConnectionState.Connected`. When VPN is off, `EnsureFreshAsync` returns without making a network request so the device's real ISP IP is never sent to `ipapi.co`. A failure is silent. Turning VPN off clears the cached result immediately (and discards any in-flight response), switching the tunnel drops the old result so a stale exit is never shown, and `PlayerChromeText` omits the `Location:` row whenever VPN is not on.
+The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks a public IP/geo JSON host through the VPN-aware HTTP transport (provider exit-assert URL only when the loaded WireGuard Endpoint is a Mullvad relay — same rule as LocalService `egress.probe`), at most once every 10 minutes and only when `IVpnCoordinator.ConnectionState` is `VpnConnectionState.Connected`. When VPN is off, `EnsureFreshAsync` returns without making a network request so the device's real ISP IP is never sent. A failure is silent. Turning VPN off clears the cached result immediately (and discards any in-flight response), switching the tunnel drops the old result so a stale exit is never shown, and `PlayerChromeText` omits the `Location:` row whenever VPN is not on.
 
 ## VPN indicator on the home screen
 
@@ -228,3 +229,22 @@ The home header shows a small chip left of the clock + menu on every head (Andro
 | `Off` | *no chip* | VPN is off, or this device never adopted an exit (`VPN exit is not available.`), so traffic goes direct. The header is chip-free; the muted `○ VPN off` look is no longer rendered by the header. |
 
 Only `Connected` is drawn as connected, and the chip claims no more than the coordinator measures: there is no extra network probe behind it. The route is installed before `Changed` is raised for `Connected` and the block is installed before it is raised for `Reconnecting` (`VpnCoordinator.PublishStateIfMoved`), so the chip does not show connected ahead of a working dialer. Each look differs by glyph and wording as well as colour. The chip is not focusable, so it never joins the Android TV D-pad chain. The same state also drives the "VPN reconnecting" toast over the picture (`VpnReconnectToastPolicy`).
+
+## Self-test on VPN failure
+
+When the Client hits a VPN failure (startup throw, exit not ready while traffic is blocked, directory/carrier errors while VPN is wanted, or a tunnel CONNECT failure even if HTTP later retries successfully), `VpnCoordinator` calls `POST /vpn/self-test` once (one in flight) and replaces `Status` with the hop-aware diagnostic. **No UI interaction is required** — including on Android TV with a D-pad remote. A CONNECT failure also latches `ConnectionState` to `Reconnecting` until a dial succeeds (or VPN is turned off). Failed self-test hops (including a manual **Run VPN diagnostics**) do the same, and any `VPN self-test…` / `VPN CONNECT failed…` / `Running VPN diagnostics…` status is held against the 5s directory poll so it is not wiped by a healthy "Exit is …" line before it can be read. Home also has a **Run VPN diagnostics** menu button, shown only while Use VPN is on (hidden when off so TV D-pad skips it), focusable in the settings drawer for remotes, that triggers the same path on demand. Status text is shown on `VpnStatus` only.
+
+The service checks hops in order and stops at the first break:
+
+1. `vpn.enabled` — VPN requires the exit
+2. `profile.readable` — sealed WireGuard profile can be read from disk
+3. `conf.valid` — stored conf unseals and parses as a single WireGuard peer (Interface PrivateKey / Address / DNS, one Peer PublicKey / Endpoint); session `ServerLabel` / exit device must match the conf. Detail is device + Endpoint + DNS only — never the private key
+4. `connection.id` — `X-Vardy-Connection` present
+5. `tunnel.connected` — this client's `/vpn/tunnel` websocket is open
+6. `exit.ready` — exit owner marked ready and its tunnel is still up
+7. `proxy.open` — LocalService opened the loopback CONNECT proxy for that tunnel
+8. `egress.probe` — HTTP geo/IP JSON through the proxy (CONNECT over the client tunnel). Generic WireGuard profiles use a public IP/geo host; when Peer Endpoint is a Mullvad relay, the provider exit-assert URL is used and a non-exit public IP fails the hop. Status text never names the provider.
+
+The Client additionally validates the conf it loads into wireproxy (`conf.local`) with the same field rules before accepting a green service report, so a truncated or wrong file on the device is named even if LocalService still looks fine.
+
+A failure never collapses to a bare "failed": `failedHop` plus `error` name the break (for example `conf.valid` / "WireGuard profile is missing Peer Endpoint", or `tunnel.connected` / "this client's VPN tunnel websocket is not connected"). When the proxy opened but the probe did not, `viaVpn` is true so the Client can say the proxy was open.

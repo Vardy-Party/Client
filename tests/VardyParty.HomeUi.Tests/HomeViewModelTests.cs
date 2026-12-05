@@ -1000,6 +1000,40 @@ public sealed class HomeViewModelTests : IDisposable
     }
 
     [Fact]
+    public void VpnStatus_WhenCoordinatorSurfacesSelfTestHop_ShowsThePreciseFailure()
+    {
+        // Arrange
+        var vpn = new StatusVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        vpn.SetStatus("VPN self-test failed at tunnel.connected: this client's VPN tunnel websocket is not connected");
+
+        // Assert
+        Assert.Contains("failed at tunnel.connected", sut.VpnStatus, StringComparison.Ordinal);
+        Assert.Contains("tunnel websocket is not connected", sut.VpnStatus, StringComparison.Ordinal);
+        Assert.True(sut.HasVpnStatus);
+        Assert.DoesNotContain("VPN self-test failed.", sut.VpnStatus, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VpnStatus_WhenSelfTestSucceedsViaVpn_ShowsOkNotFailed()
+    {
+        // Arrange
+        var vpn = new StatusVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        vpn.SetStatus("VPN self-test: local-service egress via VPN is OK (203.0.113.50, Testville, TX, Testland).");
+
+        // Assert
+        Assert.Contains("egress via VPN is OK", sut.VpnStatus, StringComparison.Ordinal);
+        Assert.Contains("203.0.113.50", sut.VpnStatus, StringComparison.Ordinal);
+        Assert.DoesNotContain("failed", sut.VpnStatus, StringComparison.OrdinalIgnoreCase);
+        Assert.True(sut.HasVpnStatus);
+    }
+
+    [Fact]
     public async Task UseVpn_ProfileFile_ReadsAConfFromTheStream()
     {
         // Arrange
@@ -1305,6 +1339,26 @@ public sealed class HomeViewModelTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ShowVpnDiagnostics_FollowsUseVpn(bool enabled, bool expected)
+    {
+        // Arrange — manual diagnostics must not sit in the menu (or TV focus
+        // chain) while Use VPN is off.
+        var vpn = CoordinatorIn(
+            enabled ? VpnConnectionState.Connected : VpnConnectionState.Off,
+            enabled);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var shown = sut.ShowVpnDiagnostics;
+
+        // Assert
+        Assert.Equal(expected, shown);
+        Assert.True(sut.ShowVpn);
+    }
+
+    [Theory]
     [InlineData(VpnConnectionState.Connected, true, true, true, false)]
     [InlineData(VpnConnectionState.Reconnecting, true, true, false, true)]
     [InlineData(VpnConnectionState.Off, false, false, false, false)]
@@ -1449,6 +1503,9 @@ public sealed class HomeViewModelTests : IDisposable
 
         public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task RunDiagnosticsAsync(CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class DnsVpnFake : IVpnCoordinator
@@ -1482,6 +1539,9 @@ public sealed class HomeViewModelTests : IDisposable
             Task.CompletedTask;
 
         public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task RunDiagnosticsAsync(CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
     }
 
@@ -1551,6 +1611,50 @@ public sealed class HomeViewModelTests : IDisposable
         }
 
         public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task RunDiagnosticsAsync(CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class StatusVpn : IVpnCoordinator
+    {
+        private string _status = "";
+        private Action? _changed;
+
+        public bool Enabled => true;
+
+        public bool CanSupply => true;
+
+        public string Status => _status;
+
+        public VpnConnectionState ConnectionState => VpnConnectionState.Reconnecting;
+
+        public event Action? Changed
+        {
+            add => _changed += value;
+            remove => _changed -= value;
+        }
+
+        public event Action? ProfileRequested { add { } remove { } }
+
+        public void SetStatus(string status)
+        {
+            _status = status;
+            _changed?.Invoke();
+        }
+
+        public void Start()
+        {
+        }
+
+        public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task RunDiagnosticsAsync(CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
     }
 

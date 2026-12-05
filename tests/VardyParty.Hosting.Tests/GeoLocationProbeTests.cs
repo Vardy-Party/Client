@@ -21,7 +21,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_WhenVpnIsConnected_ParsesCityRegionCountry()
     {
         // Arrange
-        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"Marseille\",\"region\":\"Provence\",\"country_name\":\"France\"}"));
+        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"Marseille\",\"region\":\"Provence\",\"country\":\"France\"}"));
         var (probe, _, _) = NewProbe(handler);
 
         // Act
@@ -38,7 +38,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_WhenVpnIsOff_MakesNoRequest()
     {
         // Arrange
-        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"London\",\"country_name\":\"United Kingdom\"}"));
+        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"London\",\"country\":\"United Kingdom\"}"));
         var (probe, _, _) = NewProbe(handler, VpnConnectionState.Off);
 
         // Act
@@ -53,7 +53,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_WhenVpnIsReconnecting_MakesNoRequest()
     {
         // Arrange
-        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"London\",\"country_name\":\"United Kingdom\"}"));
+        var handler = new StubHandler(respond: _ => Json("{\"ip\":\"203.0.113.7\",\"city\":\"London\",\"country\":\"United Kingdom\"}"));
         var (probe, _, _) = NewProbe(handler, VpnConnectionState.Reconnecting);
 
         // Act
@@ -68,7 +68,7 @@ public sealed class GeoLocationProbeTests
     public async Task CoordinatorChanged_WhenVpnTurnsOff_ClearsCachedLocationAndRaisesUpdated()
     {
         // Arrange
-        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lyon\",\"country_name\":\"France\"}"));
+        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lyon\",\"country\":\"France\"}"));
         var state = VpnConnectionState.Connected;
         var (probe, _, coordinator) = NewProbe(handler, () => state);
         await probe.EnsureFreshAsync();
@@ -97,7 +97,7 @@ public sealed class GeoLocationProbeTests
         {
             started.TrySetResult();
             await release.Task.WaitAsync(ct);
-            return Json("{\"city\":\"Paris\",\"country_name\":\"France\"}");
+            return Json("{\"city\":\"Paris\",\"country\":\"France\"}");
         });
         var state = VpnConnectionState.Connected;
         var (probe, _, coordinator) = NewProbe(handler, () => state);
@@ -131,7 +131,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_WithinTtl_DoesNotReprobe()
     {
         // Arrange
-        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lyon\",\"country_name\":\"France\"}"));
+        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lyon\",\"country\":\"France\"}"));
         var (probe, _, _) = NewProbe(handler);
         await probe.EnsureFreshAsync();
         Assert.Equal(1, handler.Requests);
@@ -149,7 +149,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_ConcurrentCalls_SingleFlight()
     {
         // Arrange
-        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Nice\",\"country_name\":\"France\"}"));
+        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Nice\",\"country\":\"France\"}"));
         var (probe, _, _) = NewProbe(handler);
 
         // Act
@@ -183,7 +183,7 @@ public sealed class GeoLocationProbeTests
     public async Task VpnChanged_ClearsCachedLocation()
     {
         // Arrange
-        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lille\",\"country_name\":\"France\"}"));
+        var handler = new StubHandler(respond: _ => Json("{\"city\":\"Lille\",\"country\":\"France\"}"));
         var (probe, vpn, _) = NewProbe(handler);
         await probe.EnsureFreshAsync();
         Assert.Equal("Lille, France", probe.Current?.Label);
@@ -200,7 +200,7 @@ public sealed class GeoLocationProbeTests
     public async Task EnsureFreshAsync_Success_RaisesUpdated()
     {
         // Arrange
-        var (probe, _, _) = NewProbe(new StubHandler(respond: _ => Json("{\"city\":\"Metz\",\"country_name\":\"France\"}")));
+        var (probe, _, _) = NewProbe(new StubHandler(respond: _ => Json("{\"city\":\"Metz\",\"country\":\"France\"}")));
         var raised = 0;
         probe.Updated += () => Interlocked.Increment(ref raised);
 

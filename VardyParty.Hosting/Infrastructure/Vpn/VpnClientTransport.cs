@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 
@@ -14,6 +15,20 @@ public interface IVpnClientTransport
     bool IsActive { get; }
 
     event Action? Changed;
+
+    /// <summary>
+    /// Raised when a dial through the active tunnel fails (CONNECT timeout,
+    /// proxy closed, fail-closed dialer, etc.). Callers such as
+    /// <see cref="VpnCoordinator"/> treat this as a VPN failure even when
+    /// higher-level HTTP retries later succeed.
+    /// </summary>
+    event Action<Exception>? ConnectFailed;
+
+    /// <summary>
+    /// Raised after a dial through the active tunnel succeeds. Clears a sticky
+    /// CONNECT failure so the chip can return to Connected.
+    /// </summary>
+    event Action? ConnectSucceeded;
 
     Task<Stream> ConnectAsync(string host, int port, CancellationToken cancellationToken);
 }
@@ -48,6 +63,10 @@ public sealed class VpnClientTransport : IVpnClientTransport
 
     public event Action? Changed;
 
+    public event Action<Exception>? ConnectFailed;
+
+    public event Action? ConnectSucceeded;
+
     public void Use(IVpnDialer dialer)
     {
         ArgumentNullException.ThrowIfNull(dialer);
@@ -77,7 +96,7 @@ public sealed class VpnClientTransport : IVpnClientTransport
         }
     }
 
-    public Task<Stream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
+    public async Task<Stream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
     {
         IVpnDialer? dialer;
         lock (_gate)
@@ -87,10 +106,59 @@ public sealed class VpnClientTransport : IVpnClientTransport
 
         if (dialer is null)
         {
-            throw new IOException("VPN tunnel is not connected.");
+            var missing = new IOException("VPN tunnel is not connected.");
+            NotifyConnectFailed(missing);
+            throw missing;
         }
 
-        return dialer.DialAsync(host, port, cancellationToken);
+        try
+        {
+            var stream = await dialer.DialAsync(host, port, cancellationToken).ConfigureAwait(false);
+            NotifyConnectSucceeded();
+            return stream;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Caller aborted (handler rotate, playlist cancel, dispose). Not a
+            // tunnel fault — do not latch Reconnecting / run self-test.
+            throw;
+        }
+        catch (Exception ex) when (
+            ex is IOException
+                or OperationCanceledException
+                or TimeoutException
+                or HttpRequestException
+                or SocketException)
+        {
+            // OperationCanceledException here is an unsolicited cancel (e.g.
+            // HttpClient timeout without the caller's token firing).
+            NotifyConnectFailed(ex);
+            throw;
+        }
+    }
+
+    private void NotifyConnectFailed(Exception ex)
+    {
+        try
+        {
+            ConnectFailed?.Invoke(ex);
+        }
+        catch
+        {
+            // Subscribers must not break dialers.
+        }
+    }
+
+    private void NotifyConnectSucceeded()
+    {
+        try
+        {
+            ConnectSucceeded?.Invoke();
+        }
+        catch
+        {
+            // Subscribers must not break dialers.
+        }
     }
 
     /// <summary>

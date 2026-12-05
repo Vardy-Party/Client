@@ -23,6 +23,44 @@ public sealed record VpnSnapshot(
     string? TunnelToken,
     bool? CarrierConnected = null);
 
+/// <summary>One hop from <c>POST /vpn/self-test</c>.</summary>
+public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail);
+
+/// <summary>
+/// Diagnostic from asking the local-service to fetch through this client's
+/// VPN tunnel. <see cref="FailedHop"/> names the first break when <see cref="Ok"/>
+/// is false.
+/// </summary>
+public sealed record VpnSelfTestReport(
+    bool Ok,
+    bool ViaVpn,
+    string? FailedHop,
+    string? Error,
+    string? Ip,
+    string? City,
+    string? Region,
+    string? Country,
+    IReadOnlyList<VpnSelfTestHop> Hops);
+
+/// <summary>
+/// LocalService refused store/enable because another Client already holds the live WireGuard exit.
+/// </summary>
+public sealed class VpnExitInUseException : InvalidOperationException
+{
+    public string? ExitDevice { get; }
+
+    public VpnExitInUseException(string? exitDevice)
+        : base(FormatMessage(exitDevice))
+    {
+        ExitDevice = exitDevice;
+    }
+
+    private static string FormatMessage(string? exitDevice) =>
+        string.IsNullOrWhiteSpace(exitDevice)
+            ? "VPN exit profile is in use on another device."
+            : "VPN exit profile is in use by " + exitDevice + ".";
+}
+
 public interface IVpnDirectory
 {
     string ConnectionId { get; }
@@ -46,6 +84,14 @@ public interface IVpnDirectory
     /// A null result means the local-service holds no profile.
     /// </summary>
     Task<string?> FetchProfileAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Asks the local-service to walk each hop of the VPN egress path and
+    /// probe a public IP through this client's tunnel. Always returns a
+    /// report (including failed hops); never throws for a diagnostic HTTP
+    /// status from the service.
+    /// </summary>
+    Task<VpnSelfTestReport> RunSelfTestAsync(CancellationToken cancellationToken);
 
     Task<string?> AccessTokenAsync(CancellationToken cancellationToken);
 }
@@ -88,7 +134,13 @@ public sealed class VpnHttpDirectory(
 
     public async Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken)
     {
-        var snapshot = await SendAsync<VpnSnapshot>(HttpMethod.Put, "/vpn/profile", new { conf }, cancellationToken)
+        // takeover stays false: LocalService refuses while another Client holds
+        // the live exit. Explicit takeover is a later UI action.
+        var snapshot = await SendAsync<VpnSnapshot>(
+                HttpMethod.Put,
+                "/vpn/profile",
+                new { conf, takeover = false },
+                cancellationToken)
             .ConfigureAwait(false);
         return snapshot ?? throw new InvalidOperationException("local-service did not store the VPN profile.");
     }
@@ -98,7 +150,7 @@ public sealed class VpnHttpDirectory(
         var snapshot = await SendAsync<VpnSnapshot>(
             HttpMethod.Post,
             "/vpn/enable",
-            new { listenHost, listenPort },
+            new { listenHost, listenPort, takeover = false },
             cancellationToken).ConfigureAwait(false);
         return snapshot ?? throw new InvalidOperationException("local-service did not enable VPN.");
     }
@@ -137,6 +189,91 @@ public sealed class VpnHttpDirectory(
 
         return string.IsNullOrWhiteSpace(body?.Conf) ? null : body.Conf;
     }
+
+    public async Task<VpnSelfTestReport> RunSelfTestAsync(CancellationToken cancellationToken)
+    {
+        var baseUrl = await lan.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            return ClientSideFailure("connection.local-service", "local-service was not found");
+        }
+
+        ServiceBaseUrl = baseUrl.TrimEnd('/');
+        var accessToken = await tokens.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(accessToken))
+        {
+            return ClientSideFailure("auth.token", "Not signed in.");
+        }
+
+        var http = httpFactory.CreateClient(HttpName);
+        using var request = new HttpRequestMessage(HttpMethod.Post, ServiceBaseUrl + "/vpn/self-test");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
+
+        string text;
+        try
+        {
+            using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return ClientSideFailure("connection.timeout", "local-service did not respond in time.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            return ClientSideFailure("connection.http", "local-service self-test request failed");
+        }
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return ClientSideFailure("response.empty", "local-service returned an empty self-test body");
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            var hops = new List<VpnSelfTestHop>();
+            if (root.TryGetProperty("hops", out var hopsEl) && hopsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var hop in hopsEl.EnumerateArray())
+                {
+                    hops.Add(new VpnSelfTestHop(
+                        hop.TryGetProperty("id", out var id) ? id.GetString() ?? "" : "",
+                        hop.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True,
+                        hop.TryGetProperty("detail", out var detail) ? detail.GetString() : null));
+                }
+            }
+
+            return new VpnSelfTestReport(
+                root.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True,
+                root.TryGetProperty("viaVpn", out var viaEl) && viaEl.ValueKind == JsonValueKind.True,
+                root.TryGetProperty("failedHop", out var failed) ? failed.GetString() : null,
+                root.TryGetProperty("error", out var error) ? error.GetString() : null,
+                root.TryGetProperty("ip", out var ip) ? ip.GetString() : null,
+                root.TryGetProperty("city", out var city) ? city.GetString() : null,
+                root.TryGetProperty("region", out var region) ? region.GetString() : null,
+                root.TryGetProperty("country", out var country) ? country.GetString() : null,
+                hops);
+        }
+        catch (JsonException)
+        {
+            return ClientSideFailure("response.invalid", "local-service returned an invalid self-test response");
+        }
+    }
+
+    private static VpnSelfTestReport ClientSideFailure(string hop, string detail) =>
+        new(
+            false,
+            false,
+            hop,
+            detail,
+            null,
+            null,
+            null,
+            null,
+            [new VpnSelfTestHop(hop, false, detail)]);
 
     public Task<string?> AccessTokenAsync(CancellationToken cancellationToken) =>
         tokens.GetAccessTokenAsync(cancellationToken);
@@ -181,6 +318,12 @@ public sealed class VpnHttpDirectory(
             text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                if (response.StatusCode == System.Net.HttpStatusCode.Conflict
+                    && TryReadExitInUse(text, out var exitDevice))
+                {
+                    throw new VpnExitInUseException(exitDevice);
+                }
+
                 throw new InvalidOperationException(ErrorMessage(text, response.StatusCode));
             }
         }
@@ -230,5 +373,32 @@ public sealed class VpnHttpDirectory(
         }
 
         return "VPN request failed (" + (int)status + ").";
+    }
+
+    private static bool TryReadExitInUse(string body, out string? exitDevice)
+    {
+        exitDevice = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("error", out var error)
+                || error.ValueKind != JsonValueKind.String
+                || !string.Equals(error.GetString(), "exit profile is in use", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (doc.RootElement.TryGetProperty("exitDevice", out var device)
+                && device.ValueKind == JsonValueKind.String)
+            {
+                exitDevice = device.GetString();
+            }
+
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 }

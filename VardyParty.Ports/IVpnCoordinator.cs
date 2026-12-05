@@ -54,6 +54,13 @@ public interface IVpnCoordinator
     Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default);
 
     Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Runs hop diagnostics now and writes the result onto <see cref="Status"/>.
+    /// Also used when a tunnel CONNECT fails so a later HTTP retry cannot hide
+    /// the VPN failure.
+    /// </summary>
+    Task RunDiagnosticsAsync(CancellationToken cancellationToken = default);
 }
 
 public sealed class NullVpnCoordinator : IVpnCoordinator
@@ -78,5 +85,8 @@ public sealed class NullVpnCoordinator : IVpnCoordinator
         Task.CompletedTask;
 
     public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    public Task RunDiagnosticsAsync(CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 }

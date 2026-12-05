@@ -393,6 +393,14 @@ public partial class HomeView : ContentView
 
     private async void OnVpnProfileClicked(object? sender, EventArgs e) => await PickVpnProfileAsync();
 
+    private async void OnVpnDiagnosticsClicked(object? sender, EventArgs e)
+    {
+        if (BindingContext is HomeViewModel vm)
+        {
+            await vm.RunVpnDiagnosticsAsync();
+        }
+    }
+
     private async Task PickVpnProfileAsync()
     {
         if (ViewModel is null || !ViewModel.CanSupplyVpn)

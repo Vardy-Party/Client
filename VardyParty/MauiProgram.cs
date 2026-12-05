@@ -15,6 +15,9 @@ using VardyParty.Streaming;
 using VardyParty.Platforms.Android;
 #endif
 using VardyParty.MauiServices;
+#if DEBUG
+using Microsoft.Maui.DevFlow.Agent;
+#endif
 #if WINDOWS
 using Microsoft.Maui.Handlers;
 using Microsoft.Maui.LifecycleEvents;
@@ -77,6 +80,10 @@ public static class MauiProgram
             .ConfigureFonts(fonts => { fonts.AddFont("OpenSans-Regular.ttf", "OpenSansRegular"); })
 #if ANDROID
             .ConfigureMauiHandlers(handlers => HomeUi.Views.HomeUiCollectionView.Register(handlers))
+#endif
+#if DEBUG
+            // In-app DevFlow agent (loopback). Release/MSIX builds must never register this.
+            .AddMauiDevFlowAgent()
 #endif
             ;
 

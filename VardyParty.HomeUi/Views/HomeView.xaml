@@ -405,6 +405,20 @@
                                     BorderWidth="1"
                                     TextColor="#E5E7EB"
                                     CornerRadius="10" />
+                            <!-- Hidden while Use VPN is off (ShowVpnDiagnostics).
+                                 Focused keeps it in the TV D-pad chain when
+                                 shown. Failure self-test also runs automatically
+                                 on CONNECT faults — no button press required. -->
+                            <Button Text="Run VPN diagnostics"
+                                    IsVisible="{Binding ShowVpnDiagnostics}"
+                                    Clicked="OnVpnDiagnosticsClicked"
+                                    Focused="OnMenuItemFocused"
+                                    SemanticProperties.Hint="Run hop-by-hop VPN self-test. Also runs automatically when CONNECT fails."
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
                         </VerticalStackLayout>
                         <Grid ColumnDefinitions="*,Auto">
                             <Label Text="Share stream health data"

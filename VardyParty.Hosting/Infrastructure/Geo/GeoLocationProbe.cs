@@ -6,7 +6,7 @@ using VardyParty.Ports;
 namespace VardyParty.Hosting;
 
 /// <summary>
-/// Cached public-IP geolocation for the active Mullvad exit. The HTTP call goes
+/// Cached public-IP geolocation for the active WireGuard exit. The HTTP call goes
 /// through the VPN-aware transport (see <c>VardyPartyHttpClientServiceCollectionExtensions</c>)
 /// and only runs while <see cref="IVpnCoordinator.ConnectionState"/> is
 /// <see cref="VpnConnectionState.Connected"/> so the device's real ISP IP is
@@ -17,15 +17,23 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
 {
     public const string HttpName = "GeoProbe";
 
-    private static readonly Uri ProbeUri = new("https://ipapi.co/json/");
+    /// <summary>Generic IP/geo JSON — any WireGuard exit.</summary>
+    private static readonly Uri GenericProbeUri = new("https://ifconfig.co/json");
 
-    /// <summary>Vendor free tier is ~1000 requests/month; this reads at most one per TTL.</summary>
+    /// <summary>
+    /// Provider exit-assert geo URL — only when the loaded conf Endpoint is a
+    /// Mullvad relay (same rule as LocalService self-test).
+    /// </summary>
+    private static readonly Uri ProviderExitAssertUri = new("https://am.i.mullvad.net/json");
+
+    /// <summary>At most one probe per TTL while Connected.</summary>
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(10);
 
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
 
     private readonly IHttpClientFactory _factory;
     private readonly IVpnCoordinator _coordinator;
+    private readonly IVpnProfileStore? _profileStore;
     private readonly ILogger<GeoLocationProbe> _logger;
     private readonly object _gate = new();
     private GeoLocation? _current;
@@ -37,10 +45,12 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
         IHttpClientFactory factory,
         IVpnClientTransport vpn,
         IVpnCoordinator coordinator,
-        ILogger<GeoLocationProbe> logger)
+        ILogger<GeoLocationProbe> logger,
+        IVpnProfileStore? profileStore = null)
     {
         _factory = factory;
         _coordinator = coordinator;
+        _profileStore = profileStore;
         _logger = logger;
         // A tunnel dialer change switches the exit — drop the old location so
         // the next overlay refresh re-probes instead of showing the previous exit.
@@ -160,8 +170,9 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
 
     private async Task<GeoLocation?> ProbeAsync(CancellationToken cancellationToken)
     {
+        var probeUri = await ResolveProbeUriAsync(cancellationToken).ConfigureAwait(false);
         using var client = _factory.CreateClient(HttpName);
-        using var request = new HttpRequestMessage(HttpMethod.Get, ProbeUri);
+        using var request = new HttpRequestMessage(HttpMethod.Get, probeUri);
         request.Headers.TryAddWithoutValidation("User-Agent", "VardyParty-Client");
         using var response = await client.SendAsync(request, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -176,7 +187,9 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
 
         var city = Get(root, "city");
         var region = Get(root, "region");
-        var country = Get(root, "country_name");
+        var country = Get(root, "country")
+            ?? Get(root, "country_name")
+            ?? Get(root, "country_iso");
         var ip = Get(root, "ip");
 
         var label = string.Join(", ", new[] { city, region, country }.Where(s => !string.IsNullOrWhiteSpace(s)));
@@ -184,6 +197,29 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
             return null;
 
         return new GeoLocation(ip, label);
+    }
+
+    private async Task<Uri> ResolveProbeUriAsync(CancellationToken cancellationToken)
+    {
+        if (_profileStore is null)
+        {
+            return GenericProbeUri;
+        }
+
+        try
+        {
+            var conf = await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            if (WireGuardConfDiagnostics.LooksLikeMullvadRelay(conf))
+            {
+                return ProviderExitAssertUri;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException)
+        {
+            // Fall through to the generic probe.
+        }
+
+        return GenericProbeUri;
     }
 
     private static string? Get(JsonElement root, string name) =>
