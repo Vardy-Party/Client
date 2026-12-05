@@ -61,6 +61,14 @@ public sealed class VpnExitInUseException : InvalidOperationException
             : "VPN exit profile is in use by " + exitDevice + ".";
 }
 
+/// <summary>
+/// LocalService still answered 401 after the Client refreshed its access token
+/// once. This is a sign-in problem on this device, not evidence that the VPN
+/// exit is down: callers must not fail closed, recycle the tunnel, or run the
+/// tunnel self-test because of it.
+/// </summary>
+public sealed class VpnAuthException(string message) : InvalidOperationException(message);
+
 public interface IVpnDirectory
 {
     string ConnectionId { get; }
@@ -69,13 +77,13 @@ public interface IVpnDirectory
 
     Task<VpnSnapshot?> GetAsync(CancellationToken cancellationToken);
 
-    Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken);
+    Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false);
 
-    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken);
+    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken, bool takeover = false);
 
     Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken);
 
-    Task DisableAsync(CancellationToken cancellationToken);
+    Task DisableAsync(CancellationToken cancellationToken, bool takeover = false);
 
     /// <summary>
     /// The stored WireGuard conf, for a device that is about to run the tunnel
@@ -132,25 +140,29 @@ public sealed class VpnHttpDirectory(
     public Task<VpnSnapshot?> GetAsync(CancellationToken cancellationToken) =>
         SendAsync<VpnSnapshot>(HttpMethod.Get, "/vpn", null, cancellationToken);
 
-    public async Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken)
+    public async Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false)
     {
-        // takeover stays false: LocalService refuses while another Client holds
-        // the live exit. Explicit takeover is a later UI action.
+        // takeover=false: LocalService refuses while another Client holds the
+        // live exit. takeover=true reclaim a dead Enabled claim (or steal).
         var snapshot = await SendAsync<VpnSnapshot>(
                 HttpMethod.Put,
                 "/vpn/profile",
-                new { conf, takeover = false },
+                new { conf, takeover },
                 cancellationToken)
             .ConfigureAwait(false);
         return snapshot ?? throw new InvalidOperationException("local-service did not store the VPN profile.");
     }
 
-    public async Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken)
+    public async Task<VpnSnapshot> EnableAsync(
+        string listenHost,
+        int listenPort,
+        CancellationToken cancellationToken,
+        bool takeover = false)
     {
         var snapshot = await SendAsync<VpnSnapshot>(
             HttpMethod.Post,
             "/vpn/enable",
-            new { listenHost, listenPort, takeover = false },
+            new { listenHost, listenPort, takeover },
             cancellationToken).ConfigureAwait(false);
         return snapshot ?? throw new InvalidOperationException("local-service did not enable VPN.");
     }
@@ -166,9 +178,13 @@ public sealed class VpnHttpDirectory(
         return snapshot?.ExitReady == true;
     }
 
-    public async Task DisableAsync(CancellationToken cancellationToken)
+    public async Task DisableAsync(CancellationToken cancellationToken, bool takeover = false)
     {
-        _ = await SendAsync<VpnSnapshot>(HttpMethod.Post, "/vpn/disable", new { }, cancellationToken)
+        _ = await SendAsync<VpnSnapshot>(
+                HttpMethod.Post,
+                "/vpn/disable",
+                new { takeover },
+                cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -199,37 +215,53 @@ public sealed class VpnHttpDirectory(
         }
 
         ServiceBaseUrl = baseUrl.TrimEnd('/');
-        var accessToken = await tokens.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(accessToken))
+        string text = "";
+        var statusCode = System.Net.HttpStatusCode.Unauthorized;
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            return ClientSideFailure("auth.token", "Not signed in.");
+            // A 401 usually means the cached access token expired mid-session:
+            // refresh it once and retry before reporting auth.token.
+            var accessToken = await tokens.GetAccessTokenAsync(cancellationToken, forceRefresh: attempt > 0)
+                .ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(accessToken))
+            {
+                return ClientSideFailure("auth.token", "Not signed in.");
+            }
+
+            var http = httpFactory.CreateClient(HttpName);
+            using var request = new HttpRequestMessage(HttpMethod.Post, ServiceBaseUrl + "/vpn/self-test");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+            request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
+
+            try
+            {
+                using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                statusCode = response.StatusCode;
+                text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return ClientSideFailure("connection.timeout", "local-service did not respond in time.");
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            {
+                return ClientSideFailure("connection.http", "local-service self-test request failed");
+            }
+
+            if (statusCode != System.Net.HttpStatusCode.Unauthorized)
+            {
+                break;
+            }
         }
 
-        var http = httpFactory.CreateClient(HttpName);
-        using var request = new HttpRequestMessage(HttpMethod.Post, ServiceBaseUrl + "/vpn/self-test");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
-
-        string text;
-        System.Net.HttpStatusCode statusCode;
-        try
-        {
-            using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            statusCode = response.StatusCode;
-            text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return ClientSideFailure("connection.timeout", "local-service did not respond in time.");
-        }
-        catch (Exception ex) when (ex is HttpRequestException or IOException)
-        {
-            return ClientSideFailure("connection.http", "local-service self-test request failed");
-        }
-
-        if ((int)statusCode is < 200 or >= 300)
+        if (string.IsNullOrWhiteSpace(text))
         {
             var code = (int)statusCode;
+            if ((int)statusCode is >= 200 and < 300)
+            {
+                return ClientSideFailure("response.empty", "local-service returned an empty self-test body");
+            }
+
             if (statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
             {
                 return ClientSideFailure("auth.token", "local-service self-test returned " + code);
@@ -245,17 +277,52 @@ public sealed class VpnHttpDirectory(
             return ClientSideFailure("connection.http", "local-service self-test returned " + code);
         }
 
-        if (string.IsNullOrWhiteSpace(text))
+        // LocalService returns hop JSON on 4xx/5xx as well as 200 — prefer that
+        // over a opaque connection.http line so the UI names exit.ready / etc.
+        if (TryParseSelfTestReport(text, out var parsed))
         {
-            return ClientSideFailure("response.empty", "local-service returned an empty self-test body");
+            return parsed;
         }
 
+        if ((int)statusCode is >= 200 and < 300)
+        {
+            return ClientSideFailure("response.invalid", "local-service returned an invalid self-test response");
+        }
+
+        var failCode = (int)statusCode;
+        if (statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+        {
+            return ClientSideFailure("auth.token", "local-service self-test returned " + failCode);
+        }
+
+        if (statusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return ClientSideFailure(
+                "connection.http",
+                "local-service self-test endpoint missing (" + failCode + ")");
+        }
+
+        return ClientSideFailure("connection.http", "local-service self-test returned " + failCode);
+    }
+
+    private static bool TryParseSelfTestReport(string text, out VpnSelfTestReport report)
+    {
+        report = null!;
         try
         {
             using var doc = JsonDocument.Parse(text);
             var root = doc.RootElement;
+            if (!root.TryGetProperty("hops", out var hopsEl) || hopsEl.ValueKind != JsonValueKind.Array)
+            {
+                // A hop list is required to trust this as a self-test body.
+                if (!root.TryGetProperty("failedHop", out _))
+                {
+                    return false;
+                }
+            }
+
             var hops = new List<VpnSelfTestHop>();
-            if (root.TryGetProperty("hops", out var hopsEl) && hopsEl.ValueKind == JsonValueKind.Array)
+            if (root.TryGetProperty("hops", out hopsEl) && hopsEl.ValueKind == JsonValueKind.Array)
             {
                 foreach (var hop in hopsEl.EnumerateArray())
                 {
@@ -266,7 +333,7 @@ public sealed class VpnHttpDirectory(
                 }
             }
 
-            return new VpnSelfTestReport(
+            report = new VpnSelfTestReport(
                 root.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True,
                 root.TryGetProperty("viaVpn", out var viaEl) && viaEl.ValueKind == JsonValueKind.True,
                 root.TryGetProperty("failedHop", out var failed) ? failed.GetString() : null,
@@ -276,10 +343,11 @@ public sealed class VpnHttpDirectory(
                 root.TryGetProperty("region", out var region) ? region.GetString() : null,
                 root.TryGetProperty("country", out var country) ? country.GetString() : null,
                 hops);
+            return true;
         }
         catch (JsonException)
         {
-            return ClientSideFailure("response.invalid", "local-service returned an invalid self-test response");
+            return false;
         }
     }
 
@@ -312,46 +380,65 @@ public sealed class VpnHttpDirectory(
         }
 
         ServiceBaseUrl = baseUrl.TrimEnd('/');
-        var accessToken = await tokens.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(accessToken))
+        string text = "";
+        for (var attempt = 0; ; attempt++)
         {
-            throw new InvalidOperationException("Not signed in.");
-        }
-
-        var http = httpFactory.CreateClient(HttpName);
-        using var request = new HttpRequestMessage(method, ServiceBaseUrl + path);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
-        if (!string.IsNullOrEmpty(tunnelToken))
-        {
-            request.Headers.TryAddWithoutValidation(VpnProtocol.TunnelTokenHeader, tunnelToken);
-        }
-        if (body is not null)
-        {
-            request.Content = JsonContent.Create(body);
-        }
-
-        string text;
-        try
-        {
-            using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            // GET /vpn 401s were seen mid-session (expired cached token). A 401
+            // is an auth refresh, not an exit outage: refresh the token once and
+            // retry; only a second 401 surfaces, as VpnAuthException.
+            var accessToken = await tokens.GetAccessTokenAsync(cancellationToken, forceRefresh: attempt > 0)
+                .ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(accessToken))
             {
-                if (response.StatusCode == System.Net.HttpStatusCode.Conflict
-                    && TryReadExitInUse(text, out var exitDevice))
+                throw new InvalidOperationException("Not signed in.");
+            }
+
+            var http = httpFactory.CreateClient(HttpName);
+            using var request = new HttpRequestMessage(method, ServiceBaseUrl + path);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+            request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
+            if (!string.IsNullOrEmpty(tunnelToken))
+            {
+                request.Headers.TryAddWithoutValidation(VpnProtocol.TunnelTokenHeader, tunnelToken);
+            }
+            if (body is not null)
+            {
+                request.Content = JsonContent.Create(body);
+            }
+
+            try
+            {
+                using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 {
-                    throw new VpnExitInUseException(exitDevice);
+                    if (attempt == 0)
+                    {
+                        continue;
+                    }
+
+                    throw new VpnAuthException("local-service rejected this device's sign-in (401).");
                 }
 
-                throw new InvalidOperationException(ErrorMessage(text, response.StatusCode));
+                if (!response.IsSuccessStatusCode)
+                {
+                    if (response.StatusCode == System.Net.HttpStatusCode.Conflict
+                        && TryReadExitInUse(text, out var exitDevice))
+                    {
+                        throw new VpnExitInUseException(exitDevice);
+                    }
+
+                    throw new InvalidOperationException(ErrorMessage(text, response.StatusCode));
+                }
             }
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            // HttpClient reports its own timeout as a cancellation. Surface it
-            // as a network failure so callers do not mistake it for shutdown.
-            throw new HttpRequestException("local-service did not respond in time.");
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // HttpClient reports its own timeout as a cancellation. Surface it
+                // as a network failure so callers do not mistake it for shutdown.
+                throw new HttpRequestException("local-service did not respond in time.");
+            }
+
+            break;
         }
 
         if (string.IsNullOrWhiteSpace(text))

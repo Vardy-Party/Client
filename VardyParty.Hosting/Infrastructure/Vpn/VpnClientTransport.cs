@@ -18,9 +18,10 @@ public interface IVpnClientTransport
 
     /// <summary>
     /// Raised when a dial through the active tunnel fails (CONNECT timeout,
-    /// proxy closed, fail-closed dialer, etc.). Callers such as
-    /// <see cref="VpnCoordinator"/> treat this as a VPN failure even when
-    /// higher-level HTTP retries later succeed.
+    /// proxy closed, fail-closed dialer, etc.). <see cref="VpnCoordinator"/>
+    /// debounces it: only repeated failures with no successful dial in between
+    /// (or a failed health probe) count as a VPN failure, so one proxy close
+    /// that an HTTP retry rides out does not flip the chip to Reconnecting.
     /// </summary>
     event Action<Exception>? ConnectFailed;
 

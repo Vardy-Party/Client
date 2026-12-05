@@ -64,6 +64,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     private readonly EventHandler _processExitHandler;
     private readonly object _lifecycle = new();
     private Process? _process;
+    /// <summary>Sanitized stderr of <see cref="_process"/>, for the exit log line.</summary>
+    private StringBuilder? _stderr;
     private string? _directory;
     private CancellationTokenSource? _watchdogCts;
     private IntPtr _jobHandle;
@@ -227,7 +229,12 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         process.BeginErrorReadLine();
         process.BeginOutputReadLine();
 
-        _process = process;
+        lock (_lifecycle)
+        {
+            _process = process;
+            _stderr = stderr;
+        }
+
         HttpPort = bindPort;
 
         try
@@ -256,6 +263,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         {
             process = _process;
             _process = null;
+            _stderr = null;
             HttpPort = 0;
         }
 
@@ -304,13 +312,30 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         // StopAsync and the watchdog clear _process first, so a deliberate stop
         // must not look like a crash. Only the still-current process counts.
         bool unexpected;
+        StringBuilder? stderr;
         lock (_lifecycle)
         {
             unexpected = ReferenceEquals(_process, process);
+            stderr = unexpected ? _stderr : null;
         }
 
         if (unexpected)
         {
+            // Name the exit code / signal (e.g. Android seccomp SIGSYS from a
+            // Linux wireproxy build) so a TV tunnel death is diagnosable from
+            // logcat instead of only showing up as "VPN reconnecting".
+            string? stderrText = null;
+            if (stderr is not null)
+            {
+                lock (stderr)
+                {
+                    stderrText = stderr.ToString();
+                }
+            }
+
+            _logger.LogWarning(
+                "WireGuard tunnel program exited unexpectedly: {Detail}",
+                FormatExitDetail(process, stderrText));
             ExitedUnexpectedly?.Invoke();
         }
     }
@@ -720,7 +745,11 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         string? code = null;
         try
         {
-            code = "exit " + process.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            code = DescribeExitCode(
+                process.ExitCode,
+                stderr,
+                // Signal numbers below are Linux/Android numbering.
+                OperatingSystem.IsLinux() || OperatingSystem.IsAndroid());
         }
         catch (InvalidOperationException)
         {
@@ -740,6 +769,47 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         return string.IsNullOrWhiteSpace(code) ? text : code + ": " + text;
     }
+
+    /// <summary>
+    /// "exit N", plus the signal when the code is .NET's 128+signo encoding of
+    /// a signal death on Unix, or a SIGSYS hint when Go reports a blocked
+    /// syscall on stderr (Go exits 2 after "SIGSYS: bad system call" — the
+    /// Android seccomp kill of a Linux Landlock wireproxy build).
+    /// </summary>
+    internal static string DescribeExitCode(int exitCode, string? stderr, bool linuxSignals)
+    {
+        var text = "exit " + exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (linuxSignals && exitCode is > 128 and < 128 + 65)
+        {
+            var signal = exitCode - 128;
+            var name = SignalName(signal);
+            return text + " (signal " + signal.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + (name is null ? "" : " " + name) + ")";
+        }
+
+        if (!string.IsNullOrEmpty(stderr) && stderr.Contains("SIGSYS", StringComparison.Ordinal))
+        {
+            return text + " (SIGSYS: syscall blocked by seccomp)";
+        }
+
+        return text;
+    }
+
+    private static string? SignalName(int signal) => signal switch
+    {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        31 => "SIGSYS",
+        _ => null
+    };
 
     /// <summary>
     /// Drop anything that looks like a WireGuard private key so stderr never

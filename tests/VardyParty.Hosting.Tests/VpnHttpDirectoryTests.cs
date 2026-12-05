@@ -162,6 +162,98 @@ public sealed class VpnHttpDirectoryTests
         Assert.Contains("401", report.Error, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task RunSelfTestAsync_When503IncludesHops_UsesServiceFailedHop()
+    {
+        // Arrange — LocalService returns hop JSON on 503; do not collapse to connection.http.
+        var sut = NewSut(_ => Task.FromResult(Reply(
+            HttpStatusCode.ServiceUnavailable,
+            "{\"ok\":false,\"viaVpn\":false,\"failedHop\":\"exit.ready\",\"error\":\"exit owner has not marked the tunnel ready (or the owner tunnel dropped)\",\"hops\":[{\"id\":\"vpn.enabled\",\"ok\":true,\"detail\":null},{\"id\":\"exit.ready\",\"ok\":false,\"detail\":\"exit owner has not marked the tunnel ready (or the owner tunnel dropped)\"}]}")));
+
+        // Act
+        var report = await sut.RunSelfTestAsync(CancellationToken.None);
+
+        // Assert
+        Assert.False(report.Ok);
+        Assert.Equal("exit.ready", report.FailedHop);
+        Assert.Contains("owner", report.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(report.Hops, h => h.Id == "exit.ready" && !h.Ok);
+    }
+
+    [Fact]
+    public async Task GetAsync_WhenFirstReplyIs401_RefreshesTheTokenAndRetries()
+    {
+        // Arrange
+        var calls = 0;
+        string? secondAuth = null;
+        var sut = NewSut(request =>
+        {
+            calls++;
+            if (calls == 1)
+            {
+                return Task.FromResult(Reply(HttpStatusCode.Unauthorized, "{\"error\":\"unauthorized\"}"));
+            }
+
+            secondAuth = request.Headers.Authorization?.Parameter;
+            return Task.FromResult(Reply(
+                HttpStatusCode.OK,
+                "{\"enabled\":true,\"hasProfile\":true,\"exitReady\":true,\"listenHost\":\"192.0.2.20\",\"listenPort\":48732,\"tunnelToken\":\"tunnel-token\"}"));
+        });
+        var tokens = _fixture.GetMock<IAuthTokenProvider>();
+        tokens.Setup(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync("fresh-token");
+
+        // Act
+        var snapshot = await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(2, calls);
+        Assert.Equal("fresh-token", secondAuth);
+        Assert.True(snapshot!.ExitReady);
+        tokens.Verify(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), true), Times.Once);
+    }
+
+    [Fact]
+    public async Task GetAsync_WhenStill401AfterRefresh_ThrowsVpnAuthException()
+    {
+        // Arrange
+        var calls = 0;
+        var sut = NewSut(_ =>
+        {
+            calls++;
+            return Task.FromResult(Reply(HttpStatusCode.Unauthorized, "{\"error\":\"unauthorized\"}"));
+        });
+
+        // Act
+        var error = await Assert.ThrowsAsync<VpnAuthException>(() => sut.GetAsync(CancellationToken.None));
+
+        // Assert — exactly one retry; still an InvalidOperationException for old callers.
+        Assert.Equal(2, calls);
+        Assert.IsAssignableFrom<InvalidOperationException>(error);
+        Assert.Contains("401", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunSelfTestAsync_WhenFirstReplyIs401_RefreshesTheTokenAndRetries()
+    {
+        // Arrange
+        var calls = 0;
+        var sut = NewSut(_ =>
+        {
+            calls++;
+            return Task.FromResult(calls == 1
+                ? Reply(HttpStatusCode.Unauthorized, "")
+                : Reply(HttpStatusCode.OK, "{\"ok\":true,\"viaVpn\":true,\"ip\":\"203.0.113.50\",\"hops\":[{\"id\":\"egress.probe\",\"ok\":true}]}"));
+        });
+
+        // Act
+        var report = await sut.RunSelfTestAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(2, calls);
+        Assert.True(report.Ok);
+    }
+
     private VpnHttpDirectory NewSut(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();

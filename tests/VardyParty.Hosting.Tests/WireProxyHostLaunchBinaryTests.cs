@@ -66,6 +66,35 @@ public sealed class WireProxyHostLaunchBinaryTests : IDisposable
         Assert.Contains("done", cleaned, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(159, true, "exit 159 (signal 31 SIGSYS)")]
+    [InlineData(137, true, "exit 137 (signal 9 SIGKILL)")]
+    [InlineData(143, true, "exit 143 (signal 15 SIGTERM)")]
+    [InlineData(150, true, "exit 150 (signal 22)")]
+    [InlineData(1, true, "exit 1")]
+    [InlineData(159, false, "exit 159")]
+    public void DescribeExitCode_NamesUnixSignalDeaths(int exitCode, bool linuxSignals, string expected)
+    {
+        // Act
+        var text = WireProxyHost.DescribeExitCode(exitCode, stderr: null, linuxSignals);
+
+        // Assert
+        Assert.Equal(expected, text);
+    }
+
+    [Fact]
+    public void DescribeExitCode_GoSigsysOnStderr_AddsSeccompHint()
+    {
+        // Arrange — Go catches SIGSYS, prints it, and exits 2 (Android Landlock kill).
+        const string stderr = "SIGSYS: bad system call\nPC=0x0 m=0 sigcode=1";
+
+        // Act
+        var text = WireProxyHost.DescribeExitCode(2, stderr, linuxSignals: true);
+
+        // Assert
+        Assert.Equal("exit 2 (SIGSYS: syscall blocked by seccomp)", text);
+    }
+
     [Fact]
     public void StoppedMessage_IncludesExitCodeAndSanitizedStderr()
     {
