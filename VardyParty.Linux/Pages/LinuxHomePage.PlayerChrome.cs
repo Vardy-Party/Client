@@ -36,6 +36,7 @@ public partial class LinuxHomePage
         _chromeSubscriptions.Add(_switching.OverlayInfoChanged.Subscribe(_ =>
             Dispatcher.Dispatch(OnOverlayInfoChanged)));
         _geoProbe.Updated += () => Dispatcher.Dispatch(RefreshVideoInfoText);
+        _vpnExit.Updated += () => Dispatcher.Dispatch(RefreshVideoInfoText);
         _chromeSubscriptions.Add(_gameService.GamesStream.Subscribe(dict =>
             RememberGamesSnapshot(dict)));
         _videoPlayer.BufferingStateChanged += OnPlayerBufferingStateChanged;
@@ -326,6 +327,7 @@ public partial class LinuxHomePage
         {
             // Refresh the cached exit location; the Updated handler re-renders when it lands.
             _ = _geoProbe.EnsureFreshAsync();
+            _ = _vpnExit.EnsureFreshAsync();
             var linux = _videoPlayer as LinuxVideoPlayerService;
             var model = PlayerChromeText.FromPlayback(
                 BuildOverlaySnapshot(),
@@ -419,7 +421,9 @@ public partial class LinuxHomePage
             RefererUrl = info.RefererUrl,
             Title = info.Title,
             VpnEnabled = _vpn.Enabled,
-            Location = _geoProbe.Current?.Label
+            Location = _geoProbe.Current?.Label,
+            VpnDevice = _vpnExit.Current?.DeviceName,
+            VpnExit = _vpnExit.Current?.ExitLabel
         };
     }
 

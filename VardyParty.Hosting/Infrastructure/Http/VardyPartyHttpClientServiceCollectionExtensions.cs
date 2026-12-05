@@ -51,6 +51,10 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddHttpClient(GeoLocationProbe.HttpName)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(5));
+        services.TryAddSingleton<IVpnExitDescriber, VpnExitDescriber>();
+        services.AddHttpClient(VpnExitDescriber.HttpName)
+            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
+            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(15));
         services.TryAddSingleton<IDnsOverHttpsEndpoint, CloudflareDnsOverHttpsEndpoint>();
         services.AddSingleton<CloudflareDnsOverHttpsClient>();
         services.AddSingleton<IDnsOverHttpsClient>(sp => sp.GetRequiredService<CloudflareDnsOverHttpsClient>());

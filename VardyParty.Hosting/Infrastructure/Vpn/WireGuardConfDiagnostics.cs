@@ -159,6 +159,93 @@ public static class WireGuardConfDiagnostics
         return host.Contains("mullvad.net", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Provider device name from the conf comment (<c># Device: Good Eel</c>),
+    /// or null. Mullvad writes it into every downloaded profile.
+    /// </summary>
+    public static string? DescribeDeviceName(string? conf)
+    {
+        if (string.IsNullOrWhiteSpace(conf))
+        {
+            return null;
+        }
+
+        foreach (var rawLine in conf.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (!line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            var body = line.TrimStart('#').Trim();
+            if (body.StartsWith("Device:", StringComparison.OrdinalIgnoreCase))
+            {
+                var name = body["Device:".Length..].Trim();
+                return name.Length == 0 ? null : name;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The [Peer] PublicKey (the relay's public key), or null when the conf is invalid.</summary>
+    public static string? DescribePeerPublicKey(string? conf)
+    {
+        if (Validate(conf) is not null || string.IsNullOrWhiteSpace(conf))
+        {
+            return null;
+        }
+
+        var inPeer = false;
+        foreach (var rawLine in conf.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith('['))
+            {
+                inPeer = line.Equals("[Peer]", StringComparison.OrdinalIgnoreCase);
+                continue;
+            }
+
+            if (inPeer && line.StartsWith("PublicKey", StringComparison.OrdinalIgnoreCase))
+            {
+                var split = line.IndexOf('=');
+                if (split > 0)
+                {
+                    var key = line[(split + 1)..].Trim();
+                    return IsKey(key) ? key : null;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Endpoint host without the port (and without IPv6 brackets), or null.</summary>
+    public static string? DescribeEndpointHost(string? conf)
+    {
+        var endpoint = DescribeEndpoint(conf);
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return null;
+        }
+
+        var host = endpoint;
+        if (host.StartsWith('['))
+        {
+            var close = host.IndexOf(']');
+            return close > 1 ? host[1..close] : null;
+        }
+
+        var colon = host.LastIndexOf(':');
+        if (colon > 0 && host.IndexOf(':') == colon)
+        {
+            host = host[..colon];
+        }
+
+        return host.Length == 0 ? null : host;
+    }
+
     /// <summary>Endpoint host:port for status text, or null when the conf is invalid.</summary>
     public static string? DescribeEndpoint(string? conf)
     {

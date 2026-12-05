@@ -38,6 +38,7 @@ public partial class LinuxHomePage : ContentPage
     private readonly IAuthLoginService _authLogin;
     private readonly IVpnCoordinator _vpn;
     private readonly IGeoLocationProbe _geoProbe;
+    private readonly IVpnExitDescriber _vpnExit;
     private readonly ILocalLanServiceAvailabilityMonitor _lanMonitor;
     private readonly ILocalLanPlayService _localLan;
     private readonly SelectionState _selection;
@@ -118,7 +119,8 @@ public partial class LinuxHomePage : ContentPage
         IOptions<Auth0Settings> auth0Settings,
         IVpnCoordinator vpn,
         IGeoLocationProbe geoProbe,
-        VpnReconnectToastPolicy vpnReconnectToast)
+        VpnReconnectToastPolicy vpnReconnectToast,
+        IVpnExitDescriber? vpnExit = null)
     {
         _logger = logger;
         _viewModel = viewModel;
@@ -130,6 +132,7 @@ public partial class LinuxHomePage : ContentPage
         _authLogin = authLogin;
         _vpn = vpn;
         _geoProbe = geoProbe;
+        _vpnExit = vpnExit ?? new NullVpnExitDescriber();
         _lanMonitor = lanMonitor;
         _localLan = localLan;
         _selection = selection;

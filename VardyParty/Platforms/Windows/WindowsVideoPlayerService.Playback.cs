@@ -118,6 +118,9 @@ namespace VardyParty.Platforms.Windows
                     try { if (geoProbeUpdatedHandler is not null) geoProbe?.Updated -= geoProbeUpdatedHandler; } catch { }
                     geoProbeUpdatedHandler = null;
                     geoProbe = null;
+                    try { if (vpnExitUpdatedHandler is not null) vpnExitDescriber?.Updated -= vpnExitUpdatedHandler; } catch { }
+                    vpnExitUpdatedHandler = null;
+                    vpnExitDescriber = null;
                     try { streamInfoHideTimer?.Stop(); } catch { }
                     StopTickerScroll();
                     if (naturalVideoSizeChangedHandler != null)

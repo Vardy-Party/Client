@@ -47,6 +47,22 @@ namespace VardyParty.Platforms.Windows
 
             private static string? ReadGeoLabel() => ResolveGeoProbe()?.Current?.Label;
 
+            private static VardyParty.Ports.IVpnExitDescriber? ResolveVpnExitDescriber()
+            {
+                try
+                {
+                    return VardyParty.AppServiceProvider.ServiceProvider
+                        ?.GetService(typeof(VardyParty.Ports.IVpnExitDescriber))
+                        as VardyParty.Ports.IVpnExitDescriber;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            private static VardyParty.Ports.VpnExitDescription? ReadVpnExit() => ResolveVpnExitDescriber()?.Current;
+
             private void UpdateInfo()
             {
                 MainThread.BeginInvokeOnMainThread(() =>
@@ -105,7 +121,9 @@ namespace VardyParty.Platforms.Windows
                         M3u8Url = currentPlaybackUrl,
                         RefererUrl = _refererUrl,
                         VpnEnabled = ReadVpnEnabled(),
-                        Location = ReadGeoLabel()
+                        Location = ReadGeoLabel(),
+                        VpnDevice = ReadVpnExit()?.DeviceName,
+                        VpnExit = ReadVpnExit()?.ExitLabel
                     };
 
                     var model = PlayerChromeText.FromPlayback(
@@ -460,6 +478,7 @@ namespace VardyParty.Platforms.Windows
                 infoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
                 // Kick the geo probe; the Updated handler re-runs UpdateInfo when it lands.
                 _ = ResolveGeoProbe()?.EnsureFreshAsync();
+                _ = ResolveVpnExitDescriber()?.EnsureFreshAsync();
                 UpdateInfo();
                 RefreshDismissSurface();
                 try { playerGrid.Focus(Microsoft.UI.Xaml.FocusState.Programmatic); } catch { }
@@ -702,7 +721,9 @@ namespace VardyParty.Platforms.Windows
                         ProbedResolution = current?.Health?.GetProbedResolution(),
                         Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current?.Stream),
                         VpnEnabled = ReadVpnEnabled(),
-                        Location = ReadGeoLabel()
+                        Location = ReadGeoLabel(),
+                        VpnDevice = ReadVpnExit()?.DeviceName,
+                        VpnExit = ReadVpnExit()?.ExitLabel
                     };
                     chrome.ApplyOverlayInfo(overlay, streamSwitchInProgress);
                     chrome.NotifyHealthyCount(total);

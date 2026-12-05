@@ -155,7 +155,9 @@ public sealed class GeoLocationProbe : IGeoLocationProbe
                     _probedAt = DateTimeOffset.UtcNow;
             }
 
-            _logger.LogDebug(ex, "Geo-location probe failed");
+            // Information, not Debug: release logs need to say why the
+            // video-info panel has no Location line.
+            _logger.LogInformation("Geo-location probe failed: {Message}", ex.Message);
         }
         finally
         {

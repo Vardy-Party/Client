@@ -125,6 +125,8 @@ namespace VardyParty.Platforms.Windows
             private IDisposable? currentIndexSubscription;
             private Action? geoProbeUpdatedHandler;
             private VardyParty.Ports.IGeoLocationProbe? geoProbe;
+            private Action? vpnExitUpdatedHandler;
+            private VardyParty.Ports.IVpnExitDescriber? vpnExitDescriber;
             private TypedEventHandler<MediaPlaybackSession, object>? playbackStateChangedHandler;
             private TypedEventHandler<MediaPlaybackSession, object>? naturalVideoSizeChangedHandler;
             private TypedEventHandler<MediaPlaybackSession, object>? positionChangedHandler;
@@ -1004,6 +1006,14 @@ namespace VardyParty.Platforms.Windows
                         geoProbe?.Updated += geoProbeUpdatedHandler;
                     }
                     catch (Exception ex) { _host.LogIgnored("SubscribeGeoProbe", ex); }
+
+                    try
+                    {
+                        vpnExitDescriber = ResolveVpnExitDescriber();
+                        vpnExitUpdatedHandler = UpdateInfo;
+                        vpnExitDescriber?.Updated += vpnExitUpdatedHandler;
+                    }
+                    catch (Exception ex) { _host.LogIgnored("SubscribeVpnExitDescriber", ex); }
 
                     try
                     {

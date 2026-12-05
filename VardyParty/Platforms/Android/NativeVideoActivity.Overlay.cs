@@ -105,6 +105,22 @@ namespace VardyParty.Platforms.Android
 
         private static string? ReadGeoLabel() => ResolveGeoProbe()?.Current?.Label;
 
+        private static VardyParty.Ports.IVpnExitDescriber? ResolveVpnExitDescriber()
+        {
+            try
+            {
+                return VardyParty.AppServiceProvider.ServiceProvider
+                    ?.GetService(typeof(VardyParty.Ports.IVpnExitDescriber))
+                    as VardyParty.Ports.IVpnExitDescriber;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static VardyParty.Ports.VpnExitDescription? ReadVpnExit() => ResolveVpnExitDescriber()?.Current;
+
         private PlayerOverlayInfo? BuildOverlayInfoFromCurrentStream()
         {
             try
@@ -121,6 +137,7 @@ namespace VardyParty.Platforms.Android
                 var probedResolution = current.Health?.GetProbedResolution();
                 var resolution = measuredResolution;
                 // Match Windows: MeasuredBitrate feeds /health metrics only; video-info never shows bitrate.
+                var vpnExit = ReadVpnExit();
                 var bitrateKbps = MeasuredBitrate.ResolveKbps(
                     current.Stream?.BitrateKbps ?? current.Health?.Bitrate,
                     amsBitsPerSecond: 0,
@@ -146,7 +163,9 @@ namespace VardyParty.Platforms.Android
                             : probedResolution),
                     Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current.Stream),
                     VpnEnabled = ReadVpnEnabled(),
-                    Location = ReadGeoLabel()
+                    Location = ReadGeoLabel(),
+                    VpnDevice = vpnExit?.DeviceName,
+                    VpnExit = vpnExit?.ExitLabel
                 };
             }
             catch (Exception ex)
@@ -378,6 +397,7 @@ namespace VardyParty.Platforms.Android
             catch (Exception ex) { LogIgnored("DismissStreamToast", ex); }
             // Kick the geo probe; the Updated handler re-renders when it lands.
             _ = ResolveGeoProbe()?.EnsureFreshAsync();
+            _ = ResolveVpnExitDescriber()?.EnsureFreshAsync();
             EnsureChrome().ShowVideoInfo();
         }
 
