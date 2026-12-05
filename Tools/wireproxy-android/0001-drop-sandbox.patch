@@ -1,0 +1,33 @@
+diff --git a/cmd/wireproxy/main.go b/cmd/wireproxy/main.go
+--- a/cmd/wireproxy/main.go
++++ b/cmd/wireproxy/main.go
+@@ -9,6 +9,7 @@ import (
+ 	"os"
+ 	"os/exec"
+ 	"os/signal"
++	"runtime"
+ 	"strconv"
+ 	"syscall"
+ 
+@@ -87,6 +88,10 @@ func tlsFilePaths(routines []wireproxy.RoutineSpawner) []string {
+ }
+ 
+ func lock(stage string, roFilles ...string) {
++	// Do not use sandbox-related operations on Android (seccomp SIGSYS).
++	if runtime.GOOS == "android" {
++		return
++	}
+ 	switch stage {
+ 	case "boot":
+ 		exePath := executablePath()
+@@ -164,6 +169,10 @@ func extractPort(addr string) uint16 {
+ }
+ 
+ func lockNetwork(sections []wireproxy.RoutineSpawner, infoAddr *string) {
++	// Do not use sandbox-related operations on Android (seccomp SIGSYS).
++	if runtime.GOOS == "android" {
++		return
++	}
+ 	var rules []landlock.Rule
+ 	if infoAddr != nil && *infoAddr != "" {
+ 		rules = append(rules, landlock.BindTCP(extractPort(*infoAddr)))

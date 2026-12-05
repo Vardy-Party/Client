@@ -207,12 +207,14 @@ Off is **per-Client**, not household. This single shared profile is a stop-gap u
 
 ## Bundled wireproxy
 
-The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of the upstream project). `Directory.WireProxy.targets` downloads it at build time into `%TEMP%/vardyparty-wireproxy-v<version>` and packages it with the Windows MSIX, the Linux package and snap, and the Android APK.
+The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of the upstream project). `Directory.WireProxy.targets` obtains it at build time into `%TEMP%/vardyparty-wireproxy-v<version>` and packages it with the Windows MSIX, the Linux package and snap, and the Android APK.
 
-- The version, download URLs and per-platform SHA-256 values are pinned together in `Directory.WireProxy.targets`. Bump them in the same change and refresh every hash.
-- Extraction needs `tar` on the build machine.
+- **Windows / Linux:** download the windtf release archive for that OS/arch and verify its SHA-256.
+- **Android:** do **not** ship the Linux ELF renamed as `libwireproxy.so`. That binary calls Landlock at startup; Android seccomp kills it with `SIGSYS` (exit 2), so Use VPN as exit fails. Instead `Tools/wireproxy-android/build.ps1` builds windtf/wireproxy at the pinned tag with `GOOS=android` and a drop-sandbox patch (skip Landlock / pledge on Android). `armeabi-v7a` and `x86_64` need the Android NDK (cgo); `arm64-v8a` is pure Go. On 32-bit Android (API ≤ 10) the Go 1.26 runtime must also avoid `futex_time64` — app seccomp kills that with exit 159 instead of returning ENOSYS (`golang/go#83366`); the build script patches a private GOROOT for those ABIs. Output SHA-256 values are pinned in `Directory.WireProxy.targets` — bump them together when the tag, patch, Go toolchain, or NDK changes.
+- The version and per-platform SHA-256 values are pinned together in `Directory.WireProxy.targets`. Bump them in the same change and refresh every hash.
+- Extraction (Windows/Linux) needs `tar` on the build machine. Android builds need `go` on `PATH` (and an NDK under `%LOCALAPPDATA%\Android\Sdk\ndk` or `ANDROID_NDK_HOME` for cgo ABIs).
 - Pass `-p:BundleWireProxy=false` for an offline build. The app then resolves the program from `VARDY_WIREPROXY`, beside the app, or on `PATH`.
-- At runtime the config (which holds the private key) is written to a per-run folder named `vardy-vpn-<process id>-<guid>` with owner-only permissions on Unix. On Windows the Job Object (kill on close) takes the process tree down with the app, even after a crash. A start sweeps folders left behind by processes that no longer exist.
+- At runtime the config (which holds the private key) is written to a per-run folder named `vardy-vpn-<process id>-<guid>` with owner-only permissions on Unix. On Windows the Job Object (kill on close) takes the process tree down with the app, even after a crash. A start sweeps folders left behind by processes that no longer exist. On Android API 28 the binary is staged under app private storage before exec; API 29+ W^X may later require exec from `nativeLibraryDir` instead.
 
 ## Location in the video overlay
 

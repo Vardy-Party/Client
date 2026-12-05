@@ -4,14 +4,17 @@
     Windows MSIX, Android APK (lib/<abi>/libwireproxy.so), and Linux head
     so users never install a separate VPN program.
 
-    Every archive is verified against its pinned SHA-256 before extraction.
-    Cached under the OS temp folder so rebuilds are offline-fast and no
-    binaries are committed to git.
+    Windows and Linux download SHA-256-verified release archives from windtf.
+    Android builds GOOS=android from source (Tools/wireproxy-android) with
+    Landlock disabled — shipping the Linux ELF as libwireproxy.so dies under
+    Android seccomp (SIGSYS). Cached under the OS temp folder so rebuilds are
+    offline-fast and no binaries are committed to git.
   -->
   <PropertyGroup>
     <WireProxyVersion>1.1.3</WireProxyVersion>
     <WireProxyBaseUrl>https://github.com/windtf/wireproxy/releases/download/v$(WireProxyVersion)</WireProxyBaseUrl>
     <WireProxyCacheRoot>$([System.IO.Path]::Combine($([System.IO.Path]::GetTempPath()), 'vardyparty-wireproxy-v$(WireProxyVersion)'))</WireProxyCacheRoot>
+    <WireProxyAndroidBuildScript>$([System.IO.Path]::Combine($(MSBuildThisFileDirectory), 'Tools', 'wireproxy-android', 'build.ps1'))</WireProxyAndroidBuildScript>
     <BundleWireProxy Condition="'$(BundleWireProxy)' == ''">true</BundleWireProxy>
     <_WpLinuxArm64 Condition="'$(AssemblyName)' == 'VardyPartyLinux' AND ('$(RuntimeIdentifier)' == 'linux-arm64' OR ('$(RuntimeIdentifier)' == '' AND '$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'))">true</_WpLinuxArm64>
   </PropertyGroup>
@@ -47,12 +50,15 @@
     </_WireProxySpec>
   </ItemGroup>
 
-  <!-- Android APK: static ELF wireproxy packaged as lib/<abi>/libwireproxy.so -->
+  <!--
+    Android APK: GOOS=android libwireproxy.so (not the Linux release ELF).
+    ExpectedSha256 is of the built .so from Tools/wireproxy-android/build.ps1
+    (Go 1.26 toolchain + NDK r27c for cgo ABIs). Rebuild and bump hashes when
+    the source tag, drop-sandbox patch, Go, or NDK changes.
+  -->
   <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND '$(TargetFramework)' == 'net11.0-android' AND ('$(RuntimeIdentifier)' == 'android-arm64' OR ('$(RuntimeIdentifier)' == '' AND $([System.String]::Copy(';$(RuntimeIdentifiers);').Contains(';android-arm64;'))))">
     <_WireProxySpec Include="android-arm64-v8a">
-      <ArchiveName>wireproxy_linux_arm64.tar.gz</ArchiveName>
-      <ExpectedSha256>370E00BD2167960D1ECD1C3C1439715BBAA94A0A110A2040468670C9AF6021B6</ExpectedSha256>
-      <ExtractedName>wireproxy</ExtractedName>
+      <ExpectedSha256>9E7C63B61B968A60E294DE06EA32C5B0CD503E4C2A081FDEB4557684477DA367</ExpectedSha256>
       <OutputName>libwireproxy.so</OutputName>
       <Abi>arm64-v8a</Abi>
       <Kind>AndroidNative</Kind>
@@ -60,9 +66,7 @@
   </ItemGroup>
   <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND '$(TargetFramework)' == 'net11.0-android' AND ('$(RuntimeIdentifier)' == 'android-arm' OR ('$(RuntimeIdentifier)' == '' AND $([System.String]::Copy(';$(RuntimeIdentifiers);').Contains(';android-arm;'))))">
     <_WireProxySpec Include="android-armeabi-v7a">
-      <ArchiveName>wireproxy_linux_arm.tar.gz</ArchiveName>
-      <ExpectedSha256>19BBC5571F8F7A00E35F6F0D653201F25DE2CE1A25659E4A45FB9E00929C954C</ExpectedSha256>
-      <ExtractedName>wireproxy</ExtractedName>
+      <ExpectedSha256>321998408FFBED7151FFBAC27B5C4D2E4000855137B3A2601B8B1F705E931212</ExpectedSha256>
       <OutputName>libwireproxy.so</OutputName>
       <Abi>armeabi-v7a</Abi>
       <Kind>AndroidNative</Kind>
@@ -70,16 +74,14 @@
   </ItemGroup>
   <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND '$(TargetFramework)' == 'net11.0-android' AND ('$(RuntimeIdentifier)' == 'android-x64' OR ('$(RuntimeIdentifier)' == '' AND $([System.String]::Copy(';$(RuntimeIdentifiers);').Contains(';android-x64;'))))">
     <_WireProxySpec Include="android-x86_64">
-      <ArchiveName>wireproxy_linux_amd64.tar.gz</ArchiveName>
-      <ExpectedSha256>E88C1D090740373FC606C1BAFD81D9A5EADC642CCE5667616E20E9D7A444F51C</ExpectedSha256>
-      <ExtractedName>wireproxy</ExtractedName>
+      <ExpectedSha256>797651DB948D14A96DAA9E033E4DD9ADEEC3414B00707E8C2F30700975AF705A</ExpectedSha256>
       <OutputName>libwireproxy.so</OutputName>
       <Abi>x86_64</Abi>
       <Kind>AndroidNative</Kind>
     </_WireProxySpec>
   </ItemGroup>
 
-  <!-- Target-batched once per _WireProxySpec item: download, SHA-256 verify, extract, attach. -->
+  <!-- Windows / Linux: download, SHA-256 verify, extract, attach. -->
   <Target Name="BundleWireProxy"
           BeforeTargets="BeforeBuild;AssignTargetPaths;GetCopyToOutputDirectoryItems;ComputeFilesToPublish;_ResolveLibraryProjectImports;_BuildApkEmbed"
           Condition="'$(BundleWireProxy)' == 'true' AND '@(_WireProxySpec)' != ''"
@@ -95,56 +97,86 @@
       <_WpExistingHash></_WpExistingHash>
       <_WpNeedsDownload>false</_WpNeedsDownload>
       <_WpDownloadedHash></_WpDownloadedHash>
+      <_WpBuiltHash></_WpBuiltHash>
       <_WpArchivePath>$([System.IO.Path]::Combine($(WireProxyCacheRoot), $(_WpArchiveName)))</_WpArchivePath>
       <_WpExtractDir>$([System.IO.Path]::Combine($(WireProxyCacheRoot), $(_WpKey)))</_WpExtractDir>
       <_WpFinalFile>$([System.IO.Path]::Combine($(WireProxyCacheRoot), $(_WpKey), $(_WpOutputName)))</_WpFinalFile>
       <_WpStageDir>$([System.IO.Path]::Combine($(WireProxyCacheRoot), '_stage_$(_WpKey)_$([System.Guid]::NewGuid().ToString("N"))'))</_WpStageDir>
       <_WpStagedFile>$([System.IO.Path]::Combine($(_WpStageDir), $(_WpExtractedName)))</_WpStagedFile>
+      <!-- Keep Android .so under IntermediateOutputPath — TEMP refs can vanish before BuildApk. -->
+      <_WpAndroidEmbedDir>$([System.IO.Path]::Combine('$(IntermediateOutputPath)', 'wireproxy-native', '$(_WpAbi)'))</_WpAndroidEmbedDir>
+      <_WpAndroidEmbedFile>$([System.IO.Path]::Combine($(_WpAndroidEmbedDir), $(_WpOutputName)))</_WpAndroidEmbedFile>
     </PropertyGroup>
 
     <MakeDir Directories="$(WireProxyCacheRoot);$(_WpExtractDir)" />
 
-    <GetFileHash Files="$(_WpArchivePath)" Algorithm="SHA256" Condition="Exists('$(_WpArchivePath)')">
+    <!-- Android: build GOOS=android via Tools/wireproxy-android/build.ps1 -->
+    <Error Condition="'$(_WpKind)' == 'AndroidNative' AND !Exists('$(WireProxyAndroidBuildScript)')"
+           Text="Android wireproxy build script missing: $(WireProxyAndroidBuildScript)" />
+
+    <Exec Condition="'$(_WpKind)' == 'AndroidNative'"
+          Command="pwsh -NoProfile -File &quot;$(WireProxyAndroidBuildScript)&quot; -Version $(WireProxyVersion) -CacheRoot &quot;$(WireProxyCacheRoot)&quot; -Abis $(_WpAbi)"
+          ConsoleToMSBuild="true" />
+
+    <GetFileHash Files="$(_WpFinalFile)" Algorithm="SHA256" Condition="'$(_WpKind)' == 'AndroidNative' AND Exists('$(_WpFinalFile)')">
+      <Output TaskParameter="Hash" PropertyName="_WpBuiltHash" />
+    </GetFileHash>
+
+    <Error Condition="'$(_WpKind)' == 'AndroidNative' AND !Exists('$(_WpFinalFile)')"
+           Text="Android wireproxy build did not produce $(_WpFinalFile). Install Go (and the Android NDK for armeabi-v7a / x86_64)." />
+
+    <Error Condition="'$(_WpKind)' == 'AndroidNative' AND '$(_WpBuiltHash)' != '$(_WpExpectedSha256)'"
+           Text="SHA-256 mismatch for Android $(_WpAbi) libwireproxy.so: expected $(_WpExpectedSha256), got $(_WpBuiltHash). Rebuild with Tools/wireproxy-android/build.ps1 -Force and update Directory.WireProxy.targets." />
+
+    <MakeDir Directories="$(_WpAndroidEmbedDir)" Condition="'$(_WpKind)' == 'AndroidNative'" />
+    <Copy Condition="'$(_WpKind)' == 'AndroidNative'"
+          SourceFiles="$(_WpFinalFile)"
+          DestinationFiles="$(_WpAndroidEmbedFile)"
+          SkipUnchangedFiles="true"
+          OverwriteReadOnlyFiles="true" />
+
+    <!-- Windows / Linux: download release archive -->
+    <GetFileHash Files="$(_WpArchivePath)" Algorithm="SHA256" Condition="'$(_WpKind)' != 'AndroidNative' AND Exists('$(_WpArchivePath)')">
       <Output TaskParameter="Hash" PropertyName="_WpExistingHash" />
     </GetFileHash>
 
-    <PropertyGroup>
+    <PropertyGroup Condition="'$(_WpKind)' != 'AndroidNative'">
       <_WpNeedsDownload Condition="!Exists('$(_WpArchivePath)') OR '$(_WpExistingHash)' != '$(_WpExpectedSha256)'">true</_WpNeedsDownload>
       <_WpDownloadTempName>$(_WpArchiveName).$([System.Guid]::NewGuid().ToString('N')).tmp</_WpDownloadTempName>
       <_WpDownloadTemp>$([System.IO.Path]::Combine($(WireProxyCacheRoot), $(_WpDownloadTempName)))</_WpDownloadTemp>
     </PropertyGroup>
 
-    <DownloadFile Condition="'$(_WpNeedsDownload)' == 'true'"
+    <DownloadFile Condition="'$(_WpKind)' != 'AndroidNative' AND '$(_WpNeedsDownload)' == 'true'"
                   SourceUrl="$(WireProxyBaseUrl)/$(_WpArchiveName)"
                   DestinationFolder="$(WireProxyCacheRoot)"
                   DestinationFileName="$(_WpDownloadTempName)"
                   Retries="3"
                   RetryDelayMilliseconds="1000" />
 
-    <GetFileHash Files="$(_WpDownloadTemp)" Algorithm="SHA256" Condition="'$(_WpNeedsDownload)' == 'true'">
+    <GetFileHash Files="$(_WpDownloadTemp)" Algorithm="SHA256" Condition="'$(_WpKind)' != 'AndroidNative' AND '$(_WpNeedsDownload)' == 'true'">
       <Output TaskParameter="Hash" PropertyName="_WpDownloadedHash" />
     </GetFileHash>
 
     <Delete Files="$(_WpDownloadTemp)"
-            Condition="'$(_WpNeedsDownload)' == 'true' AND '$(_WpDownloadedHash)' != '$(_WpExpectedSha256)'" />
+            Condition="'$(_WpKind)' != 'AndroidNative' AND '$(_WpNeedsDownload)' == 'true' AND '$(_WpDownloadedHash)' != '$(_WpExpectedSha256)'" />
 
-    <Error Condition="'$(_WpNeedsDownload)' == 'true' AND '$(_WpDownloadedHash)' != '$(_WpExpectedSha256)'"
+    <Error Condition="'$(_WpKind)' != 'AndroidNative' AND '$(_WpNeedsDownload)' == 'true' AND '$(_WpDownloadedHash)' != '$(_WpExpectedSha256)'"
            Text="SHA-256 mismatch for $(_WpArchiveName): expected $(_WpExpectedSha256), got $(_WpDownloadedHash)." />
 
-    <Copy Condition="'$(_WpNeedsDownload)' == 'true'"
+    <Copy Condition="'$(_WpKind)' != 'AndroidNative' AND '$(_WpNeedsDownload)' == 'true'"
           SourceFiles="$(_WpDownloadTemp)"
           DestinationFiles="$(_WpArchivePath)"
           OverwriteReadOnlyFiles="true" />
 
     <Delete Files="$(_WpDownloadTemp)"
-            Condition="'$(_WpNeedsDownload)' == 'true' AND Exists('$(_WpDownloadTemp)')" />
+            Condition="'$(_WpKind)' != 'AndroidNative' AND '$(_WpNeedsDownload)' == 'true' AND Exists('$(_WpDownloadTemp)')" />
 
-    <MakeDir Directories="$(_WpStageDir)" Condition="!Exists('$(_WpFinalFile)')" />
+    <MakeDir Directories="$(_WpStageDir)" Condition="'$(_WpKind)' != 'AndroidNative' AND !Exists('$(_WpFinalFile)')" />
 
-    <Exec Condition="!Exists('$(_WpFinalFile)')"
+    <Exec Condition="'$(_WpKind)' != 'AndroidNative' AND !Exists('$(_WpFinalFile)')"
           Command="tar -xzf &quot;$(_WpArchivePath)&quot; -C &quot;$(_WpStageDir)&quot;" />
 
-    <Copy Condition="!Exists('$(_WpFinalFile)') AND Exists('$(_WpStagedFile)')"
+    <Copy Condition="'$(_WpKind)' != 'AndroidNative' AND !Exists('$(_WpFinalFile)') AND Exists('$(_WpStagedFile)')"
           SourceFiles="$(_WpStagedFile)"
           DestinationFiles="$(_WpFinalFile)"
           OverwriteReadOnlyFiles="true" />
@@ -174,7 +206,7 @@
     </ItemGroup>
 
     <ItemGroup Condition="'$(_WpKind)' == 'AndroidNative'">
-      <AndroidNativeLibrary Include="$(_WpFinalFile)" Abi="$(_WpAbi)" />
+      <AndroidNativeLibrary Include="$(_WpAndroidEmbedFile)" Abi="$(_WpAbi)" />
     </ItemGroup>
   </Target>
 </Project>

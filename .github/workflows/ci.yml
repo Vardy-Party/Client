@@ -253,6 +253,12 @@ jobs:
         with:
           java-version: "17"
           distribution: temurin
+      # Android wireproxy is built from source (GOOS=android). arm64 is pure Go
+      # (no NDK); see Tools/wireproxy-android/build.ps1 and Directory.WireProxy.targets.
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
       - name: Restore core dependencies
         run: |
           dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
