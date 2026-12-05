@@ -131,6 +131,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     private DateTimeOffset? _staleClaimSinceUtc;
 
+    /// <summary>How long a device on its own tunnel waits before retrying a failed local-service attach.</summary>
+    public static readonly TimeSpan DeferredAttachRetry = TimeSpan.FromMinutes(1);
+
     /// <summary>Matches LocalService owner-gone grace before reclaiming a dead claim.</summary>
     public static readonly TimeSpan StaleClaimGrace = TimeSpan.FromSeconds(30);
 
@@ -366,7 +369,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             await StopLocalTunnelAsync().ConfigureAwait(false);
             ClearExit();
             ClearRemoteTransport();
-            Enabled = false;
+            SetEnabledFlag(false, "starting this device's WireGuard tunnel");
 
             await _tunnel.StartAsync(conf, WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
             var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
@@ -383,18 +386,32 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 _weAreExit = true;
                 _hasAdoptedExit = true;
                 _attachedToLocalService = false;
-                Enabled = true;
+                SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
                 _logger.LogInformation("VPN is on in standalone mode on this device (no local-service found)");
                 SetStatus("VPN is on (this device).");
                 return;
             }
 
-            var (binding, storedSnapshot, enabled) = await AttachExitToLocalServiceAsync(
-                    conf,
-                    boundPort,
-                    cancellationToken,
-                    takeoverStale)
-                .ConfigureAwait(false);
+            (VpnExitBinding Binding, VpnSnapshot Stored, VpnSnapshot Enabled) attached;
+            try
+            {
+                attached = await AttachExitToLocalServiceAsync(
+                        conf,
+                        boundPort,
+                        cancellationToken,
+                        takeoverStale)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsLocalServiceAttachFailure(ex))
+            {
+                // This device's own tunnel is up and already routes its
+                // traffic; only the LAN exit attach failed. Playback does not
+                // need local-service, so stay on and let the poll re-attach.
+                await StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
+                return;
+            }
+
+            var (binding, storedSnapshot, enabled) = attached;
             stored = true;
             ClearStaleClaimClock();
 
@@ -404,7 +421,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _exitHost = binding.Host;
             _exitPort = binding.Port;
             _tunnelToken = enabled.TunnelToken;
-            Enabled = true;
+            SetEnabledFlag(true, "this device's tunnel is up and is the local-service exit");
             _logger.LogInformation(
                 "VPN exit is {ExitDevice} via {ServerLabel}",
                 enabled.ExitDevice ?? storedSnapshot.ExitDevice,
@@ -449,7 +466,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             ClearRemoteTransport();
-            Enabled = false;
+            SetEnabledFlag(false, "the exit profile is in use on another device: " + ex.Message);
             _lastError = ex.Message;
             _logger.LogInformation(ex, "VPN exit profile is in use on another device");
             SetStatus(ex.Message);
@@ -471,7 +488,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             await StopLocalTunnelAsync().ConfigureAwait(false);
             ClearExit();
             ClearRemoteTransport();
-            Enabled = false;
+            SetEnabledFlag(false, "WireGuard VPN startup failed: " + ex.Message);
             _lastError = ex.Message;
             _logger.LogWarning(ex, "WireGuard VPN startup failed");
             SetStatus(ex.Message);
@@ -522,7 +539,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // keep local VPN active, and attach to local-service if it appears on the LAN.
             if (_weAreExit && !_attachedToLocalService)
             {
-                if (DateTimeOffset.UtcNow < _nextDeferredAttachUtc
+                if (_time.GetUtcNow() < _nextDeferredAttachUtc
                     || string.IsNullOrWhiteSpace(_conf)
                     || _activeLocalTunnelPort <= 0)
                 {
@@ -540,19 +557,19 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     var current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
                     if (HasLiveExit(current))
                     {
-                        _nextDeferredAttachUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                        _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
                         return;
                     }
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
                 {
-                    _nextDeferredAttachUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                    _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
                     return;
                 }
 
                 // Reserve before attaching so a failure backs off instead of
                 // repeating a store/enable/disable cycle on every 5s tick.
-                _nextDeferredAttachUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
                 try
                 {
                     var (binding, storedSnapshot, enabled) = await AttachExitToLocalServiceAsync(
@@ -590,10 +607,29 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
             if (snapshot is null || !snapshot.Enabled)
             {
-                // Only reclaim when we were waiting on a dead Enabled claim that
-                // LocalService has now released — not on every disabled snapshot
-                // (that would re-enable after intentional off / startup failure).
-                var reclaimReleasedClaim = _useVpn && CanSupply && _staleClaimSinceUtc is not null;
+                if (_weAreExit)
+                {
+                    // This device runs its own WireGuard tunnel and its playback
+                    // goes through it, not through local-service. local-service
+                    // losing or releasing our claim (restart, reboot, 30s owner
+                    // grace) only ends our role as its LAN exit: keep the tunnel,
+                    // keep the route and keep Use VPN on; re-attach on the next tick.
+                    await DetachFromLocalServiceKeepTunnelAsync(
+                            snapshot is null
+                                ? "local-service was not found"
+                                : "local-service no longer holds this device's exit claim")
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                // A supplier that is on (watching another device's exit, or
+                // waiting on a dead claim LocalService has now released) becomes
+                // the exit itself instead of going off: Use VPN is per device.
+                // Never after this device's own Off (_useVpn) or a failed start
+                // (Enabled is false then), so it cannot spin re-enabling.
+                var reclaimReleasedClaim = _useVpn
+                    && CanSupply
+                    && (_staleClaimSinceUtc is not null || Enabled);
                 ClearStaleClaimClock();
                 if (reclaimReleasedClaim)
                 {
@@ -601,7 +637,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     {
                         await BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException or VpnExitInUseException)
+                    catch (VpnExitInUseException ex)
+                    {
+                        // Another device claimed the exit first; the next poll
+                        // adopts it. Use VPN stays on.
+                        _logger.LogInformation(ex, "VPN become-exit: another device claimed the exit first");
+                        SetStatus("VPN exit is in use on another device; reconnecting.");
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
                     {
                         _logger.LogInformation(ex, "VPN become-exit after released claim failed");
                         SetEnabledState(false, ex.Message);
@@ -1016,7 +1059,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             snapshot.ListenPort.Value,
             snapshot.TunnelToken!);
         _hasAdoptedExit = true;
-        Enabled = true;
+        SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
         _logger.LogInformation(
             "VPN exit adopted; profile in use by {ExitDevice}",
             snapshot.ExitDevice);
@@ -1036,7 +1079,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _attachedToLocalService = false;
         _hasAdoptedExit = true;
         UseRoute(FailClosedDialer.Instance);
-        Enabled = true;
+        SetEnabledFlag(true, "waiting for the exit claimed by " + (snapshot.ExitDevice ?? "another device"));
         _logger.LogInformation(
             "VPN profile claimed by {ExitDevice}; waiting for exit ready",
             snapshot.ExitDevice);
@@ -1090,17 +1133,36 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _weAreExit = true;
             _hasAdoptedExit = true;
             _attachedToLocalService = false;
-            Enabled = true;
+            SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
             SetStatus("VPN is on (this device).");
             return;
         }
 
-        var (binding, storedSnapshot, enabled) = await AttachExitToLocalServiceAsync(
-                _conf,
-                boundPort,
-                cancellationToken,
-                takeover)
-            .ConfigureAwait(false);
+        (VpnExitBinding Binding, VpnSnapshot Stored, VpnSnapshot Enabled) attached;
+        try
+        {
+            attached = await AttachExitToLocalServiceAsync(
+                    _conf,
+                    boundPort,
+                    cancellationToken,
+                    takeover)
+                .ConfigureAwait(false);
+        }
+        catch (VpnExitInUseException)
+        {
+            // Another device runs the exit on this Mullvad key: do not run a
+            // second WireGuard session on the same key. The caller decides.
+            await StopLocalTunnelAsync().ConfigureAwait(false);
+            ClearExit();
+            throw;
+        }
+        catch (Exception ex) when (IsLocalServiceAttachFailure(ex))
+        {
+            await StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
+            return;
+        }
+
+        var (binding, storedSnapshot, enabled) = attached;
         ClearStaleClaimClock();
         _weAreExit = true;
         _hasAdoptedExit = true;
@@ -1108,7 +1170,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitHost = binding.Host;
         _exitPort = binding.Port;
         _tunnelToken = enabled.TunnelToken;
-        Enabled = true;
+        SetEnabledFlag(true, "this device became the local-service exit");
         _logger.LogInformation(
             "VPN exit is {ExitDevice} via {ServerLabel}",
             enabled.ExitDevice ?? storedSnapshot.ExitDevice,
@@ -1153,7 +1215,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // Changed, so they update immediately instead of after the slow
             // server disable and the WebSocket carrier stop below.
             _lastError = null;
-            Enabled = false;
+            SetEnabledFlag(false, "turned off on this device");
             ClearRoute();
             SetStatus("VPN is off.");
 
@@ -1217,6 +1279,82 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         await StopExitAsync().ConfigureAwait(false);
         await _carrier.StopAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Every change of <see cref="Enabled"/> (the Use VPN switch) goes through
+    /// here so the reason is always in the log, at Warning so Android's log
+    /// pruning keeps it next to the app's chatty Information lines.
+    /// </summary>
+    private void SetEnabledFlag(bool enabled, string reason)
+    {
+        if (Enabled == enabled)
+        {
+            return;
+        }
+
+        Enabled = enabled;
+        _logger.LogWarning("VPN switched {State}: {Reason}", enabled ? "on" : "off", reason);
+    }
+
+    /// <summary>
+    /// local-service failures while attaching as its LAN exit. The exit being
+    /// in use on another device is not one: that is about the Mullvad key.
+    /// </summary>
+    private static bool IsLocalServiceAttachFailure(Exception ex) =>
+        ex is not VpnExitInUseException
+        && ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException;
+
+    /// <summary>
+    /// This device's tunnel is up and routed; attaching it as local-service's
+    /// LAN exit failed. Undo the half-attach, stay on in standalone mode, and
+    /// let the poll retry the attach after <see cref="DeferredAttachRetry"/>.
+    /// </summary>
+    private async Task StayOnOwnTunnelAfterAttachFailureAsync(Exception ex)
+    {
+        await _exit.StopAsync().ConfigureAwait(false);
+        await _carrier.StopAsync().ConfigureAwait(false);
+        ClearStaleClaimClock();
+        _weAreExit = true;
+        _hasAdoptedExit = true;
+        _attachedToLocalService = false;
+        _exitHost = null;
+        _exitPort = null;
+        _tunnelToken = null;
+        _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
+        _logger.LogWarning(ex, "VPN local-service exit attach failed; this device's tunnel stays up");
+        SetEnabledState(true, "VPN is on (this device). Reconnecting to local-service (retrying).");
+        ScheduleSelfTestDiagnostics();
+    }
+
+    /// <summary>
+    /// local-service lost or released this device's exit claim. Only the LAN
+    /// exit role ends: the WireGuard tunnel, the route through it and Use VPN
+    /// all stay as they are. The next poll re-attaches (standalone branch).
+    /// </summary>
+    private async Task DetachFromLocalServiceKeepTunnelAsync(string reason)
+    {
+        var wasAttached = _attachedToLocalService;
+        if (wasAttached)
+        {
+            await _exit.StopAsync().ConfigureAwait(false);
+            await _carrier.StopAsync().ConfigureAwait(false);
+        }
+
+        ClearStaleClaimClock();
+        _attachedToLocalService = false;
+        _hasAdoptedExit = true;
+        _exitHost = null;
+        _exitPort = null;
+        _tunnelToken = null;
+        _nextDeferredAttachUtc = DateTimeOffset.MinValue;
+        RestoreOwnerRouteIfBlocked();
+        if (wasAttached)
+        {
+            _logger.LogWarning("VPN local-service exit detached ({Reason}); this device's tunnel stays up", reason);
+        }
+
+        SetEnabledState(true, "VPN is on (this device). Reconnecting to local-service (retrying).");
     }
 
     private void ClearExit()
@@ -1364,7 +1502,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         if (IsHeldDiagnosticStatus(Status) && IsNominalConnectedStatus(status))
         {
             var enabledMoved = Enabled != enabled;
-            Enabled = enabled;
+            SetEnabledFlag(enabled, status);
             if (enabledMoved)
             {
                 PublishStateIfMoved();
@@ -1376,7 +1514,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         var changed = Enabled != enabled || !string.Equals(Status, status, StringComparison.Ordinal);
-        Enabled = enabled;
+        SetEnabledFlag(enabled, status);
         if (changed)
         {
             SetStatus(status);

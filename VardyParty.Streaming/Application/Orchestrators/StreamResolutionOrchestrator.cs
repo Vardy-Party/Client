@@ -2512,11 +2512,15 @@ public class StreamResolutionOrchestrator(
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var waiting = LiveRefreshDelayAsync(slice, linked.Token);
             var playing = playback();
-            Task[] race = playing is { IsCompleted: false } && wakeEarly is { IsCompleted: false }
+            // wakeEarly always races, even when it completed after the check
+            // above: it can complete while LiveRefreshDelayAsync is starting,
+            // and leaving it out would sleep through the wake (a slice, or
+            // forever with an injected delay).
+            Task[] race = playing is { IsCompleted: false } && wakeEarly is not null
                 ? [waiting, playing, wakeEarly]
                 : playing is { IsCompleted: false }
                     ? [waiting, playing]
-                    : wakeEarly is { IsCompleted: false }
+                    : wakeEarly is not null
                         ? [waiting, wakeEarly]
                         : [waiting];
             var done = await Task.WhenAny(race).ConfigureAwait(false);

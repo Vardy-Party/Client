@@ -1727,6 +1727,10 @@ public class StreamResolutionOrchestratorTests
     {
         // Arrange — priority ask enters WaitSweepDelayAsync while pass 1 is blocked; when pass 1
         // finishes and completes firstPassDone, wakeEarly must cancel the ask wait without probing v2.
+        // Deterministic: no clock is read and no real time passes. Pass 1 is released from inside
+        // the injected delay, before WaitSweepDelayAsync builds its race, which is the ordering
+        // that used to hang on slow CI runners (firstPassDone already complete, so it was left
+        // out of the race and the injected never-ending delay was the only task awaited).
         var (game, _) = BuildGameAndHealthyStream();
         game.IsFinished = false;
         game.Start = new DateTime(2026, 11, 27, 20, 0, 0, DateTimeKind.Utc);
@@ -1786,17 +1790,22 @@ public class StreamResolutionOrchestratorTests
         var delayCalls = 0;
         var priorityWaitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var priorityWaitCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        sut.LiveRefreshDelayAsync = async (_, ct) =>
+        sut.LiveRefreshDelayAsync = (_, ct) =>
         {
             if (Interlocked.Increment(ref delayCalls) == 1)
             {
-                using var reg = ct.Register(() => priorityWaitCancelled.TrySetResult());
+                var wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                ct.Register(() =>
+                {
+                    priorityWaitCancelled.TrySetResult();
+                    wait.TrySetCanceled(ct);
+                });
                 priorityWaitStarted.TrySetResult();
-                await Task.Delay(Timeout.Infinite, ct);
-                return;
+                releaseFirstPass.TrySetResult();
+                return wait.Task;
             }
 
-            await Task.Delay(Timeout.Infinite, ct);
+            return Task.Delay(Timeout.Infinite, ct);
         };
 
         // Act
@@ -1805,10 +1814,8 @@ public class StreamResolutionOrchestratorTests
         try
         {
             await priorityWaitStarted.Task.WaitAsync(AsyncWait.HangGuard);
-            releaseFirstPass.TrySetResult();
             await priorityWaitCancelled.Task.WaitAsync(AsyncWait.HangGuard);
-            await Task.Delay(AsyncWait.NegativeWindow);
-            wokenWhilePlaybackOpen = priorityWaitCancelled.Task.IsCompleted && !playbackGate.Task.IsCompleted;
+            wokenWhilePlaybackOpen = !playbackGate.Task.IsCompleted;
         }
         finally
         {
