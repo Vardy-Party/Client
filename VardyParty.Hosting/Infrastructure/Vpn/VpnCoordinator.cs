@@ -380,6 +380,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     await AdoptLiveExitAsync(snapshot!, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
+
+                if (snapshot is { Enabled: true })
+                {
+                    // Same claim window as the pre-start GET branch: enabled but
+                    // ExitReady briefly false — wait fail-closed, do not turn VPN off.
+                    await WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
+                    return;
+                }
             }
             catch (Exception adoptEx) when (adoptEx is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
             {
@@ -1172,12 +1180,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     private static bool IsHeldDiagnosticStatus(string status) =>
         status.StartsWith("VPN CONNECT failed", StringComparison.Ordinal)
-        || status.StartsWith("VPN self-test", StringComparison.Ordinal)
+        || status.StartsWith("VPN self-test failed", StringComparison.Ordinal)
         || status.StartsWith("Running VPN diagnostics", StringComparison.Ordinal);
 
     /// <summary>
     /// True when a self-test failure means CONNECT / tunnel / exit is broken,
-    /// not merely that the public IP probe endpoint rate-limited us.
+    /// not merely that the public IP probe endpoint rate-limited us, and not a
+    /// client-side LocalService API / auth miss (404 endpoint missing, etc.).
     /// </summary>
     private static bool IsTunnelPathFailure(VpnSelfTestReport report)
     {
@@ -1187,6 +1196,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         var hop = report.FailedHop ?? "";
+        if (hop.StartsWith("connection.", StringComparison.Ordinal)
+            || hop.StartsWith("auth.", StringComparison.Ordinal)
+            || hop.StartsWith("response.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         if (string.Equals(hop, "egress.probe", StringComparison.Ordinal)
             && report.ViaVpn
             && IsRateLimitedProbeError(report.Error))
@@ -1364,6 +1380,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             return;
         }
 
+        // FailClosedDialer refusals are intentional policy while waiting for a
+        // claimed exit / outage — not a tunnel fault. Do not latch sticky,
+        // overwrite wait/blocked status, or schedule self-test.
+        if (_failClosedInstalled)
+        {
+            return;
+        }
+
         var detail = ex switch
         {
             OperationCanceledException => "CONNECT timed out or was cancelled",
@@ -1388,6 +1412,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         PublishStateIfMoved();
+        // Release held CONNECT / failed-diagnostic Status so the chip and the
+        // next Exit poll are not stuck on the old fault after recovery.
+        if (Enabled && IsHeldDiagnosticStatus(Status))
+        {
+            SetStatus("VPN is on.");
+        }
     }
 
     /// <summary>

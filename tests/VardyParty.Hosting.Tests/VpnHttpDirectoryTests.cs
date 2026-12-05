@@ -96,6 +96,72 @@ public sealed class VpnHttpDirectoryTests
         Assert.Equal(false, snapshot!.CarrierConnected);
     }
 
+    [Fact]
+    public async Task StoreAsync_WhenConflictSaysExitInUse_ThrowsVpnExitInUseException()
+    {
+        // Arrange
+        var sut = NewSut(_ => Task.FromResult(Reply(
+            HttpStatusCode.Conflict,
+            "{\"error\":\"exit profile is in use\",\"exitDevice\":\"Blue Heron\"}")));
+
+        // Act
+        var error = await Assert.ThrowsAsync<VpnExitInUseException>(
+            () => sut.StoreAsync("[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE=\n", CancellationToken.None));
+
+        // Assert
+        Assert.Equal("Blue Heron", error.ExitDevice);
+        Assert.Contains("in use", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RunSelfTestAsync_WhenBodyIsOk_ReadsTheReport()
+    {
+        // Arrange
+        var sut = NewSut(_ => Task.FromResult(Reply(
+            HttpStatusCode.OK,
+            "{\"ok\":true,\"viaVpn\":true,\"ip\":\"203.0.113.50\",\"hops\":[{\"id\":\"egress.probe\",\"ok\":true,\"detail\":\"203.0.113.50\"}]}")));
+
+        // Act
+        var report = await sut.RunSelfTestAsync(CancellationToken.None);
+
+        // Assert
+        Assert.True(report.Ok);
+        Assert.True(report.ViaVpn);
+        Assert.Equal("203.0.113.50", report.Ip);
+        Assert.Contains(report.Hops, h => h.Id == "egress.probe" && h.Ok);
+    }
+
+    [Fact]
+    public async Task RunSelfTestAsync_WhenEndpointMissing_ReturnsClientSideConnectionFailure()
+    {
+        // Arrange — older LocalService without POST /vpn/self-test.
+        var sut = NewSut(_ => Task.FromResult(Reply(HttpStatusCode.NotFound, "<html>not found</html>")));
+
+        // Act
+        var report = await sut.RunSelfTestAsync(CancellationToken.None);
+
+        // Assert
+        Assert.False(report.Ok);
+        Assert.Equal("connection.http", report.FailedHop);
+        Assert.Contains("404", report.Error, StringComparison.Ordinal);
+        Assert.Contains(report.Hops, h => h.Id == "connection.http" && !h.Ok);
+    }
+
+    [Fact]
+    public async Task RunSelfTestAsync_WhenUnauthorized_ReturnsClientSideAuthFailure()
+    {
+        // Arrange
+        var sut = NewSut(_ => Task.FromResult(Reply(HttpStatusCode.Unauthorized, "{\"error\":\"unauthorized\"}")));
+
+        // Act
+        var report = await sut.RunSelfTestAsync(CancellationToken.None);
+
+        // Assert
+        Assert.False(report.Ok);
+        Assert.Equal("auth.token", report.FailedHop);
+        Assert.Contains("401", report.Error, StringComparison.Ordinal);
+    }
+
     private VpnHttpDirectory NewSut(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();

@@ -1783,10 +1783,13 @@ public sealed class VpnCoordinatorTests
         Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
 
-        // A later successful dial clears the sticky fault.
+        // A later successful dial clears the sticky fault and releases held Status.
         transport.Use(new SucceedingDialer());
         await using var _ = await transport.ConnectAsync("api.example", 443, CancellationToken.None);
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.DoesNotContain("self-test failed", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
+        Assert.StartsWith("VPN is on", sut.Status, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1868,6 +1871,93 @@ public sealed class VpnCoordinatorTests
         tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenEnableConflictsAndClaimedNotReady_WaitsFailClosed()
+    {
+        // Arrange — race: WireGuard started, then 409; GET shows enabled but not live.
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var claimedNotReady = new VpnSnapshot(
+            true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token");
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-race");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.SetupSequence(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null))
+            .ReturnsAsync(claimedNotReady);
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new VpnExitInUseException("Blue Heron"));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732));
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert — stay on VPN fail-closed; do not force Enabled=false.
+        Assert.True(sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.Contains("not ready yet", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("in use", sut.Status, StringComparison.OrdinalIgnoreCase);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task FailClosedDialer_ConnectRefusal_DoesNotLatchStickyOrRunSelfTest()
+    {
+        // Arrange — intentional block while waiting for a claimed exit.
+        var claimed = new VpnSnapshot(
+            true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token");
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-wait");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(claimed);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport,
+            profileStore: new InMemoryVpnProfileStore());
+        var secret = Convert.ToBase64String(new byte[32]);
+        await sut.SupplyProfileAsync("[Interface]\nPrivateKey = " + secret + "\n");
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        var waitStatus = sut.Status;
+
+        // Act — HTTP dial hits FailClosedDialer.
+        try
+        {
+            await transport.ConnectAsync("api.example", 443, CancellationToken.None);
+        }
+        catch (IOException)
+        {
+            // Expected refusal.
+        }
+
+        // Assert — wait/blocked status preserved; no sticky CONNECT / self-test.
+        Assert.Equal(waitStatus, sut.Status);
+        Assert.Contains("not ready yet", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -1995,9 +2085,9 @@ public sealed class VpnCoordinatorTests
             TimeSpan.FromSeconds(3));
         await sut.RefreshAsync();
 
-        // Assert — OK diagnostic held; chip stays Connected; no throttle wording.
-        Assert.Equal("VPN self-test: local-service egress via VPN is OK.", sut.Status);
-        Assert.DoesNotContain("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
+        // Assert — OK diagnostic yields to Exit poll; chip stays Connected; no throttle wording.
+        Assert.Contains("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("VPN self-test", sut.Status, StringComparison.Ordinal);
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
     }
 

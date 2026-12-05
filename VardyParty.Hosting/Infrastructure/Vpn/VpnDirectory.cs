@@ -211,9 +211,11 @@ public sealed class VpnHttpDirectory(
         request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
 
         string text;
+        System.Net.HttpStatusCode statusCode;
         try
         {
             using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            statusCode = response.StatusCode;
             text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -223,6 +225,24 @@ public sealed class VpnHttpDirectory(
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
             return ClientSideFailure("connection.http", "local-service self-test request failed");
+        }
+
+        if ((int)statusCode is < 200 or >= 300)
+        {
+            var code = (int)statusCode;
+            if (statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            {
+                return ClientSideFailure("auth.token", "local-service self-test returned " + code);
+            }
+
+            if (statusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return ClientSideFailure(
+                    "connection.http",
+                    "local-service self-test endpoint missing (" + code + ")");
+            }
+
+            return ClientSideFailure("connection.http", "local-service self-test returned " + code);
         }
 
         if (string.IsNullOrWhiteSpace(text))
