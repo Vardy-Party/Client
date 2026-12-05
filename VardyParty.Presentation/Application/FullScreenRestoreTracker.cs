@@ -37,7 +37,12 @@ public sealed record FullScreenRestorePlan(WindowRect? Bounds, bool Maximize);
 /// </summary>
 public sealed class FullScreenRestoreTracker
 {
-    public const int MaxApplyAttempts = 3;
+    /// <summary>
+    /// Caps how many times we hand out the plan. The Windows adapter spaces applies across
+    /// shell settle delays — keep this above that chain length so same-frame burns are gone
+    /// and late WM_SIZE can still be corrected.
+    /// </summary>
+    public const int MaxApplyAttempts = 6;
 
     private WindowRect? _restoredBounds;
     private bool _maximizedBeforeFullScreen;

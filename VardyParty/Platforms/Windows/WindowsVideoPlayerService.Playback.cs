@@ -1025,20 +1025,25 @@ namespace VardyParty.Platforms.Windows
             private void ShowSwitchStatus(string message)
             {
                 // Toast text only — streamSwitchInProgress is owned by TrySwitchToCurrentStreamAsync
-                // (set before await / clear in finally). Setting the flag here raced late MainThread
-                // callbacks past finally and left video-info stuck on Status: Switching.
+                // (set before await / clear in finally). Never SetContentState(Switching) from a
+                // late MainThread callback after finally: that stuck chrome on Switching forever
+                // (channel-info bar held, Next forced, 10s auto-hide never armed).
                 MainThread.BeginInvokeOnMainThread(() =>
                 {
                     try
                     {
-                        chrome.SetContentState(PlaybackChromeContentState.Switching);
+                        if (streamSwitchInProgress)
+                            chrome.SetContentState(PlaybackChromeContentState.Switching);
+                        else
+                            SyncChromeContentStateFromPlayback();
+
                         // "VPN reconnecting" owns the screen: this status toast is dropped, not delayed.
-                        if (!VpnToastBlocksOtherToasts)
-                            ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(message, null));
                         if (!chrome.IsVideoInfoVisible && !VpnToastBlocksOtherToasts)
                         {
+                            ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(message, null));
                             streamInfoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
-                            streamInfoHideTimer?.Stop();
+                            // Hold while still switching; arm auto-hide once Playing again.
+                            ApplyStreamToastHoldVisuals();
                         }
                         ApplyNextButtonChrome();
                         UpdateInfo();

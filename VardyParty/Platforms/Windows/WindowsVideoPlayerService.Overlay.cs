@@ -493,10 +493,36 @@ namespace VardyParty.Platforms.Windows
                     reportStatusText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
                 }
 
+                ApplyMenuButtonChrome();
                 ApplyNextButtonChrome();
                 ApplyStreamToastHoldVisuals();
                 SyncScoresTickerFromChrome();
                 RefreshDismissSurface();
+            }
+
+            private void ApplyMenuButtonChrome()
+            {
+                if (menuButton is null) return;
+                menuButton.Opacity = chrome.IsMenuVisible || isPointerNearMenuButton ? 1 : 0;
+            }
+
+            private void ShowMenuButtonChrome()
+            {
+                if (menuButton is null) return;
+                menuButton.Opacity = 1;
+            }
+
+            private void HideMenuButtonChrome()
+            {
+                if (menuButton is null) return;
+                // Keep the affordance while the menu is open (same idea as Next forced-visible).
+                if (chrome.IsMenuVisible)
+                {
+                    menuButton.Opacity = 1;
+                    return;
+                }
+
+                menuButton.Opacity = 0;
             }
 
             private void SyncChromeContentStateFromPlayback()
