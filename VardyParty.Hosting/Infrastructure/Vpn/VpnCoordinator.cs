@@ -646,17 +646,27 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 }
 
                 var keepsKey = KeepsKeyWhileFocused;
-                if (HasLiveExit(current) && !keepsKey)
+                // First holder keeps the key: a second focused Android that
+                // sees another key holder's live claim stands down instead of
+                // taking over. A key holder still takes the claim back from a
+                // non-holder (e.g. Windows after a LocalService restart).
+                if (HasLiveExit(current) && (!keepsKey || IsOtherKeyHolder(current)))
                 {
                     await StandDownForLiveExitAsync(current!, cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
-                var reclaimOwn = IsOwnClaim(current) || (keepsKey && current is { Enabled: true });
+                var reclaimOwn = IsOwnClaim(current)
+                    || (keepsKey && current is { Enabled: true } && !IsOtherKeyHolder(current));
 
                 // Reserve before attaching so a failure backs off instead of
                 // repeating a store/enable/disable cycle on every 5s tick.
-                _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
+                // A focused key holder is entitled to the claim, so a failed
+                // attach retries on the next 5s poll, never past StaleClaimGrace
+                // (otherwise another device takes the claim at 30s).
+                _nextDeferredAttachUtc = keepsKey
+                    ? DateTimeOffset.MinValue
+                    : _time.GetUtcNow() + DeferredAttachRetry;
                 try
                 {
                     var (binding, storedSnapshot, enabled) = await AttachExitToLocalServiceAsync(
@@ -794,9 +804,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
                 if (KeepsKeyWhileFocused)
                 {
+                    if (IsOtherKeyHolder(snapshot))
+                    {
+                        // First holder keeps the key: this device lost a race
+                        // or is the later focused Android, so stand down.
+                        await StandDownForLiveExitAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+
                     // Focused on its own tunnel, this device keeps the key:
-                    // never stand down. Keep the tunnel and route; the next
-                    // tick takes the claim back with takeover.
+                    // a non-holder took the claim, so keep the tunnel and
+                    // route; the next tick takes the claim back with takeover.
                     await DetachFromLocalServiceKeepTunnelAsync(
                             "another device took the exit claim; this device keeps the Mullvad key while in front")
                         .ConfigureAwait(false);
@@ -1116,7 +1134,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         VpnSnapshot enabled;
         try
         {
-            enabled = await _directory.EnableAsync(binding.Host, binding.Port, cancellationToken, takeover)
+            enabled = await _directory.EnableAsync(
+                    binding.Host,
+                    binding.Port,
+                    cancellationToken,
+                    takeover,
+                    ownerKeepsKey: KeepsKeyWhileFocused)
                 .ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(enabled.TunnelToken))
             {
@@ -1353,6 +1376,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// (<see cref="IVpnSupplyGate.KeepsKeyWhileFocused"/>).
     /// </summary>
     private bool KeepsKeyWhileFocused => _supply.KeepsKeyWhileFocused && !_exitRoleSuspended;
+
+    /// <summary>
+    /// A live or enabled claim whose owner is a focused key holder, and
+    /// whose listen host is not this device's. The first such holder keeps
+    /// the key; this device must not take that claim over.
+    /// </summary>
+    private bool IsOtherKeyHolder(VpnSnapshot? snapshot) =>
+        snapshot is { Enabled: true, OwnerKeepsKey: true }
+        && !ListenHostIsThisDevice(snapshot.ListenHost);
 
     private bool ShouldTakeOverStaleClaim() =>
         CanSupply
@@ -1663,11 +1695,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// own earlier claim (the WireGuard device name in the snapshot is the
     /// same for every Client, so it cannot identify the claimant).
     /// </summary>
-    private bool IsOwnClaim(VpnSnapshot? snapshot)
+    private bool IsOwnClaim(VpnSnapshot? snapshot) =>
+        snapshot is { Enabled: true }
+        && !HasLiveExit(snapshot)
+        && ListenHostIsThisDevice(snapshot.ListenHost);
+
+    private bool ListenHostIsThisDevice(string? host)
     {
-        if (snapshot is not { Enabled: true }
-            || HasLiveExit(snapshot)
-            || string.IsNullOrWhiteSpace(snapshot.ListenHost)
+        if (string.IsNullOrWhiteSpace(host)
             || string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl))
         {
             return false;
@@ -1684,7 +1719,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         return !string.IsNullOrWhiteSpace(ours)
-            && string.Equals(ours, snapshot.ListenHost, StringComparison.Ordinal);
+            && string.Equals(ours, host, StringComparison.Ordinal);
     }
 
     private void ClearExit()

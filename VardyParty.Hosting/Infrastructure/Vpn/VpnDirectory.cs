@@ -17,6 +17,8 @@ public static class VpnProtocol
 /// optional (newer LocalService only): set while the last claim was ended by
 /// LocalService itself (e.g. <c>owner-gone</c>), absent otherwise. Only used for
 /// logging; nothing may depend on them being present.
+/// <see cref="OwnerKeepsKey"/> is similarly additive: true while the claim's
+/// owner is a focused key holder. Missing (older LocalService) is treated as false.
 /// </summary>
 public sealed record VpnSnapshot(
     bool Enabled,
@@ -29,7 +31,8 @@ public sealed record VpnSnapshot(
     string? TunnelToken,
     bool? CarrierConnected = null,
     string? ReleaseReason = null,
-    DateTimeOffset? ReleasedAtUtc = null);
+    DateTimeOffset? ReleasedAtUtc = null,
+    bool OwnerKeepsKey = false);
 
 /// <summary>One hop from <c>POST /vpn/self-test</c>.</summary>
 public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail);
@@ -87,7 +90,7 @@ public interface IVpnDirectory
 
     Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false);
 
-    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken, bool takeover = false);
+    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken, bool takeover = false, bool ownerKeepsKey = false);
 
     Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken);
 
@@ -188,12 +191,13 @@ public sealed class VpnHttpDirectory(
         string listenHost,
         int listenPort,
         CancellationToken cancellationToken,
-        bool takeover = false)
+        bool takeover = false,
+        bool ownerKeepsKey = false)
     {
         var snapshot = await SendAsync<VpnSnapshot>(
             HttpMethod.Post,
             "/vpn/enable",
-            new { listenHost, listenPort, takeover },
+            new { listenHost, listenPort, takeover, ownerKeepsKey },
             cancellationToken).ConfigureAwait(false);
         return snapshot ?? throw new InvalidOperationException("local-service did not enable VPN.");
     }

@@ -126,9 +126,18 @@ stateDiagram-v2
 | Enabled snapshot with no tunnel token | Direct. `Enabled` stays false. `VPN exit is not available.` | Blocked. `VPN is on. Waiting for a tunnel token; traffic is blocked.` |
 | `GET /vpn` fails or times out | Direct. The error text is the status. | Watcher keeps its last route and says `(retrying)`. The owner keeps its tunnel dialer. A watcher whose route was already dropped is blocked. |
 | Tunnel process dies (owner) | Not applicable | Blocked while it restarts (`VPN is reconnecting.`), with backoff of 1s, 2s, 4s and up to 30s before every attempt. The failure streak resets only after the process stayed up for 30s. |
-| Another device becomes the exit (owner displaced) | Not applicable | Blocked straight away, then routed through the new exit when its snapshot is complete. |
+| Another device becomes the exit (owner displaced) | Not applicable | A device that does not keep the key is blocked, then routed through the new exit when its snapshot is complete. A focused Android that keeps the key keeps its own tunnel (LocalService state never stops it) and takes the claim back, unless the live claim's owner also keeps the key (first holder wins; the later device stands down). |
 
 **Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
+
+## Who holds the key
+
+There is one Mullvad profile and therefore one session at a time. Who may run that session:
+
+- **Android in the background** releases the LocalService exit claim and stops its own tunnel process and the stream. Use VPN stays on (it is never persisted off). On resume the tunnel restarts if Use VPN is still on, and this device re-attaches only if the exit is free, with no takeover of another device's live exit.
+- **A focused Android on its own tunnel keeps the key.** No other device becomes the exit while that is true, and nothing LocalService reports may stop this device's tunnel. After a LocalService restart it retries the attach on each 5s poll (not the 1-minute back-off used by other devices) so it reclaims the exit before the 30s stale-claim grace.
+- **A device that does not keep the key** (Windows, or an Android that is not in front) stops its own tunnel and routes through a live exit (`StandDownForLiveExitAsync`) instead of keeping a second session on the same key. While the TV holds the key, Windows plays through the TV's exit. Other clients show the existing "no LocalService running" status when no exit is available; there is no new waiting state or message.
+- **Two focused Android devices:** the first holder keeps the key. The claim records `ownerKeepsKey` (set on enable, echoed by `GET /vpn`; older LocalService omits it, treated as false). A second focused Android that finds another key holder's live claim does not take it over: it stands down and plays through the winner's exit. A focused key holder still takes the claim back from a non-holder (for example Windows, briefly, after a LocalService restart).
 
 ```mermaid
 sequenceDiagram
