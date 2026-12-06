@@ -490,7 +490,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _exitHost = binding.Host;
             _exitPort = binding.Port;
             _tunnelToken = enabled.TunnelToken;
-                    _exitCertSha256 = binding.CertSha256;
+            _exitCertSha256 = binding.CertSha256;
             SetEnabledFlag(true, "this device's tunnel is up and is the local-service exit");
             _logger.LogInformation(
                 "VPN exit is {ExitDevice} via {ServerLabel}",
@@ -1397,7 +1397,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitHost = binding.Host;
         _exitPort = binding.Port;
         _tunnelToken = enabled.TunnelToken;
-                    _exitCertSha256 = binding.CertSha256;
+        _exitCertSha256 = binding.CertSha256;
         SetEnabledFlag(true, "this device became the local-service exit");
         _logger.LogInformation(
             "VPN exit is {ExitDevice} via {ServerLabel}",
@@ -2074,7 +2074,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                                 _exitHost = binding.Host;
                                 _exitPort = binding.Port;
                                 _tunnelToken = enabled.TunnelToken;
-                    _exitCertSha256 = binding.CertSha256;
+                                _exitCertSha256 = binding.CertSha256;
                             }
                             catch (Exception ex) when (!_watch.IsCancellationRequested)
                             {
