@@ -1545,6 +1545,87 @@ public sealed class HomeViewModelTests : IDisposable
             Task.CompletedTask;
     }
 
+    [Fact]
+    public async Task ResetLocalServiceTrust_WhenConfirmationIsCancelled_LeavesThePin()
+    {
+        var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
+        trust.Trust(new string('a', 64), "box");
+        using var sut = NewTrustShell(trust);
+        sut.ConfirmLocalServiceTrustReset = _ => Task.FromResult(false);
+
+        await sut.ResetLocalServiceTrustAsync();
+
+        Assert.True(trust.IsPinned);
+        Assert.True(sut.ShowLocalServiceTrustReset);
+    }
+
+    [Fact]
+    public async Task ResetLocalServiceTrust_WhenConfirmed_ClearsThePin()
+    {
+        var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
+        trust.Trust(new string('a', 64), "box");
+        using var sut = NewTrustShell(trust);
+        string? prompted = null;
+        sut.ConfirmLocalServiceTrustReset = message =>
+        {
+            prompted = message;
+            return Task.FromResult(true);
+        };
+
+        await sut.ResetLocalServiceTrustAsync();
+
+        Assert.False(trust.IsPinned);
+        Assert.False(sut.ShowLocalServiceTrustReset);
+        Assert.False(sut.ShowLocalServiceTrust);
+        Assert.Equal(HomeViewModel.ResetLocalServiceTrustPrompt, prompted);
+    }
+
+    [Fact]
+    public void ShowLocalServiceTrustReset_OnlyWhenPinned_AndAStaleRefusalDoesNotKeepTheButton()
+    {
+        var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
+        trust.NoteRefusal("The local-service certificate is not trusted yet.");
+        using var sut = NewTrustShell(trust);
+
+        Assert.True(sut.ShowLocalServiceTrust);
+        Assert.False(sut.ShowLocalServiceTrustReset);
+
+        trust.NoteAccepted();
+        Assert.False(sut.ShowLocalServiceTrust);
+        Assert.False(sut.ShowLocalServiceTrustReset);
+
+        trust.Trust(new string('a', 64), "box");
+        trust.NoteRefusal("stale");
+        trust.NoteAccepted();
+        Assert.True(sut.ShowLocalServiceTrust);
+        Assert.True(sut.ShowLocalServiceTrustReset);
+        Assert.Equal(
+            "This device only talks to the local-service it first connected to over HTTPS.",
+            sut.LocalServiceTrustNote);
+    }
+
+    private HomeViewModel NewTrustShell(ILocalServiceTrust trust)
+    {
+        var preferences = new InMemorySoundPreferencesStore();
+        var sounds = new UiSoundService(new NullUiSoundPlayer(), preferences);
+        var notifications = new MatchEventNotificationPolicy(preferences);
+        var dns = new DnsOverHttpsPreference(new InMemoryDnsPreferencesStore());
+        var health = new StreamHealthDataCollectionPreference(new InMemoryStreamHealthDataCollectionPreferencesStore());
+        var menu = new MenuViewModel(_filter.Object, sounds, notifications, dns, health);
+        return new HomeViewModel(
+            _filter.Object,
+            menu,
+            _images.Object,
+            _assets.Object,
+            sounds,
+            notifications,
+            _bus,
+            _selection,
+            NullLogger<HomeViewModel>.Instance,
+            new NullDesktopUpdateService(),
+            localServiceTrust: trust);
+    }
+
     private HomeViewModel NewShell(SettingsRemote remote, IVpnCoordinator? vpn = null)
     {
         var preferences = new InMemorySoundPreferencesStore();

@@ -428,6 +428,7 @@
                                    TextColor="#9CA3AF"
                                    FontSize="13" />
                             <Button Text="Reset trusted local-service"
+                                    IsVisible="{Binding ShowLocalServiceTrustReset}"
                                     Clicked="OnResetLocalServiceTrustClicked"
                                     Focused="OnMenuItemFocused"
                                     SemanticProperties.Hint="Forget the local-service certificate this device trusts. Use after reinstalling the local-service."

@@ -114,6 +114,19 @@ public interface ILocalServiceTrust
     string? LastRefusal { get; }
 
     void NoteRefusal(string reason);
+
+    /// <summary>Clears <see cref="LastRefusal"/> after a successful contact with the pinned certificate.</summary>
+    void NoteAccepted();
+
+    /// <summary>
+    /// Records a host that discovery (or a cached LocalService URL) chose. The downgrade
+    /// guard and the certificate callback treat this host as LocalService even when it is
+    /// not in a private address range (CGNAT, a global IPv6, a hostname).
+    /// </summary>
+    void RememberHost(string host);
+
+    /// <summary>True when <paramref name="host"/> was recorded by <see cref="RememberHost"/>.</summary>
+    bool Remembers(string? host);
 }
 
 public sealed class LocalServiceTrust(ILocalServiceTrustStore store, TimeProvider? time = null) : ILocalServiceTrust
@@ -123,6 +136,7 @@ public sealed class LocalServiceTrust(ILocalServiceTrustStore store, TimeProvide
     private bool _loaded;
     private string? _lastRefusal;
     private long _resets;
+    private readonly HashSet<string> _hosts = new(StringComparer.OrdinalIgnoreCase);
 
     public long ResetCount => Interlocked.Read(ref _resets);
 
@@ -186,6 +200,7 @@ public sealed class LocalServiceTrust(ILocalServiceTrustStore store, TimeProvide
             _pin = null;
             _loaded = true;
             _lastRefusal = null;
+            _hosts.Clear();
             store.Save(null);
             Interlocked.Increment(ref _resets);
         }
@@ -196,6 +211,42 @@ public sealed class LocalServiceTrust(ILocalServiceTrustStore store, TimeProvide
         lock (_gate)
         {
             _lastRefusal = reason;
+        }
+    }
+
+    public void NoteAccepted()
+    {
+        lock (_gate)
+        {
+            _lastRefusal = null;
+        }
+    }
+
+    public void RememberHost(string host)
+    {
+        var normalized = LocalServiceTls.NormalizeHost(host);
+        if (normalized is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _hosts.Add(normalized);
+        }
+    }
+
+    public bool Remembers(string? host)
+    {
+        var normalized = LocalServiceTls.NormalizeHost(host);
+        if (normalized is null)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            return _hosts.Contains(normalized);
         }
     }
 
@@ -217,7 +268,10 @@ public static class LocalServiceTls
     public const string UnreadablePin = "unreadable";
 
     public const string DowngradeMessage =
-        "Refusing to talk to the local-service over plain HTTP: this device trusts its HTTPS certificate.";
+        "Refusing to talk to the local-service over plain HTTP. This client only uses HTTPS.";
+
+    public const string HttpOnlyMessage =
+        "This local-service only offers HTTP; update it. This client never talks to it over plain HTTP.";
 
     public static string Fingerprint(X509Certificate certificate) =>
         Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData())).ToLowerInvariant();
@@ -226,13 +280,14 @@ public static class LocalServiceTls
         value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
     /// <summary>
-    /// True for an address literal on this machine or a private network (loopback, RFC 1918,
-    /// link-local, IPv6 unique-local). LocalService is only ever found by IP on the LAN, so this
-    /// separates it from internet hosts that get normal certificate validation.
+    /// True for an address literal on this machine or a private / local network: loopback,
+    /// RFC 1918, CGNAT/Tailscale (100.64/10), IPv4 and IPv6 link-local, and IPv6 unique-local.
+    /// Global IPv6 and hostnames are not included; those are LocalService only when
+    /// <see cref="IsLocalService"/> finds them on <see cref="ILocalServiceTrust"/>.
     /// </summary>
     public static bool IsLanHost(string? host)
     {
-        if (string.IsNullOrWhiteSpace(host) || !IPAddress.TryParse(host.Trim('[', ']'), out var ip))
+        if (!IPAddress.TryParse(NormalizeHost(host), out var ip))
         {
             return false;
         }
@@ -253,11 +308,29 @@ public static class LocalServiceTls
             return b[0] == 10
                 || (b[0] == 172 && b[1] is >= 16 and <= 31)
                 || (b[0] == 192 && b[1] == 168)
-                || (b[0] == 169 && b[1] == 254);
+                || (b[0] == 169 && b[1] == 254)
+                || (b[0] == 100 && b[1] is >= 64 and <= 127);
         }
 
         return ip.IsIPv6LinkLocal || (ip.GetAddressBytes()[0] & 0xFE) == 0xFC;
     }
+
+    public static string? NormalizeHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return null;
+        }
+
+        return host.Trim().TrimStart('[').TrimEnd(']');
+    }
+
+    /// <summary>
+    /// True when this request is aimed at the LocalService this device talks to: a host
+    /// discovery recorded, or a private / local address literal (including CGNAT).
+    /// </summary>
+    public static bool IsLocalService(ILocalServiceTrust trust, string? host) =>
+        trust.Remembers(host) || IsLanHost(host);
 
     /// <summary>
     /// Certificate validation for HTTP clients that may reach LocalService. A connection to a LAN
@@ -277,7 +350,7 @@ public static class LocalServiceTls
                 HttpRequestMessage request => request.RequestUri?.Host,
                 _ => null
             };
-            if (IsLanHost(host))
+            if (IsLocalService(trust, host))
             {
                 var ok = trust.Matches(certificate);
                 if (!ok)
@@ -343,16 +416,15 @@ public static class LocalServiceTls
 public sealed class LocalServiceDowngradeException(string message) : HttpRequestException(message);
 
 /// <summary>
-/// Outermost handler for clients that reach LocalService: once this device has a pin it
-/// never sends to a LAN address over plain HTTP, whatever the caller built.
+/// Outermost handler for clients that reach LocalService: it never sends to a LocalService
+/// address over plain HTTP, pinned or not, whatever the caller built.
 /// </summary>
 public sealed class LocalServiceTlsGuardHandler(ILocalServiceTrust trust) : DelegatingHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        if (trust.IsPinned
-            && request.RequestUri is { Scheme: "http" } uri
-            && LocalServiceTls.IsLanHost(uri.Host))
+        if (request.RequestUri is { Scheme: "http" } uri
+            && LocalServiceTls.IsLocalService(trust, uri.Host))
         {
             trust.NoteRefusal(LocalServiceTls.DowngradeMessage);
             throw new LocalServiceDowngradeException(LocalServiceTls.DowngradeMessage);

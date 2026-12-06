@@ -472,10 +472,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     /// <summary>
     /// Menu: shown once this device has learned a local-service certificate, or refused one.
-    /// The pin only changes through <see cref="ResetLocalServiceTrust"/>.
+    /// The pin only changes through <see cref="ResetLocalServiceTrustAsync"/>.
     /// </summary>
     public bool ShowLocalServiceTrust =>
         _localServiceTrust is { } trust && (trust.IsPinned || trust.LastRefusal is not null);
+
+    /// <summary>The Reset button is shown only while a pin exists, so a stale refusal cannot invite a needless reset.</summary>
+    public bool ShowLocalServiceTrustReset => _localServiceTrust is { IsPinned: true };
 
     public string LocalServiceTrustNote =>
         _localServiceTrust is not { } trust
@@ -485,19 +488,41 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                     ? "This device only talks to the local-service it first connected to over HTTPS."
                     : "");
 
+    public const string ResetLocalServiceTrustPrompt =
+        "The next local-service this device finds will be trusted. Only do this after reinstalling it.";
+
     /// <summary>
-    /// Menu: forget the trusted local-service certificate. The next HTTPS contact is trusted afresh,
-    /// so use it after reinstalling the local-service, not while an unknown device is on the network.
+    /// Confirmation for <see cref="ResetLocalServiceTrustAsync"/>. The view plugs in a
+    /// dialog; tests plug in a function. A missing or cancelling confirmation leaves the pin.
     /// </summary>
-    public void ResetLocalServiceTrust()
+    public Func<string, Task<bool>>? ConfirmLocalServiceTrustReset { get; set; }
+
+    /// <summary>
+    /// Menu: forget the trusted local-service certificate after confirmation. The next
+    /// HTTPS contact is trusted afresh, so use it after reinstalling the local-service,
+    /// not while an unknown device is on the network.
+    /// </summary>
+    public async Task ResetLocalServiceTrustAsync()
     {
-        _localServiceTrust?.Reset();
+        if (_localServiceTrust is null)
+        {
+            return;
+        }
+
+        var confirm = ConfirmLocalServiceTrustReset;
+        if (confirm is null || !await confirm(ResetLocalServiceTrustPrompt).ConfigureAwait(true))
+        {
+            return;
+        }
+
+        _localServiceTrust.Reset();
         RaiseLocalServiceTrust();
     }
 
     private void RaiseLocalServiceTrust()
     {
         Raise(nameof(ShowLocalServiceTrust));
+        Raise(nameof(ShowLocalServiceTrustReset));
         Raise(nameof(LocalServiceTrustNote));
     }
 

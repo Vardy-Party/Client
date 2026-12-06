@@ -88,10 +88,13 @@ public class LocalServiceEndpointPolicyTests
     public async Task Pinned_WhenTheServicePresentsThePin_UsesHttps()
     {
         var (trust, _) = NewTrust(Pinned);
+        trust.NoteRefusal("stale");
 
         var url = await ChooseAsync(trust, 5020, Pinned, advertised: Other);
 
         Assert.Equal("https://192.168.1.20:5020", url);
+        Assert.True(trust.Remembers("192.168.1.20"));
+        Assert.Null(trust.LastRefusal);
     }
 
     [Fact]
@@ -115,18 +118,33 @@ public class LocalServiceEndpointPolicyTests
         var url = await ChooseAsync(trust, httpsPort: 0, presented: null);
 
         Assert.Null(url);
-        Assert.Contains("plain HTTP", trust.LastRefusal, StringComparison.Ordinal);
+        Assert.Equal(LocalServiceTls.HttpOnlyMessage, trust.LastRefusal);
     }
 
     [Fact]
-    public async Task Unpinned_WhenTheServicePredatesHttps_UsesPlainHttp()
+    public async Task Unpinned_WhenTheServiceOffersOnlyPlainHttp_IsIgnored_AndPinsNothing()
     {
         var (trust, _) = NewTrust();
 
         var url = await ChooseAsync(trust, httpsPort: 0, presented: null, httpPort: 5137);
 
-        Assert.Equal("http://192.168.1.20:5137", url);
+        Assert.Null(url);
         Assert.False(trust.IsPinned);
+        Assert.Equal(LocalServiceTls.HttpOnlyMessage, trust.LastRefusal);
+    }
+
+    [Fact]
+    public async Task Unpinned_WhenHttpOnlyArrivesFirst_ThenHttps_ChoosesHttpsAndPins()
+    {
+        var (trust, _) = NewTrust();
+
+        var first = await ChooseAsync(trust, httpsPort: 0, presented: null);
+        var second = await ChooseAsync(trust, 5020, Pinned);
+
+        Assert.Null(first);
+        Assert.Equal("https://192.168.1.20:5020", second);
+        Assert.Equal(Pinned, trust.Pin?.Sha256);
+        Assert.Null(trust.LastRefusal);
     }
 
     [Fact]
@@ -141,11 +159,13 @@ public class LocalServiceEndpointPolicyTests
     }
 
     [Fact]
-    public async Task WithoutATrustService_KeepsTheLegacyHttpBehaviour()
+    public async Task WithoutATrustService_StillDoesNotUsePlainHttp()
     {
-        var url = await ChooseAsync(trust: null, httpsPort: 5020, presented: Pinned);
+        var https = await ChooseAsync(trust: null, httpsPort: 5020, presented: Pinned);
+        var httpOnly = await ChooseAsync(trust: null, httpsPort: 0, presented: null);
 
-        Assert.Equal("http://192.168.1.20:5019", url);
+        Assert.Equal("https://192.168.1.20:5020", https);
+        Assert.Null(httpOnly);
     }
 
     [Fact]
@@ -173,6 +193,21 @@ public class LocalServiceEndpointPolicyTests
         var url = await service.GetServiceBaseUrlAsync();
 
         Assert.Null(url);
+    }
+
+    [Fact]
+    public async Task Resolve_WhenOnlyCleartextIsOffered_BeforeAPin_ReturnsNull()
+    {
+        var (trust, _) = NewTrust();
+        var service = NewService(trust);
+        service.DelayAsync = (_, _) => Task.CompletedTask;
+        service.DiscoverOverrideForTests = _ => Task.FromResult<string?>("http://192.168.1.20:5019");
+
+        var url = await service.GetServiceBaseUrlAsync();
+
+        Assert.Null(url);
+        Assert.False(trust.IsPinned);
+        Assert.Equal(LocalServiceTls.HttpOnlyMessage, trust.LastRefusal);
     }
 
     [Fact]

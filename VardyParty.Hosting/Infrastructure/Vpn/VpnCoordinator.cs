@@ -1896,9 +1896,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             throw new InvalidOperationException("Not signed in.");
         }
 
-        // https base (LocalService with TLS) carries the websocket as wss, pinned to the trusted
-        // certificate; a plain-HTTP base is only reachable while no pin exists.
+        // New clients are HTTPS-only: the access token goes on the websocket upgrade, so a
+        // plain-HTTP LocalService base is refused (tests that do not wire trust may still use ws).
         var secure = _directory.ServiceBaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        if (_localServiceTrust is not null && !secure)
+        {
+            throw new LocalServiceDowngradeException(LocalServiceTls.DowngradeMessage);
+        }
+
         var uri = new UriBuilder(_directory.ServiceBaseUrl) { Scheme = secure ? "wss" : "ws", Path = "/vpn/tunnel" }.Uri;
         await _carrier.StartAsync(
             new VpnCarrierRequest(

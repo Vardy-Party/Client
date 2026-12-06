@@ -393,8 +393,27 @@ public partial class HomeView : ContentView
 
     private async void OnVpnProfileClicked(object? sender, EventArgs e) => await PickVpnProfileAsync();
 
-    private void OnResetLocalServiceTrustClicked(object? sender, EventArgs e) =>
-        (BindingContext as HomeViewModel)?.ResetLocalServiceTrust();
+    private async void OnResetLocalServiceTrustClicked(object? sender, EventArgs e)
+    {
+        if (BindingContext is not HomeViewModel vm)
+        {
+            return;
+        }
+
+        vm.ConfirmLocalServiceTrustReset ??= prompt =>
+        {
+            var page = Window?.Page
+                ?? Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault()?.Page;
+            return page?.DisplayAlert(
+                       "Reset trusted local-service?",
+                       prompt,
+                       "Reset",
+                       "Cancel")
+                   ?? Task.FromResult(false);
+        };
+
+        await vm.ResetLocalServiceTrustAsync();
+    }
 
     private async void OnVpnDiagnosticsClicked(object? sender, EventArgs e)
     {

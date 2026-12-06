@@ -122,16 +122,42 @@ public sealed class LocalServiceTrustTests : IDisposable
     [InlineData("172.31.255.1", true)]
     [InlineData("192.168.1.20", true)]
     [InlineData("169.254.3.4", true)]
+    [InlineData("100.64.0.5", true)]
+    [InlineData("100.127.255.255", true)]
     [InlineData("::1", true)]
     [InlineData("fe80::1", true)]
     [InlineData("fd12:3456::1", true)]
     [InlineData("172.32.0.1", false)]
+    [InlineData("100.63.255.255", false)]
+    [InlineData("100.128.0.1", false)]
     [InlineData("8.8.8.8", false)]
+    [InlineData("2001:db8::20", false)]
     [InlineData("api.example.com", false)]
     [InlineData("", false)]
     [InlineData(null, false)]
     public void IsLanHost_OnlyAcceptsPrivateAddressLiterals(string? host, bool expected) =>
         Assert.Equal(expected, LocalServiceTls.IsLanHost(host));
+
+    [Fact]
+    public void IsLocalService_UsesTheRememberedHost_NotJustTheAddressRange()
+    {
+        var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
+        const string global = "2001:db8::20";
+        const string cgnat = "100.64.0.5";
+
+        Assert.False(LocalServiceTls.IsLocalService(trust, global));
+        Assert.True(LocalServiceTls.IsLocalService(trust, cgnat));
+
+        trust.RememberHost(global);
+        trust.RememberHost($"[{global}]");
+
+        Assert.True(LocalServiceTls.IsLocalService(trust, global));
+        Assert.True(LocalServiceTls.IsLocalService(trust, $"[{global}]"));
+        Assert.True(trust.Remembers(global));
+        trust.Reset();
+        Assert.False(trust.Remembers(global));
+        Assert.False(LocalServiceTls.IsLocalService(trust, global));
+    }
 
     [Fact]
     public async Task Https_WithTheRightPin_ReachesTheService_AndCarriesTheBearer()
@@ -189,15 +215,43 @@ public sealed class LocalServiceTrustTests : IDisposable
     }
 
     [Fact]
-    public async Task Http_BeforeAnyPin_StillWorks_ForALocalServiceThatPredatesHttps()
+    public async Task Http_BeforeAnyPin_IsRefusedAndSendsNoBearer()
     {
         await using var server = TestServer.Start(tls: false);
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
         using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust));
 
-        using var response = await Get(client, $"http://127.0.0.1:{server.Port}/health", null);
+        await Assert.ThrowsAsync<LocalServiceDowngradeException>(() =>
+            Get(client, $"http://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await Task.Delay(100);
+        Assert.Equal(0, server.Connections);
+        Assert.Empty(server.Requests);
+        Assert.False(trust.IsPinned);
+        Assert.Equal(LocalServiceTls.DowngradeMessage, trust.LastRefusal);
+    }
+
+    [Fact]
+    public async Task Http_OnceAPinExists_IsRefusedForCgNatAndARememberedGlobalIpv6()
+    {
+        var trust = TrustFor(PinA);
+        var reached = 0;
+        var inner = new StubHandler(_ =>
+        {
+            Interlocked.Increment(ref reached);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+        using var client = new HttpClient(LocalServiceHttp.Guard(trust, inner));
+
+        await Assert.ThrowsAsync<LocalServiceDowngradeException>(() =>
+            Get(client, "http://100.64.0.5:5019/vpn", "secret-bearer"));
+
+        trust.RememberHost("2001:db8::20");
+        await Assert.ThrowsAsync<LocalServiceDowngradeException>(() =>
+            Get(client, "http://[2001:db8::20]:5019/vpn", "secret-bearer"));
+
+        Assert.Equal(0, reached);
+        Assert.Equal(LocalServiceTls.DowngradeMessage, trust.LastRefusal);
     }
 
     [Fact]

@@ -10,8 +10,9 @@ namespace VardyParty.Streaming;
 /// <item>HTTPS is learned by a credential-free TLS handshake. With no pin yet the certificate is
 /// pinned on first contact (and must match the fingerprint the reply advertised, when it
 /// advertised one); with a pin, only that certificate is accepted.</item>
-/// <item>Once a pin exists a service that only offers plain HTTP is refused. There is no downgrade.</item>
-/// <item>A LocalService that predates HTTPS is used over plain HTTP only while no pin exists.</item>
+/// <item>A service that only offers plain HTTP is ignored. New clients are HTTPS-only and
+/// never send a credential over plain HTTP, pinned or not. First contact is always a
+/// credential-free TLS handshake.</item>
 /// </list>
 /// </summary>
 internal static class LocalServiceEndpointPolicy
@@ -29,26 +30,20 @@ internal static class LocalServiceEndpointPolicy
         ILogger logger,
         CancellationToken cancellationToken)
     {
-        if (trust is null)
-        {
-            return $"http://{host}:{httpPort}";
-        }
-
         if (httpsPort <= 0)
         {
-            if (trust.IsPinned)
-            {
-                trust.NoteRefusal(LocalServiceTls.DowngradeMessage + " This local-service only offers HTTP; update it.");
-                logger.LogWarning(
-                    "[LocalLanPlay] Ignored {Host}: it offers plain HTTP only, and this device trusts an HTTPS local-service (no downgrade)",
-                    host);
-                return null;
-            }
-
+            // New clients never use the deprecated plain-HTTP listener, pinned or not.
+            // Discovery keeps reading so a later HTTPS responder can still be chosen.
+            trust?.NoteRefusal(LocalServiceTls.HttpOnlyMessage);
             logger.LogWarning(
-                "[LocalLanPlay] {Host} is a local-service without HTTPS; using plain HTTP. Update the local-service to get HTTPS.",
+                "[LocalLanPlay] Ignored {Host}: it offers plain HTTP only. This client is HTTPS-only; update the local-service.",
                 host);
-            return $"http://{host}:{httpPort}";
+            return null;
+        }
+
+        if (trust is null)
+        {
+            return $"https://{host}:{httpsPort}";
         }
 
         var presented = await probe(host, httpsPort, cancellationToken).ConfigureAwait(false);
@@ -62,6 +57,8 @@ internal static class LocalServiceEndpointPolicy
         {
             if (string.Equals(pin.Sha256, presented, StringComparison.OrdinalIgnoreCase))
             {
+                trust.RememberHost(host);
+                trust.NoteAccepted();
                 return $"https://{host}:{httpsPort}";
             }
 
@@ -91,8 +88,13 @@ internal static class LocalServiceEndpointPolicy
         }
 
         // Another discovery may have won the race to pin a different certificate.
-        return trust.Pin is { } now && string.Equals(now.Sha256, presented, StringComparison.OrdinalIgnoreCase)
-            ? $"https://{host}:{httpsPort}"
-            : null;
+        if (trust.Pin is { } now && string.Equals(now.Sha256, presented, StringComparison.OrdinalIgnoreCase))
+        {
+            trust.RememberHost(host);
+            trust.NoteAccepted();
+            return $"https://{host}:{httpsPort}";
+        }
+
+        return null;
     }
 }

@@ -1620,16 +1620,29 @@ public class LocalLanPlayService(
             }
 
             var url = await LookupServiceBaseUrlOnceAsync(cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(url) && localServiceTrust is { IsPinned: true }
+            if (!string.IsNullOrWhiteSpace(url)
+                && localServiceTrust is not null
                 && url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
-                // This device now trusts an HTTPS identity: never hand out the cleartext URL again.
+                // New clients (which always have a trust service) are HTTPS-only: never
+                // hand out a cleartext LocalService URL, even before a pin and even if
+                // one was cached. Tests that do not wire trust may still use HTTP hosts.
+                localServiceTrust.NoteRefusal(LocalServiceTls.HttpOnlyMessage);
                 InvalidateDiscoveryCache();
                 url = null;
             }
 
             if (!string.IsNullOrWhiteSpace(url) || attempt >= DiscoveryRetryDelays.Length)
+            {
+                if (!string.IsNullOrWhiteSpace(url)
+                    && localServiceTrust is { } known
+                    && Uri.TryCreate(url, UriKind.Absolute, out var chosen))
+                {
+                    known.RememberHost(chosen.Host);
+                }
+
                 return url;
+            }
 
             logger.LogInformation("[LocalLanPlay] Discovery attempt {Attempt} found no local service; retrying in {Delay}s",
                 attempt + 1, DiscoveryRetryDelays[attempt].TotalSeconds);
