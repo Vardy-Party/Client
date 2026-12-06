@@ -1831,6 +1831,40 @@ public class StreamResolutionOrchestratorTests
     }
 
     [Fact]
+    public async Task SweepWaitRace_WhenPlaybackEndedWhileTheSliceStarted_EndsTheWait()
+    {
+        // Arrange — the player closed between the slice's checks and the race
+        // being built: the playback task is already complete and the injected
+        // delay never ends. Leaving the completed task out used to sleep for good.
+        var neverEndingDelay = new TaskCompletionSource().Task;
+        var ended = Task.FromResult<PlaybackResult?>(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+
+        // Act
+        var race = StreamResolutionOrchestrator.SweepWaitRace(neverEndingDelay, ended, wakeEarly: null);
+        var done = await Task.WhenAny(race).WaitAsync(AsyncWait.HangGuard);
+
+        // Assert
+        Assert.Same(ended, done);
+    }
+
+    [Fact]
+    public void SweepWaitRace_RacesEveryTaskThatIsPresent()
+    {
+        // Arrange
+        var waiting = new TaskCompletionSource().Task;
+        var playing = new TaskCompletionSource<PlaybackResult?>().Task;
+        var wake = Task.CompletedTask;
+
+        // Act
+        var all = StreamResolutionOrchestrator.SweepWaitRace(waiting, playing, wake);
+        var onlyWaiting = StreamResolutionOrchestrator.SweepWaitRace(waiting, null, null);
+
+        // Assert
+        Assert.Equal(new Task[] { waiting, playing, wake }, all);
+        Assert.Equal(new Task[] { waiting }, onlyWaiting);
+    }
+
+    [Fact]
     public async Task PriorityAsk_StopsWhenTwoStreamsWork()
     {
         // Arrange — priority ask starts while only one stream works, then a second healthy stream

@@ -192,6 +192,88 @@ public sealed class VpnExitDescriberTests
         Assert.Equal(1, raised);
     }
 
+    [Fact]
+    public async Task EnsureFresh_WhenOneCallerStopsWaiting_TheSharedFetchStillLandsForTheOthers()
+    {
+        // Arrange — two overlays ask at once; the first closes mid-fetch.
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new GatedHandler(release.Task, RelayListJson);
+        var (sut, _) = await NewAsync(handler);
+        using var closing = new CancellationTokenSource();
+        var first = sut.EnsureFreshAsync(closing.Token);
+        var second = sut.EnsureFreshAsync();
+
+        // Act
+        closing.Cancel();
+        await first;
+        release.SetResult();
+        await second;
+
+        // Assert — one request, and it succeeded (no failure hold-off armed).
+        Assert.Equal(1, handler.Requests);
+        Assert.Equal("fr-mrs-wg-001 \u00b7 Marseille, France", sut.Current?.ExitLabel);
+    }
+
+    [Fact]
+    public async Task Updated_IsRaisedOutsideTheLock()
+    {
+        // Arrange — a UI handler that reads Current on another thread must not
+        // wait on the describer's lock.
+        var (sut, _) = await NewAsync(new StubHandler(_ => Json(RelayListJson)));
+        var readFromAnotherThread = true;
+        sut.Updated += () =>
+        {
+            var read = Task.Run(() => sut.Current);
+            readFromAnotherThread &= read.Wait(TimeSpan.FromSeconds(2));
+        };
+
+        // Act
+        await sut.EnsureFreshAsync();
+
+        // Assert
+        Assert.True(readFromAnotherThread);
+        Assert.NotNull(sut.Current?.ExitLabel);
+    }
+
+    [Fact]
+    public async Task EnsureFresh_WhenTheProfileStoreThrows_DoesNotThrow()
+    {
+        // Arrange — callers fire and forget; nothing may escape.
+        var coordinator = _fixture.GetMock<IVpnCoordinator>();
+        coordinator.SetupGet(c => c.Enabled).Returns(true);
+        coordinator.SetupGet(c => c.ConnectionState).Returns(VpnConnectionState.Connected);
+        var store = new Mock<IVpnProfileStore>();
+        store.Setup(s => s.LoadAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new UnauthorizedAccessException("profile is locked"));
+        using var sut = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object,
+            coordinator.Object,
+            store.Object,
+            NullLogger<VpnExitDescriber>.Instance);
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sut.EnsureFreshAsync());
+
+        // Assert
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public async Task EnsureFresh_AfterDispose_DoesNothing()
+    {
+        // Arrange
+        var handler = new StubHandler(_ => Json(RelayListJson));
+        var (sut, _) = await NewAsync(handler);
+        sut.Dispose();
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sut.EnsureFreshAsync());
+
+        // Assert
+        Assert.Null(error);
+        Assert.Equal(0, handler.Requests);
+    }
+
     private async Task<(VpnExitDescriber Sut, Mock<IVpnCoordinator> Coordinator)> NewAsync(
         HttpMessageHandler handler,
         bool enabled = true,
@@ -231,6 +313,20 @@ public sealed class VpnExitDescriberTests
             Interlocked.Increment(ref _requests);
             LastUri = request.RequestUri;
             return Task.FromResult(respond(request));
+        }
+    }
+
+    private sealed class GatedHandler(Task gate, string body) : HttpMessageHandler
+    {
+        private int _requests;
+
+        public int Requests => Volatile.Read(ref _requests);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requests);
+            await gate.WaitAsync(cancellationToken);
+            return Json(body);
         }
     }
 

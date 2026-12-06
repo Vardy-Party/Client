@@ -2512,18 +2512,7 @@ public class StreamResolutionOrchestrator(
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var waiting = LiveRefreshDelayAsync(slice, linked.Token);
             var playing = playback();
-            // wakeEarly always races, even when it completed after the check
-            // above: it can complete while LiveRefreshDelayAsync is starting,
-            // and leaving it out would sleep through the wake (a slice, or
-            // forever with an injected delay).
-            Task[] race = playing is { IsCompleted: false } && wakeEarly is not null
-                ? [waiting, playing, wakeEarly]
-                : playing is { IsCompleted: false }
-                    ? [waiting, playing]
-                    : wakeEarly is not null
-                        ? [waiting, wakeEarly]
-                        : [waiting];
-            var done = await Task.WhenAny(race).ConfigureAwait(false);
+            var done = await Task.WhenAny(SweepWaitRace(waiting, playing, wakeEarly)).ConfigureAwait(false);
             if (!ReferenceEquals(done, waiting))
             {
                 linked.Cancel();
@@ -2563,6 +2552,23 @@ public class StreamResolutionOrchestrator(
     /// </summary>
     private bool GameStillOpen(Game game) =>
         CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow());
+
+    /// <summary>
+    /// What one <see cref="WaitSweepDelayAsync"/> slice waits on. <paramref name="playing"/>
+    /// and <paramref name="wakeEarly"/> always race when present, even when they completed
+    /// after the slice's checks: either can complete while the delay is starting, and
+    /// leaving it out would sleep through it (a slice, or forever with an injected delay).
+    /// A completed <paramref name="playing"/> then ends the wait via <see cref="PlaybackSessionEnded"/>.
+    /// </summary>
+    internal static Task[] SweepWaitRace(Task waiting, Task? playing, Task? wakeEarly)
+    {
+        var race = new List<Task>(3) { waiting };
+        if (playing is not null)
+            race.Add(playing);
+        if (wakeEarly is not null)
+            race.Add(wakeEarly);
+        return [.. race];
+    }
 
     /// <summary>
     /// The playback chain has finished, so the extra sweep stops and the outcome can

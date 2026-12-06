@@ -12,6 +12,12 @@ public static class VpnProtocol
     public const string TunnelTokenHeader = "X-Vardy-Tunnel-Token";
 }
 
+/// <summary>
+/// <c>GET /vpn</c>. <see cref="ReleaseReason"/> / <see cref="ReleasedAtUtc"/> are
+/// optional (newer LocalService only): set while the last claim was ended by
+/// LocalService itself (e.g. <c>owner-gone</c>), absent otherwise. Only used for
+/// logging; nothing may depend on them being present.
+/// </summary>
 public sealed record VpnSnapshot(
     bool Enabled,
     bool HasProfile,
@@ -21,7 +27,9 @@ public sealed record VpnSnapshot(
     string? ListenHost,
     int? ListenPort,
     string? TunnelToken,
-    bool? CarrierConnected = null);
+    bool? CarrierConnected = null,
+    string? ReleaseReason = null,
+    DateTimeOffset? ReleasedAtUtc = null);
 
 /// <summary>One hop from <c>POST /vpn/self-test</c>.</summary>
 public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail);
@@ -132,6 +140,14 @@ public sealed class VpnHttpDirectory(
     LocalServiceConnection connection) : IVpnDirectory
 {
     public const string HttpName = "VardyParty.Vpn";
+
+    /// <summary>
+    /// Every call to local-service's VPN API ends within this instead of the
+    /// 100 s HttpClient default. It is longer than the coordinator's
+    /// <see cref="VpnCoordinator.SelfTestBudget"/>, so a hung self-test is
+    /// ended by that budget, which names the outcome on the status row.
+    /// </summary>
+    public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
 
     public string ConnectionId => connection.Id;
 
@@ -256,25 +272,9 @@ public sealed class VpnHttpDirectory(
 
         if (string.IsNullOrWhiteSpace(text))
         {
-            var code = (int)statusCode;
-            if ((int)statusCode is >= 200 and < 300)
-            {
-                return ClientSideFailure("response.empty", "local-service returned an empty self-test body");
-            }
-
-            if (statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
-            {
-                return ClientSideFailure("auth.token", "local-service self-test returned " + code);
-            }
-
-            if (statusCode == System.Net.HttpStatusCode.NotFound)
-            {
-                return ClientSideFailure(
-                    "connection.http",
-                    "local-service self-test endpoint missing (" + code + ")");
-            }
-
-            return ClientSideFailure("connection.http", "local-service self-test returned " + code);
+            return (int)statusCode is >= 200 and < 300
+                ? ClientSideFailure("response.empty", "local-service returned an empty self-test body")
+                : ClientSideFailureForStatus(statusCode);
         }
 
         // LocalService returns hop JSON on 4xx/5xx as well as 200 — prefer that
@@ -284,25 +284,28 @@ public sealed class VpnHttpDirectory(
             return parsed;
         }
 
-        if ((int)statusCode is >= 200 and < 300)
-        {
-            return ClientSideFailure("response.invalid", "local-service returned an invalid self-test response");
-        }
+        return (int)statusCode is >= 200 and < 300
+            ? ClientSideFailure("response.invalid", "local-service returned an invalid self-test response")
+            : ClientSideFailureForStatus(statusCode);
+    }
 
-        var failCode = (int)statusCode;
+    /// <summary>A non-2xx self-test reply with no hop JSON, as a client-side failure.</summary>
+    private static VpnSelfTestReport ClientSideFailureForStatus(System.Net.HttpStatusCode statusCode)
+    {
+        var code = (int)statusCode;
         if (statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
         {
-            return ClientSideFailure("auth.token", "local-service self-test returned " + failCode);
+            return ClientSideFailure("auth.token", "local-service self-test returned " + code);
         }
 
         if (statusCode == System.Net.HttpStatusCode.NotFound)
         {
             return ClientSideFailure(
                 "connection.http",
-                "local-service self-test endpoint missing (" + failCode + ")");
+                "local-service self-test endpoint missing (" + code + ")");
         }
 
-        return ClientSideFailure("connection.http", "local-service self-test returned " + failCode);
+        return ClientSideFailure("connection.http", "local-service self-test returned " + code);
     }
 
     private static bool TryParseSelfTestReport(string text, out VpnSelfTestReport report)

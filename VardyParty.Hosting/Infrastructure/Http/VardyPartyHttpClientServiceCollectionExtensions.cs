@@ -34,7 +34,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddHttpClient<IRemoteComputeController, RemoteComputeController>()
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, ignoreSslCertificateErrors));
-        services.AddHttpClient(VpnHttpDirectory.HttpName);
+        services.AddHttpClient(VpnHttpDirectory.HttpName)
+            .ConfigureHttpClient(client => client.Timeout = VpnHttpDirectory.RequestTimeout);
         services.TryAddSingleton<VpnClientTransport>();
         services.TryAddSingleton<IVpnClientTransport>(sp => sp.GetRequiredService<VpnClientTransport>());
         services.TryAddSingleton<IVpnProfileStore, InMemoryVpnProfileStore>();
@@ -54,7 +55,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.TryAddSingleton<IVpnExitDescriber, VpnExitDescriber>();
         services.AddHttpClient(VpnExitDescriber.HttpName)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
-            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(15));
+            .ConfigureHttpClient(client => client.Timeout = VpnExitDescriber.FetchTimeout);
         services.TryAddSingleton<IDnsOverHttpsEndpoint, CloudflareDnsOverHttpsEndpoint>();
         services.AddSingleton<CloudflareDnsOverHttpsClient>();
         services.AddSingleton<IDnsOverHttpsClient>(sp => sp.GetRequiredService<CloudflareDnsOverHttpsClient>());

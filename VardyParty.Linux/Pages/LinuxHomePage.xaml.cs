@@ -120,7 +120,7 @@ public partial class LinuxHomePage : ContentPage
         IVpnCoordinator vpn,
         IGeoLocationProbe geoProbe,
         VpnReconnectToastPolicy vpnReconnectToast,
-        IVpnExitDescriber? vpnExit = null)
+        IVpnExitDescriber vpnExit)
     {
         _logger = logger;
         _viewModel = viewModel;
@@ -132,7 +132,7 @@ public partial class LinuxHomePage : ContentPage
         _authLogin = authLogin;
         _vpn = vpn;
         _geoProbe = geoProbe;
-        _vpnExit = vpnExit ?? new NullVpnExitDescriber();
+        _vpnExit = vpnExit;
         _lanMonitor = lanMonitor;
         _localLan = localLan;
         _selection = selection;

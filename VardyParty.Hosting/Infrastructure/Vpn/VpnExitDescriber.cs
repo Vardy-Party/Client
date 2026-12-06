@@ -12,9 +12,13 @@ namespace VardyParty.Hosting;
 /// from the provider's public relay list, fetched through the VPN-aware
 /// transport (fail-closed while reconnecting, never while VPN is off) and
 /// cached for hours. Fail-silent: a failed fetch keeps the profile-only
-/// description and retries after <see cref="FailureRetry"/>.
+/// description and retries after <see cref="FailureRetry"/>. One fetch is
+/// shared by every caller and runs on the describer's own lifetime and
+/// <see cref="FetchTimeout"/>, never on a caller's token, so one overlay
+/// closing cannot fail it for the others. <see cref="EnsureFreshAsync"/>
+/// never throws, so heads can call it fire-and-forget.
 /// </summary>
-public sealed class VpnExitDescriber : IVpnExitDescriber
+public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
 {
     public const string HttpName = "VpnRelayList";
 
@@ -23,6 +27,9 @@ public sealed class VpnExitDescriber : IVpnExitDescriber
     public static readonly TimeSpan RelayListTtl = TimeSpan.FromHours(12);
 
     public static readonly TimeSpan FailureRetry = TimeSpan.FromMinutes(1);
+
+    /// <summary>Whole relay-list fetch, also the named HttpClient's timeout.</summary>
+    public static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(15);
 
     private readonly IHttpClientFactory _factory;
     private readonly IVpnCoordinator _coordinator;
@@ -37,6 +44,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber
     private DateTimeOffset _relaysAt = DateTimeOffset.MinValue;
     private DateTimeOffset _failedAt = DateTimeOffset.MinValue;
     private Task? _inFlight;
+    private readonly CancellationTokenSource _disposed = new();
 
     public VpnExitDescriber(
         IHttpClientFactory factory,
@@ -84,34 +92,49 @@ public sealed class VpnExitDescriber : IVpnExitDescriber
 
     public async Task EnsureFreshAsync(CancellationToken cancellationToken = default)
     {
-        if (!_coordinator.Enabled)
+        try
         {
-            return;
-        }
+            if (!_coordinator.Enabled || _disposed.IsCancellationRequested)
+            {
+                return;
+            }
 
-        await LoadIdentityAsync(cancellationToken).ConfigureAwait(false);
+            await LoadIdentityAsync(cancellationToken).ConfigureAwait(false);
 
-        Task? fetch = null;
-        lock (_gate)
-        {
-            if (_inFlight is not null)
+            Task? fetch;
+            lock (_gate)
             {
                 fetch = _inFlight;
-            }
-            else if (ShouldFetchUnlocked())
-            {
-                fetch = _inFlight = FetchAsync(cancellationToken);
-                if (fetch.IsCompleted)
+                if (fetch is null && ShouldFetchUnlocked())
                 {
-                    _inFlight = null;
+                    // Started on the pool, so it never runs (or raises
+                    // Updated) under this lock; its finally clears _inFlight
+                    // only after this assignment because it needs the lock.
+                    fetch = _inFlight = Task.Run(FetchAsync);
                 }
             }
-        }
 
-        if (fetch is not null)
-        {
-            await fetch.ConfigureAwait(false);
+            if (fetch is not null)
+            {
+                // The caller's token only ends this caller's wait.
+                await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _disposed.IsCancellationRequested)
+        {
+            // The caller stopped waiting (overlay closed) or the app is closing.
+        }
+        catch (Exception ex)
+        {
+            // Fire-and-forget callers: never leave an unobserved exception.
+            _logger.LogWarning(ex, "VPN exit description refresh failed");
+        }
+    }
+
+    public void Dispose()
+    {
+        _disposed.Cancel();
+        _disposed.Dispose();
     }
 
     private bool ShouldFetchUnlocked()
@@ -166,10 +189,13 @@ public sealed class VpnExitDescriber : IVpnExitDescriber
         }
     }
 
-    private async Task FetchAsync(CancellationToken cancellationToken)
+    private async Task FetchAsync()
     {
         try
         {
+            using var timeout = new CancellationTokenSource(FetchTimeout, _time);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_disposed.Token, timeout.Token);
+            var cancellationToken = linked.Token;
             using var client = _factory.CreateClient(HttpName);
             using var request = new HttpRequestMessage(HttpMethod.Get, RelayListUri);
             request.Headers.TryAddWithoutValidation("User-Agent", "VardyParty-Client");
@@ -190,7 +216,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber
                 current?.DeviceName ?? "(no device name)",
                 current?.ExitLabel ?? "(relay not in the list)");
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or TaskCanceledException or InvalidOperationException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
         {
             lock (_gate)
             {

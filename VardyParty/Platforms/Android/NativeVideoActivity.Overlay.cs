@@ -105,19 +105,8 @@ namespace VardyParty.Platforms.Android
 
         private static string? ReadGeoLabel() => ResolveGeoProbe()?.Current?.Label;
 
-        private static VardyParty.Ports.IVpnExitDescriber? ResolveVpnExitDescriber()
-        {
-            try
-            {
-                return VardyParty.AppServiceProvider.ServiceProvider
-                    ?.GetService(typeof(VardyParty.Ports.IVpnExitDescriber))
-                    as VardyParty.Ports.IVpnExitDescriber;
-            }
-            catch
-            {
-                return null;
-            }
-        }
+        private static VardyParty.Ports.IVpnExitDescriber? ResolveVpnExitDescriber() =>
+            VardyParty.AppServiceProvider.VpnExitDescriber;
 
         private static VardyParty.Ports.VpnExitDescription? ReadVpnExit() => ResolveVpnExitDescriber()?.Current;
 

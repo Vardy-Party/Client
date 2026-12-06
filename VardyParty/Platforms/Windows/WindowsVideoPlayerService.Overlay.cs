@@ -47,20 +47,10 @@ namespace VardyParty.Platforms.Windows
 
             private static string? ReadGeoLabel() => ResolveGeoProbe()?.Current?.Label;
 
-            private static VardyParty.Ports.IVpnExitDescriber? ResolveVpnExitDescriber()
-            {
-                try
-                {
-                    return VardyParty.AppServiceProvider.ServiceProvider
-                        ?.GetService(typeof(VardyParty.Ports.IVpnExitDescriber))
-                        as VardyParty.Ports.IVpnExitDescriber;
-                }
-                catch
-                {
-                    return null;
-                }
-            }
+            private static VardyParty.Ports.IVpnExitDescriber? ResolveVpnExitDescriber() =>
+                VardyParty.AppServiceProvider.VpnExitDescriber;
 
+            /// <summary>One read per overlay so the device and exit lines come from the same snapshot.</summary>
             private static VardyParty.Ports.VpnExitDescription? ReadVpnExit() => ResolveVpnExitDescriber()?.Current;
 
             private void UpdateInfo()
@@ -101,6 +91,7 @@ namespace VardyParty.Platforms.Windows
                     var measured = pictureSizeSettler.Published is { } size
                         ? $"{size.Width}x{size.Height}"
                         : null;
+                    var vpnExit = ReadVpnExit();
                     var overlay = new PlayerOverlayInfo
                     {
                         Index = streamIndex,
@@ -122,8 +113,8 @@ namespace VardyParty.Platforms.Windows
                         RefererUrl = _refererUrl,
                         VpnEnabled = ReadVpnEnabled(),
                         Location = ReadGeoLabel(),
-                        VpnDevice = ReadVpnExit()?.DeviceName,
-                        VpnExit = ReadVpnExit()?.ExitLabel
+                        VpnDevice = vpnExit?.DeviceName,
+                        VpnExit = vpnExit?.ExitLabel
                     };
 
                     var model = PlayerChromeText.FromPlayback(
@@ -711,6 +702,7 @@ namespace VardyParty.Platforms.Windows
                         ? $"{settled.Width}x{settled.Height}"
                         : null;
 
+                    var vpnExit = ReadVpnExit();
                     var overlay = new PlayerOverlayInfo
                     {
                         Index = index,
@@ -722,8 +714,8 @@ namespace VardyParty.Platforms.Windows
                         Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current?.Stream),
                         VpnEnabled = ReadVpnEnabled(),
                         Location = ReadGeoLabel(),
-                        VpnDevice = ReadVpnExit()?.DeviceName,
-                        VpnExit = ReadVpnExit()?.ExitLabel
+                        VpnDevice = vpnExit?.DeviceName,
+                        VpnExit = vpnExit?.ExitLabel
                     };
                     chrome.ApplyOverlayInfo(overlay, streamSwitchInProgress);
                     chrome.NotifyHealthyCount(total);

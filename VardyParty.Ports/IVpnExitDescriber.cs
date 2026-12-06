@@ -55,15 +55,8 @@ public interface IVpnExitDescriber
     /// <summary>
     /// Reloads the profile identity and, when stale, the relay list. Cheap
     /// enough to call on every video-info open; at most one fetch is in flight.
+    /// Never throws (safe to call fire-and-forget); the token only ends this
+    /// caller's wait, not a fetch other callers share.
     /// </summary>
     Task EnsureFreshAsync(CancellationToken cancellationToken = default);
-}
-
-public sealed class NullVpnExitDescriber : IVpnExitDescriber
-{
-    public VpnExitDescription? Current => null;
-
-    public event Action? Updated { add { } remove { } }
-
-    public Task EnsureFreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 }

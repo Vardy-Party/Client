@@ -97,6 +97,41 @@ public sealed class VpnHttpDirectoryTests
     }
 
     [Fact]
+    public async Task GetAsync_WhenTheBodyIncludesTheReleaseFields_ReadsThem()
+    {
+        // Arrange — newer local-service (M3U8 #52) says why it ended the claim.
+        var sut = NewSut(_ => Task.FromResult(Reply(
+            HttpStatusCode.OK,
+            "{\"enabled\":false,\"hasProfile\":true,\"exitReady\":false,\"releaseReason\":\"owner-gone\",\"releasedAtUtc\":\"2026-12-05T18:00:00Z\"}")));
+
+        // Act
+        var snapshot = await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(snapshot);
+        Assert.False(snapshot!.Enabled);
+        Assert.Equal("owner-gone", snapshot.ReleaseReason);
+        Assert.Equal(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero), snapshot.ReleasedAtUtc);
+    }
+
+    [Fact]
+    public async Task GetAsync_WhenTheBodyHasNoReleaseFields_LeavesThemEmpty()
+    {
+        // Arrange — older local-service.
+        var sut = NewSut(_ => Task.FromResult(Reply(
+            HttpStatusCode.OK,
+            "{\"enabled\":false,\"hasProfile\":true,\"exitReady\":false}")));
+
+        // Act
+        var snapshot = await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(snapshot);
+        Assert.Null(snapshot!.ReleaseReason);
+        Assert.Null(snapshot.ReleasedAtUtc);
+    }
+
+    [Fact]
     public async Task StoreAsync_WhenConflictSaysExitInUse_ThrowsVpnExitInUseException()
     {
         // Arrange

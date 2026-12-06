@@ -61,6 +61,15 @@ public interface IVpnCoordinator
     /// the VPN failure.
     /// </summary>
     Task RunDiagnosticsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The app came to the foreground or went to the background (Android: no
+    /// activity started). In the background this device gives up being the
+    /// local-service exit and does not take it again; Use VPN and its own
+    /// tunnel stay as the user set them. Back in front it re-attaches only
+    /// if the exit is free. Heads that are always in front ignore it.
+    /// </summary>
+    Task SetForegroundAsync(bool foreground, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
 public sealed class NullVpnCoordinator : IVpnCoordinator
