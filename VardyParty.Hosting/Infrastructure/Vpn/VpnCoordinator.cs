@@ -626,28 +626,33 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     return;
                 }
 
-                // Never take over a live exit owned by another device, and
-                // never stop this device's own tunnel for local-service state.
-                // Only this device's own earlier claim is re-claimed with
-                // takeover.
-                bool reclaimOwn;
+                // One Mullvad key, one session. A device that keeps the key
+                // while focused (Android in front on its own tunnel) takes the
+                // claim back from any other device, so no other device is the
+                // exit while it is in front; its tunnel is never stopped for
+                // local-service state. Any other device on its own tunnel
+                // stands down for a live exit and routes through it (as an
+                // attached owner does), and re-claims only its own claim.
+                VpnSnapshot? current;
                 try
                 {
-                    var current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+                    current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
                     _lastSnapshot = current;
-                    if (HasLiveExit(current))
-                    {
-                        _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
-                        return;
-                    }
-
-                    reclaimOwn = IsOwnClaim(current);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
                 {
                     _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
                     return;
                 }
+
+                var keepsKey = KeepsKeyWhileFocused;
+                if (HasLiveExit(current) && !keepsKey)
+                {
+                    await StandDownForLiveExitAsync(current!, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
+                var reclaimOwn = IsOwnClaim(current) || (keepsKey && current is { Enabled: true });
 
                 // Reserve before attaching so a failure backs off instead of
                 // repeating a store/enable/disable cycle on every 5s tick.
@@ -783,6 +788,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     // switch, end only the LAN exit role, and re-attach later.
                     await DetachFromLocalServiceKeepTunnelAsync(
                             "local-service shows an exit claim that is not live and is not this device's")
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                if (KeepsKeyWhileFocused)
+                {
+                    // Focused on its own tunnel, this device keeps the key:
+                    // never stand down. Keep the tunnel and route; the next
+                    // tick takes the claim back with takeover.
+                    await DetachFromLocalServiceKeepTunnelAsync(
+                            "another device took the exit claim; this device keeps the Mullvad key while in front")
                         .ConfigureAwait(false);
                     return;
                 }
@@ -1331,6 +1347,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _staleClaimSinceUtc = null;
     }
+
+    /// <summary>
+    /// In front, on a head that keeps the shared key while focused
+    /// (<see cref="IVpnSupplyGate.KeepsKeyWhileFocused"/>).
+    /// </summary>
+    private bool KeepsKeyWhileFocused => _supply.KeepsKeyWhileFocused && !_exitRoleSuspended;
 
     private bool ShouldTakeOverStaleClaim() =>
         CanSupply

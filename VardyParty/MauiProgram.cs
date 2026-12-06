@@ -316,10 +316,14 @@ public static class MauiProgram
         // iOS and Mac Catalyst cannot run the tunnel program, so they never supply.
         // Android TV supplies with the bundled libwireproxy.so, taking the profile
         // from the local-service (GET /vpn/profile) instead of a file picker.
+        // Android reports focus, so while in front on its own tunnel it keeps
+        // the shared Mullvad key (no other device becomes the exit); it gives
+        // the key up in the background.
         builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(
             _ => new VardyParty.Hosting.FixedVpnSupplyGate(
                 !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst(),
-                !IsTv && !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()));
+                !IsTv && !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst(),
+                keepsKeyWhileFocused: OperatingSystem.IsAndroid()));
 
         // Configure logging for all builds to diagnose startup issues
         builder.Logging

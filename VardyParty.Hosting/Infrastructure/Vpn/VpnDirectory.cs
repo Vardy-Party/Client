@@ -124,13 +124,28 @@ public interface IVpnSupplyGate
     /// local-service profile instead and never prompts.
     /// </summary>
     bool CanPromptForProfile { get; }
+
+    /// <summary>
+    /// Whether this head keeps the shared Mullvad key while it is in front and
+    /// running its own tunnel (Android: it reports focus through
+    /// <c>SetForegroundAsync</c>). Such a device takes LocalService's exit
+    /// claim back from any other device and never stands down for one, so no
+    /// other device is the exit while it is focused. It gives the key up when
+    /// it goes to the background.
+    /// </summary>
+    bool KeepsKeyWhileFocused => false;
 }
 
-public sealed class FixedVpnSupplyGate(bool canSupply, bool canPromptForProfile = true) : IVpnSupplyGate
+public sealed class FixedVpnSupplyGate(
+    bool canSupply,
+    bool canPromptForProfile = true,
+    bool keepsKeyWhileFocused = false) : IVpnSupplyGate
 {
     public bool CanSupply { get; } = canSupply;
 
     public bool CanPromptForProfile { get; } = canPromptForProfile;
+
+    public bool KeepsKeyWhileFocused { get; } = keepsKeyWhileFocused;
 }
 
 public sealed class VpnHttpDirectory(

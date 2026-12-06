@@ -1496,7 +1496,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public async Task Refresh_StandaloneDevice_DoesNotTakeOverLiveExit()
+    public async Task Refresh_StandaloneDevice_DoesNotTakeOverLiveExitAndStandsDownForIt()
     {
         // Arrange — the device supplied standalone when no service was up,
         // then a service appears whose directory already has a live exit.
@@ -1519,14 +1519,18 @@ public sealed class VpnCoordinatorTests
 
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token"));
+        tunnel.Invocations.Clear();
 
         // Act
         await sut.RefreshAsync();
 
-        // Assert — no silent takeover of the existing exit.
-        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
-        Assert.Equal("VPN is on (this device).", sut.Status);
+        // Assert — no takeover of the existing exit, and (one key, one
+        // session) a device that does not keep the key stops its own tunnel
+        // and routes through the live exit instead.
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        tunnel.Verify(t => t.StopAsync(), Times.Once);
+        Assert.NotEqual("VPN is on (this device).", sut.Status);
     }
 
     [Fact]
@@ -3691,7 +3695,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public async Task Refresh_WhenAClaimGoesLiveAfterTheOwnerDetached_KeepsItsOwnTunnelAndDoesNotTakeOver()
+    public async Task Refresh_WhenAClaimGoesLiveAfterTheOwnerDetached_ADeviceThatDoesNotKeepTheKeyStandsDown()
     {
         // Arrange — this device owned the exit, then another device claimed
         // it without a token yet (not live: this device keeps its own tunnel
@@ -3712,13 +3716,127 @@ public sealed class VpnCoordinatorTests
         // Act
         await ctx.Sut.RefreshAsync();
 
-        // Assert — already detached and on its own tunnel: local-service
-        // state never stops that tunnel, and the live exit is not taken over.
-        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        // Assert — a device that does not keep the key (not a focused
+        // Android) never takes the live exit over and, one key one session,
+        // stops its own tunnel and routes through that exit.
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        Assert.NotSame(ownRoute, ctx.Transport.CurrentDialer);
+        Assert.IsNotType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAClaimGoesLiveAfterTheOwnerDetached_AFocusedKeyHolderKeepsItsTunnelAndTakesTheClaimBack()
+    {
+        // Arrange — a focused Android on its own tunnel keeps the shared key.
+        // Another device claims the exit (not live yet: this device detaches
+        // and keeps its tunnel), then that claim goes live.
+        var ctx = await SupplyExitAsync(supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null));
+        await ctx.Sut.RefreshAsync();
+        var ownRoute = ctx.Transport.CurrentDialer;
+        Assert.IsType<WireProxyDialer>(ownRoute);
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "new-token"));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — the tunnel is never stopped for local-service state, and
+        // the claim is taken back so the other device is no longer the exit.
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true), Times.Once);
         Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AFocusedKeyHolderDisplacedAsTheAttachedExit_KeepsItsTunnelAndTakesTheClaimBack()
+    {
+        // Arrange — a focused Android is the attached exit; another device
+        // takes the claim over and its exit goes live.
+        var ctx = await SupplyExitAsync(supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
+        var ownRoute = ctx.Transport.CurrentDialer;
+        Assert.IsType<WireProxyDialer>(ownRoute);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token"));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act — the first tick drops only the exit role, the next takes the
+        // claim back.
+        await ctx.Sut.RefreshAsync();
+        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Carrier.Verify(
+            c => c.StartAsync(It.Is<VpnCarrierRequest>(r => r.TunnelToken == "their-token"), It.IsAny<CancellationToken>()),
+            Times.Never);
+        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AnotherDeviceWhileTheKeyHolderIsFocused_StandsDownThenTakesTheExitOnceItIsReleased()
+    {
+        // Arrange — this is the other device (Windows: does not keep the key).
+        // It was the exit; the focused TV took the claim back and is live.
+        var ctx = await SupplyExitAsync();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "tv-token"));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act 1 — the TV is focused and holds the claim.
+        await ctx.Sut.RefreshAsync();
+        await ctx.Sut.RefreshAsync();
+
+        // Assert 1 — it stops its own tunnel, never claims, routes via the TV.
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        Assert.IsNotType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.True(ctx.Sut.Enabled);
+
+        // Act 2 — the TV goes to the background and releases the claim.
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert 2 — now it becomes the exit, without takeover.
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), true), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
         ctx.Sut.Dispose();
     }
 
@@ -3855,7 +3973,8 @@ public sealed class VpnCoordinatorTests
     }
     private async Task<ExitHarness> SupplyExitAsync(
         TimeProvider? time = null,
-        ILogger<VpnCoordinator>? logger = null)
+        ILogger<VpnCoordinator>? logger = null,
+        IVpnSupplyGate? supply = null)
     {
         var privateKey = Convert.ToBase64String(new byte[32]);
         var publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray());
@@ -3903,7 +4022,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
-            new FixedVpnSupplyGate(true),
+            supply ?? new FixedVpnSupplyGate(true),
             logger ?? NullLogger<VpnCoordinator>.Instance,
             transport,
             time: time);
