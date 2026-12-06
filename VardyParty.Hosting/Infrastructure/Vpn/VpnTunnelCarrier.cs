@@ -14,13 +14,14 @@ public sealed record VpnCarrierRequest(
     string ListenHost,
     int ListenPort,
     string TunnelToken,
-    string? ExitCertSha256 = null);
+    string? ExitCertSha256 = null,
+    Func<CancellationToken, Task<string?>>? AccessTokenProvider = null);
 
 public interface IVpnCarrierHost
 {
     bool IsConnected { get; }
 
-    bool Serves(string listenHost, int listenPort, string tunnelToken, string? exitCertSha256 = null);
+    bool Serves(string listenHost, int listenPort, string? exitCertSha256);
 
     Task StartAsync(VpnCarrierRequest request, CancellationToken cancellationToken);
 
@@ -78,16 +79,15 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         }
     }
 
-    public bool Serves(string listenHost, int listenPort, string tunnelToken, string? exitCertSha256 = null)
+    public bool Serves(string listenHost, int listenPort, string? exitCertSha256)
     {
         lock (_lifecycle)
         {
             return _request is { } current
                 && string.Equals(current.ListenHost, listenHost, StringComparison.Ordinal)
                 && current.ListenPort == listenPort
-                && (string.Equals(current.TunnelToken, tunnelToken, StringComparison.Ordinal)
-                    || (!string.IsNullOrWhiteSpace(exitCertSha256)
-                        && string.Equals(current.ExitCertSha256, exitCertSha256, StringComparison.OrdinalIgnoreCase)));
+                && !string.IsNullOrWhiteSpace(exitCertSha256)
+                && string.Equals(current.ExitCertSha256, exitCertSha256, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -144,7 +144,8 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         && _request is not null
         && string.Equals(_request.ListenHost, request.ListenHost, StringComparison.Ordinal)
         && _request.ListenPort == request.ListenPort
-        && string.Equals(_request.TunnelToken, request.TunnelToken, StringComparison.Ordinal);
+        && string.Equals(_request.TunnelToken, request.TunnelToken, StringComparison.Ordinal)
+        && string.Equals(_request.ExitCertSha256, request.ExitCertSha256, StringComparison.OrdinalIgnoreCase);
 
     private Task? DetachUnsynchronized()
     {
@@ -390,12 +391,16 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         Stream? stream = null;
         try
         {
+            // Resolve per open: the websocket outlives any one access token.
+            var bearer = request.AccessTokenProvider is { } provider
+                ? await provider(openCts.Token).ConfigureAwait(false)
+                : request.AccessToken;
             stream = await HttpConnectTunnel.DialAsync(
                 request.ListenHost,
                 request.ListenPort,
                 host,
                 port,
-                request.AccessToken,
+                bearer,
                 openCts.Token,
                 request.ExitCertSha256).ConfigureAwait(false);
         }

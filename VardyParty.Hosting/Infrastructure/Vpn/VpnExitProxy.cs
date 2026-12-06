@@ -95,35 +95,61 @@ public sealed class RoutedLanAddress(IVpnRouteTable routes) : IVpnLanAddress
     }
 }
 
+/// <summary>Limits that keep an unauthenticated LAN peer from tying up the exit device.</summary>
+public sealed record VpnExitProxyLimits(
+    int MaxConnections = 256,
+    int MaxUnauthenticated = 64,
+    TimeSpan? PreAuthTimeout = null)
+{
+    public static VpnExitProxyLimits Default { get; } = new();
+
+    internal TimeSpan HandshakeTimeout => PreAuthTimeout ?? TimeSpan.FromSeconds(10);
+}
+
 /// <summary>
 /// LAN-facing CONNECT proxy. The listener is TLS with a per-session
 /// self-signed certificate. Callers must pin <see cref="CertSha256"/> and
 /// present an Auth0 access token (or, in tests, a fixed bearer) only after
 /// the handshake. The dialer is the Mullvad tunnel.
+/// Before a caller is authorised the proxy is deliberately cheap to hold open:
+/// connections are capped, the handshake and header read share one short
+/// timeout, and over-limit sockets are closed before any TLS work.
 /// </summary>
 public sealed class VpnExitProxy : IAsyncDisposable
 {
     private static readonly TimeSpan DialTimeout = TimeSpan.FromSeconds(15);
+    private const int MaxHeaderBytes = 8192;
 
     private readonly TcpListener _listener;
     private readonly IVpnDialer _dialer;
     private readonly IVpnProxyAuthenticator _authenticator;
     private readonly X509Certificate2 _certificate;
+    private readonly VpnExitProxyLimits _limits;
+    private readonly SemaphoreSlim _connections;
+    private readonly SemaphoreSlim _unauthenticated;
     private readonly CancellationTokenSource _stop = new();
+    private int _certificateDisposed;
 
     private VpnExitProxy(
         TcpListener listener,
         IVpnProxyAuthenticator authenticator,
         IVpnDialer dialer,
-        X509Certificate2 certificate)
+        X509Certificate2 certificate,
+        VpnExitProxyLimits limits)
     {
         _listener = listener;
         _authenticator = authenticator;
         _dialer = dialer;
         _certificate = certificate;
+        _limits = limits;
+        _connections = new SemaphoreSlim(limits.MaxConnections, limits.MaxConnections);
+        _unauthenticated = new SemaphoreSlim(limits.MaxUnauthenticated, limits.MaxUnauthenticated);
     }
 
     public string CertSha256 { get; private init; } = "";
+
+    /// <summary>True once <see cref="Stop"/> or disposal has released the certificate and its key.</summary>
+    internal bool CertificateDisposed => Volatile.Read(ref _certificateDisposed) == 1;
 
     public void UseToken(string token)
     {
@@ -133,10 +159,12 @@ public sealed class VpnExitProxy : IAsyncDisposable
         }
     }
 
+    /// <summary>Stops listening and disposes the certificate and key. Safe to call more than once.</summary>
     public void Stop()
     {
         _stop.Cancel();
         _listener.Stop();
+        DisposeCertificateOnce();
     }
 
     public IPEndPoint LocalEndpoint => (IPEndPoint)_listener.LocalEndpoint;
@@ -148,12 +176,13 @@ public sealed class VpnExitProxy : IAsyncDisposable
         IPAddress address,
         int port,
         IVpnProxyAuthenticator authenticator,
-        IVpnDialer dialer)
+        IVpnDialer dialer,
+        VpnExitProxyLimits? limits = null)
     {
         var listener = new TcpListener(address, port);
         listener.Start();
         var certificate = VpnExitTls.CreateSessionCertificate();
-        var proxy = new VpnExitProxy(listener, authenticator, dialer, certificate)
+        var proxy = new VpnExitProxy(listener, authenticator, dialer, certificate, limits ?? VpnExitProxyLimits.Default)
         {
             CertSha256 = VpnExitTls.Fingerprint(certificate)
         };
@@ -163,10 +192,16 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _stop.Cancel();
-        _listener.Stop();
-        _certificate.Dispose();
+        Stop();
         await Task.CompletedTask;
+    }
+
+    private void DisposeCertificateOnce()
+    {
+        if (Interlocked.Exchange(ref _certificateDisposed, 1) == 0)
+        {
+            _certificate.Dispose();
+        }
     }
 
     private async Task AcceptLoopAsync()
@@ -183,68 +218,104 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 return;
             }
 
+            // Over-limit peers are closed before any TLS work (an RSA/ECDSA
+            // private-key operation is cheap for a client to trigger).
+            if (!_connections.Wait(0))
+            {
+                client.Dispose();
+                continue;
+            }
+
+            if (!_unauthenticated.Wait(0))
+            {
+                _connections.Release();
+                client.Dispose();
+                continue;
+            }
+
             _ = Task.Run(() => HandleAsync(client));
         }
     }
 
     private async Task HandleAsync(TcpClient client)
     {
-        using (client)
+        var unauthenticatedHeld = true;
+        void ReleaseUnauthenticated()
         {
-            client.NoDelay = true;
-            var tcp = client.GetStream();
-            await using var ssl = new SslStream(tcp, leaveInnerStreamOpen: false);
-            try
+            if (unauthenticatedHeld)
             {
-                await ssl.AuthenticateAsServerAsync(VpnExitTls.ServerOptions(_certificate), _stop.Token)
-                    .ConfigureAwait(false);
+                unauthenticatedHeld = false;
+                _unauthenticated.Release();
             }
-            catch (Exception)
-            {
-                return;
-            }
+        }
 
-            string header;
-            try
+        try
+        {
+            using (client)
             {
-                header = await ReadHeaderAsync(ssl, _stop.Token).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                return;
-            }
+                client.NoDelay = true;
+                var tcp = client.GetStream();
+                await using var ssl = new SslStream(tcp, leaveInnerStreamOpen: false);
+                string header;
+                bool headerTooLarge;
+                try
+                {
+                    // One short budget covers the handshake and the request header.
+                    using var preAuth = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                    preAuth.CancelAfter(_limits.HandshakeTimeout);
+                    await ssl.AuthenticateAsServerAsync(VpnExitTls.ServerOptions(_certificate), preAuth.Token)
+                        .ConfigureAwait(false);
+                    (header, headerTooLarge) = await ReadHeaderAsync(ssl, preAuth.Token).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
 
-            var bearer = ReadBearer(header);
-            var authorized = bearer is not null
-                && await _authenticator.AcceptAsync(bearer, _stop.Token).ConfigureAwait(false);
-            if (!TryConnectTarget(header, out var host, out var port) || !authorized)
-            {
-                await WriteAsync(ssl, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").ConfigureAwait(false);
-                return;
-            }
+                if (headerTooLarge)
+                {
+                    await WriteAsync(ssl, "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n").ConfigureAwait(false);
+                    return;
+                }
 
-            Stream upstream;
-            try
-            {
-                using var dialCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                dialCts.CancelAfter(DialTimeout);
-                upstream = await _dialer.DialAsync(host, port, dialCts.Token).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                await WriteAsync(ssl, "HTTP/1.1 502 Bad Gateway\r\n\r\n").ConfigureAwait(false);
-                return;
-            }
+                var bearer = ReadBearer(header);
+                var authorized = bearer is not null
+                    && await _authenticator.AcceptAsync(bearer, _stop.Token).ConfigureAwait(false);
+                ReleaseUnauthenticated();
+                if (!TryConnectTarget(header, out var host, out var port) || !authorized)
+                {
+                    await WriteAsync(ssl, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").ConfigureAwait(false);
+                    return;
+                }
 
-            await using (upstream)
-            {
-                await WriteAsync(ssl, "HTTP/1.1 200 Connection Established\r\n\r\n").ConfigureAwait(false);
-                using var copy = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                var inbound = CopyAsync(ssl, upstream, copy.Token);
-                var outbound = CopyAsync(upstream, ssl, copy.Token);
-                await Task.WhenAny(inbound, outbound).ConfigureAwait(false);
-                copy.Cancel();
+                Stream upstream;
+                try
+                {
+                    using var dialCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                    dialCts.CancelAfter(DialTimeout);
+                    upstream = await _dialer.DialAsync(host, port, dialCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    await WriteAsync(ssl, "HTTP/1.1 502 Bad Gateway\r\n\r\n").ConfigureAwait(false);
+                    return;
+                }
+
+                await using (upstream)
+                {
+                    await WriteAsync(ssl, "HTTP/1.1 200 Connection Established\r\n\r\n").ConfigureAwait(false);
+                    using var copy = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                    var inbound = CopyAsync(ssl, upstream, copy.Token);
+                    var outbound = CopyAsync(upstream, ssl, copy.Token);
+                    await Task.WhenAny(inbound, outbound).ConfigureAwait(false);
+                    copy.Cancel();
+                }
             }
+        }
+        finally
+        {
+            ReleaseUnauthenticated();
+            _connections.Release();
         }
     }
 
@@ -301,9 +372,14 @@ public sealed class VpnExitProxy : IAsyncDisposable
         return null;
     }
 
-    private static async Task<string> ReadHeaderAsync(Stream stream, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads up to <see cref="MaxHeaderBytes"/> looking for the blank line.
+    /// A header that does not end inside that bound is reported as too large
+    /// so an oversized bearer never reaches the authenticator.
+    /// </summary>
+    private static async Task<(string Header, bool TooLarge)> ReadHeaderAsync(Stream stream, CancellationToken cancellationToken)
     {
-        var buffer = new byte[4096];
+        var buffer = new byte[MaxHeaderBytes];
         var size = 0;
         while (size < buffer.Length)
         {
@@ -316,11 +392,12 @@ public sealed class VpnExitProxy : IAsyncDisposable
             size += read;
             if (Encoding.ASCII.GetString(buffer, 0, size).Contains("\r\n\r\n", StringComparison.Ordinal))
             {
-                break;
+                return (Encoding.ASCII.GetString(buffer, 0, size), false);
             }
         }
 
-        return Encoding.ASCII.GetString(buffer, 0, size);
+        var text = Encoding.ASCII.GetString(buffer, 0, size);
+        return (text, size >= buffer.Length);
     }
 
     private static Task WriteAsync(Stream stream, string text)

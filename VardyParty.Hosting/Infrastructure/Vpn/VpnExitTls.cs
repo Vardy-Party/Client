@@ -10,6 +10,22 @@ namespace VardyParty.Hosting;
 /// SHA-256 fingerprint used to pin it. The fingerprint is published by
 /// LocalService on the Auth0-protected <c>GET /vpn</c> response; callers
 /// send credentials only after the TLS handshake has pinned that cert.
+/// <para>
+/// The certificate is ECDSA P-256 (a handshake is far cheaper for the exit
+/// device than RSA). It is valid for 30 days but trust rests on the pin alone:
+/// clients never check dates, so a device that stays up longer still works.
+/// A new certificate (and pin) is made each time the proxy starts; adopters see
+/// the new pin on their next poll and fail closed until then.
+/// </para>
+/// <para>
+/// Key storage: the key is generated in memory. Windows Schannel cannot use an
+/// ephemeral (<see cref="X509KeyStorageFlags.EphemeralKeySet"/>) key as a TLS server
+/// key, so the PFX round-trip uses the default key set: Windows keeps the key in the
+/// user's key store only while the certificate object lives and deletes it when the
+/// certificate is disposed. The proxy disposes the certificate on stop, but a crash
+/// can leave an orphaned key file in the user's key store (it is never reused: every
+/// start generates a new key).
+/// </para>
 /// </summary>
 public static class VpnExitTls
 {
@@ -17,20 +33,16 @@ public static class VpnExitTls
 
     public static X509Certificate2 CreateSessionCertificate()
     {
-        using var key = RSA.Create(2048);
-        var request = new CertificateRequest(
-            "CN=" + TlsHostName,
-            key,
-            HashAlgorithmName.SHA256,
-            RSASignaturePadding.Pkcs1);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=" + TlsHostName, key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(
-            new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
-        var cert = request.CreateSelfSigned(
+            new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        using var cert = request.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddDays(-1),
             DateTimeOffset.UtcNow.AddDays(30));
-        return OperatingSystem.IsWindows()
-            ? X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pkcs12), (string?)null, X509KeyStorageFlags.Exportable)
-            : cert;
+        // Copy so the returned certificate owns its key after `key` is disposed.
+        return X509CertificateLoader.LoadPkcs12(
+            cert.Export(X509ContentType.Pkcs12), (string?)null, X509KeyStorageFlags.Exportable);
     }
 
     /// <summary>Lowercase hex SHA-256 of the certificate DER.</summary>
@@ -64,8 +76,7 @@ public static class VpnExitTls
         {
             ServerCertificate = certificate,
             ClientCertificateRequired = false,
-            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
         };
 
     public static SslClientAuthenticationOptions ClientOptions(string pinSha256Hex) =>
@@ -73,7 +84,6 @@ public static class VpnExitTls
         {
             TargetHost = TlsHostName,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
             RemoteCertificateValidationCallback = (_, cert, _, _) =>
                 FingerprintEquals(cert, pinSha256Hex)
         };

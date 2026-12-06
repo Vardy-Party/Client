@@ -190,6 +190,13 @@ internal static class HttpConnectTunnel
         CancellationToken cancellationToken,
         string? pinSha256 = null)
     {
+        // A credential is only ever written inside a pinned TLS session. No pin means
+        // no connection, never a clear-text fallback.
+        if (!string.IsNullOrEmpty(bearerToken) && string.IsNullOrWhiteSpace(pinSha256))
+        {
+            throw new IOException("The VPN exit has no certificate pin; refusing to send credentials in clear text.");
+        }
+
         var client = new TcpClient { NoDelay = true };
         try
         {
@@ -360,17 +367,28 @@ internal static class HttpConnectTunnel
 public sealed class RemoteExitProxyDialer(
     string listenHost,
     int listenPort,
-    string accessToken,
+    Func<CancellationToken, Task<string?>> accessTokenProvider,
     string pinSha256) : IVpnDialer
 {
     public string ListenHost { get; } = listenHost;
 
     public int ListenPort { get; } = listenPort;
 
-    public string AccessToken { get; } = accessToken;
-
     public string PinSha256 { get; } = pinSha256;
 
-    public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
-        HttpConnectTunnel.DialAsync(ListenHost, ListenPort, host, port, AccessToken, cancellationToken, PinSha256);
+    /// <summary>
+    /// The access token is resolved on every dial: tokens expire, and a dialer that
+    /// kept one would be refused by the exit once it did.
+    /// </summary>
+    public async Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken)
+    {
+        var token = await accessTokenProvider(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            throw new IOException("Not signed in; cannot authenticate to the VPN exit.");
+        }
+
+        return await HttpConnectTunnel.DialAsync(ListenHost, ListenPort, host, port, token, cancellationToken, PinSha256)
+            .ConfigureAwait(false);
+    }
 }

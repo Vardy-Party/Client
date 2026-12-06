@@ -859,7 +859,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 var healthy = snapshot.ExitReady
                     && snapshot.CarrierConnected != false
                     && _carrier.IsConnected
-                    && _carrier.Serves(_exitHost!, _exitPort!.Value, _tunnelToken!);
+                    && _carrier.Serves(_exitHost!, _exitPort!.Value, _exitCertSha256);
                 if (healthy)
                 {
                     SetEnabledState(true, ExitStatus(snapshot.ExitDevice));
@@ -884,8 +884,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             if (!snapshot.ExitReady
                 || string.IsNullOrWhiteSpace(snapshot.ListenHost)
                 || snapshot.ListenPort is null
-                || (string.IsNullOrWhiteSpace(snapshot.TunnelToken)
-                    && string.IsNullOrWhiteSpace(snapshot.ExitCertSha256)))
+                || string.IsNullOrWhiteSpace(snapshot.ExitCertSha256))
             {
                 NoteStaleClaim();
                 if (_useVpn && CanSupply && !_exitRoleSuspended && ShouldTakeOverStaleClaim())
@@ -919,7 +918,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     UseRoute(FailClosedDialer.Instance);
                     SetEnabledState(
                         true,
-                        string.IsNullOrWhiteSpace(snapshot.TunnelToken)
+                        string.IsNullOrWhiteSpace(snapshot.ExitCertSha256)
                             ? "VPN is on. Waiting for a tunnel token; traffic is blocked."
                             : "VPN is on. Exit is not ready yet; traffic is blocked.");
                     ScheduleSelfTestDiagnostics();
@@ -1219,12 +1218,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _weAreExit = false;
         _attachedToLocalService = false;
 
-        var access = await _directory.AccessTokenAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(access))
-        {
-            throw new InvalidOperationException("Not signed in.");
-        }
-
         var pin = snapshot.ExitCertSha256 ?? "";
         await StartCarrierAsync(
             snapshot.ListenHost!,
@@ -1235,7 +1228,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         UseRemoteTransportIfChanged(
             snapshot.ListenHost!,
             snapshot.ListenPort.Value,
-            access,
             pin);
         _hasAdoptedExit = true;
         SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
@@ -1274,14 +1266,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         var listenPort = snapshot.ListenPort!.Value;
         var tunnelToken = snapshot.TunnelToken ?? "";
         var pin = snapshot.ExitCertSha256 ?? "";
-        var access = await _directory.AccessTokenAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(access))
-        {
-            throw new InvalidOperationException("Not signed in.");
-        }
-
         var sameSocket = _carrier.IsConnected
-            && _carrier.Serves(listenHost, listenPort, tunnelToken, pin)
+            && _carrier.Serves(listenHost, listenPort, pin)
             && snapshot.CarrierConnected != false;
         if (!sameSocket)
         {
@@ -1289,7 +1275,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             await StartCarrierAsync(listenHost, listenPort, tunnelToken, cancellationToken, pin).ConfigureAwait(false);
         }
 
-        UseRemoteTransportIfChanged(listenHost, listenPort, access, pin);
+        UseRemoteTransportIfChanged(listenHost, listenPort, pin);
         SetEnabledState(true, ExitStatus(snapshot.ExitDevice));
     }
 
@@ -1782,7 +1768,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitCertSha256 = null;
     }
 
-    private void UseRemoteTransportIfChanged(string listenHost, int listenPort, string accessToken, string pinSha256)
+    private void UseRemoteTransportIfChanged(string listenHost, int listenPort, string pinSha256)
     {
         // Routing through the exit is what adopts it (see _hasAdoptedExit).
         _hasAdoptedExit = true;
@@ -1797,7 +1783,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _remoteExitHost = listenHost;
         _remoteExitPort = listenPort;
         _remoteTunnelToken = pinSha256;
-        UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, accessToken, pinSha256));
+        UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, _directory.AccessTokenAsync, pinSha256));
     }
 
     private void UseRoute(IVpnDialer dialer)
@@ -1855,8 +1841,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         snapshot is { Enabled: true, ExitReady: true }
         && !string.IsNullOrWhiteSpace(snapshot.ListenHost)
         && snapshot.ListenPort is >= 1 and <= 65535
-        && (!string.IsNullOrWhiteSpace(snapshot.TunnelToken)
-            || !string.IsNullOrWhiteSpace(snapshot.ExitCertSha256));
+        && !string.IsNullOrWhiteSpace(snapshot.ExitCertSha256);
 
     private static string NoExitAvailableStatus(VpnSnapshot? snapshot) =>
         snapshot is { HasProfile: true }
@@ -1917,7 +1902,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 listenHost,
                 listenPort,
                 tunnelToken ?? "",
-                ExitCertSha256: exitCertSha256),
+                ExitCertSha256: exitCertSha256,
+                AccessTokenProvider: _directory.AccessTokenAsync),
             cancellationToken).ConfigureAwait(false);
     }
 

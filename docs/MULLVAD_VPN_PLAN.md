@@ -123,7 +123,7 @@ stateDiagram-v2
 
 | Situation | Never-adopted device | Adopted device or exit owner |
 | --- | --- | --- |
-| Enabled snapshot with no tunnel token and no certificate fingerprint | Direct. `Enabled` stays false. `VPN exit is not available.` | Blocked. `VPN is on. Waiting for a tunnel token; traffic is blocked.` |
+| Enabled snapshot with no certificate fingerprint | Direct. `Enabled` stays false. `VPN exit is not available.` | Blocked. `VPN is on. Waiting for a tunnel token; traffic is blocked.` |
 | `GET /vpn` fails or times out | Direct. The error text is the status. | Watcher keeps its last route and says `(retrying)`. The owner keeps its tunnel dialer. A watcher whose route was already dropped is blocked. |
 | Tunnel process dies (owner) | Not applicable | Blocked while it restarts (`VPN is reconnecting.`), with backoff of 1s, 2s, 4s and up to 30s before every attempt. The failure streak resets only after the process stayed up for 30s. |
 | Another device becomes the exit (owner displaced) | Not applicable | A device that does not keep the key is blocked, then routed through the new exit when its snapshot is complete. A focused Android that keeps the key keeps its own tunnel (LocalService state never stops it) and takes the claim back, unless the live claim's owner also keeps the key (first holder wins; the later device stands down). |
@@ -156,6 +156,14 @@ sequenceDiagram
 The LAN exit proxy listens with TLS and a per-session self-signed certificate. LocalService publishes the certificate's SHA-256 fingerprint on the Auth0-protected `GET /vpn` and `POST /vpn/enable` responses (`exitCertSha256`). Clients pin that fingerprint (`RemoteExitProxyDialer`) and send `Proxy-Authorization: Bearer <Auth0 access token>` only after the handshake; a wrong fingerprint is refused before credentials are written. The proxy does not accept the tunnel token as a credential: it asks LocalService `GET /vpn` with the presented Bearer, which enforces the same Auth0 issuer, audience, signature, and expiry checks as the other protected routes.
 
 `GET /vpn` never includes `tunnelToken`. The token is still returned on `POST /vpn/enable` so the owner can `POST /vpn/ready` (LocalService HTTP is already Auth0-protected, and the token cannot be used at the exit proxy). Closing that remaining hop would mean putting TLS on LocalService itself — a pre-existing gap, because Auth0 access tokens already travel to LocalService on clear HTTP. Wireproxy on loopback stays clear and tokenless.
+
+Hardening of the pre-authentication path:
+
+- **Fail closed without a pin.** A bearer is only ever sent inside TLS to a pinned certificate. `HttpConnectTunnel.DialAsync` throws before opening a socket if it is given a bearer and no pin, and a snapshot without `exitCertSha256` is not a live exit (no adoption, no carrier).
+- **Fresh token per connection.** The dialer and the carrier take a token *provider* and resolve the Auth0 access token on every dial or relay open, so a refreshed token flows through and nothing is frozen at connect time.
+- **Limits.** The proxy caps total connections (256) and connections not yet authorised (64); excess sockets are closed before the TLS handshake. The handshake and the request header share one 10 s budget; a header over 8 KiB gets `431` and the bearer is never passed on.
+- **Authenticator.** Each distinct bearer triggers at most one in-flight LocalService call (single flight); accepted results are cached for 30 s, denials for 5 s, the cache holds at most 1024 entries (expired entries pruned first, nothing cached if still full) and bearers over 4096 characters are refused without a call.
+- **Certificate.** ECDSA P-256 (cheap handshake). The key is generated in memory; Windows Schannel cannot use an ephemeral key set for a server key, so it round-trips through the default key set, which Windows deletes when the certificate is disposed. `Stop()` disposes the certificate (idempotent); a crash can leave an orphaned user key-store file, which is never reused because every start makes a new key.
 
 
 ## Android TV
