@@ -128,8 +128,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private long _changeCount;
     private int _restartInProgress;
     private int _selfTestInFlight;
-    /// <summary>The user asked for diagnostics (menu): the in-flight self-test must end on a terminal status.</summary>
-    private int _diagnosticsRequested;
+    /// <summary>
+    /// Diagnose presses (menu). Incremented on each press. A run serves every
+    /// id it has seen by the time it ends; a later increment stays pending and
+    /// starts one more run from <c>finally</c>.
+    /// </summary>
+    private int _diagnosticsRequestId;
+
+    /// <summary>The last <see cref="_diagnosticsRequestId"/> a run has already served.</summary>
+    private int _diagnosticsServedId;
     /// <summary>A diagnostics timeout / no-answer line stays on the status row against nominal polls until then.</summary>
     private DateTimeOffset _diagnosticResultHeldUntilUtc = DateTimeOffset.MinValue;
     /// <summary>Last directory snapshot this process read (for diagnostic wording only).</summary>
@@ -160,6 +167,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     /// <summary>How long a diagnostics timeout / no-answer line is held against nominal status polls.</summary>
     public static readonly TimeSpan DiagnosticResultHold = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Test hook: raised at the start of a diagnostics <c>finally</c>, after
+    /// this run has served the Diagnose presses it saw and before the
+    /// in-flight flag is cleared. Used to press Diagnose in that window.
+    /// </summary>
+    internal Action? DiagnosticsRunEnding { get; set; }
 
     /// <summary>Matches LocalService owner-gone grace before reclaiming a dead claim.</summary>
     public static readonly TimeSpan StaleClaimGrace = TimeSpan.FromSeconds(30);
@@ -929,9 +943,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             return Task.CompletedTask;
         }
 
-        // A run already in flight picks the request up and ends on a
-        // terminal line instead of a quiet return.
-        Interlocked.Exchange(ref _diagnosticsRequested, 1);
+        // A run already in flight becomes Loud and ends on a terminal line.
+        // A press that arrives after that run has served its id starts one
+        // more run from finally (it must not be cleared here).
+        Interlocked.Increment(ref _diagnosticsRequestId);
         SetStatus("Running VPN diagnostics…");
         ScheduleSelfTestDiagnostics();
         return Task.CompletedTask;
@@ -2065,10 +2080,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     private async Task RunSelfTestDiagnosticsAsync(bool quiet)
     {
-        // Loud: a menu request (even one that arrived while this run was in
-        // flight) or a non-quiet failure run. Loud runs always end on a
-        // terminal status line.
-        bool Loud() => !quiet || Volatile.Read(ref _diagnosticsRequested) != 0;
+        // Loud: a menu request that this run has not already served, or a
+        // non-quiet failure run. Loud runs always end on a terminal status line.
+        bool Loud() =>
+            !quiet
+            || Volatile.Read(ref _diagnosticsRequestId) > Volatile.Read(ref _diagnosticsServedId);
         using var budget = new CancellationTokenSource(SelfTestBudget, _time);
         try
         {
@@ -2218,12 +2234,40 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
         finally
         {
-            Interlocked.Exchange(ref _diagnosticsRequested, 0);
+            // Release the in-flight slot first so a Diagnose press that
+            // arrived while we were ending can start a run. Clearing the
+            // request flag first was the race that lost the press and
+            // painted "did not finish".
+            // Serve Diagnose presses seen during this run before releasing
+            // the in-flight slot. A press that arrives after this (the
+            // window the previous clear-request-first finally lost) stays
+            // pending and starts one more run. Never paint "did not finish"
+            // over that press.
+            if (Loud())
+            {
+                Interlocked.Exchange(ref _diagnosticsServedId, Volatile.Read(ref _diagnosticsRequestId));
+            }
+
+            DiagnosticsRunEnding?.Invoke();
+
             Interlocked.Exchange(ref _selfTestInFlight, 0);
-            if (!_watch.IsCancellationRequested && IsRunningDiagnosticsStatus(Status))
+            if (!_watch.IsCancellationRequested
+                && Volatile.Read(ref _diagnosticsRequestId) > Volatile.Read(ref _diagnosticsServedId))
+            {
+                if (!IsRunningDiagnosticsStatus(Status))
+                {
+                    SetStatus("Running VPN diagnostics…");
+                }
+
+                ScheduleSelfTestDiagnostics();
+            }
+
+            if (!_watch.IsCancellationRequested
+                && Volatile.Read(ref _selfTestInFlight) == 0
+                && IsRunningDiagnosticsStatus(Status))
             {
                 // Belt and braces: nothing above may leave the row on
-                // "Running VPN diagnostics…" once the run has ended.
+                // "Running VPN diagnostics…" once no run is in flight.
                 _logger.LogWarning("VPN diagnostics ended without a result line");
                 SetDiagnosticResult("VPN diagnostics did not finish. Try again.");
             }

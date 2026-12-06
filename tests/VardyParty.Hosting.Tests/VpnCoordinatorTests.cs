@@ -2915,6 +2915,54 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task RunDiagnostics_WhenDiagnoseIsPressedWhileARunIsFinishing_StartsAnotherRunAndNeverSaysItDidNotFinish()
+    {
+        // Arrange — first self-test hangs until the 25s budget; a second
+        // Diagnose arrives while that run is still in flight. The follow-up
+        // must not be dropped, and must never paint "did not finish".
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, null, "192.0.2.10:51820", "192.0.2.30", 48800, "their-token"));
+        var calls = 0;
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    return HangSelfTestAsync(ct);
+                }
+
+                return Task.FromResult(OkSelfTest());
+            });
+        var ending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sut.DiagnosticsRunEnding = () =>
+        {
+            // Second press in the finally window, after this run has served
+            // the first press and before the in-flight slot is released.
+            if (ending.TrySetResult())
+            {
+                _ = sut.RunDiagnosticsAsync();
+            }
+        };
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status == "Running VPN diagnostics…", TimeSpan.FromSeconds(3));
+        time.Advance(VpnCoordinator.SelfTestBudget);
+        await WaitForAsync(
+            () => sut.Status.Contains("203.0.113.50", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+
+        // Assert
+        Assert.Equal(2, Volatile.Read(ref calls));
+        Assert.DoesNotContain("did not finish", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("Running VPN diagnostics", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
     public async Task RunDiagnostics_WhenLocalServiceGivesNoReport_EndsOnATerminalLine()
     {
         // Arrange
