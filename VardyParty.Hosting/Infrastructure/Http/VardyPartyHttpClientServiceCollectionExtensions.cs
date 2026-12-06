@@ -44,6 +44,9 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.TryAddSingleton<IVpnRouteTable, UdpRouteTable>();
         services.TryAddSingleton<IVpnLanAddress, RoutedLanAddress>();
         services.TryAddSingleton<IVpnDirectory, VpnHttpDirectory>();
+        services.TryAddSingleton<IVpnProxyAuthenticator, LocalServiceVpnProxyAuthenticator>();
+        services.AddHttpClient(LocalServiceVpnProxyAuthenticator.HttpName)
+            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(5));
         services.TryAddSingleton<IVpnExitHost, LanVpnExitHost>();
         services.TryAddSingleton<IVpnCarrierHost, VpnTunnelCarrier>();
         services.TryAddSingleton<IVpnTunnelProgram, WireProxyHost>();

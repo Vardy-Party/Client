@@ -32,7 +32,8 @@ public sealed record VpnSnapshot(
     bool? CarrierConnected = null,
     string? ReleaseReason = null,
     DateTimeOffset? ReleasedAtUtc = null,
-    bool OwnerKeepsKey = false);
+    bool OwnerKeepsKey = false,
+    string? ExitCertSha256 = null);
 
 /// <summary>One hop from <c>POST /vpn/self-test</c>.</summary>
 public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail);
@@ -90,7 +91,7 @@ public interface IVpnDirectory
 
     Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false);
 
-    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken, bool takeover = false, bool ownerKeepsKey = false);
+    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken, bool takeover = false, bool ownerKeepsKey = false, string? exitCertSha256 = null);
 
     Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken);
 
@@ -192,12 +193,13 @@ public sealed class VpnHttpDirectory(
         int listenPort,
         CancellationToken cancellationToken,
         bool takeover = false,
-        bool ownerKeepsKey = false)
+        bool ownerKeepsKey = false,
+        string? exitCertSha256 = null)
     {
         var snapshot = await SendAsync<VpnSnapshot>(
             HttpMethod.Post,
             "/vpn/enable",
-            new { listenHost, listenPort, takeover, ownerKeepsKey },
+            new { listenHost, listenPort, takeover, ownerKeepsKey, exitCertSha256 },
             cancellationToken).ConfigureAwait(false);
         return snapshot ?? throw new InvalidOperationException("local-service did not enable VPN.");
     }

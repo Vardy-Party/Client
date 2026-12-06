@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 
@@ -186,7 +187,8 @@ internal static class HttpConnectTunnel
         string targetHost,
         int targetPort,
         string? bearerToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? pinSha256 = null)
     {
         var client = new TcpClient { NoDelay = true };
         try
@@ -200,7 +202,24 @@ internal static class HttpConnectTunnel
                 await client.ConnectAsync(proxyHost, proxyPort, cancellationToken).ConfigureAwait(false);
             }
 
-            var stream = client.GetStream();
+            Stream stream = client.GetStream();
+            if (!string.IsNullOrWhiteSpace(pinSha256))
+            {
+                var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
+                try
+                {
+                    await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(pinSha256), cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    await ssl.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
+
+                stream = ssl;
+            }
+
             var authority = FormatAuthority(targetHost, targetPort);
             var builder = new StringBuilder(160);
             builder.Append("CONNECT ").Append(authority).Append(" HTTP/1.1\r\n");
@@ -332,19 +351,26 @@ internal static class HttpConnectTunnel
 }
 
 /// <summary>
-/// CONNECT to another LAN device's <see cref="VpnExitProxy"/> using the
-/// tunnel token issued by local-service. Used by Android TV and other
-/// non-exit clients on the LAN so their internet HTTP and HLS video share the
-/// exit device's Mullvad IP.
+/// CONNECT to another LAN device's <see cref="VpnExitProxy"/> over TLS,
+/// pinning the session certificate fingerprint from LocalService, and
+/// presenting the caller's Auth0 access token only after the handshake.
+/// Used by Android TV and other non-exit clients on the LAN so their
+/// internet HTTP and HLS video share the exit device's Mullvad IP.
 /// </summary>
-public sealed class RemoteExitProxyDialer(string listenHost, int listenPort, string tunnelToken) : IVpnDialer
+public sealed class RemoteExitProxyDialer(
+    string listenHost,
+    int listenPort,
+    string accessToken,
+    string pinSha256) : IVpnDialer
 {
     public string ListenHost { get; } = listenHost;
 
     public int ListenPort { get; } = listenPort;
 
-    public string TunnelToken { get; } = tunnelToken;
+    public string AccessToken { get; } = accessToken;
+
+    public string PinSha256 { get; } = pinSha256;
 
     public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
-        HttpConnectTunnel.DialAsync(ListenHost, ListenPort, host, port, TunnelToken, cancellationToken);
+        HttpConnectTunnel.DialAsync(ListenHost, ListenPort, host, port, AccessToken, cancellationToken, PinSha256);
 }

@@ -5,7 +5,7 @@ using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
 
-public sealed record VpnExitBinding(string Host, int Port);
+public sealed record VpnExitBinding(string Host, int Port, string? CertSha256 = null);
 
 public interface IVpnExitHost
 {
@@ -23,7 +23,7 @@ public interface IVpnExitHost
     string? SelectHost(string serviceBaseUrl) => null;
 }
 
-public sealed class LanVpnExitHost(IVpnLanAddress lan) : IVpnExitHost
+public sealed class LanVpnExitHost(IVpnLanAddress lan, IVpnProxyAuthenticator authenticator) : IVpnExitHost
 {
     private VpnExitProxy? _proxy;
 
@@ -33,8 +33,8 @@ public sealed class LanVpnExitHost(IVpnLanAddress lan) : IVpnExitHost
         var host = lan.Select(serviceBaseUrl);
         var address = System.Net.IPAddress.Parse(host);
         _proxy?.Stop();
-        _proxy = VpnExitProxy.Start(address, 0, "", dialer);
-        return Task.FromResult(new VpnExitBinding(address.ToString(), _proxy.LocalEndpoint.Port));
+        _proxy = VpnExitProxy.Start(address, 0, authenticator, dialer);
+        return Task.FromResult(new VpnExitBinding(address.ToString(), _proxy.LocalEndpoint.Port, _proxy.CertSha256));
     }
 
     public void UseToken(string token) => _proxy?.UseToken(token);
@@ -97,6 +97,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private string? _exitHost;
     private int? _exitPort;
     private string? _tunnelToken;
+    private string? _exitCertSha256;
     private string? _remoteExitHost;
     private int? _remoteExitPort;
     private string? _remoteTunnelToken;
@@ -489,6 +490,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _exitHost = binding.Host;
             _exitPort = binding.Port;
             _tunnelToken = enabled.TunnelToken;
+                    _exitCertSha256 = binding.CertSha256;
             SetEnabledFlag(true, "this device's tunnel is up and is the local-service exit");
             _logger.LogInformation(
                 "VPN exit is {ExitDevice} via {ServerLabel}",
@@ -702,6 +704,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     _exitHost = binding.Host;
                     _exitPort = binding.Port;
                     _tunnelToken = enabled.TunnelToken;
+                    _exitCertSha256 = binding.CertSha256;
                     SetEnabledState(true, ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
@@ -864,7 +867,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 }
 
                 await _carrier.StopAsync().ConfigureAwait(false);
-                await StartCarrierAsync(_exitHost!, _exitPort!.Value, _tunnelToken!, cancellationToken).ConfigureAwait(false);
+                await StartCarrierAsync(_exitHost!, _exitPort!.Value, _tunnelToken!, cancellationToken, _exitCertSha256).ConfigureAwait(false);
                 var ready = await _directory.MarkReadyAsync(true, _tunnelToken!, cancellationToken).ConfigureAwait(false);
                 if (!ready)
                 {
@@ -881,7 +884,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             if (!snapshot.ExitReady
                 || string.IsNullOrWhiteSpace(snapshot.ListenHost)
                 || snapshot.ListenPort is null
-                || string.IsNullOrWhiteSpace(snapshot.TunnelToken))
+                || (string.IsNullOrWhiteSpace(snapshot.TunnelToken)
+                    && string.IsNullOrWhiteSpace(snapshot.ExitCertSha256)))
             {
                 NoteStaleClaim();
                 if (_useVpn && CanSupply && !_exitRoleSuspended && ShouldTakeOverStaleClaim())
@@ -1162,7 +1166,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     binding.Port,
                     cancellationToken,
                     takeover,
-                    ownerKeepsKey: KeepsKeyWhileFocused)
+                    ownerKeepsKey: KeepsKeyWhileFocused,
+                    exitCertSha256: binding.CertSha256)
                 .ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(enabled.TunnelToken))
             {
@@ -1170,7 +1175,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             _exit.UseToken(enabled.TunnelToken);
-            await StartCarrierAsync(binding.Host, binding.Port, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
+            await StartCarrierAsync(binding.Host, binding.Port, enabled.TunnelToken, cancellationToken, binding.CertSha256).ConfigureAwait(false);
             var exitReady = await _directory.MarkReadyAsync(true, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
             if (!exitReady)
             {
@@ -1214,15 +1219,24 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _weAreExit = false;
         _attachedToLocalService = false;
 
+        var access = await _directory.AccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(access))
+        {
+            throw new InvalidOperationException("Not signed in.");
+        }
+
+        var pin = snapshot.ExitCertSha256 ?? "";
         await StartCarrierAsync(
             snapshot.ListenHost!,
             snapshot.ListenPort!.Value,
-            snapshot.TunnelToken!,
-            cancellationToken).ConfigureAwait(false);
+            snapshot.TunnelToken,
+            cancellationToken,
+            pin).ConfigureAwait(false);
         UseRemoteTransportIfChanged(
             snapshot.ListenHost!,
             snapshot.ListenPort.Value,
-            snapshot.TunnelToken!);
+            access,
+            pin);
         _hasAdoptedExit = true;
         SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
         _logger.LogInformation(
@@ -1258,17 +1272,24 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         var listenHost = snapshot.ListenHost!;
         var listenPort = snapshot.ListenPort!.Value;
-        var tunnelToken = snapshot.TunnelToken!;
+        var tunnelToken = snapshot.TunnelToken ?? "";
+        var pin = snapshot.ExitCertSha256 ?? "";
+        var access = await _directory.AccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(access))
+        {
+            throw new InvalidOperationException("Not signed in.");
+        }
+
         var sameSocket = _carrier.IsConnected
-            && _carrier.Serves(listenHost, listenPort, tunnelToken)
+            && _carrier.Serves(listenHost, listenPort, tunnelToken, pin)
             && snapshot.CarrierConnected != false;
         if (!sameSocket)
         {
             await _carrier.StopAsync().ConfigureAwait(false);
-            await StartCarrierAsync(listenHost, listenPort, tunnelToken, cancellationToken).ConfigureAwait(false);
+            await StartCarrierAsync(listenHost, listenPort, tunnelToken, cancellationToken, pin).ConfigureAwait(false);
         }
 
-        UseRemoteTransportIfChanged(listenHost, listenPort, tunnelToken);
+        UseRemoteTransportIfChanged(listenHost, listenPort, access, pin);
         SetEnabledState(true, ExitStatus(snapshot.ExitDevice));
     }
 
@@ -1376,6 +1397,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitHost = binding.Host;
         _exitPort = binding.Port;
         _tunnelToken = enabled.TunnelToken;
+                    _exitCertSha256 = binding.CertSha256;
         SetEnabledFlag(true, "this device became the local-service exit");
         _logger.LogInformation(
             "VPN exit is {ExitDevice} via {ServerLabel}",
@@ -1543,6 +1565,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitHost = null;
         _exitPort = null;
         _tunnelToken = null;
+        _exitCertSha256 = null;
         _nextDeferredAttachUtc = _time.GetUtcNow() + DeferredAttachRetry;
         _logger.LogWarning(ex, "VPN local-service exit attach failed; this device's tunnel stays up");
         SetEnabledState(true, "VPN is on (this device). Reconnecting to local-service (retrying).");
@@ -1571,6 +1594,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitHost = null;
         _exitPort = null;
         _tunnelToken = null;
+        _exitCertSha256 = null;
         _nextDeferredAttachUtc = DateTimeOffset.MinValue;
         RestoreOwnerRouteIfBlocked();
         if (wasAttached)
@@ -1755,15 +1779,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitHost = null;
         _exitPort = null;
         _tunnelToken = null;
+        _exitCertSha256 = null;
     }
 
-    private void UseRemoteTransportIfChanged(string listenHost, int listenPort, string tunnelToken)
+    private void UseRemoteTransportIfChanged(string listenHost, int listenPort, string accessToken, string pinSha256)
     {
         // Routing through the exit is what adopts it (see _hasAdoptedExit).
         _hasAdoptedExit = true;
         if (string.Equals(_remoteExitHost, listenHost, StringComparison.Ordinal)
             && _remoteExitPort == listenPort
-            && string.Equals(_remoteTunnelToken, tunnelToken, StringComparison.Ordinal)
+            && string.Equals(_remoteTunnelToken, pinSha256, StringComparison.Ordinal)
             && !_failClosedInstalled)
         {
             return;
@@ -1771,8 +1796,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         _remoteExitHost = listenHost;
         _remoteExitPort = listenPort;
-        _remoteTunnelToken = tunnelToken;
-        UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, tunnelToken));
+        _remoteTunnelToken = pinSha256;
+        UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, accessToken, pinSha256));
     }
 
     private void UseRoute(IVpnDialer dialer)
@@ -1830,7 +1855,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         snapshot is { Enabled: true, ExitReady: true }
         && !string.IsNullOrWhiteSpace(snapshot.ListenHost)
         && snapshot.ListenPort is >= 1 and <= 65535
-        && !string.IsNullOrWhiteSpace(snapshot.TunnelToken);
+        && (!string.IsNullOrWhiteSpace(snapshot.TunnelToken)
+            || !string.IsNullOrWhiteSpace(snapshot.ExitCertSha256));
 
     private static string NoExitAvailableStatus(VpnSnapshot? snapshot) =>
         snapshot is { HasProfile: true }
@@ -1859,14 +1885,19 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
     }
 
-    private async Task StartCarrierAsync(string listenHost, int listenPort, string tunnelToken, CancellationToken cancellationToken)
+    private async Task StartCarrierAsync(
+        string listenHost,
+        int listenPort,
+        string? tunnelToken,
+        CancellationToken cancellationToken,
+        string? exitCertSha256 = null)
     {
         if (string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl))
         {
             throw new InvalidOperationException("local-service was not found.");
         }
 
-        if (string.IsNullOrWhiteSpace(listenHost) || listenPort is < 1 or > 65535 || string.IsNullOrWhiteSpace(tunnelToken))
+        if (string.IsNullOrWhiteSpace(listenHost) || listenPort is < 1 or > 65535)
         {
             throw new InvalidOperationException("This device has no tunnel token.");
         }
@@ -1879,7 +1910,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         var uri = new UriBuilder(_directory.ServiceBaseUrl) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri;
         await _carrier.StartAsync(
-            new VpnCarrierRequest(uri, access, _directory.ConnectionId, listenHost, listenPort, tunnelToken),
+            new VpnCarrierRequest(
+                uri,
+                access,
+                _directory.ConnectionId,
+                listenHost,
+                listenPort,
+                tunnelToken ?? "",
+                ExitCertSha256: exitCertSha256),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -2036,6 +2074,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                                 _exitHost = binding.Host;
                                 _exitPort = binding.Port;
                                 _tunnelToken = enabled.TunnelToken;
+                    _exitCertSha256 = binding.CertSha256;
                             }
                             catch (Exception ex) when (!_watch.IsCancellationRequested)
                             {

@@ -75,8 +75,8 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 | `GET /vpn/profile` | A signed-in client (Bearer), including Android TV, when it is about to run the tunnel | `{conf, exitDevice, serverLabel}`. `404` with `{"error":"WireGuard profile is not stored"}` when none is stored. `503` when the stored profile cannot be read. The conf is never logged. |
 | `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy (and optional `takeover`). The address is the IPv4 interface that routes to the local-service, inside 10/8, 172.16/12, or 192.168/16. Returns a tunnel token. `409` when a live exit is already owned unless `takeover: true`. |
 | `POST /vpn/ready` | That exit device, after its `/vpn/tunnel` websocket is open | Header `X-Vardy-Tunnel-Token`. The device stays disabled unless the body says `exitReady` is true. Ready is forgotten when the local-service restarts. |
-| `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and tunnel token. No private key. A never-adopted client that gets no tunnel token stays direct and shows `VPN exit is not available.` (see [When traffic is blocked and when it is direct](#when-traffic-is-blocked-and-when-it-is-direct)). |
-| WebSocket `/vpn/tunnel` | The exit and every watching client that has the tunnel token | Headers `Authorization`, `X-Vardy-Connection`, and `X-Vardy-Tunnel-Token`. The local-service sends `CONNECT` here. The client carries it to the exit. |
+| `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and the exit proxy certificate fingerprint (`exitCertSha256`). The tunnel token is **not** returned on this route (it is HTTP). No private key. A never-adopted client that gets neither a fingerprint nor a token stays direct and shows `VPN exit is not available.` (see [When traffic is blocked and when it is direct](#when-traffic-is-blocked-and-when-it-is-direct)). |
+| WebSocket `/vpn/tunnel` | The exit and every watching signed-in client | Headers `Authorization` and `X-Vardy-Connection` (the tunnel token header is optional). Auth0 is sufficient: the token does not need to be published on `GET /vpn`. The local-service sends `CONNECT` here. The client carries it to the exit over TLS, pinning `exitCertSha256` and presenting its Auth0 access token only after the handshake. |
 | `POST /vpn/disable` | Any signed-in client, including one that cannot supply | Stops forcing VPN for every device of the local-service. The exit device closes the tunnel. The saved profile can stay. |
 | `POST /vpn/self-test` | Any signed-in client (same `X-Vardy-Connection` as its `/vpn/tunnel`) | Walks each hop LocalService needs to fetch through that client's VPN tunnel (same path as `/play` and `/mp`), then probes a public IP. Returns `{ok, viaVpn, failedHop, error, ip, city, region, country, hops[]}`. Stops at the first broken hop so `failedHop` is precise (`vpn.enabled`, `profile.readable`, `conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`). `conf.valid` unseals the stored WireGuard file, parses it as a single Mullvad peer (PrivateKey / Address / DNS / PublicKey / Endpoint), and checks labels match — never returns the private key. The Client calls it automatically when VPN fails (including tunnel CONNECT timeouts that HTTP retries past) and from the **Run VPN diagnostics** menu button; result goes onto `VpnStatus` only (and also validates the conf this device feeds wireproxy as `conf.local`). |
 | `DELETE /vpn/profile` | A signed-in client | Removes the stored conf. |
@@ -84,7 +84,7 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 The client bundles the SHA-256-verified userspace `wireproxy` binary inside its Windows MSIX (`wireproxy.exe`), Linux package (`wireproxy`), and Android APK (`lib/<abi>/libwireproxy.so` with `android:extractNativeLibs="true"`), so no separate install is required. When **Use VPN** is on, all VardyParty Client internet requests (API, Auth0 refreshes, stream probes, and media playback on Windows, Android ExoPlayer, and Linux LibVLC) route through the active Mullvad tunnel without creating an OS-wide VPN. Loopback and private LAN hosts bypass the tunnel.
 
 - **Standalone (no local-service on LAN):** the client runs its bundled `wireproxy` locally on `127.0.0.1`, stores the profile in OS-protected storage, and routes its own internet traffic through Mullvad.
-- **With local-service on LAN:** the exit device also opens its LAN-facing authenticated CONNECT proxy (`VpnExitProxy`) and registers with `local-service`. Watching clients (including Android TV) route both `local-service` scrapes and their own internet HTTP/video traffic through that LAN exit proxy using the tunnel token, so every device shares one Mullvad exit IP.
+- **With local-service on LAN:** the exit device also opens its LAN-facing TLS CONNECT proxy (`VpnExitProxy`) and registers with `local-service`, including the per-session certificate fingerprint. Watching clients (including Android TV) route both `local-service` scrapes and their own internet HTTP/video traffic through that proxy after pinning the fingerprint and presenting their Auth0 access token inside TLS, so every device shares one Mullvad exit IP. Authorised callers may reach any remote host through that exit (no host allow-list).
 
 ### Firewall rules for a LAN exit
 
@@ -123,7 +123,7 @@ stateDiagram-v2
 
 | Situation | Never-adopted device | Adopted device or exit owner |
 | --- | --- | --- |
-| Enabled snapshot with no tunnel token | Direct. `Enabled` stays false. `VPN exit is not available.` | Blocked. `VPN is on. Waiting for a tunnel token; traffic is blocked.` |
+| Enabled snapshot with no tunnel token and no certificate fingerprint | Direct. `Enabled` stays false. `VPN exit is not available.` | Blocked. `VPN is on. Waiting for a tunnel token; traffic is blocked.` |
 | `GET /vpn` fails or times out | Direct. The error text is the status. | Watcher keeps its last route and says `(retrying)`. The owner keeps its tunnel dialer. A watcher whose route was already dropped is blocked. |
 | Tunnel process dies (owner) | Not applicable | Blocked while it restarts (`VPN is reconnecting.`), with backoff of 1s, 2s, 4s and up to 30s before every attempt. The failure streak resets only after the process stayed up for 30s. |
 | Another device becomes the exit (owner displaced) | Not applicable | A device that does not keep the key is blocked, then routed through the new exit when its snapshot is complete. A focused Android that keeps the key keeps its own tunnel (LocalService state never stops it) and takes the claim back, unless the live claim's owner also keeps the key (first holder wins; the later device stands down). |
@@ -149,6 +149,14 @@ sequenceDiagram
     Auth0Keys-->>LocalService: Signature and stream-viewer role
     LocalService-->>Client: enabled, exit device, server label
 ```
+
+
+## Exit proxy authentication
+
+The LAN exit proxy listens with TLS and a per-session self-signed certificate. LocalService publishes the certificate's SHA-256 fingerprint on the Auth0-protected `GET /vpn` and `POST /vpn/enable` responses (`exitCertSha256`). Clients pin that fingerprint (`RemoteExitProxyDialer`) and send `Proxy-Authorization: Bearer <Auth0 access token>` only after the handshake; a wrong fingerprint is refused before credentials are written. The proxy does not accept the tunnel token as a credential: it asks LocalService `GET /vpn` with the presented Bearer, which enforces the same Auth0 issuer, audience, signature, and expiry checks as the other protected routes.
+
+`GET /vpn` never includes `tunnelToken`. The token is still returned on `POST /vpn/enable` so the owner can `POST /vpn/ready` (LocalService HTTP is already Auth0-protected, and the token cannot be used at the exit proxy). Closing that remaining hop would mean putting TLS on LocalService itself — a pre-existing gap, because Auth0 access tokens already travel to LocalService on clear HTTP. Wireproxy on loopback stays clear and tokenless.
+
 
 ## Android TV
 

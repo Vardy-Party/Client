@@ -13,13 +13,14 @@ public sealed record VpnCarrierRequest(
     string ConnectionId,
     string ListenHost,
     int ListenPort,
-    string TunnelToken);
+    string TunnelToken,
+    string? ExitCertSha256 = null);
 
 public interface IVpnCarrierHost
 {
     bool IsConnected { get; }
 
-    bool Serves(string listenHost, int listenPort, string tunnelToken);
+    bool Serves(string listenHost, int listenPort, string tunnelToken, string? exitCertSha256 = null);
 
     Task StartAsync(VpnCarrierRequest request, CancellationToken cancellationToken);
 
@@ -77,14 +78,16 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         }
     }
 
-    public bool Serves(string listenHost, int listenPort, string tunnelToken)
+    public bool Serves(string listenHost, int listenPort, string tunnelToken, string? exitCertSha256 = null)
     {
         lock (_lifecycle)
         {
             return _request is { } current
                 && string.Equals(current.ListenHost, listenHost, StringComparison.Ordinal)
                 && current.ListenPort == listenPort
-                && string.Equals(current.TunnelToken, tunnelToken, StringComparison.Ordinal);
+                && (string.Equals(current.TunnelToken, tunnelToken, StringComparison.Ordinal)
+                    || (!string.IsNullOrWhiteSpace(exitCertSha256)
+                        && string.Equals(current.ExitCertSha256, exitCertSha256, StringComparison.OrdinalIgnoreCase)));
         }
     }
 
@@ -183,7 +186,10 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         socket.Options.KeepAliveTimeout = KeepAliveTimeout;
         socket.Options.SetRequestHeader("Authorization", "Bearer " + request.AccessToken);
         socket.Options.SetRequestHeader(LocalServiceConnection.HeaderName, request.ConnectionId);
-        socket.Options.SetRequestHeader(VpnProtocol.TunnelTokenHeader, request.TunnelToken);
+        if (!string.IsNullOrEmpty(request.TunnelToken))
+        {
+            socket.Options.SetRequestHeader(VpnProtocol.TunnelTokenHeader, request.TunnelToken);
+        }
     }
 
     private async Task RunAsync(VpnCarrierRequest request, CancellationToken cancellationToken, TaskCompletionSource connected)
@@ -389,8 +395,9 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
                 request.ListenPort,
                 host,
                 port,
-                request.TunnelToken,
-                openCts.Token).ConfigureAwait(false);
+                request.AccessToken,
+                openCts.Token,
+                request.ExitCertSha256).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is SocketException or IOException or OperationCanceledException)
         {
