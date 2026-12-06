@@ -15,7 +15,8 @@ public sealed record VpnCarrierRequest(
     int ListenPort,
     string TunnelToken,
     string? ExitCertSha256 = null,
-    Func<CancellationToken, Task<string?>>? AccessTokenProvider = null);
+    Func<CancellationToken, Task<string?>>? AccessTokenProvider = null,
+    string? LocalServicePinSha256 = null);
 
 public interface IVpnCarrierHost
 {
@@ -93,6 +94,14 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
 
     public async Task StartAsync(VpnCarrierRequest request, CancellationToken cancellationToken)
     {
+        // The access token goes in the upgrade request: never over cleartext to a LocalService
+        // this device trusts over HTTPS.
+        if (!string.IsNullOrWhiteSpace(request.LocalServicePinSha256)
+            && !string.Equals(request.TunnelUri.Scheme, "wss", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new LocalServiceDowngradeException(LocalServiceTls.DowngradeMessage);
+        }
+
         Task? replaced;
         lock (_lifecycle)
         {
@@ -185,6 +194,15 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
     {
         socket.Options.KeepAliveInterval = KeepAliveInterval;
         socket.Options.KeepAliveTimeout = KeepAliveTimeout;
+        if (request.TunnelUri.Scheme == "wss" && !string.IsNullOrWhiteSpace(request.LocalServicePinSha256))
+        {
+            // LocalService's certificate is self-signed: accept exactly the pinned one, nothing else.
+            var pin = request.LocalServicePinSha256;
+            socket.Options.RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+                certificate is not null
+                && string.Equals(LocalServiceTls.Fingerprint(certificate), pin, StringComparison.OrdinalIgnoreCase);
+        }
+
         socket.Options.SetRequestHeader("Authorization", "Bearer " + request.AccessToken);
         socket.Options.SetRequestHeader(LocalServiceConnection.HeaderName, request.ConnectionId);
         if (!string.IsNullOrEmpty(request.TunnelToken))

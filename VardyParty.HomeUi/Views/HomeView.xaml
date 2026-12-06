@@ -420,6 +420,23 @@
                                     TextColor="#E5E7EB"
                                     CornerRadius="10" />
                         </VerticalStackLayout>
+                        <!-- Shown once a local-service certificate is trusted (or one was refused).
+                             Trust only changes here, never on its own. -->
+                        <VerticalStackLayout Spacing="6"
+                                              IsVisible="{Binding ShowLocalServiceTrust}">
+                            <Label Text="{Binding LocalServiceTrustNote}"
+                                   TextColor="#9CA3AF"
+                                   FontSize="13" />
+                            <Button Text="Reset trusted local-service"
+                                    Clicked="OnResetLocalServiceTrustClicked"
+                                    Focused="OnMenuItemFocused"
+                                    SemanticProperties.Hint="Forget the local-service certificate this device trusts. Use after reinstalling the local-service."
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
+                        </VerticalStackLayout>
                         <Grid ColumnDefinitions="*,Auto">
                             <Label Text="Share stream health data"
                                    TextColor="#E5E7EB"

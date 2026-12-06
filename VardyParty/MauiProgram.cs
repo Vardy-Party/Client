@@ -237,6 +237,9 @@ public static class MauiProgram
             .BindConfiguration<BbcFixturesSettings>(BbcFixturesSettings.SectionName);
 
         builder.Services.AddSingleton<ILeagueFilterPreferencesStore, MauiLeagueFilterPreferencesStore>();
+        // The trusted LocalService certificate: every MAUI platform, so nothing falls back to
+        // the in-memory store (which would re-trust on every launch).
+        builder.Services.AddSingleton<VardyParty.Ports.ILocalServiceTrustStore, MauiLocalServiceTrustStore>();
         builder.Services.AddVardyParty();
 
         // UI sounds: registered per composition root (never in AddVardyParty).

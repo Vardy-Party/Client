@@ -35,6 +35,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private HashSet<string> _lastLiveLeagues = new(StringComparer.OrdinalIgnoreCase);
     private string? _focusedLeague;
     private bool _isMenuOpen;
+    private readonly ILocalServiceTrust? _localServiceTrust;
     private string _subtitle = LoadingSubtitle;
     private string _errorMessage = string.Empty;
     private bool _hasGames;
@@ -98,8 +99,10 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         ILocalServiceUpdateService? localServiceUpdates = null,
         IRemoteComputeController? remoteCompute = null,
         Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null,
-        IVpnCoordinator? vpn = null)
+        IVpnCoordinator? vpn = null,
+        ILocalServiceTrust? localServiceTrust = null)
     {
+        _localServiceTrust = localServiceTrust;
         _leagueFilter = leagueFilter ?? throw new ArgumentNullException(nameof(leagueFilter));
         _menu = menu ?? throw new ArgumentNullException(nameof(menu));
         _images = images ?? throw new ArgumentNullException(nameof(images));
@@ -326,6 +329,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         if (opening)
         {
             RefreshLeagueToggles();
+            RaiseLocalServiceTrust();
         }
 
         _sounds.Play(opening ? UiSound.MenuOpen : UiSound.Back);
@@ -466,6 +470,37 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// Menu: run hop diagnostics and paint the result onto
     /// <see cref="VpnStatus"/> (including CONNECT failures HTTP retried past).
     /// </summary>
+    /// <summary>
+    /// Menu: shown once this device has learned a local-service certificate, or refused one.
+    /// The pin only changes through <see cref="ResetLocalServiceTrust"/>.
+    /// </summary>
+    public bool ShowLocalServiceTrust =>
+        _localServiceTrust is { } trust && (trust.IsPinned || trust.LastRefusal is not null);
+
+    public string LocalServiceTrustNote =>
+        _localServiceTrust is not { } trust
+            ? ""
+            : trust.LastRefusal
+                ?? (trust.IsPinned
+                    ? "This device only talks to the local-service it first connected to over HTTPS."
+                    : "");
+
+    /// <summary>
+    /// Menu: forget the trusted local-service certificate. The next HTTPS contact is trusted afresh,
+    /// so use it after reinstalling the local-service, not while an unknown device is on the network.
+    /// </summary>
+    public void ResetLocalServiceTrust()
+    {
+        _localServiceTrust?.Reset();
+        RaiseLocalServiceTrust();
+    }
+
+    private void RaiseLocalServiceTrust()
+    {
+        Raise(nameof(ShowLocalServiceTrust));
+        Raise(nameof(LocalServiceTrustNote));
+    }
+
     public Task RunVpnDiagnosticsAsync()
     {
         _vpnProfileNote = null;

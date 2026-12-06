@@ -85,6 +85,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private readonly VpnClientTransport? _transport;
     private readonly IVpnProfileStore _profileStore;
     private readonly IVpnUsePreferencesStore? _usePreferences;
+    private readonly ILocalServiceTrust? _localServiceTrust;
     private bool _useVpn;
     private readonly ILogger<VpnCoordinator> _logger;
     private const int WireProxyHttpPort = 25345;
@@ -205,8 +206,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         IVpnProfileStore? profileStore = null,
         TimeSpan? pollInterval = null,
         IVpnUsePreferencesStore? usePreferences = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        ILocalServiceTrust? localServiceTrust = null)
     {
+        _localServiceTrust = localServiceTrust;
         _directory = directory;
         _exit = exit;
         _carrier = carrier;
@@ -1893,7 +1896,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             throw new InvalidOperationException("Not signed in.");
         }
 
-        var uri = new UriBuilder(_directory.ServiceBaseUrl) { Scheme = "ws", Path = "/vpn/tunnel" }.Uri;
+        // https base (LocalService with TLS) carries the websocket as wss, pinned to the trusted
+        // certificate; a plain-HTTP base is only reachable while no pin exists.
+        var secure = _directory.ServiceBaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        var uri = new UriBuilder(_directory.ServiceBaseUrl) { Scheme = secure ? "wss" : "ws", Path = "/vpn/tunnel" }.Uri;
         await _carrier.StartAsync(
             new VpnCarrierRequest(
                 uri,
@@ -1903,7 +1909,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 listenPort,
                 tunnelToken ?? "",
                 ExitCertSha256: exitCertSha256,
-                AccessTokenProvider: _directory.AccessTokenAsync),
+                AccessTokenProvider: _directory.AccessTokenAsync,
+                LocalServicePinSha256: _localServiceTrust?.Pin?.Sha256),
             cancellationToken).ConfigureAwait(false);
     }
 

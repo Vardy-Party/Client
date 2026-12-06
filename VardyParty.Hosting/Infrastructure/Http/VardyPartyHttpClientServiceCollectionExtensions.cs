@@ -25,16 +25,22 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddTransient<M3U8HttpHandler>();
 
         services.TryAddSingleton<LocalServiceConnection>();
+        services.TryAddSingleton<ILocalServiceTrustStore, InMemoryLocalServiceTrustStore>();
+        services.TryAddSingleton<ILocalServiceTrust>(sp => new LocalServiceTrust(sp.GetRequiredService<ILocalServiceTrustStore>()));
         services.TryAddSingleton<IDnsPreferencesStore, InMemoryDnsPreferencesStore>();
         services.TryAddSingleton<IStreamHealthDataCollectionPreferencesStore, InMemoryStreamHealthDataCollectionPreferencesStore>();
         services.TryAddSingleton<IStreamHealthClientEnvironment, NullStreamHealthClientEnvironment>();
         services.TryAddSingleton<IRemoteComputePreferences, InMemoryRemoteComputePreferences>();
         services.TryAddSingleton<IRemoteComputeKeepAlive, NoopRemoteComputeKeepAlive>();
         services.AddSingleton<IRemoteComputePlay, RemoteComputePlayClient>();
+        // Talks to the API and to LocalService: the LAN pin applies to LAN address literals only.
         services.AddHttpClient<IRemoteComputeController, RemoteComputeController>()
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, ignoreSslCertificateErrors));
+            .ConfigurePrimaryHttpMessageHandler(sp => LocalServiceHttp.Guard(
+                sp.GetRequiredService<ILocalServiceTrust>(),
+                CreateHandler(sp, ignoreSslCertificateErrors, localServiceTrust: sp.GetRequiredService<ILocalServiceTrust>())));
         services.AddHttpClient(VpnHttpDirectory.HttpName)
+            .ConfigurePrimaryHttpMessageHandler(sp => LocalServiceHttp.CreateHandler(sp.GetRequiredService<ILocalServiceTrust>()))
             .ConfigureHttpClient(client => client.Timeout = VpnHttpDirectory.RequestTimeout);
         services.TryAddSingleton<VpnClientTransport>();
         services.TryAddSingleton<IVpnClientTransport>(sp => sp.GetRequiredService<VpnClientTransport>());
@@ -46,6 +52,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.TryAddSingleton<IVpnDirectory, VpnHttpDirectory>();
         services.TryAddSingleton<IVpnProxyAuthenticator, LocalServiceVpnProxyAuthenticator>();
         services.AddHttpClient(LocalServiceVpnProxyAuthenticator.HttpName)
+            .ConfigurePrimaryHttpMessageHandler(sp => LocalServiceHttp.CreateHandler(sp.GetRequiredService<ILocalServiceTrust>()))
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(5));
         services.TryAddSingleton<IVpnExitHost, LanVpnExitHost>();
         services.TryAddSingleton<IVpnCarrierHost, VpnTunnelCarrier>();
@@ -64,12 +71,17 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddSingleton<IDnsOverHttpsClient>(sp => sp.GetRequiredService<CloudflareDnsOverHttpsClient>());
         services.AddSingleton<IHostNameResolver, SystemThenDohHostNameResolver>();
 
-        HttpMessageHandler CreateHandler(IServiceProvider sp, bool ignoreSsl = false, bool useCookies = true) =>
+        HttpMessageHandler CreateHandler(
+            IServiceProvider sp,
+            bool ignoreSsl = false,
+            bool useCookies = true,
+            ILocalServiceTrust? localServiceTrust = null) =>
             DualStackSocketsHttpHandler.CreateSwitchable(
                 ignoreSslCertificateErrors: ignoreSsl,
                 useCookies: useCookies,
                 hostNameResolver: sp.GetRequiredService<IHostNameResolver>(),
-                vpnTransport: sp.GetRequiredService<IVpnClientTransport>());
+                vpnTransport: sp.GetRequiredService<IVpnClientTransport>(),
+                localServiceTrust: localServiceTrust);
 
         services.AddHttpClient(Auth0HttpClients.Name)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));
@@ -82,6 +94,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.TryAddSingleton<MpHarvestHub>();
         services.AddHttpClient<ILocalLanPlayService, LocalLanPlayService>(LocalLanPlayHttpClient.Name)
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
+            .ConfigurePrimaryHttpMessageHandler(sp => LocalServiceHttp.CreateHandler(sp.GetRequiredService<ILocalServiceTrust>()))
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromMinutes(3));
         services.AddSingleton<ILocalLanDnsNotifier, LocalLanDnsNotifier>();
 

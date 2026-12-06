@@ -155,7 +155,7 @@ sequenceDiagram
 
 The LAN exit proxy listens with TLS and a per-session self-signed certificate. LocalService publishes the certificate's SHA-256 fingerprint on the Auth0-protected `GET /vpn` and `POST /vpn/enable` responses (`exitCertSha256`). Clients pin that fingerprint (`RemoteExitProxyDialer`) and send `Proxy-Authorization: Bearer <Auth0 access token>` only after the handshake; a wrong fingerprint is refused before credentials are written. The proxy does not accept the tunnel token as a credential: it asks LocalService `GET /vpn` with the presented Bearer, which enforces the same Auth0 issuer, audience, signature, and expiry checks as the other protected routes.
 
-`GET /vpn` never includes `tunnelToken`. The token is still returned on `POST /vpn/enable` so the owner can `POST /vpn/ready` (LocalService HTTP is already Auth0-protected, and the token cannot be used at the exit proxy). Closing that remaining hop would mean putting TLS on LocalService itself — a pre-existing gap, because Auth0 access tokens already travel to LocalService on clear HTTP. Wireproxy on loopback stays clear and tokenless.
+`GET /vpn` never includes `tunnelToken`. The token is still returned on `POST /vpn/enable` so the owner can `POST /vpn/ready` (the route is Auth0-protected, and the token cannot be used at the exit proxy). That hop, and the Auth0 access tokens on every LocalService call, now travel over pinned HTTPS (see "LocalService over HTTPS"). Wireproxy on loopback stays clear and tokenless.
 
 Hardening of the pre-authentication path:
 
@@ -165,6 +165,26 @@ Hardening of the pre-authentication path:
 - **Authenticator.** Each distinct bearer triggers at most one in-flight LocalService call (single flight); accepted results are cached for 30 s, denials for 5 s, the cache holds at most 1024 entries (expired entries pruned first, nothing cached if still full) and bearers over 4096 characters are refused without a call.
 - **Certificate.** ECDSA P-256 (cheap handshake). The key is generated in memory; Windows Schannel cannot use an ephemeral key set for a server key, so it round-trips through the default key set, which Windows deletes when the certificate is disposed. `Stop()` disposes the certificate (idempotent); a crash can leave an orphaned user key-store file, which is never reused because every start makes a new key.
 
+
+## LocalService over HTTPS
+
+LocalService now serves HTTPS with its own certificate, and every Client talks to it over HTTPS and pins that certificate. This closes the gap noted above (Auth0 access tokens, the enable response and the `/vpn/tunnel` upgrade used to cross the LAN in clear).
+
+**LocalService side (M3U8-resolver).** The certificate is self-generated, ECDSA P-256, valid for 20 years. Nothing trusts it by chain or by date; clients pin the SHA-256 of its DER, so validity only has to outlast the install. It is sealed with the same Data Protection keys as the saved host-share credentials (`tls-cert.dat` beside `host-share.dat`, owner-only, DPAPI-wrapped keys on Windows), never in source or in a package, so the fingerprint is stable across restarts. Deleting the file is the explicit way to rotate; a file that cannot be unsealed is replaced and logged (every pinned client then refuses it until its user trusts the new one). The HTTPS port is the next free one of 5020, 5138, 5274, 5418 and 5572, all inside the existing 5019-5573 firewall range (the Windows service also opens a rule for the exact port). Kestrel owns the sockets, so Windows needs no http.sys URL ACL or certificate binding. Discovery replies carry `httpsPort` and `certSha256`; `/health` carries the same.
+
+**How a Client learns the pin: trust on first use (TOFU).** The options, in the order asked for:
+
+1. *Auth0-authenticated Vardy Party API.* LocalService does not register with the API today: it has no identity there and only receives the user's API token when a Client shares it for relay hosting. A pin from the API would need a new API endpoint and a LocalService identity, so it is not available without an API change.
+2. *An existing authenticated pairing step.* There is none for LAN Client to LocalService. Discovery is an unauthenticated UDP broadcast (and mDNS), and the invite-code pairing is the user-to-user relay, not this link.
+3. *TOFU with a stored pin* (chosen). On first contact the Client does a TLS handshake that carries no credential and records the SHA-256 of the certificate presented. If the discovery reply announced a fingerprint it must equal the presented certificate, otherwise nothing is pinned. The pin is stored per device (MAUI Preferences on Android, Android TV, Windows, iOS and Mac Catalyst; a JSON file on Linux) and only changes when the user taps **Reset trusted local-service** in the menu. A different certificate afterwards is refused with no credential sent and the menu says why. An unreadable pin file refuses everything until reset.
+
+Residual risk: a machine on the LAN that answers the very first discovery and presents its own certificate before the real LocalService has been trusted gets pinned, and would receive credentials. Before this change every Client sent its bearer in clear to whoever answered discovery, so this is strictly stronger, but it is not as strong as option 1. Option 1 (LocalService registers its fingerprint with the API under the user's Auth0 identity) is the follow-up that removes it and needs a decision.
+
+**No downgrade.** Once a pin exists a Client never sends anything to a LAN LocalService over plain HTTP: `LocalServiceTlsGuardHandler` throws before the request is sent, discovery ignores a LocalService that offers only HTTP, a cached `http://` endpoint is dropped, and the VPN carrier refuses `ws://` (it uses `wss://` pinned to the same certificate). Before any pin exists a LocalService that predates HTTPS is used over HTTP, with a warning, because refusing it would break an older install; the first HTTPS contact then pins and ends that.
+
+**Plain HTTP stays for one release** for older Clients. It is marked deprecated: every response over it carries `Deprecation: true` and a `Warning: 299` header, `/health` reports `httpDeprecated`, and the startup log says so. `Tls:HttpEnabled=false` turns it off now. Keeping it does not weaken the new Clients (they never use it once pinned); it only leaves older Clients as exposed as they were.
+
+**Platforms.** One code path serves all of them: Android and Android TV, Windows, Linux, macOS (Mac Catalyst) and iOS use `LocalServiceHttp` (a `SocketsHttpHandler` with the pin as its certificate callback) for LocalService calls and `ClientWebSocket` with the pin for the carrier. LocalService is covered on the Windows MSIX service, the Linux snap and the tarball: certificate storage follows the host-share file, the firewall range already covers the HTTPS ports, and the snap's `network-bind` plug covers the listener.
 
 ## Android TV
 

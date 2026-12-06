@@ -393,6 +393,9 @@ public partial class HomeView : ContentView
 
     private async void OnVpnProfileClicked(object? sender, EventArgs e) => await PickVpnProfileAsync();
 
+    private void OnResetLocalServiceTrustClicked(object? sender, EventArgs e) =>
+        (BindingContext as HomeViewModel)?.ResetLocalServiceTrust();
+
     private async void OnVpnDiagnosticsClicked(object? sender, EventArgs e)
     {
         if (BindingContext is HomeViewModel vm)

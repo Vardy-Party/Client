@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
 
@@ -69,7 +70,8 @@ public static class DualStackSocketsHttpHandler
         bool ignoreSslCertificateErrors = false,
         bool useCookies = true,
         IHostNameResolver? hostNameResolver = null,
-        IVpnClientTransport? vpnTransport = null)
+        IVpnClientTransport? vpnTransport = null,
+        ILocalServiceTrust? localServiceTrust = null)
     {
         var resolver = hostNameResolver ?? SystemDnsHostNameResolver.Instance;
         var handler = new SocketsHttpHandler
@@ -82,7 +84,15 @@ public static class DualStackSocketsHttpHandler
                 ConnectViaDnsAsync(context, resolver, vpnTransport, cancellationToken)
         };
 
-        if (ignoreSslCertificateErrors)
+        if (localServiceTrust is not null)
+        {
+            // A LAN address literal is LocalService: only its pinned certificate is accepted,
+            // even when ignoreSslCertificateErrors is set. Other hosts keep the existing rule.
+            handler.SslOptions.RemoteCertificateValidationCallback = LocalServiceTls.ValidationCallback(
+                localServiceTrust,
+                ignoreSslCertificateErrors ? static (_, _, _, _) => true : null);
+        }
+        else if (ignoreSslCertificateErrors)
         {
             handler.SslOptions.RemoteCertificateValidationCallback = static (_, _, _, _) => true;
         }
@@ -94,15 +104,16 @@ public static class DualStackSocketsHttpHandler
         bool ignoreSslCertificateErrors = false,
         bool useCookies = true,
         IHostNameResolver? hostNameResolver = null,
-        IVpnClientTransport? vpnTransport = null)
+        IVpnClientTransport? vpnTransport = null,
+        ILocalServiceTrust? localServiceTrust = null)
     {
         if (vpnTransport is null)
         {
-            return Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, null);
+            return Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, null, localServiceTrust);
         }
 
         return new VpnSwitchableHttpMessageHandler(
-            () => Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, vpnTransport),
+            () => Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, vpnTransport, localServiceTrust),
             vpnTransport);
     }
 
