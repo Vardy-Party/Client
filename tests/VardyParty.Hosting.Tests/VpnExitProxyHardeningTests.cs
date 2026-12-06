@@ -1,0 +1,401 @@
+﻿using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Authentication;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
+using VardyParty.Hosting;
+using Xunit;
+
+namespace VardyParty.Hosting.Tests;
+
+public sealed class VpnExitProxyHardeningTests
+{
+    [Fact]
+    public async Task ExitProxy_WhenTheHandshakeStalls_ClosesTheConnectionAfterTheTimeout()
+    {
+        // Arrange
+        await using var proxy = VpnExitProxy.Start(
+            IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
+            new VpnExitProxyLimits(PreAuthTimeout: TimeSpan.FromMilliseconds(300)));
+        using var stalled = new TcpClient();
+        await stalled.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+
+        // Act — send nothing; the server must give up and close.
+        var read = await stalled.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
+    public async Task ExitProxy_WhenTheHeaderStalls_ClosesTheConnectionAfterTheTimeout()
+    {
+        await using var proxy = VpnExitProxy.Start(
+            IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
+            new VpnExitProxyLimits(PreAuthTimeout: TimeSpan.FromMilliseconds(500)));
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+        await using var ssl = new SslStream(client.GetStream());
+        await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(proxy.CertSha256));
+        await ssl.WriteAsync(Encoding.ASCII.GetBytes("CONNECT a:443 HTTP/1.1\r\n"));
+
+        var read = await Record.ExceptionAsync(async () =>
+        {
+            var n = await ssl.ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, n);
+        });
+
+        Assert.Null(read);
+    }
+
+    [Fact]
+    public async Task ExitProxy_WhenTheConnectionCapIsReached_ClosesTheExcessBeforeTheHandshake()
+    {
+        await using var proxy = VpnExitProxy.Start(
+            IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
+            new VpnExitProxyLimits(MaxConnections: 2, MaxUnauthenticated: 2, PreAuthTimeout: TimeSpan.FromSeconds(30)));
+        using var first = new TcpClient();
+        using var second = new TcpClient();
+        await first.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+        await second.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+        await Task.Delay(300);
+        using var third = new TcpClient();
+        await third.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+
+        var read = await third.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
+    public async Task ExitProxy_WhenTheUnauthenticatedCapIsReached_ClosesTheExcessButKeepsTotalHeadroom()
+    {
+        await using var proxy = VpnExitProxy.Start(
+            IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
+            new VpnExitProxyLimits(MaxConnections: 10, MaxUnauthenticated: 1, PreAuthTimeout: TimeSpan.FromSeconds(30)));
+        using var first = new TcpClient();
+        await first.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+        await Task.Delay(300);
+        using var second = new TcpClient();
+        await second.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+
+        var read = await second.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
+    public async Task ExitProxy_WhenTheHeaderIsOversized_Answers431AndNeverCallsTheAuthenticator()
+    {
+        var authenticator = new CountingAuthenticator(true);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, authenticator, new EchoDialer());
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+        await using var ssl = new SslStream(client.GetStream());
+        await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(proxy.CertSha256));
+        var huge = new string('a', 20000);
+        await ssl.WriteAsync(Encoding.ASCII.GetBytes("CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Bearer " + huge + "\r\n\r\n"));
+        var buffer = new byte[64];
+
+        var read = await ssl.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.StartsWith("HTTP/1.1 431", Encoding.ASCII.GetString(buffer, 0, read), StringComparison.Ordinal);
+        Assert.Equal(0, authenticator.Calls);
+    }
+
+    [Fact]
+    public async Task ExitProxy_Stop_DisposesTheCertificate_AndIsIdempotent()
+    {
+        var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer());
+        Assert.False(proxy.CertificateDisposed);
+
+        proxy.Stop();
+        proxy.Stop();
+        await proxy.DisposeAsync();
+
+        Assert.True(proxy.CertificateDisposed);
+    }
+
+    [Fact]
+    public async Task RemoteExitProxyDialer_ResolvesTheAccessTokenOnEveryDial()
+    {
+        var authenticator = new CountingAuthenticator(true);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, authenticator, new EchoDialer());
+        var issued = 0;
+        var dialer = new RemoteExitProxyDialer(
+            "127.0.0.1",
+            proxy.LocalEndpoint.Port,
+            _ => Task.FromResult<string?>("token-" + Interlocked.Increment(ref issued)),
+            proxy.CertSha256);
+
+        await using (await dialer.DialAsync("a.example", 443, CancellationToken.None))
+        {
+        }
+
+        await using (await dialer.DialAsync("b.example", 443, CancellationToken.None))
+        {
+        }
+
+        Assert.Equal(["token-1", "token-2"], authenticator.Bearers.ToArray());
+    }
+
+    [Fact]
+    public async Task RemoteExitProxyDialer_WhenNotSignedIn_ThrowsWithoutConnecting()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var dialer = new RemoteExitProxyDialer(
+            "127.0.0.1",
+            ((IPEndPoint)listener.LocalEndpoint).Port,
+            _ => Task.FromResult<string?>(null),
+            new string('a', 64));
+
+        await Assert.ThrowsAsync<IOException>(() => dialer.DialAsync("a.example", 443, CancellationToken.None));
+
+        Assert.False(listener.Pending());
+    }
+
+    [Fact]
+    public async Task HttpConnectTunnel_WhenACredentialHasNoPin_RefusesWithoutOpeningASocket()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            HttpConnectTunnel.DialAsync("127.0.0.1", port, "a.example", 443, "secret-bearer", CancellationToken.None, pinSha256: null));
+        await Assert.ThrowsAsync<IOException>(() =>
+            HttpConnectTunnel.DialAsync("127.0.0.1", port, "a.example", 443, "secret-bearer", CancellationToken.None, pinSha256: " "));
+
+        await Task.Delay(100);
+        Assert.False(listener.Pending());
+    }
+
+    [Fact]
+    public async Task TunnelCarrier_ResolvesTheAccessTokenForEveryRelayOpen()
+    {
+        // Arrange — an exit proxy that records the bearer of each CONNECT.
+        var authenticator = new CountingAuthenticator(true);
+        using var echo = new TcpListener(IPAddress.Loopback, 0);
+        echo.Start();
+        var dialer = new EchoDialer(((IPEndPoint)echo.LocalEndpoint).Port);
+        await using var exitProxy = VpnExitProxy.Start(IPAddress.Loopback, 0, authenticator, dialer);
+
+        using var wsListener = new HttpListener();
+        int wsPort;
+        using (var probe = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            wsPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+
+        wsListener.Prefixes.Add($"http://127.0.0.1:{wsPort}/vpn/tunnel/");
+        wsListener.Start();
+        var serverSocketTcs = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptTask = Task.Run(async () =>
+        {
+            var ctx = await wsListener.GetContextAsync();
+            var wsCtx = await ctx.AcceptWebSocketAsync(null);
+            serverSocketTcs.TrySetResult(wsCtx.WebSocket);
+        });
+
+        var issued = 0;
+        var carrier = new VpnTunnelCarrier();
+        await carrier.StartAsync(
+            new VpnCarrierRequest(
+                new Uri($"ws://127.0.0.1:{wsPort}/vpn/tunnel/"),
+                "connect-time-token",
+                "conn-1",
+                "127.0.0.1",
+                exitProxy.LocalEndpoint.Port,
+                "",
+                ExitCertSha256: exitProxy.CertSha256,
+                AccessTokenProvider: _ => Task.FromResult<string?>("relay-token-" + Interlocked.Increment(ref issued))),
+            CancellationToken.None);
+        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Act
+        foreach (var id in new[] { 1, 2 })
+        {
+            var open = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "open", id, host = "h" + id + ".example", port = 443 }));
+            await serverSocket.SendAsync(open, WebSocketMessageType.Text, true, CancellationToken.None);
+        }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var buffer = new byte[1024];
+        var opened = 0;
+        while (opened < 2)
+        {
+            var res = await serverSocket.ReceiveAsync(buffer, deadline.Token);
+            if (res.MessageType == WebSocketMessageType.Text
+                && Encoding.UTF8.GetString(buffer, 0, res.Count).Contains("\"opened\"", StringComparison.Ordinal))
+            {
+                opened++;
+            }
+        }
+
+        await carrier.StopAsync();
+        await acceptTask;
+
+        // Assert
+        Assert.Equal(["relay-token-1", "relay-token-2"], authenticator.Bearers.OrderBy(b => b, StringComparer.Ordinal).ToArray());
+        Assert.DoesNotContain("connect-time-token", authenticator.Bearers);
+    }
+
+    [Fact]
+    public async Task Authenticator_WhenManyCallsPresentTheSameBadBearer_AsksLocalServiceOnce()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHandler(async _ =>
+        {
+            await gate.Task;
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        });
+        var sut = NewAuthenticator(handler, new FakeTimeProvider());
+
+        var calls = Enumerable.Range(0, 25).Select(_ => sut.AcceptAsync("bad-bearer", CancellationToken.None)).ToArray();
+        await Task.Delay(100);
+        gate.SetResult();
+        var results = await Task.WhenAll(calls);
+
+        Assert.All(results, Assert.False);
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Authenticator_CachesDenialsBrieflyAndThenAsksAgain()
+    {
+        var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)));
+        var time = new FakeTimeProvider();
+        var sut = NewAuthenticator(handler, time);
+
+        Assert.False(await sut.AcceptAsync("bad", CancellationToken.None));
+        Assert.False(await sut.AcceptAsync("bad", CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+
+        time.Advance(LocalServiceVpnProxyAuthenticator.DenyCacheDuration + TimeSpan.FromSeconds(1));
+        Assert.False(await sut.AcceptAsync("bad", CancellationToken.None));
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Authenticator_CachesAcceptedBearersUntilTheyExpire()
+    {
+        var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var time = new FakeTimeProvider();
+        var sut = NewAuthenticator(handler, time);
+
+        Assert.True(await sut.AcceptAsync("good", CancellationToken.None));
+        Assert.True(await sut.AcceptAsync("good", CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+
+        time.Advance(LocalServiceVpnProxyAuthenticator.AcceptCacheDuration + TimeSpan.FromSeconds(1));
+        Assert.True(await sut.AcceptAsync("good", CancellationToken.None));
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Authenticator_BoundsTheCache_AndPrunesExpiredEntries()
+    {
+        var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)));
+        var time = new FakeTimeProvider();
+        var sut = NewAuthenticator(handler, time);
+        for (var i = 0; i < LocalServiceVpnProxyAuthenticator.MaxCacheEntries + 50; i++)
+        {
+            await sut.AcceptAsync("bearer-" + i, CancellationToken.None);
+        }
+
+        Assert.True(sut.CacheCount <= LocalServiceVpnProxyAuthenticator.MaxCacheEntries);
+
+        time.Advance(LocalServiceVpnProxyAuthenticator.DenyCacheDuration + TimeSpan.FromSeconds(1));
+        await sut.AcceptAsync("fresh", CancellationToken.None);
+
+        Assert.True(sut.CacheCount < LocalServiceVpnProxyAuthenticator.MaxCacheEntries);
+    }
+
+    [Fact]
+    public async Task Authenticator_RejectsAnOversizedBearerWithoutAskingLocalService()
+    {
+        var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var sut = NewAuthenticator(handler, new FakeTimeProvider());
+
+        var accepted = await sut.AcceptAsync(new string('a', LocalServiceVpnProxyAuthenticator.MaxBearerChars + 1), CancellationToken.None);
+
+        Assert.False(accepted);
+        Assert.Equal(0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Authenticator_WhenLocalServiceIsUnreachable_DeniesAndDoesNotThrow()
+    {
+        var handler = new StubHandler(_ => throw new HttpRequestException("down"));
+        var sut = NewAuthenticator(handler, new FakeTimeProvider());
+
+        Assert.False(await sut.AcceptAsync("any", CancellationToken.None));
+    }
+
+    private static LocalServiceVpnProxyAuthenticator NewAuthenticator(StubHandler handler, TimeProvider time)
+    {
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, disposeHandler: false));
+        var directory = new Mock<IVpnDirectory>();
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        return new LocalServiceVpnProxyAuthenticator(factory.Object, directory.Object, time);
+    }
+
+    private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        private int _calls;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            return respond(request);
+        }
+    }
+
+    private sealed class CountingAuthenticator(bool result) : IVpnProxyAuthenticator
+    {
+        private int _calls;
+
+        public ConcurrentQueue<string> Bearers { get; } = new();
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public Task<bool> AcceptAsync(string bearer, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            Bearers.Enqueue(bearer);
+            return Task.FromResult(result);
+        }
+    }
+
+    private sealed class EchoDialer(int port = 0) : IVpnDialer
+    {
+        public async Task<Stream> DialAsync(string host, int dialPort, CancellationToken cancellationToken)
+        {
+            if (port == 0)
+            {
+                return new MemoryStream();
+            }
+
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port, cancellationToken);
+            return client.GetStream();
+        }
+    }
+}

@@ -315,6 +315,115 @@ namespace VardyParty.Streaming.Tests
             Assert.Equal(1, handler.RequestCount);
         }
 
+        [Fact]
+        public async Task GetAllGamesAsync_NetworkFailure_ThrowsUnreachableInsteadOfAnEmptyBoard()
+        {
+            // Arrange: nothing answered (connect failure, no HTTP status). An
+            // empty dictionary here is what the homepage renders as "no games".
+            var handler = new ThrowingHttpMessageHandler(new HttpRequestException("connection failed"));
+            var api = CreateGamesApi(handler, maxRetries: 0);
+
+            // Act
+            var thrown = await Assert.ThrowsAsync<ApiUnreachableException>(
+                () => api.GetAllGamesAsync(forceRefresh: true));
+
+            // Assert
+            Assert.IsType<HttpRequestException>(thrown.InnerException);
+            Assert.Equal(1, handler.RequestCount);
+        }
+
+        [Fact]
+        public async Task GetAllGamesAsync_FailClosedVpnRoute_ThrowsUnreachable()
+        {
+            // Arrange: with VPN on and no reachable exit the dialer throws an
+            // IOException before any request leaves the device.
+            var handler = new ThrowingHttpMessageHandler(new System.IO.IOException("VPN tunnel is not connected."));
+            var api = CreateGamesApi(handler, maxRetries: 0);
+
+            // Act
+            var thrown = await Assert.ThrowsAsync<ApiUnreachableException>(
+                () => api.GetAllGamesAsync(forceRefresh: true));
+
+            // Assert
+            Assert.IsType<System.IO.IOException>(thrown.InnerException);
+        }
+
+        [Fact]
+        public async Task GetAllGamesAsync_NetworkFailure_RetriesBeforeGivingUp()
+        {
+            // Arrange
+            var handler = new ThrowingHttpMessageHandler(new HttpRequestException("connection failed"));
+            var api = CreateGamesApi(handler, maxRetries: 1);
+
+            // Act
+            await Assert.ThrowsAsync<ApiUnreachableException>(() => api.GetAllGamesAsync(forceRefresh: true));
+
+            // Assert
+            Assert.Equal(2, handler.RequestCount);
+        }
+
+        [Fact]
+        public async Task GetAllGamesAsync_MalformedBody_IsNotUnreachable_AndStaysAnEmptyBoard()
+        {
+            // Arrange: the service answered; only the body is bad. That is not
+            // a connectivity problem and keeps its existing behaviour.
+            var handler = new FakeHttpMessageHandler("not json at all");
+            var api = CreateGamesApi(handler, maxRetries: 0);
+
+            // Act
+            var all = await api.GetAllGamesAsync(forceRefresh: true);
+
+            // Assert
+            Assert.Empty(all);
+        }
+
+        [Theory]
+        [InlineData(System.Net.HttpStatusCode.InternalServerError)]
+        [InlineData(System.Net.HttpStatusCode.BadGateway)]
+        [InlineData(System.Net.HttpStatusCode.ServiceUnavailable)]
+        [InlineData(System.Net.HttpStatusCode.GatewayTimeout)]
+        public async Task GetAllGamesAsync_ServerOutageStatus_RetriesAndThrowsApiSystemDown(System.Net.HttpStatusCode statusCode)
+        {
+            // Arrange
+            var handler = new FakeHttpMessageHandler("""{"error":"origin failure"}""", statusCode);
+            var api = CreateGamesApi(handler, maxRetries: 1);
+
+            // Act
+            var thrown = await Assert.ThrowsAsync<ApiSystemDownException>(
+                () => api.GetAllGamesAsync(forceRefresh: true));
+
+            // Assert
+            Assert.Equal(2, handler.RequestCount);
+            Assert.IsType<HttpRequestException>(thrown.InnerException);
+        }
+
+        private ApiService CreateGamesApi(HttpMessageHandler handler, int maxRetries)
+        {
+            var client = new HttpClient(handler) { BaseAddress = new Uri("https://test.local/") };
+            var apiSettings = _fixture.Build<APISettings>().With(s => s.HeadlessBaseUrl, "https://test.local/").Create();
+            var gameApiSettings = _fixture.Build<GamesApiSettings>()
+                .With(g => g.CallTimeoutSeconds, 10)
+                .With(g => g.MaxRetries, maxRetries)
+                .Create();
+            return new ApiService(
+                client,
+                NullLogger<ApiService>.Instance,
+                _fixture.GetMock<ILocalLanPlayService>().Object,
+                Options.Create(gameApiSettings),
+                Options.Create(apiSettings));
+        }
+
+        private sealed class ThrowingHttpMessageHandler(Exception failure) : HttpMessageHandler
+        {
+            public int RequestCount { get; private set; }
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, System.Threading.CancellationToken cancellationToken)
+            {
+                RequestCount++;
+                return Task.FromException<HttpResponseMessage>(failure);
+            }
+        }
+
         // Business rule (31 Oct 2026): ApiService used to turn every exception into
         // null, so a local-service blip on the first start read as "no playlist",
         // failed the start and reported the stream. Infrastructure now propagates.

@@ -23,4 +23,12 @@ public class PlayerOverlayInfo
     public string? M3u8Url { get; init; }
     public string? RefererUrl { get; init; }
     public string? Title { get; init; }
+    /// <summary>Whether client traffic is routed through the WireGuard exit. Null when unknown.</summary>
+    public bool? VpnEnabled { get; init; }
+    /// <summary>Exit location from the geo probe, e.g. <c>Marseille, France</c>; null until a probe lands.</summary>
+    public string? Location { get; init; }
+    /// <summary>VPN provider device name from the profile, e.g. <c>Good Eel</c>; null when unknown.</summary>
+    public string? VpnDevice { get; init; }
+    /// <summary>VPN exit relay and place, e.g. <c>fr-mrs-wg-001 · Marseille, France</c>; null when unknown.</summary>
+    public string? VpnExit { get; init; }
 }

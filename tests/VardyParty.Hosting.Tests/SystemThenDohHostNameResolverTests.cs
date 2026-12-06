@@ -41,18 +41,59 @@ public class SystemThenDohHostNameResolverTests
         var prefs = new Mock<IDnsPreferencesStore>();
         prefs.Setup(p => p.LoadDnsOverHttpsFallbackEnabled()).Returns(true);
         var doh = new Mock<IDnsOverHttpsClient>();
-        doh.Setup(d => d.ResolveAsync("localhost", It.IsAny<CancellationToken>()))
+        doh.Setup(d => d.ResolveAsync("example.com", It.IsAny<CancellationToken>()))
             .ThrowsAsync(new SocketException((int)SocketError.TimedOut));
+        var sut = new SystemThenDohHostNameResolver(prefs.Object, doh.Object);
+
+        // Act
+        var addresses = await sut.ResolveAsync("example.com");
+
+        // Assert — system DNS still resolves the public host after DoH miss
+        Assert.NotEmpty(addresses);
+        doh.Verify(
+            d => d.ResolveAsync("example.com", It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ResolveAsync_LocalHost_SkipsDoh_UsesSystemOnly()
+    {
+        // Arrange — LAN names can only be answered by system DNS; DoH has no
+        // record source for them, so it must never be consulted.
+        var prefs = new Mock<IDnsPreferencesStore>();
+        prefs.Setup(p => p.LoadDnsOverHttpsFallbackEnabled()).Returns(true);
+        var doh = new Mock<IDnsOverHttpsClient>(MockBehavior.Strict);
         var sut = new SystemThenDohHostNameResolver(prefs.Object, doh.Object);
 
         // Act
         var addresses = await sut.ResolveAsync("localhost");
 
-        // Assert — system DNS still resolves loopback after DoH miss
+        // Assert — system DNS answered loopback; strict DoH mock proves no call
         Assert.NotEmpty(addresses);
         doh.Verify(
-            d => d.ResolveAsync("localhost", It.IsAny<CancellationToken>()),
-            Times.Once);
+            d => d.ResolveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Theory]
+    [InlineData("router.local")]
+    [InlineData("printer.some.local")]
+    public async Task ResolveAsync_UnresolvableLocalHost_SkipsDoh_AndFails(string host)
+    {
+        // Arrange — names only a local resolver could know; DoH must still skip them
+        var prefs = new Mock<IDnsPreferencesStore>();
+        prefs.Setup(p => p.LoadDnsOverHttpsFallbackEnabled()).Returns(true);
+        var doh = new Mock<IDnsOverHttpsClient>(MockBehavior.Strict);
+        var sut = new SystemThenDohHostNameResolver(prefs.Object, doh.Object);
+
+        // Act
+        var ex = await Assert.ThrowsAnyAsync<SocketException>(() => sut.ResolveAsync(host));
+
+        // Assert — surfaced a DNS failure, without ever asking DoH
+        Assert.NotNull(ex);
+        doh.Verify(
+            d => d.ResolveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
     }
 
     [Fact]

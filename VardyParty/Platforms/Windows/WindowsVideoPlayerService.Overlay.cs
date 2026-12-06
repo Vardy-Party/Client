@@ -12,6 +12,47 @@ namespace VardyParty.Platforms.Windows
     {
         private sealed partial class PlayerSession
         {
+            /// <summary>
+            /// VPN state for the video-info overlay ("VPN: On/Off"). Null when the
+            /// coordinator cannot be resolved — the overlay then omits the line.
+            /// </summary>
+            private static bool? ReadVpnEnabled()
+            {
+                try
+                {
+                    var vpn = VardyParty.AppServiceProvider.ServiceProvider
+                        ?.GetService(typeof(VardyParty.Ports.IVpnCoordinator))
+                        as VardyParty.Ports.IVpnCoordinator;
+                    return vpn?.Enabled;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            private static VardyParty.Ports.IGeoLocationProbe? ResolveGeoProbe()
+            {
+                try
+                {
+                    return VardyParty.AppServiceProvider.ServiceProvider
+                        ?.GetService(typeof(VardyParty.Ports.IGeoLocationProbe))
+                        as VardyParty.Ports.IGeoLocationProbe;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            private static string? ReadGeoLabel() => ResolveGeoProbe()?.Current?.Label;
+
+            private static VardyParty.Ports.IVpnExitDescriber? ResolveVpnExitDescriber() =>
+                VardyParty.AppServiceProvider.VpnExitDescriber;
+
+            /// <summary>One read per overlay so the device and exit lines come from the same snapshot.</summary>
+            private static VardyParty.Ports.VpnExitDescription? ReadVpnExit() => ResolveVpnExitDescriber()?.Current;
+
             private void UpdateInfo()
             {
                 MainThread.BeginInvokeOnMainThread(() =>
@@ -50,6 +91,7 @@ namespace VardyParty.Platforms.Windows
                     var measured = pictureSizeSettler.Published is { } size
                         ? $"{size.Width}x{size.Height}"
                         : null;
+                    var vpnExit = ReadVpnExit();
                     var overlay = new PlayerOverlayInfo
                     {
                         Index = streamIndex,
@@ -68,7 +110,11 @@ namespace VardyParty.Platforms.Windows
                         // Live HLS leaves BufferingProgress at 0 while playing — use ranges.
                         BufferPercent = ReadPlaybackBufferPercent(session),
                         M3u8Url = currentPlaybackUrl,
-                        RefererUrl = _refererUrl
+                        RefererUrl = _refererUrl,
+                        VpnEnabled = ReadVpnEnabled(),
+                        Location = ReadGeoLabel(),
+                        VpnDevice = vpnExit?.DeviceName,
+                        VpnExit = vpnExit?.ExitLabel
                     };
 
                     var model = PlayerChromeText.FromPlayback(
@@ -300,6 +346,7 @@ namespace VardyParty.Platforms.Windows
                     nativeWindow.Content = playerGrid;
                 playerOverlayAttached = true;
                 if (matchEventHandler == null) InitializeMatchToastOverlay();
+                InitializeVpnReconnectToastOverlay();
                 _host._logger.LogInformation("Player grid set as window content");
             }
 
@@ -312,6 +359,7 @@ namespace VardyParty.Platforms.Windows
                     nativeWindow.Content = restored;
                 }
 
+                TeardownVpnReconnectToastOverlay();
                 TeardownMatchToastOverlay();
                 playerOverlayAttached = false;
             }
@@ -419,6 +467,9 @@ namespace VardyParty.Platforms.Windows
                 streamInfoHideTimer?.Stop();
                 streamInfoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Collapsed;
                 infoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
+                // Kick the geo probe; the Updated handler re-runs UpdateInfo when it lands.
+                _ = ResolveGeoProbe()?.EnsureFreshAsync();
+                _ = ResolveVpnExitDescriber()?.EnsureFreshAsync();
                 UpdateInfo();
                 RefreshDismissSurface();
                 try { playerGrid.Focus(Microsoft.UI.Xaml.FocusState.Programmatic); } catch { }
@@ -452,10 +503,40 @@ namespace VardyParty.Platforms.Windows
                     reportStatusText.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
                 }
 
+                ApplyMenuButtonChrome();
                 ApplyNextButtonChrome();
                 ApplyStreamToastHoldVisuals();
                 SyncScoresTickerFromChrome();
                 RefreshDismissSurface();
+            }
+
+            private void ApplyMenuButtonChrome()
+            {
+                if (menuButton is null || menuPanel is null || menuButtonHotZone is null) return;
+                menuButton.Opacity = chrome.IsMenuVisible || isPointerNearMenuButton ? 1 : 0;
+                // Open menu must sit above the 120×120 hot zone (same z otherwise later
+                // children win hits and Video Info / Scores under the zone stay dead).
+                Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(menuPanel, chrome.IsMenuVisible ? 120 : 110);
+                Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(menuButtonHotZone, 110);
+            }
+
+            private void ShowMenuButtonChrome()
+            {
+                if (menuButton is null) return;
+                menuButton.Opacity = 1;
+            }
+
+            private void HideMenuButtonChrome()
+            {
+                if (menuButton is null) return;
+                // Keep the affordance while the menu is open (same idea as Next forced-visible).
+                if (chrome.IsMenuVisible)
+                {
+                    menuButton.Opacity = 1;
+                    return;
+                }
+
+                menuButton.Opacity = 0;
             }
 
             private void SyncChromeContentStateFromPlayback()
@@ -621,6 +702,7 @@ namespace VardyParty.Platforms.Windows
                         ? $"{settled.Width}x{settled.Height}"
                         : null;
 
+                    var vpnExit = ReadVpnExit();
                     var overlay = new PlayerOverlayInfo
                     {
                         Index = index,
@@ -629,7 +711,11 @@ namespace VardyParty.Platforms.Windows
                         SourceLabel = current?.Stream?.CatalogSourceBadgeLabel,
                         Resolution = measured,
                         ProbedResolution = current?.Health?.GetProbedResolution(),
-                        Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current?.Stream)
+                        Title = PlayerOverlayFormatter.ResolveChipOrChannelLabel(current?.Stream),
+                        VpnEnabled = ReadVpnEnabled(),
+                        Location = ReadGeoLabel(),
+                        VpnDevice = vpnExit?.DeviceName,
+                        VpnExit = vpnExit?.ExitLabel
                     };
                     chrome.ApplyOverlayInfo(overlay, streamSwitchInProgress);
                     chrome.NotifyHealthyCount(total);

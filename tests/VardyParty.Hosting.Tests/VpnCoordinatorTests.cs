@@ -1,0 +1,4683 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Xunit;
+using AutoFixture;
+using AutoFixture.AutoMoq;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
+using VardyParty.Hosting;
+using VardyParty.Ports;
+using VardyParty.TestSupport;
+
+namespace VardyParty.Hosting.Tests;
+
+public sealed class VpnCoordinatorTests
+{
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
+    [Fact]
+    public async Task SupplyProfile_StoresBeforeEnable_AndDoesNotEchoTheKey()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var order = new List<string>();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("store"))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .Callback(() => order.Add("enable"))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("ready"))
+            .ReturnsAsync(true);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), "http://192.0.2.10:8756", It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("listen"))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        exit.Setup(e => e.UseToken("tunnel-token")).Callback(() => order.Add("token"));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("carrier"))
+            .Returns(Task.CompletedTask);
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("wireproxy"))
+            .Returns(Task.CompletedTask);
+        var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            carrier.Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.Equal(["wireproxy", "listen", "store", "enable", "token", "carrier", "ready"], order);
+        Assert.True(order.IndexOf("carrier") < order.IndexOf("ready"));
+        Assert.True(sut.Enabled);
+        Assert.DoesNotContain(secret, sut.Status, StringComparison.Ordinal);
+        directory.Verify(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()), Times.Once);
+        exit.Verify(e => e.UseToken("tunnel-token"), Times.Once);
+        carrier.Verify(c => c.StartAsync(It.Is<VpnCarrierRequest>(r => r.TunnelToken == "tunnel-token" && r.ListenHost == "192.0.2.20"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenExitReadyIsFalse_KeepsTheOwnTunnelOn()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        // Keep the async self-test from overwriting the startup error status.
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) => HangSelfTestAsync(ct));
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert — local-service could not use this device as its exit, so
+        // that role is dropped (DisableAsync), but this device's own tunnel
+        // is up and Use VPN stays on; the poll retries the attach.
+        Assert.True(sut.Enabled);
+        Assert.StartsWith("VPN is on (this device).", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain(secret, sut.Status, StringComparison.Ordinal);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTheTunnelProgramIsMissing_DoesNotStoreOrEnable()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("The WireGuard tunnel program was not found."));
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Equal("The WireGuard tunnel program was not found.", sut.Status);
+        Assert.DoesNotContain(secret, sut.Status, StringComparison.Ordinal);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        directory.Verify(d => d.MarkReadyAsync(It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenAnotherClientHoldsTheLiveExit_AdoptsWithoutStartingWireGuard()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var live = new VpnSnapshot(
+            true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-2");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(live);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.True(sut.Enabled);
+        Assert.Contains("Blue Heron", sut.Status, StringComparison.Ordinal);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
+        carrier.Verify(
+            c => c.StartAsync(
+                It.Is<VpnCarrierRequest>(r => r.TunnelToken == "tunnel-token" && r.ListenHost == "192.0.2.20"),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AfterStartupFailure_PreservesErrorStatusUntilDisabled()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("The WireGuard tunnel program stopped."));
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Equal("The WireGuard tunnel program stopped.", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenLocalServiceReleasesTheOwnersClaim_KeepsTheTunnelAndTheSwitchOn()
+    {
+        // Arrange — this device owns the exit and plays through its own
+        // WireGuard tunnel. local-service restarts / releases our claim and
+        // reports VPN disabled (the 5 Dec 2026 TV drop).
+        var ctx = await SupplyExitAsync();
+        var ownRoute = ctx.Transport.CurrentDialer;
+        ctx.Exit.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Carrier.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — only the local-service exit role ends.
+        Assert.True(ctx.Sut.Enabled);
+        Assert.StartsWith("VPN is on (this device).", ctx.Sut.Status, StringComparison.Ordinal);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
+        ctx.Carrier.Verify(c => c.StopAsync(), Times.Once);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+    }
+
+    [Fact]
+    public async Task Refresh_AfterLocalServiceReleasedTheClaim_ReattachesWithoutRestartingTheTunnel()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        await ctx.Sut.RefreshAsync();
+        ctx.Directory.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act — the next poll tick.
+        time.Advance(TimeSpan.FromSeconds(5));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — stored and enabled again as a normal (non-takeover) claim.
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
+        ctx.Directory.Verify(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()), Times.Once);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.True(ctx.Sut.Enabled);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenLocalServiceIsMissing_KeepsTheOwnersTunnelAndTheSwitchOn()
+    {
+        // Arrange — local-service is no longer discovered (null snapshot).
+        var ctx = await SupplyExitAsync();
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((VpnSnapshot?)null);
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenLocalServiceIsDown_KeepsTheOwnersTunnelAndTheSwitchOn()
+    {
+        // Arrange — local-service unreachable for several minutes (reboot).
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time);
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("connection refused"));
+
+        // Act
+        for (var tick = 0; tick < 60; tick++)
+        {
+            await ctx.Sut.RefreshAsync();
+            time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        // Assert
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheReattachFails_StaysOnTheOwnTunnelAndRetriesAfterTheBackoff()
+    {
+        // Arrange — claim released, then local-service rejects the re-attach.
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        await ctx.Sut.RefreshAsync();
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ThrowsAsync(new HttpRequestException("503"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act — one failing attach, then ticks inside the backoff.
+        await ctx.Sut.RefreshAsync();
+        time.Advance(TimeSpan.FromSeconds(30));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Once);
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+
+        // Act — past the backoff local-service accepts again.
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        time.Advance(VpnCoordinator.DeferredAttachRetry);
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTheLocalServiceAttachFails_KeepsTheOwnTunnelOn()
+    {
+        // Arrange — this device's tunnel starts; local-service rejects enable.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .ThrowsAsync(new IOException("local-service went away"));
+        // Keep the follow-up self-test from replacing the status under test.
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) => HangSelfTestAsync(ct));
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), "http://192.0.2.10:8756", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            time: new ManualTimeProvider());
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.True(sut.Enabled);
+        Assert.StartsWith("VPN is on (this device).", sut.Status, StringComparison.Ordinal);
+        tunnel.Verify(t => t.StopAsync(), Times.Once); // initial stop before start only
+        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAWatcherThatCanSupplySeesTheExitDisappear_BecomesTheExitAndStaysOn()
+    {
+        // Arrange — this device (can supply) watches another device's exit,
+        // then local-service reports the exit gone. Use VPN is per device.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Good Eel", "192.0.2.10:51820", "192.0.2.30", 40000, "their-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves("192.0.2.30", 40000, It.IsAny<string>())).Returns(true);
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), "http://192.0.2.10:8756", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(conf);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            carrier.Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            profileStore,
+            time: new ManualTimeProvider());
+        await sut.RefreshAsync();
+        Assert.True(sut.Enabled);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.True(sut.Enabled);
+        tunnel.Verify(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        directory.Verify(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), false), Times.Once);
+        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task Enabled_EveryChangeIsLoggedAtWarningWithItsReason()
+    {
+        // Arrange
+        var logger = new CapturingLogger();
+        var ctx = await SupplyExitAsync(logger: logger);
+
+        // Act
+        await ctx.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.Contains(logger.Warnings, w => w.StartsWith("VPN switched on:", StringComparison.Ordinal));
+        Assert.Contains(logger.Warnings, w => w.StartsWith("VPN switched off: turned off on this device", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false, null, null, null)]
+    [InlineData(true, "10.1.2.3", 4000, null)]
+    [InlineData(false, "10.1.2.3", 4000, "their-token")]
+    public async Task Refresh_WhenTheOwnerSeesAnEnabledClaimThatIsNotLive_KeepsItsTunnelRouteAndSwitch(
+        bool exitReady,
+        string? listenHost,
+        int? listenPort,
+        string? tunnelToken)
+    {
+        // Arrange — this device is the attached exit; local-service now shows
+        // an enabled claim that is not this device's and is not a live exit
+        // (not ready, or no listen address / token yet). Nothing can be
+        // displacing this device's traffic, so its own tunnel stays.
+        var ctx = await SupplyExitAsync();
+        var ownRoute = ctx.Transport.CurrentDialer;
+        ctx.Exit.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, exitReady, "Blue Heron", "192.0.2.10:51820", listenHost, listenPort, tunnelToken, ExitCertSha256: tunnelToken is null ? null : TestPin));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — only the local-service exit role is dropped.
+        Assert.True(ctx.Sut.Enabled);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.StartsWith("VPN is on (this device).", ctx.Sut.Status, StringComparison.Ordinal);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAnotherDeviceHoldsALiveExitOnADifferentPort_StandsDownAndRoutesThroughIt()
+    {
+        // Arrange — another device runs the live exit now (ready, listen
+        // address and token). One key, one session: this device must stop
+        // its own tunnel and use that exit.
+        var ctx = await SupplyExitAsync();
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.20", 48800, "their-token", ExitCertSha256: TestPin));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
+        Assert.IsType<RemoteExitProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.True(ctx.Sut.Enabled);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.Equal("VPN is on. Exit is Red Kite.", ctx.Sut.Status);
+        ctx.Carrier.Verify(
+            c => c.StartAsync(
+                It.Is<VpnCarrierRequest>(r => r.ListenHost == "192.0.2.20" && r.ListenPort == 48800 && r.TunnelToken == "their-token"),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheOwnerIsDisplacedByALiveExitItCannotReach_StaysBlockedNeverDirect()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Exit.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("exit unreachable"));
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "10.1.2.3", 4000, "their-token", ExitCertSha256: TestPin));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — this device's tunnel is stopped (one key, one session) and
+        // traffic stays blocked until the new exit can be reached.
+        Assert.True(ctx.Sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
+        ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
+        Assert.IsType<FailClosedDialer>(ctx.Transport.CurrentDialer);
+        await Assert.ThrowsAsync<IOException>(() => ctx.Transport.ConnectAsync("streams.example.com", 443, CancellationToken.None));
+        ctx.Sut.Dispose();
+    }
+
+
+
+    [Fact]
+    public async Task Refresh_WhenTheExitDeviceDirectoryBlips_KeepsTheTunnelDialer()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        var before = ctx.Transport.CurrentDialer;
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — the exit's own tunnel keeps serving; only the status changes.
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Same(before, ctx.Transport.CurrentDialer);
+        Assert.True(ctx.Sut.Enabled);
+        Assert.Contains("(retrying)", ctx.Sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheExitSocketIsHealthy_DoesNotOpenItAgain()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Carrier.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(true);
+        ctx.Carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(true);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Directory.Verify(d => d.MarkReadyAsync(It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheExitIsNotReady_ConnectsAgainBeforeReady()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Carrier.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        ctx.Directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Carrier.Verify(c => c.StartAsync(It.Is<VpnCarrierRequest>(r => r.TunnelToken == "tunnel-token"), It.IsAny<CancellationToken>()), Times.Once);
+        ctx.Directory.Verify(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenThisDeviceIsNotTheExit_OpensTheCarrierOnce()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var starts = 0;
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => starts++)
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(() => starts > 0);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(() => starts > 0);
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.RefreshAsync();
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(1, starts);
+        Assert.True(sut.Enabled);
+        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheTunnelTokenIsMissing_AndNeverAdopted_StaysDirect()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — a device that never routed through the exit is not blocked.
+        Assert.False(transport.IsActive);
+        Assert.False(sut.Enabled);
+        Assert.Equal("VPN exit is not available.", sut.Status);
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheTokenDisappearsAfterAdoption_FailsClosed()
+    {
+        // Arrange
+        var (sut, transport, directory, carrier) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — the device routed through the exit, so it is blocked, not direct.
+        Assert.True(transport.IsActive);
+        Assert.True(sut.Enabled);
+        Assert.Equal("VPN is on. Waiting for a tunnel token; traffic is blocked.", sut.Status);
+        await Assert.ThrowsAsync<IOException>(() => transport.ConnectAsync("streams.example.com", 443, CancellationToken.None));
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AfterFailClosed_RestoresRouteOnNextCompleteSnapshot()
+    {
+        // Arrange
+        var (sut, transport, directory, carrier) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        Assert.True(sut.Enabled);
+        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenNeverAdoptedAndTheDirectoryThrows_StaysDirect()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — a never-adopted device is neither blocked nor marked on.
+        Assert.False(transport.IsActive);
+        Assert.False(sut.Enabled);
+        Assert.Equal("network unreachable", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAWatchingClientTurnsOff_MovesTheSwitch()
+    {
+        // Arrange
+        var enabled = true;
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => enabled
+                ? new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin)
+                : Snapshot(enabled: false, token: null));
+        var starts = 0;
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => starts++)
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(() => starts > 0);
+        carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>())).Returns(() => starts > 0);
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.RefreshAsync();
+        enabled = false;
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Equal("VPN is off. A profile is available to use.", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenVpnIsOff_AndNoProfileIsStored_SaysJustOff()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Equal("VPN is off.", sut.Status);
+    }
+
+    [Fact]
+    public void Dispose_StopsTheTunnelAndTheExit()
+    {
+        // Arrange
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        var sut = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            exit.Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        sut.Dispose();
+
+        // Assert
+        tunnel.Verify(t => t.StopAsync(), Times.Once);
+        exit.Verify(e => e.StopAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenThisDeviceCannotSupply_ProbesTheDirectory()
+    {
+        // Arrange
+        var (sut, transport, directory, carrier) = NewAdoptedWatcher();
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert — adopts the exit another device runs; never supplies.
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        directory.Verify(d => d.GetAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        carrier.Verify(c => c.StartAsync(It.Is<VpnCarrierRequest>(r => r.TunnelToken == "tunnel-token"), It.IsAny<CancellationToken>()), Times.Once);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenThisDeviceCannotSupply_AndNoProfileExists_ReportsNoProfileAvailable()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        var changed = 0;
+        sut.Changed += () => changed++;
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert — Changed is raised even though Enabled stayed false, so the
+        // two-way-bound switch resets.
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.Equal("No WireGuard profile available from the local-service.", sut.Status);
+        Assert.True(changed > 0);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenThisDeviceCannotSupply_AndNothingChanges_StillRaisesChanged()
+    {
+        // Arrange — the same outcome twice: the second probe moves neither
+        // Enabled nor Status, yet the switch must still be told.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance);
+        await sut.SetEnabledAsync(true);
+        var changed = 0;
+        sut.Changed += () => changed++;
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.Equal(1, changed);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenThisDeviceCannotSupply_AndAProfileIsStored_SaysNoDeviceIsSupplying()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Equal("A profile is stored but no device is supplying the exit.", sut.Status);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenThisDeviceCannotSupply_AndTheDirectoryErrors_ShowsTheDirectoryMessage()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.Equal("local-service was not found.", sut.Status);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenThisDeviceCannotSupply_StillRefuses()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync("[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n");
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Equal("This device cannot supply a WireGuard profile.", sut.Status);
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenAWatcherTurnsOff_DoesNotDisableTheSharedExit()
+    {
+        // Arrange — per-Client semantics: a watcher detaches only itself; the
+        // shared exit stays up for every other device.
+        var (sut, transport, directory, carrier) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        Assert.True(transport.IsActive);
+
+        // Act
+        await sut.SetEnabledAsync(false);
+
+        // Assert
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
+        Assert.False(transport.IsActive);
+        Assert.False(sut.Enabled);
+        Assert.Equal("VPN is off.", sut.Status);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenAWatcherTurnsOff_PersistsTheOptOut()
+    {
+        // Arrange
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var (sut, _, _, _) = NewAdoptedWatcher(prefs);
+        await sut.RefreshAsync();
+
+        // Act
+        await sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.False(prefs.LoadUseVpn());
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AfterOptOut_DoesNotReAdoptWhileTheExitIsUp()
+    {
+        // Arrange — the watcher opted out, but the exit is still advertising a
+        // complete enabled snapshot. Multiple polls must not re-adopt it.
+        var (sut, transport, directory, carrier) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        await sut.SetEnabledAsync(false);
+        directory.Invocations.Clear();
+        carrier.Invocations.Clear();
+
+        // Act
+        await sut.RefreshAsync();
+        await sut.RefreshAsync();
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.Equal("VPN is off. A profile is available to use.", sut.Status);
+        directory.Verify(d => d.GetAsync(It.IsAny<CancellationToken>()), Times.Exactly(3));
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetEnabled_True_WithSupplierAndStoredProfile_ReAdoptsLiveExitInsteadOfTakingOver()
+    {
+        // Arrange — a device that can supply (and already has its own stored
+        // profile) adopted another device's live exit, turned VPN off, then
+        // turned VPN back on. It must re-adopt rather than take over the exit.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(conf);
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("pc-2");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var opened = 0;
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => opened++)
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(() => opened > 0);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(() => opened > 0);
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            profileStore,
+            usePreferences: prefs);
+
+        await sut.RefreshAsync();
+        await sut.SetEnabledAsync(false);
+        directory.Invocations.Clear();
+        tunnel.Invocations.Clear();
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert — re-adopted the other device's exit; never supplied or took over.
+        Assert.True(sut.Enabled);
+        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SetEnabled_True_AfterOptOut_ReAdoptsAndClearsIt()
+    {
+        // Arrange
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var (sut, transport, _, _) = NewAdoptedWatcher(prefs);
+        await sut.RefreshAsync();
+        await sut.SetEnabledAsync(false);
+        Assert.False(prefs.LoadUseVpn());
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert — explicit ON re-adopts the still-live exit and clears the opt-out.
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.True(prefs.LoadUseVpn());
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheDevicePersistedOptOut_StaysOffAcrossRestart()
+    {
+        // Arrange — new process, remembered "off".
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        prefs.SaveUseVpn(false);
+        var (sut, transport, _, carrier) = NewAdoptedWatcher(prefs);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.Equal("VPN is off. A profile is available to use.", sut.Status);
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenTheExitOwnerTurnsOff_DisablesTheSharedExit()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetEnabledAsync(false);
+
+        // Assert — only the owner stops the shared exit.
+        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        Assert.False(ctx.Sut.Enabled);
+        Assert.Equal("VPN is off.", ctx.Sut.Status);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Disable_WhenTheServerDisableIsSlow_PublishesOffFirst()
+    {
+        // Arrange — the DoH row reads Enabled via Changed; it must flip before
+        // the slow local-service disable above completes.
+        var ctx = await SupplyExitAsync();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ctx.Directory.Setup(d => d.DisableAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => gate.Task);
+
+        // Act — start (do not await) the off: capture the held state, then finish.
+        var task = ctx.Sut.SetEnabledAsync(false);
+        var enabledWhileHeld = ctx.Sut.Enabled;
+        var statusWhileHeld = ctx.Sut.Status;
+        var completedWhileHeld = task.IsCompleted;
+        gate.SetResult();
+        await task;
+
+        // Assert
+        Assert.False(enabledWhileHeld);
+        Assert.Equal("VPN is off.", statusWhileHeld);
+        Assert.False(completedWhileHeld);
+        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        Assert.False(ctx.Sut.Enabled);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public void WireProxyConfig_AppendsALoopbackHttpProxy()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\nDNS = 100.64.0.0\n";
+
+        // Act
+        var ini = WireProxyConfig.Build(conf, 25345);
+
+        // Assert
+        Assert.Contains("BindAddress = 127.0.0.1:25345", ini, StringComparison.Ordinal);
+        Assert.Contains("DNS = 100.64.0.0", ini, StringComparison.Ordinal);
+        Assert.Contains(secret, ini, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WireProxyHost_WhenTheProgramIsMissing_DoesNotEchoTheProfile()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var sut = new WireProxyHost(Path.Combine(Path.GetTempPath(), "missing-wireproxy-" + Guid.NewGuid().ToString("N")));
+
+        // Act
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(conf, 25345, CancellationToken.None));
+
+        // Assert
+        Assert.Equal("The WireGuard tunnel program was not found.", error.Message);
+        Assert.DoesNotContain(secret, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WireProxyHost_BuildArguments_PassesSilentAndConfigFlags()
+    {
+        // Arrange
+        var configPath = Path.Combine(Path.GetTempPath(), "wireproxy.conf");
+
+        // Act
+        var args = WireProxyHost.BuildArguments(configPath);
+
+        // Assert
+        Assert.Equal(["-s", "-c", configPath], args);
+    }
+
+    [Fact]
+    public void RelayFrames_RoundTripAPayload()
+    {
+        // Arrange
+        var payload = Encoding.UTF8.GetBytes("playlist");
+
+        // Act
+        var frame = VpnRelayFrames.EncodeData(7, payload);
+        var decoded = VpnRelayFrames.TryDecodeData(frame, out var streamId, out var body);
+
+        // Assert
+        Assert.True(decoded);
+        Assert.Equal(7, streamId);
+        Assert.Equal(payload, body);
+    }
+
+    [Fact]
+    public async Task ExitProxy_RejectsABadToken_AndRelaysAnAuthorizedConnect()
+    {
+        // Arrange
+        var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "tunnel-token", dialer);
+        var endpoint = (IPEndPoint)proxy.LocalEndpoint;
+
+        // Act
+        var denied = await ConnectAsync(endpoint, "nope", "cdn.example", 443, proxy.CertSha256);
+        var allowed = await ConnectAsync(endpoint, "tunnel-token", "cdn.example", 443, proxy.CertSha256);
+        using var client = allowed.Client;
+        await allowed.Stream.WriteAsync(Encoding.ASCII.GetBytes("GET /live HTTP/1.1\r\n\r\n"));
+        using var accepted = await origin.AcceptTcpClientAsync();
+        var buffer = new byte[32];
+        var read = await accepted.GetStream().ReadAsync(buffer);
+
+        // Assert
+        Assert.StartsWith("HTTP/1.1 407", denied.Text, StringComparison.Ordinal);
+        Assert.StartsWith("HTTP/1.1 200", allowed.Text, StringComparison.Ordinal);
+        Assert.Equal("cdn.example", dialer.Host);
+        Assert.Equal(443, dialer.Port);
+        Assert.Contains("GET /live", Encoding.ASCII.GetString(buffer, 0, read), StringComparison.Ordinal);
+        origin.Stop();
+    }
+
+    [Fact]
+    public void ExitProxy_RejectsAnEmptyToken()
+    {
+        // Arrange
+        var header = "CONNECT cdn.example:443 HTTP/1.1\r\nProxy-Authorization: Bearer \r\n\r\n";
+
+        // Act
+        var allowed = VpnExitProxy.Authorized(header, "");
+
+        // Assert
+        Assert.False(allowed);
+    }
+
+    [Fact]
+    public async Task ExitProxy_RejectsUntilUseTokenThenAcceptsOnTheNextConnect()
+    {
+        // Arrange
+        var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "", dialer);
+        var endpoint = (IPEndPoint)proxy.LocalEndpoint;
+
+        // Act
+        var denied = await ConnectAsync(endpoint, "tunnel-token", "cdn.example", 443, proxy.CertSha256);
+        proxy.UseToken("tunnel-token");
+        var allowed = await ConnectAsync(endpoint, "tunnel-token", "cdn.example", 443, proxy.CertSha256);
+
+        // Assert
+        Assert.StartsWith("HTTP/1.1 407", denied.Text, StringComparison.Ordinal);
+        Assert.StartsWith("HTTP/1.1 200", allowed.Text, StringComparison.Ordinal);
+        origin.Stop();
+    }
+
+    [Fact]
+    public void LanAddress_SelectsTheInterfaceTowardTheLocalService()
+    {
+        // Arrange
+        var firstDnsAnswer = IPAddress.Parse("172.16.5.5");
+        var towardService = IPAddress.Parse("192.168.10.20");
+        var routes = new StubRoute(towardService);
+        var sut = new RoutedLanAddress(routes);
+
+        // Act
+        var selected = sut.Select("http://192.0.2.10:8756");
+
+        // Assert
+        Assert.Equal("192.168.10.20", selected);
+        Assert.NotEqual(firstDnsAnswer.ToString(), selected);
+        Assert.Equal(IPAddress.Parse("192.0.2.10"), routes.Remote);
+    }
+
+    [Fact]
+    public void LanAddress_WhenTheRouteItselfIsPrivate_UsesThatAddress()
+    {
+        // Arrange
+        var sut = new RoutedLanAddress(new StubRoute(IPAddress.Parse("172.16.5.5")));
+
+        // Act
+        var selected = sut.Select("http://192.0.2.10:8756");
+
+        // Assert
+        Assert.Equal("172.16.5.5", selected);
+    }
+
+    [Fact]
+    public void LanAddress_WhenTheRouteIsNotPrivate_FailsBeforeEnable()
+    {
+        // Arrange
+        var sut = new RoutedLanAddress(new StubRoute(IPAddress.Parse("203.0.113.8")));
+
+        // Act
+        var error = Assert.Throws<InvalidOperationException>(() => sut.Select("http://192.0.2.10:8756"));
+
+        // Assert
+        Assert.Equal(RoutedLanAddress.MissingMessage, error.Message);
+    }
+
+    [Theory]
+    [InlineData("10.1.2.3", true)]
+    [InlineData("172.16.5.5", true)]
+    [InlineData("172.31.255.255", true)]
+    [InlineData("172.15.5.5", false)]
+    [InlineData("172.32.0.1", false)]
+    [InlineData("192.168.10.20", true)]
+    [InlineData("192.169.1.1", false)]
+    [InlineData("169.254.1.1", false)]
+    [InlineData("203.0.113.8", false)]
+    [InlineData("127.0.0.1", false)]
+    public void LanAddress_AcceptsOnlyTheRangesTheExitMayAdvertise(string text, bool accepted)
+    {
+        // Arrange
+        var address = IPAddress.Parse(text);
+
+        // Act
+        var result = RoutedLanAddress.IsPrivateV4(address);
+
+        // Assert
+        Assert.Equal(accepted, result);
+    }
+
+    [Fact]
+    public async Task SendGate_SerializesOverlappingSends()
+    {
+        // Arrange
+        using var gate = new VpnSocketSendGate();
+        var current = 0;
+        var max = 0;
+
+        async Task Send()
+        {
+            await gate.RunAsync(async () =>
+            {
+                var now = Interlocked.Increment(ref current);
+                max = Math.Max(max, now);
+                await Task.Delay(30);
+                Interlocked.Decrement(ref current);
+            }, CancellationToken.None);
+        }
+
+        // Act
+        await Task.WhenAll(Send(), Send());
+
+        // Assert
+        Assert.Equal(1, max);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WithoutLocalService_RunsStandaloneAndActivatesClientTransport()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var transport = new VpnClientTransport();
+        var profileStore = new InMemoryVpnProfileStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            profileStore);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.Equal("VPN is on (this device).", sut.Status);
+        Assert.Equal(conf, await profileStore.LoadAsync());
+        tunnel.Verify(t => t.StopAsync(), Times.Once); // initial stop before start only
+    }
+
+    [Fact]
+    public async Task Refresh_WhenDirectoryRefreshThrows_KeepsLastRemoteRoute()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(true);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        await sut.RefreshAsync();
+
+        // Assert — a transient directory error keeps the last route and keeps
+        // traffic tunneling; it never drops to a direct connection.
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.Contains("(retrying)", sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Refresh_StandaloneDevice_DoesNotTakeOverLiveExitAndStandsDownForIt()
+    {
+        // Arrange — the device supplied standalone when no service was up,
+        // then a service appears whose directory already has a live exit.
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+        await sut.SupplyProfileAsync(conf);
+        Assert.Equal("VPN is on (this device).", sut.Status);
+
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        tunnel.Invocations.Clear();
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — no takeover of the existing exit, and (one key, one
+        // session) a device that does not keep the key stops its own tunnel
+        // and routes through the live exit instead.
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        tunnel.Verify(t => t.StopAsync(), Times.Once);
+        Assert.NotEqual("VPN is on (this device).", sut.Status);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenClaimedNotReady_WaitsFailClosedWithoutTakeover()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Good Eel", "192.0.2.10:51820", "192.0.2.20", 48732, "old-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        var time = new ManualTimeProvider();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            time: time);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert — within grace: watcher only, no store/enable takeover.
+        Assert.True(sut.Enabled);
+        Assert.Contains("not ready", sut.Status, StringComparison.OrdinalIgnoreCase);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenStaleClaimPastGrace_TakeoverEnablesAsExit()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Good Eel", "192.0.2.10:51820", "192.0.2.20", 48732, "old-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>())).ReturnsAsync(conf);
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, "Good Eel", "192.0.2.10:51820", null, null, null));
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "new-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.MarkReadyAsync(true, "new-token", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var time = new ManualTimeProvider();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: new InMemoryVpnProfileStore(),
+            time: time);
+        await sut.SupplyProfileAsync(conf);
+        time.Advance(VpnCoordinator.StaleClaimGrace + TimeSpan.FromSeconds(1));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        directory.Verify(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), true), Times.Once);
+        directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
+        Assert.True(sut.Enabled);
+        Assert.Contains("Blue Heron", sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenLiveExitReady_DoesNotTakeover()
+    {
+        // Arrange — enabled + ready must never be stolen by a CanSupply poll.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(true);
+        var time = new ManualTimeProvider();
+        time.Advance(VpnCoordinator.StaleClaimGrace + TimeSpan.FromMinutes(5));
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            time: time);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        Assert.True(sut.Enabled);
+    }
+
+    [Fact]
+    public async Task FailClosedDialer_RefusesConnectionsButIsActive()
+    {
+        // Arrange
+        var transport = new VpnClientTransport();
+
+        // Act
+        transport.Use(FailClosedDialer.Instance);
+
+        // Assert
+        Assert.True(transport.IsActive);
+        await Assert.ThrowsAsync<IOException>(() => transport.ConnectAsync("streams.example.com", 443, CancellationToken.None));
+        transport.Clear();
+        Assert.False(transport.IsActive);
+    }
+
+    [Fact]
+    public async Task Refresh_AfterFailClosed_RestoresRouteOnNextSuccess()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(true);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        await sut.RefreshAsync();
+
+        // Assert — the transient error must not permanently replace the
+        // working route with the blocking dialer.
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_AfterDisable_DirectoryErrorStaysDirect()
+    {
+        // Arrange — user turned VPN off after having been a watcher;
+        // the directory then errors. The fail-closed branch must not
+        // reinstall itself and block a device that wants VPN off.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        await sut.RefreshAsync();
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        await sut.SetEnabledAsync(false);
+        Assert.False(transport.IsActive);
+
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+    }
+
+    [Fact]
+    public async Task Start_WhenTheFirstPollTimesOut_PollsAgain()
+    {
+        // Arrange — an HttpClient timeout surfaces as TaskCanceledException
+        // while the app is not closing; it must not end the poll loop.
+        var calls = 0;
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => Interlocked.Increment(ref calls) == 1
+                ? Task.FromException<VpnSnapshot?>(new TaskCanceledException("timed out"))
+                : Task.FromResult<VpnSnapshot?>(Snapshot(enabled: false, token: null)));
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            pollInterval: TimeSpan.FromMilliseconds(20));
+
+        // Act
+        sut.Start();
+        for (var i = 0; i < 250 && Volatile.Read(ref calls) < 3; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        // Assert — the loop survived the first tick and kept polling.
+        Assert.True(Volatile.Read(ref calls) >= 3);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTunnelExitsUnexpectedly_RestartsIt()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var starts = 0;
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Callback(() => Interlocked.Increment(ref starts))
+            .Returns(Task.CompletedTask);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+        await sut.SupplyProfileAsync(conf);
+        Assert.Equal(1, starts);
+
+        // Act
+        tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        for (var i = 0; i < 250 && Volatile.Read(ref starts) < 2; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        // Assert — the coordinator restarted the dead tunnel program.
+        Assert.Equal(2, starts);
+        Assert.True(sut.Enabled);
+        Assert.Equal("VPN is on (this device).", sut.Status);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenProfileIsStored_ReconnectsWithoutPrompting()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(conf); var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var transport = new VpnClientTransport();
+        var prompted = false;
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            profileStore);
+        sut.ProfileRequested += () => prompted = true;
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.False(prompted);
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        tunnel.Verify(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenDeviceStoreIsEmpty_FetchesServiceProfileAndSupplies()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var profileStore = new InMemoryVpnProfileStore();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(conf);
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.True(sut.Enabled);
+        tunnel.Verify(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal(conf, await profileStore.LoadAsync());
+        directory.Verify(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenPromptIsDisabledAndNoProfileExists_DoesNotAskForAProfile()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+        var profileStore = new InMemoryVpnProfileStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true, false),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+        var prompted = false;
+        sut.ProfileRequested += () => prompted = true;
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.False(prompted);
+        Assert.Equal("No WireGuard profile available from the local-service.", sut.Status);
+        Assert.False(sut.Enabled);
+        Assert.Null(await profileStore.LoadAsync());
+    }
+
+    [Fact]
+    public async Task Refresh_WhenExitNotReady_RunsSelfTestAndSurfacesFailedHop()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("viewer-self-test");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, false)
+                .With(r => r.ViaVpn, false)
+                .With(r => r.FailedHop, "exit.ready")
+                .With(r => r.Error, "exit owner has not marked the tunnel ready (or the owner tunnel dropped)")
+                .With(r => r.Ip, (string?)null)
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("vpn.enabled", true, null),
+                    new VpnSelfTestHop("exit.ready", false, "exit owner has not marked the tunnel ready (or the owner tunnel dropped)")
+                ])
+                .Create());
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            // TV-style: no picker, so self-test is allowed without a local conf.
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.RefreshAsync();
+        await WaitForAsync(() => sut.Status.Contains("self-test failed at exit.ready", StringComparison.Ordinal), TimeSpan.FromSeconds(3));
+
+        // Assert
+        Assert.Contains("self-test failed at exit.ready", sut.Status, StringComparison.Ordinal);
+        Assert.Contains("exit owner has not marked the tunnel ready", sut.Status, StringComparison.Ordinal);
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenStartupFails_RunsSelfTestWithViaVpnMapping()
+    {
+        // Arrange — full Mullvad conf so conf.local passes and the service hop is shown.
+        var privateKey = Convert.ToBase64String(new byte[32]);
+        var publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray());
+        var conf = $"""
+            [Interface]
+            # Device: Blue Heron
+            PrivateKey = {privateKey}
+            Address = 10.64.0.2/32
+            DNS = 100.64.0.0
+
+            [Peer]
+            PublicKey = {publicKey}
+            AllowedIPs = 0.0.0.0/0,::0/0
+            Endpoint = 192.0.2.10:51820
+            """;
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service rejected the profile."));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, false)
+                .With(r => r.ViaVpn, true)
+                .With(r => r.FailedHop, "egress.probe")
+                .With(r => r.Error, "tunnel CONNECT to probe.example failed (proxy 502)")
+                .With(r => r.Ip, (string?)null)
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("conf.valid", true, "Blue Heron 192.0.2.10:51820"),
+                    new VpnSelfTestHop("proxy.open", true, "http://127.0.0.1:9"),
+                    new VpnSelfTestHop("egress.probe", false, "tunnel CONNECT to probe.example failed (proxy 502)")
+                ])
+                .Create());
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+        await WaitForAsync(() => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal), TimeSpan.FromSeconds(3));
+
+        // Assert
+        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+        Assert.Contains("proxy was open", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("PrivateKey", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateKey, sut.Status, StringComparison.Ordinal);
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenLocalConfIsIncomplete_SelfTestNamesConfLocal()
+    {
+        // Arrange — only a PrivateKey line: conf.local must fail before trusting the service.
+        var privateKey = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + privateKey + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service rejected the profile."));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, true)
+                .With(r => r.ViaVpn, true)
+                .With(r => r.FailedHop, (string?)null)
+                .With(r => r.Error, (string?)null)
+                .With(r => r.Ip, "203.0.113.50")
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)[new VpnSelfTestHop("egress.probe", true, null)])
+                .Create());
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+        await WaitForAsync(() => sut.Status.Contains("self-test failed at conf.local", StringComparison.Ordinal), TimeSpan.FromSeconds(3));
+
+        // Assert
+        Assert.Contains("self-test failed at conf.local", sut.Status, StringComparison.Ordinal);
+        Assert.Contains("no [Peer] section", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateKey, sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("PrivateKey = " + privateKey, sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SetEnabled_WhenNoConfAndPickerAllowed_KeepsChooseProfileStatusNotSelfTestHop()
+    {
+        // Arrange — #187: empty conf must not become tunnel.connected from self-test.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, false)
+                .With(r => r.ViaVpn, false)
+                .With(r => r.FailedHop, "tunnel.connected")
+                .With(r => r.Error, "this client's VPN tunnel websocket is not connected")
+                .With(r => r.Ip, (string?)null)
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("tunnel.connected", false, "this client's VPN tunnel websocket is not connected")
+                ])
+                .Create());
+        var profileStore = new InMemoryVpnProfileStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true, canPromptForProfile: true),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+        var prompted = false;
+        sut.ProfileRequested += () => prompted = true;
+
+        // Act
+        await sut.SetEnabledAsync(true);
+        await Task.Delay(200);
+
+        // Assert
+        Assert.True(prompted);
+        Assert.Equal("Choose a WireGuard profile.", sut.Status);
+        Assert.DoesNotContain("tunnel.connected", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("self-test", sut.Status, StringComparison.OrdinalIgnoreCase);
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_WhileVpnWanted_SurfacesFailureAndRunsSelfTest()
+    {
+        // Arrange — CONNECT timeout must not stay hidden behind a later HTTP retry.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.30:5080/");
+        directory.SetupGet(d => d.ConnectionId).Returns("conn-1");
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, false)
+                .With(r => r.ViaVpn, false)
+                .With(r => r.FailedHop, "egress.probe")
+                .With(r => r.Error, "tunnel CONNECT to probe.example failed (proxy 502)")
+                .With(r => r.Ip, (string?)null)
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("egress.probe", false, "tunnel CONNECT to probe.example failed (proxy 502)")
+                ])
+                .Create());
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>())).Returns(true);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport,
+            profileStore: new InMemoryVpnProfileStore());
+        await sut.SetEnabledAsync(true);
+        // Adopt installed a real dialer — swap in a throwing one for the CONNECT fault.
+        transport.Use(new ThrowingDialer(new TimeoutException("CONNECT timed out")));
+
+        // Act — repeated failed dials while Use VPN is wanted (HTTP may still
+        // retry later). The debounce needs ConnectFailureThreshold in a row.
+        for (var i = 0; i < VpnCoordinator.ConnectFailureThreshold; i++)
+        {
+            try
+            {
+                await transport.ConnectAsync("api.example", 443, CancellationToken.None);
+            }
+            catch (TimeoutException)
+            {
+                // Expected — the failure path under test.
+            }
+        }
+
+        // Assert — chip leaves Connected; status may already be the self-test
+        // result (async race with the interim "VPN CONNECT failed … diagnosing…" line).
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        await WaitForAsync(
+            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal)
+                || sut.Status.Contains("VPN CONNECT failed", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+        await WaitForAsync(
+            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+
+        // Healthy directory poll must not paint "Exit is Blue Heron" over the fault.
+        await sut.RefreshAsync();
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        Assert.DoesNotContain("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
+        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+
+        // A second healthy poll still leaves the diagnostic readable.
+        await sut.RefreshAsync();
+        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+
+        // A later successful dial clears the sticky fault and releases held Status.
+        transport.Use(new SucceedingDialer());
+        await using var _ = await transport.ConnectAsync("api.example", 443, CancellationToken.None);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.DoesNotContain("self-test failed", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
+        Assert.StartsWith("VPN is on", sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_Once_StaysConnectedAndKeepsStatus()
+    {
+        // Arrange — 5 Dec 20:21: one "tunnel closed before completing CONNECT"
+        // flipped the TV to Reconnecting although the HTTP retry was fine.
+        var time = new ManualTimeProvider();
+        var (sut, transport, directory) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        var statusBefore = sut.Status;
+
+        // Act
+        await FailDialsAsync(transport, 1);
+        await WaitForSelfTestToSettleAsync(directory);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.Equal(statusBefore, sut.Status);
+        Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_ThresholdWithinWindow_LatchesReconnecting()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var (sut, transport, directory) = await NewConnectedWatcherAsync(time, OkSelfTest());
+
+        // Act — threshold failures, each just inside the window of the first.
+        var step = TimeSpan.FromTicks(VpnCoordinator.ConnectFailureWindow.Ticks / VpnCoordinator.ConnectFailureThreshold);
+        for (var i = 0; i < VpnCoordinator.ConnectFailureThreshold; i++)
+        {
+            await FailDialsAsync(transport, 1);
+            time.Advance(step);
+        }
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        await WaitForSelfTestToSettleAsync(directory);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_SpreadBeyondWindow_StaysConnected()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var (sut, transport, directory) = await NewConnectedWatcherAsync(time, OkSelfTest());
+
+        // Act — threshold-1 failures, window expires, then one more.
+        await FailDialsAsync(transport, VpnCoordinator.ConnectFailureThreshold - 1);
+        time.Advance(VpnCoordinator.ConnectFailureWindow + TimeSpan.FromSeconds(1));
+        await FailDialsAsync(transport, 1);
+        await WaitForSelfTestToSettleAsync(directory);
+
+        // Assert — the old failures aged out, so the count restarted at 1.
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_SuccessfulDialInBetween_ResetsTheCount()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var (sut, transport, directory) = await NewConnectedWatcherAsync(time, OkSelfTest());
+
+        // Act — threshold-1 failures, a successful retry, threshold-1 failures.
+        await FailDialsAsync(transport, VpnCoordinator.ConnectFailureThreshold - 1);
+        transport.Use(new SucceedingDialer());
+        await using (await transport.ConnectAsync("api.example", 443, CancellationToken.None))
+        {
+        }
+
+        await FailDialsAsync(transport, VpnCoordinator.ConnectFailureThreshold - 1);
+        await WaitForSelfTestToSettleAsync(directory);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_OnceWithFailedHealthProbe_LatchesReconnecting()
+    {
+        // Arrange — the quiet probe proves the tunnel path is broken.
+        var time = new ManualTimeProvider();
+        var broken = new VpnSelfTestReport(
+            false,
+            false,
+            "egress.probe",
+            "tunnel CONNECT to probe.example failed (proxy 502)",
+            null,
+            null,
+            null,
+            null,
+            [new VpnSelfTestHop("egress.probe", false, "tunnel CONNECT to probe.example failed (proxy 502)")]);
+        var (sut, transport, _) = await NewConnectedWatcherAsync(time, broken);
+
+        // Act
+        await FailDialsAsync(transport, 1);
+
+        // Assert
+        await WaitForAsync(() => sut.ConnectionState == VpnConnectionState.Reconnecting, TimeSpan.FromSeconds(3));
+        await WaitForAsync(
+            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+        sut.Dispose();
+    }
+
+    private static VpnSelfTestReport OkSelfTest() =>
+        new(true, true, null, null, "203.0.113.50", null, null, null, [new VpnSelfTestHop("egress.probe", true, "203.0.113.50")]);
+
+    private async Task<(VpnCoordinator Sut, VpnClientTransport Transport, Mock<IVpnDirectory> Directory)> NewConnectedWatcherAsync(
+        TimeProvider time,
+        VpnSelfTestReport selfTest)
+    {
+        var directory = new Mock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.30:5080/");
+        directory.SetupGet(d => d.ConnectionId).Returns("conn-1");
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(selfTest);
+        var carrier = new Mock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>())).Returns(true);
+        var transport = new VpnClientTransport();
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport,
+            profileStore: new InMemoryVpnProfileStore(),
+            time: time);
+        await sut.SetEnabledAsync(true);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        transport.Use(new ThrowingDialer(new IOException("WireGuard tunnel closed before completing CONNECT.")));
+        return (sut, transport, directory);
+    }
+
+    private static async Task FailDialsAsync(VpnClientTransport transport, int count)
+    {
+        transport.Use(new ThrowingDialer(new IOException("WireGuard tunnel closed before completing CONNECT.")));
+        for (var i = 0; i < count; i++)
+        {
+            await Assert.ThrowsAsync<IOException>(() => transport.ConnectAsync("api.example", 443, CancellationToken.None));
+        }
+    }
+
+    private static async Task WaitForSelfTestToSettleAsync(Mock<IVpnDirectory> directory)
+    {
+        // The quiet probe runs fire-and-forget; give it a moment to finish so
+        // the assertions see its (lack of) effect.
+        await WaitForAsync(
+            () => directory.Invocations.Any(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync)),
+            TimeSpan.FromSeconds(3));
+        await Task.Delay(100);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenDirectoryStaysUnauthorised_KeepsRouteAndSkipsSelfTest()
+    {
+        // Arrange — GET /vpn 401s (18:08–19:49) must read as an auth refresh,
+        // not as the exit going down.
+        var time = new ManualTimeProvider();
+        var (sut, transport, directory) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        transport.Use(new SucceedingDialer());
+        await using (await transport.ConnectAsync("api.example", 443, CancellationToken.None))
+        {
+        }
+
+        var dialerBefore = transport.CurrentDialer;
+        directory.Invocations.Clear();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new VpnAuthException("local-service rejected this device's sign-in (401)."));
+
+        // Act
+        await sut.RefreshAsync();
+        await Task.Delay(100);
+
+        // Assert
+        Assert.True(sut.Enabled);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.Same(dialerBefore, transport.CurrentDialer);
+        Assert.Contains("Refreshing sign-in", sut.Status, StringComparison.Ordinal);
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task TransportConnectCancelled_ByCaller_DoesNotLatchReconnecting()
+    {
+        // Arrange — dialer rotate / request abort cancels CONNECT; that is not a tunnel fault.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.30:5080/");
+        directory.SetupGet(d => d.ConnectionId).Returns("conn-1");
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>())).Returns(true);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport);
+        await sut.SetEnabledAsync(true);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        transport.Use(new ThrowingDialer(new OperationCanceledException(cts.Token)));
+
+        // Act
+        try
+        {
+            await transport.ConnectAsync("api.example", 443, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected.
+        }
+
+        // Assert — stay Connected; no sticky reconnect toast.
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenProfileEnabledButExitNotReady_DoesNotStartWireGuard()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var claimed = new VpnSnapshot(
+            true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-2");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(claimed);
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        var transport = new VpnClientTransport();
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.True(sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.Contains("not ready yet", sut.Status, StringComparison.Ordinal);
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenEnableConflictsAndClaimedNotReady_WaitsFailClosed()
+    {
+        // Arrange — race: WireGuard started, then 409; GET shows enabled but not live.
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var claimedNotReady = new VpnSnapshot(
+            true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-race");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.SetupSequence(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null))
+            .ReturnsAsync(claimedNotReady);
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new VpnExitInUseException("Blue Heron"));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert — stay on VPN fail-closed; do not force Enabled=false.
+        Assert.True(sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.Contains("not ready yet", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("in use", sut.Status, StringComparison.OrdinalIgnoreCase);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task FailClosedDialer_ConnectRefusal_DoesNotLatchStickyOrRunSelfTest()
+    {
+        // Arrange — intentional block while waiting for a claimed exit.
+        var claimed = new VpnSnapshot(
+            true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-wait");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(claimed);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport,
+            profileStore: new InMemoryVpnProfileStore());
+        var secret = Convert.ToBase64String(new byte[32]);
+        await sut.SupplyProfileAsync("[Interface]\nPrivateKey = " + secret + "\n");
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        var waitStatus = sut.Status;
+
+        // Act — HTTP dial hits FailClosedDialer.
+        try
+        {
+            await transport.ConnectAsync("api.example", 443, CancellationToken.None);
+        }
+        catch (IOException)
+        {
+            // Expected refusal.
+        }
+
+        // Assert — wait/blocked status preserved; no sticky CONNECT / self-test.
+        Assert.Equal(waitStatus, sut.Status);
+        Assert.Contains("not ready yet", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RunDiagnosticsAsync_FailedSelfTest_SurvivesHealthyDirectoryPoll()
+    {
+        // Arrange — manual diagnostics must stay on VpnStatus (not wiped in ~5s).
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.30:5080/");
+        directory.SetupGet(d => d.ConnectionId).Returns("conn-1");
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, false)
+                .With(r => r.ViaVpn, false)
+                .With(r => r.FailedHop, "egress.probe")
+                .With(r => r.Error, "tunnel CONNECT to probe.example failed (proxy 502)")
+                .With(r => r.Ip, (string?)null)
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("egress.probe", false, "tunnel CONNECT to probe.example failed (proxy 502)")
+                ])
+                .Create());
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>())).Returns(true);
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(
+            """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE=
+            Address = 10.64.0.1/32
+            DNS = 10.64.0.1
+
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBEE=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 192.0.2.10:51820
+            """,
+            CancellationToken.None);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+        await sut.SetEnabledAsync(true);
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(
+            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+        await sut.RefreshAsync();
+
+        // Assert — CONNECT/proxy path failure keeps Reconnecting + held status.
+        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+    }
+
+    [Fact]
+    public async Task RunDiagnosticsAsync_RateLimitedEgressProbe_HoldsStatusWithoutReconnecting()
+    {
+        // Arrange — ipapi.co 429 after proxy.open is not a tunnel fault.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.30:5080/");
+        directory.SetupGet(d => d.ConnectionId).Returns("conn-1");
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, false)
+                .With(r => r.ViaVpn, true)
+                .With(r => r.FailedHop, "egress.probe")
+                .With(r => r.Error, "probe returned 429 from ipapi.co")
+                .With(r => r.Ip, (string?)null)
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("proxy.open", true, "http://127.0.0.1:50478"),
+                    new VpnSelfTestHop("egress.probe", false, "probe returned 429 from ipapi.co")
+                ])
+                .Create());
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>())).Returns(true);
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(
+            """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE=
+            Address = 10.64.0.1/32
+            DNS = 10.64.0.1
+
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBEE=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 192.0.2.10:51820
+            """,
+            CancellationToken.None);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+        await sut.SetEnabledAsync(true);
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(
+            () => sut.Status.Contains("egress via VPN is OK", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+        await sut.RefreshAsync();
+
+        // Assert — OK diagnostic yields to Exit poll; chip stays Connected; no throttle wording.
+        Assert.Contains("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("VPN self-test", sut.Status, StringComparison.Ordinal);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+    }
+
+    [Fact]
+    public async Task RunDiagnosticsAsync_WhenVpnWanted_RunsSelfTestOntoStatus()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", null, null, null));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, true)
+                .With(r => r.ViaVpn, true)
+                .With(r => r.FailedHop, (string?)null)
+                .With(r => r.Error, (string?)null)
+                .With(r => r.Ip, "203.0.113.9")
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("egress.probe", true, null)
+                ])
+                .Create());
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(
+            """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE=
+            Address = 10.64.0.1/32
+            DNS = 10.64.0.1
+
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBEE=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 192.0.2.10:51820
+            """,
+            CancellationToken.None);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore);
+        await sut.SetEnabledAsync(true);
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(
+            () => sut.Status.Contains("VPN self-test", StringComparison.OrdinalIgnoreCase)
+                || sut.Status.Contains("203.0.113.9", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+
+        // Assert
+        directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        Assert.DoesNotContain("Turn Use VPN on", sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTheEnabledClaimIsThisDevicesOwnEarlierOne_ReclaimsItWithoutTheGrace()
+    {
+        // Arrange — local-service still shows this device's claim from before
+        // an app restart (its listen host is this device's LAN address) but
+        // not ready. Nobody else runs the exit: re-claim it now.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var (sut, directory, tunnel, transport) = NewSupplier(
+            conf,
+            new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null),
+            ourLanHost: "192.0.2.20");
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        directory.Verify(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), true), Times.Once);
+        directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
+        tunnel.Verify(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTheEnabledClaimIsAnotherDevices_WaitsInsteadOfClaiming()
+    {
+        // Arrange — same not-ready claim, but its listen host is not this
+        // device's address: wait for the grace as before.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var (sut, directory, tunnel, _) = NewSupplier(
+            conf,
+            new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.40", 48732, null),
+            ourLanHost: "192.0.2.20");
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTheAttachFailsAndLocalServiceReportsItsExitNotReady_StaysConnected()
+    {
+        // Arrange — this device runs its own tunnel and is not attached; the
+        // self-test fails at local-service's own exit state. That is not this
+        // device's traffic path, so it must not latch Reconnecting. (A full
+        // conf, so the conf.local check — this device's own fault — passes.)
+        var conf = $"""
+            [Interface]
+            PrivateKey = {Convert.ToBase64String(new byte[32])}
+            Address = 10.64.0.2/32
+            DNS = 100.64.0.0
+
+            [Peer]
+            PublicKey = {Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray())}
+            AllowedIPs = 0.0.0.0/0,::0/0
+            Endpoint = 192.0.2.10:51820
+            """;
+        var (sut, directory, _, transport) = NewSupplier(
+            conf,
+            new VpnSnapshot(false, false, false, null, null, null, null, null),
+            ourLanHost: "192.0.2.20",
+            markReady: false);
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(FailedAt("exit.ready", "local-service exit is not ready"));
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+        await WaitForAsync(
+            () => sut.Status.Contains("local-service reports", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+
+        // Assert
+        Assert.True(sut.Enabled);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.StartsWith("VPN is on (this device).", sut.Status, StringComparison.Ordinal);
+        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_OnTheAttachedExit_WhenLocalServiceReportsItsOwnExitState_DoesNotLatch()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Invocations.Clear();
+        ctx.Directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(FailedAt("exit.ready", "local-service exit is not ready"));
+
+        // Act
+        await FailDialsAsync(ctx.Transport, 1);
+        await WaitForSelfTestToSettleAsync(ctx.Directory);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task TransportConnectFailed_OnTheAttachedExit_WhenItsOwnProxyHopFails_Latches()
+    {
+        // Arrange — proxy.* goes through this device's tunnel: a real fault.
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Invocations.Clear();
+        ctx.Directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(FailedAt("proxy.open", "tunnel proxy refused the connection"));
+
+        // Act
+        await FailDialsAsync(ctx.Transport, 1);
+
+        // Assert
+        await WaitForAsync(() => ctx.Sut.ConnectionState == VpnConnectionState.Reconnecting, TimeSpan.FromSeconds(3));
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task RunDiagnostics_WhenTheClaimedExitNeverAnswers_EndsOnInUseNotRespondingAtTheBudget()
+    {
+        // Arrange — 5 Dec: Windows sat on "Running VPN diagnostics…" because
+        // the self-test never returned and the timeout was swallowed.
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero));
+        var logger = new CapturingLogger();
+        var (sut, _) = await NewHangingWatcherAsync(
+            time,
+            logger,
+            new VpnSnapshot(true, true, false, "Good Eel", "192.0.2.10:51820", null, null, null));
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        Assert.Equal("Running VPN diagnostics…", sut.Status);
+        time.Advance(VpnCoordinator.SelfTestBudget);
+
+        // Assert
+        await WaitForAsync(
+            () => sut.Status == "VPN exit is in use by Good Eel and is not responding.",
+            TimeSpan.FromSeconds(3));
+        lock (logger.Warnings)
+        {
+            Assert.Contains(logger.Warnings, w => w.Contains("did not finish within 25s", StringComparison.Ordinal));
+        }
+
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task RunDiagnostics_WhenTheExitIsUnnamed_EndsOnTimedOutAndYieldsToPollsAfterTheHold()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero));
+        // A watcher that adopted an exit, which then lost its token: the
+        // nominal poll line is "VPN is on. Waiting for a tunnel token; …".
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, null, "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, null, "192.0.2.10:51820", null, null, null));
+        await sut.RefreshAsync();
+        Assert.Equal("VPN is on. Waiting for a tunnel token; traffic is blocked.", sut.Status);
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        time.Advance(VpnCoordinator.SelfTestBudget);
+        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", TimeSpan.FromSeconds(3));
+        await sut.RefreshAsync();
+        var duringHold = sut.Status;
+        time.Advance(VpnCoordinator.DiagnosticResultHold);
+        await sut.RefreshAsync();
+
+        // Assert — readable for the hold, then a nominal poll takes the row
+        // back; never "Running VPN diagnostics…" again.
+        Assert.Equal("VPN diagnostics timed out.", duringHold);
+        Assert.Equal("VPN is on. Waiting for a tunnel token; traffic is blocked.", sut.Status);
+        Assert.DoesNotContain("Running VPN diagnostics", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task RunDiagnostics_WhenDiagnoseIsPressedWhileARunIsFinishing_StartsAnotherRunAndNeverSaysItDidNotFinish()
+    {
+        // Arrange — first self-test hangs until the 25s budget; a second
+        // Diagnose arrives while that run is still in flight. The follow-up
+        // must not be dropped, and must never paint "did not finish".
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, null, "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        var calls = 0;
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    return HangSelfTestAsync(ct);
+                }
+
+                return Task.FromResult(OkSelfTest());
+            });
+        var ending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sut.DiagnosticsRunEnding = () =>
+        {
+            // Second press in the finally window, after this run has served
+            // the first press and before the in-flight slot is released.
+            if (ending.TrySetResult())
+            {
+                _ = sut.RunDiagnosticsAsync();
+            }
+        };
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status == "Running VPN diagnostics…", TimeSpan.FromSeconds(3));
+        time.Advance(VpnCoordinator.SelfTestBudget);
+        await WaitForAsync(
+            () => sut.Status.Contains("203.0.113.50", StringComparison.Ordinal),
+            TimeSpan.FromSeconds(3));
+
+        // Assert
+        Assert.Equal(2, Volatile.Read(ref calls));
+        Assert.DoesNotContain("did not finish", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("Running VPN diagnostics", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task RunDiagnostics_WhenLocalServiceGivesNoReport_EndsOnATerminalLine()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(false, true, false, null, null, null, null, null));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((VpnSelfTestReport)null!);
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+
+        // Assert
+        await WaitForAsync(
+            () => sut.Status == "VPN diagnostics did not get an answer from local-service.",
+            TimeSpan.FromSeconds(3));
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetForeground_False_WhenThisDeviceIsTheAttachedExit_StopsTheOwnTunnelReleasesTheClaimAndKeepsTheSwitch()
+    {
+        // Arrange — Jon, 6 Dec 2026: when the Android client goes to the
+        // background the tunnel process is ended and the stream is stopped.
+        // Use VPN stays on (lifecycle pause, not a user switch-off).
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Invocations.Clear();
+        ctx.Exit.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetForegroundAsync(false);
+
+        // Assert
+        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
+        ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
+        Assert.IsType<FailClosedDialer>(ctx.Transport.CurrentDialer);
+        Assert.True(ctx.Sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", ctx.Sut.Status);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetForeground_False_PollsNeverReattachTheExit()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        await ctx.Sut.SetForegroundAsync(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null, ReleaseReason: "owner-released"));
+        ctx.Directory.Invocations.Clear();
+        ctx.Exit.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        ctx.Exit.Verify(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.True(ctx.Sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", ctx.Sut.Status);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetForeground_True_WhenTheExitIsFree_ReattachesWithoutTakingOver()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        await ctx.Sut.SetForegroundAsync(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        ctx.Directory.Invocations.Clear();
+
+        // Act
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act — resume itself restarts the tunnel and re-attaches.
+        await ctx.Sut.SetForegroundAsync(true);
+
+        // Assert
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetForeground_True_WhenAnotherDeviceHoldsTheLiveExit_NeverTakesItOver()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        await ctx.Sut.SetForegroundAsync(false);
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        ctx.Directory.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetForegroundAsync(true);
+        await ctx.Sut.RefreshAsync();
+
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetForegroundAsync(true);
+
+        // Assert — adopt the live exit (one key, one session), never claim
+        // it, and do not start a second tunnel on the same Mullvad key.
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.IsType<RemoteExitProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Equal("VPN is on. Exit is Red Kite.", ctx.Sut.Status);
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetForeground_False_WhenStandalone_StopsTheOwnTunnelAndKeepsTheSwitch()
+    {
+        // Arrange — this device was on its own tunnel with no local-service.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = new Mock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = new Mock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            new Mock<IVpnExitHost>().Object,
+            new Mock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        await sut.SupplyProfileAsync(conf);
+        Assert.Equal("VPN is on (this device).", sut.Status);
+        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        tunnel.Invocations.Clear();
+
+        // Act
+        await sut.SetForegroundAsync(false);
+
+        // Assert
+        tunnel.Verify(t => t.StopAsync(), Times.Once);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.True(sut.Enabled);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", sut.Status);
+    }
+
+    [Fact]
+    public async Task SetForeground_True_WhenTheBackgroundReleaseNeverReachedLocalService_ReclaimsItsOwnClaimAtOnce()
+    {
+        // Arrange — DisableAsync failed on the way to the background, so
+        // local-service still shows this device's own claim (its listen host
+        // is this device's LAN address), not live, no token.
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Setup(d => d.DisableAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        ctx.Exit.Setup(e => e.SelectHost("http://192.0.2.10:8756")).Returns("192.0.2.20");
+        await ctx.Sut.SetForegroundAsync(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Directory.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetForegroundAsync(true);
+
+        // Assert — re-claimed with takeover, tunnel started once, no
+        // "in use on another device" fail-closed row.
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.DoesNotContain("in use on another device", ctx.Sut.Status, StringComparison.Ordinal);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTheAppIsInTheBackground_NeverStartsTheTunnelOrClaimsTheExit()
+    {
+        // Arrange — Use VPN on, then Home: SetForegroundAsync(false) wins the
+        // race and SupplyProfileAsync only gets the gate afterwards.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var (sut, directory, tunnel, transport) = NewSupplier(
+            conf,
+            new VpnSnapshot(false, false, false, null, null, null, null, null),
+            ourLanHost: "192.0.2.20");
+        await sut.SetForegroundAsync(false);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        Assert.True(sut.Enabled);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", sut.Status);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetForeground_False_AWatcherWhoseExitIsReleased_DoesNotBecomeTheExit()
+    {
+        // Arrange — a device that could supply is watching another device's
+        // exit; the app goes to the background; then that exit is released.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = new Mock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) => HangSelfTestAsync(ct));
+        var opened = 0;
+        var carrier = new Mock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => opened++)
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(() => opened > 0);
+        carrier.Setup(c => c.Serves("192.0.2.30", 48800, It.IsAny<string>())).Returns(() => opened > 0);
+        var tunnel = new Mock<IVpnTunnelProgram>();
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(conf);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            new Mock<IVpnExitHost>().Object,
+            carrier.Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            profileStore: profileStore);
+        await sut.SetEnabledAsync(true);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        await sut.SetForegroundAsync(false);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(
+                false, true, false, null, null, null, null, null,
+                ReleaseReason: "owner-gone",
+                ReleasedAtUtc: new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero)));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — Use VPN stays on, traffic is blocked, nothing is claimed.
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.True(sut.Enabled);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", sut.Status);
+    }
+
+    private static VpnSelfTestReport FailedAt(string hop, string error) =>
+        new(false, false, hop, error, null, null, null, null, [new VpnSelfTestHop(hop, false, error)]);
+
+    /// <summary>
+    /// A device that can supply, with local-service at 192.0.2.10:8756 showing
+    /// <paramref name="existing"/>, whose LAN address for it is
+    /// <paramref name="ourLanHost"/>. Store / Enable answer with or without takeover.
+    /// </summary>
+    private static (VpnCoordinator Sut, Mock<IVpnDirectory> Directory, Mock<IVpnTunnelProgram> Tunnel, VpnClientTransport Transport) NewSupplier(
+        string conf,
+        VpnSnapshot existing,
+        string ourLanHost,
+        bool markReady = true)
+    {
+        var directory = new Mock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(existing);
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(markReady);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) => HangSelfTestAsync(ct));
+        var exit = new Mock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), "http://192.0.2.10:8756", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        exit.Setup(e => e.SelectHost("http://192.0.2.10:8756")).Returns(ourLanHost);
+        var carrier = new Mock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var tunnel = new Mock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            carrier.Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        return (sut, directory, tunnel, transport);
+    }
+
+    /// <summary>
+    /// A watcher (cannot supply) on <paramref name="time"/> whose local-service
+    /// shows <paramref name="snapshot"/> and whose self-test never returns.
+    /// </summary>
+    private static async Task<(VpnCoordinator Sut, Mock<IVpnDirectory> Directory)> NewHangingWatcherAsync(
+        TimeProvider time,
+        ILogger<VpnCoordinator> logger,
+        VpnSnapshot snapshot)
+    {
+        var directory = new Mock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(snapshot);
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) => HangSelfTestAsync(ct));
+        var sut = new VpnCoordinator(
+            directory.Object,
+            new Mock<IVpnExitHost>().Object,
+            new Mock<IVpnCarrierHost>().Object,
+            new Mock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            logger,
+            new VpnClientTransport(),
+            time: time);
+        await sut.SetEnabledAsync(true);
+        await sut.RefreshAsync();
+        return (sut, directory);
+    }
+
+    private sealed class ThrowingDialer(Exception failure) : IVpnDialer
+    {
+        public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
+            Task.FromException<Stream>(failure);
+    }
+
+    private sealed class SucceedingDialer : IVpnDialer
+    {
+        public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
+            Task.FromResult<Stream>(new MemoryStream());
+    }
+
+    private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(25);
+        }
+
+        Assert.True(condition(), "condition was not met before timeout");
+    }
+
+    [Fact]
+    public async Task Refresh_WhenWatchingClientSeesRemoteExit_ActivatesAndClearsClientTransport()
+    {
+        // Arrange
+        var enabled = true;
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => enabled
+                ? new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin)
+                : Snapshot(enabled: false, token: null));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+        var activeWhenOn = transport.IsActive;
+        enabled = false;
+        await sut.RefreshAsync();
+        var activeWhenOff = transport.IsActive;
+
+        // Assert
+        Assert.True(activeWhenOn);
+        Assert.False(activeWhenOff);
+    }
+
+    [Fact]
+    public async Task RemoteExitProxyDialer_AuthenticatesAndRelaysPayloadWithoutOverReading()
+    {
+        // Arrange
+        var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "tunnel-token", dialer);
+        var endpoint = proxy.LocalEndpoint;
+        var remoteDialer = new RemoteExitProxyDialer(endpoint.Address.ToString(), endpoint.Port, Token("tunnel-token"), proxy.CertSha256);
+
+        // Act
+        await using var tunnelStream = await remoteDialer.DialAsync("stream.example", 443, CancellationToken.None);
+        using var accepted = await origin.AcceptTcpClientAsync();
+        await accepted.GetStream().WriteAsync(Encoding.ASCII.GetBytes("TLS-SERVER-HELLO"));
+        var reply = new byte[16];
+        var read = await tunnelStream.ReadAsync(reply);
+
+        // Assert
+        Assert.Equal("stream.example", dialer.Host);
+        Assert.Equal(443, dialer.Port);
+        Assert.Equal("TLS-SERVER-HELLO", Encoding.ASCII.GetString(reply, 0, read));
+        origin.Stop();
+    }
+
+    [Fact]
+    public async Task ExitProxy_DoesNotPutTheBearerOnTheWireInClearText()
+    {
+        var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "the-secret-bearer", dialer);
+        var captured = new MemoryStream();
+        var relay = new TcpListener(IPAddress.Loopback, 0);
+        relay.Start();
+        var relayPort = ((IPEndPoint)relay.LocalEndpoint).Port;
+        var relayTask = Task.Run(async () =>
+        {
+            using var incoming = await relay.AcceptTcpClientAsync();
+            using var outgoing = new TcpClient();
+            await outgoing.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+            var a = incoming.GetStream();
+            var b = outgoing.GetStream();
+            async Task CopyRecordAsync(Stream from, Stream to)
+            {
+                var buffer = new byte[4096];
+                while (true)
+                {
+                    var read = await from.ReadAsync(buffer);
+                    if (read <= 0)
+                    {
+                        return;
+                    }
+
+                    lock (captured)
+                    {
+                        captured.Write(buffer, 0, read);
+                    }
+
+                    await to.WriteAsync(buffer.AsMemory(0, read));
+                    await to.FlushAsync();
+                }
+            }
+
+            await Task.WhenAny(CopyRecordAsync(a, b), CopyRecordAsync(b, a));
+        });
+
+        var remote = new RemoteExitProxyDialer("127.0.0.1", relayPort, Token("the-secret-bearer"), proxy.CertSha256);
+        await using var tunnel = await remote.DialAsync("stream.example", 443, CancellationToken.None);
+        await Task.Delay(300);
+        byte[] copy;
+        lock (captured)
+        {
+            copy = captured.ToArray();
+        }
+
+        var wire = Encoding.ASCII.GetString(copy);
+        Assert.DoesNotContain("the-secret-bearer", wire, StringComparison.Ordinal);
+        Assert.DoesNotContain("Proxy-Authorization", wire, StringComparison.Ordinal);
+        origin.Stop();
+        relay.Stop();
+    }
+
+    [Fact]
+    public async Task RemoteExitProxyDialer_WhenTheFingerprintDoesNotMatch_RefusesToSendCredentials()
+    {
+        var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "the-secret-bearer", dialer);
+        var wrong = new string('0', 64);
+        var remote = new RemoteExitProxyDialer(
+            proxy.LocalEndpoint.Address.ToString(),
+            proxy.LocalEndpoint.Port,
+            Token("the-secret-bearer"),
+            wrong);
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(
+            () => remote.DialAsync("stream.example", 443, CancellationToken.None));
+
+        Assert.True(error is AuthenticationException or IOException, error.GetType().Name + ": " + error.Message);
+        origin.Stop();
+    }
+
+    [Fact]
+    public async Task HttpConnectTunnel_ReadsHeadersExactlyAndLeavesPayloadIntact()
+    {
+        // Arrange
+        var raw = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\nX-Extra: yes\r\n\r\nPAYLOAD-BYTES");
+        using var stream = new MemoryStream(raw);
+
+        // Act
+        var status = await HttpConnectTunnel.ReadStatusLineAndDrainHeadersAsync(stream, CancellationToken.None);
+        var rest = new byte[13];
+        var read = await stream.ReadAsync(rest);
+
+        // Assert
+        Assert.Equal("HTTP/1.1 200 Connection Established", status);
+        Assert.Equal("PAYLOAD-BYTES", Encoding.ASCII.GetString(rest, 0, read));
+    }
+
+    [Fact]
+    public async Task ConnectionState_ForAWatcher_GoesConnectedReconnectingConnectedOff_RaisingChangedEachTime()
+    {
+        // Arrange
+        var (sut, transport, directory, _) = NewAdoptedWatcher();
+        var log = new StateLog(sut);
+        Assert.Equal(VpnConnectionState.Off, sut.ConnectionState);
+
+        // Act — complete snapshot, then the exit loses its token, then it returns, then the user turns VPN off.
+        await sut.RefreshAsync();
+        var afterAdopt = sut.ConnectionState;
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        await sut.RefreshAsync();
+        var afterDrop = sut.ConnectionState;
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        await sut.RefreshAsync();
+        var afterReturn = sut.ConnectionState;
+        await sut.SetEnabledAsync(false);
+
+        // Assert — every transition was announced, in order.
+        Assert.Equal(VpnConnectionState.Connected, afterAdopt);
+        Assert.Equal(VpnConnectionState.Reconnecting, afterDrop);
+        Assert.Equal(VpnConnectionState.Connected, afterReturn);
+        Assert.Equal(VpnConnectionState.Off, sut.ConnectionState);
+        Assert.Equal(
+            [VpnConnectionState.Connected, VpnConnectionState.Reconnecting, VpnConnectionState.Connected, VpnConnectionState.Off],
+            log.Transitions());
+        Assert.False(transport.IsActive);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task ConnectionState_WhenTheFailClosedDialerIsInstalled_IsReconnectingAlready()
+    {
+        // Arrange — the event must never precede the block: when a subscriber
+        // sees Reconnecting, traffic is already refused.
+        var (sut, transport, directory, _) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        var dialerWhenAnnounced = new List<(VpnConnectionState State, bool Blocked)>();
+        sut.Changed += () => dialerWhenAnnounced.Add((sut.ConnectionState, transport.CurrentDialer is FailClosedDialer));
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.NotEmpty(dialerWhenAnnounced);
+        Assert.All(dialerWhenAnnounced, entry =>
+        {
+            Assert.Equal(VpnConnectionState.Reconnecting, entry.State);
+            Assert.True(entry.Blocked);
+        });
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task ConnectionState_WhenAnAdoptedDevicesDirectoryErrorsAfterItsRouteWasDropped_StaysReconnecting()
+    {
+        // Arrange — adopted, then the exit loses its token (route dropped, blocked)...
+        var (sut, _, directory, _) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        await sut.RefreshAsync();
+        var log = new StateLog(sut);
+
+        // Act — ...and then the directory itself cannot be read.
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+        Assert.Equal("VPN is on. Exit check failed; traffic is blocked.", sut.Status);
+        Assert.DoesNotContain(VpnConnectionState.Connected, log.Transitions());
+        Assert.DoesNotContain(VpnConnectionState.Off, log.Transitions());
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task ConnectionState_ForANeverAdoptedDevice_IsNeverReconnecting()
+    {
+        // Arrange — direct by definition: no incomplete snapshot or directory
+        // error may make it "reconnecting".
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        var log = new StateLog(sut);
+
+        // Act
+        await sut.RefreshAsync();
+        var afterIncomplete = sut.ConnectionState;
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Off, afterIncomplete);
+        Assert.Equal(VpnConnectionState.Off, sut.ConnectionState);
+        Assert.False(transport.IsActive);
+        Assert.DoesNotContain(VpnConnectionState.Reconnecting, log.Transitions());
+    }
+
+    [Fact]
+    public async Task ConnectionState_WhenTheExitDeviceDirectoryBlips_StaysConnected()
+    {
+        // Arrange — the exit's own tunnel keeps serving, so nothing is reconnecting.
+        var ctx = await SupplyExitAsync();
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        var log = new StateLog(ctx.Sut);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.DoesNotContain(VpnConnectionState.Reconnecting, log.Transitions());
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task ConnectionState_WhenTheExitOwnerIsDisplaced_IsReconnectingWithTheBlockInstalled()
+    {
+        // Arrange
+        // Another device's live exit that this device cannot reach yet.
+        var ctx = await SupplyExitAsync();
+        var log = new StateLog(ctx.Sut);
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("exit unreachable"));
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "10.1.2.3", 4000, "their-token", ExitCertSha256: TestPin));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+        Assert.IsType<FailClosedDialer>(ctx.Transport.CurrentDialer);
+        Assert.Equal([VpnConnectionState.Reconnecting], log.Transitions());
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task ConnectionState_WhenTheTunnelCrashes_IsReconnectingWhileBlockedAndConnectedAfterTheRestart()
+    {
+        // Arrange
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var starts = 0;
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Callback(() => Interlocked.Increment(ref starts))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        await sut.SupplyProfileAsync(conf);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        var blockedWhenReconnecting = new List<bool>();
+        sut.Changed += () =>
+        {
+            if (sut.ConnectionState == VpnConnectionState.Reconnecting)
+            {
+                lock (blockedWhenReconnecting)
+                {
+                    blockedWhenReconnecting.Add(transport.CurrentDialer is FailClosedDialer);
+                }
+            }
+        };
+        var log = new StateLog(sut);
+
+        // Act
+        tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        for (var i = 0; i < 250 && Volatile.Read(ref starts) < 2; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        for (var i = 0; i < 250 && sut.ConnectionState != VpnConnectionState.Connected; i++)
+        {
+            await Task.Delay(20);
+        }
+
+        // Assert
+        Assert.Equal(2, starts);
+        Assert.Equal([VpnConnectionState.Reconnecting, VpnConnectionState.Connected], log.Transitions());
+        Assert.NotEmpty(blockedWhenReconnecting);
+        Assert.All(blockedWhenReconnecting, Assert.True);
+        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task ConnectionState_WhenAnExitOwnerTurnsVpnOff_IsOff()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        var log = new StateLog(ctx.Sut);
+
+        // Act
+        await ctx.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Off, ctx.Sut.ConnectionState);
+        Assert.Equal([VpnConnectionState.Off], log.Transitions());
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheExitsTokenChanges_TheWatcherReAdoptsItOnTheNextPoll()
+    {
+        // Arrange — a watcher is routed through exit A; the household swaps the profile,
+        // so the directory now advertises exit B with a new token.
+        var (sut, transport, directory, carrier) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        var before = transport.CurrentDialer;
+        carrier.Setup(c => c.Serves("192.0.2.30", 48800, It.IsAny<string>())).Returns(false);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "new-token", ExitCertSha256: TestPin));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — the carrier reconnects to the new exit and the route is replaced.
+        carrier.Verify(
+            c => c.StartAsync(
+                It.Is<VpnCarrierRequest>(r => r.TunnelToken == "new-token" && r.ListenPort == 48800),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        Assert.NotSame(before, transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.Equal("VPN is on. Exit is Red Kite.", sut.Status);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAClaimGoesLiveAfterTheOwnerDetached_ADeviceThatDoesNotKeepTheKeyStandsDown()
+    {
+        // Arrange — this device owned the exit, then another device claimed
+        // it without a token yet (not live: this device keeps its own tunnel
+        // and drops only the exit role), then that claim completes.
+        var ctx = await SupplyExitAsync();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null));
+        await ctx.Sut.RefreshAsync();
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        var ownRoute = ctx.Transport.CurrentDialer;
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "new-token", ExitCertSha256: TestPin));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — a device that does not keep the key (not a focused
+        // Android) never takes the live exit over and, one key one session,
+        // stops its own tunnel and routes through that exit.
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        Assert.NotSame(ownRoute, ctx.Transport.CurrentDialer);
+        Assert.IsNotType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAClaimGoesLiveAfterTheOwnerDetached_AFocusedKeyHolderKeepsItsTunnelAndTakesTheClaimBack()
+    {
+        // Arrange — a focused Android on its own tunnel keeps the shared key.
+        // Another device claims the exit (not live yet: this device detaches
+        // and keeps its tunnel), then that claim goes live.
+        var ctx = await SupplyExitAsync(supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null));
+        await ctx.Sut.RefreshAsync();
+        var ownRoute = ctx.Transport.CurrentDialer;
+        Assert.IsType<WireProxyDialer>(ownRoute);
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "new-token", ExitCertSha256: TestPin));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — the tunnel is never stopped for local-service state, and
+        // the claim is taken back so the other device is no longer the exit.
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()), Times.Once);
+        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AFocusedKeyHolderDisplacedAsTheAttachedExit_KeepsItsTunnelAndTakesTheClaimBack()
+    {
+        // Arrange — a focused Android is the attached exit; another device
+        // takes the claim over and its exit goes live.
+        var ctx = await SupplyExitAsync(supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
+        var ownRoute = ctx.Transport.CurrentDialer;
+        Assert.IsType<WireProxyDialer>(ownRoute);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act — the first tick drops only the exit role, the next takes the
+        // claim back.
+        await ctx.Sut.RefreshAsync();
+        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()), Times.Once);
+        ctx.Carrier.Verify(
+            c => c.StartAsync(It.Is<VpnCarrierRequest>(r => r.TunnelToken == "their-token"), It.IsAny<CancellationToken>()),
+            Times.Never);
+        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_AnotherDeviceWhileTheKeyHolderIsFocused_StandsDownThenTakesTheExitOnceItIsReleased()
+    {
+        // Arrange — this is the other device (Windows: does not keep the key).
+        // It was the exit; the focused TV took the claim back and is live.
+        var ctx = await SupplyExitAsync();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "tv-token", ExitCertSha256: TestPin));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act 1 — the TV is focused and holds the claim.
+        await ctx.Sut.RefreshAsync();
+        await ctx.Sut.RefreshAsync();
+
+        // Assert 1 — it stops its own tunnel, never claims, routes via the TV.
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        Assert.IsNotType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.True(ctx.Sut.Enabled);
+
+        // Act 2 — the TV goes to the background and releases the claim.
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert 2 — now it becomes the exit, without takeover.
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenServiceReportsCarrierNotConnected_RestartsCarrierWithoutToggle()
+    {
+        // Arrange — client thinks its websocket is still connected, but the
+        // local-service restarted and reports carrierConnected = false.
+        var order = new List<string>();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(
+                true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token",
+                CarrierConnected: false, ExitCertSha256: TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(true);
+        carrier.Setup(c => c.StopAsync())
+            .Callback(() => order.Add("stop"))
+            .Returns(Task.CompletedTask);
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("start"))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(["stop", "start"], order);
+        carrier.Verify(c => c.StopAsync(), Times.Once);
+        carrier.Verify(
+            c => c.StartAsync(
+                It.Is<VpnCarrierRequest>(r => r.ConnectionId == "tv-1" && r.TunnelToken == "tunnel-token"),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        Assert.True(sut.Enabled);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenExitIsNotReadyDespiteToken_DoesNotAdoptExit()
+    {
+        // Arrange — local-service returns host/port/token after enable, but
+        // ExitReady is still false (e.g. blocked firewall port on the exit).
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.Equal(VpnConnectionState.Off, sut.ConnectionState);
+        Assert.Equal("VPN exit is not available.", sut.Status);
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheSnapshotHasATokenButNoCertificatePin_IsNotLiveAndSendsNothing()
+    {
+        // Arrange — a credential must never go to an exit whose certificate is unknown.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token"));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.False(transport.IsActive);
+        Assert.IsNotType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public void TunnelCarrier_ConfigureSocket_SetsKeepAliveIntervalAndTimeout()
+    {
+        // Arrange
+        using var socket = new ClientWebSocket();
+        var request = new VpnCarrierRequest(
+            new Uri("ws://192.0.2.10:8756/vpn/tunnel"),
+            "access-token",
+            "tv-1",
+            "192.0.2.20",
+            48732,
+            "tunnel-token");
+
+        // Act
+        VpnTunnelCarrier.ConfigureSocket(socket, request);
+
+        // Assert
+        Assert.Equal(TimeSpan.FromSeconds(15), socket.Options.KeepAliveInterval);
+        Assert.Equal(TimeSpan.FromSeconds(15), socket.Options.KeepAliveTimeout);
+    }
+
+    private sealed class StateLog
+    {
+        private readonly object _gate = new();
+        private readonly List<VpnConnectionState> _seen = [];
+
+        public StateLog(IVpnCoordinator coordinator) =>
+            coordinator.Changed += () =>
+            {
+                lock (_gate)
+                {
+                    _seen.Add(coordinator.ConnectionState);
+                }
+            };
+
+        /// <summary>The states announced, with consecutive repeats collapsed.</summary>
+        public IReadOnlyList<VpnConnectionState> Transitions()
+        {
+            lock (_gate)
+            {
+                var result = new List<VpnConnectionState>();
+                foreach (var state in _seen)
+                {
+                    if (result.Count == 0 || result[^1] != state)
+                    {
+                        result.Add(state);
+                    }
+                }
+
+                return result;
+            }
+        }
+    }
+    private async Task<ExitHarness> SupplyExitAsync(
+        TimeProvider? time = null,
+        ILogger<VpnCoordinator>? logger = null,
+        IVpnSupplyGate? supply = null)
+    {
+        var privateKey = Convert.ToBase64String(new byte[32]);
+        var publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray());
+        var conf = $"""
+            [Interface]
+            # Device: Blue Heron
+            PrivateKey = {privateKey}
+            Address = 10.64.0.2/32
+            DNS = 100.64.0.0
+
+            [Peer]
+            PublicKey = {publicKey}
+            AllowedIPs = 0.0.0.0/0,::0/0
+            Endpoint = 192.0.2.10:51820
+            """;
+        var keepsKey = supply?.KeepsKeyWhileFocused == true;
+        var owned = new VpnSnapshot(
+            true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token",
+            OwnerKeepsKey: keepsKey, ExitCertSha256: TestPin);
+        VpnSnapshot? directorySnapshot = new VpnSnapshot(false, false, false, null, null, null, null, null);
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => Task.FromResult<VpnSnapshot?>(directorySnapshot));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        // Hang until dispose cancels: a fast Ok report would overwrite "(retrying)".
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken ct) => HangSelfTestAsync(ct));
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), "http://192.0.2.10:8756", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        var transport = new VpnClientTransport();
+        var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            carrier.Object,
+            tunnel.Object,
+            supply ?? new FixedVpnSupplyGate(true),
+            logger ?? NullLogger<VpnCoordinator>.Instance,
+            transport,
+            time: time);
+        await sut.SupplyProfileAsync(conf);
+        // Later Refresh polls must see this device as the live exit owner.
+        directorySnapshot = owned;
+        return new ExitHarness(directory, exit, carrier, tunnel, sut, transport);
+    }
+
+    /// <summary>
+    /// A device that cannot supply and that sees a complete, enabled snapshot
+    /// from another device's exit. Dispose the coordinator at the end of the test.
+    /// </summary>
+    private (VpnCoordinator Sut, VpnClientTransport Transport, Mock<IVpnDirectory> Directory, Mock<IVpnCarrierHost> Carrier) NewAdoptedWatcher(
+        IVpnUsePreferencesStore? usePreferences = null)
+    {
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("tv-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        var opened = 0;
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Callback(() => opened++)
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(() => opened > 0);
+        carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(() => opened > 0);
+        var transport = new VpnClientTransport();
+        var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            usePreferences: usePreferences);
+        return (sut, transport, directory, carrier);
+    }
+
+    private static async Task<ConnectResult> ConnectAsync(IPEndPoint endpoint, string token, string host, int port, string pinSha256)
+    {
+        var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(endpoint.Address, endpoint.Port);
+        var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
+        await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(pinSha256));
+        var request = "CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port
+            + "\r\nProxy-Authorization: Bearer " + token + "\r\n\r\n";
+        await ssl.WriteAsync(Encoding.ASCII.GetBytes(request));
+        var buffer = new byte[128];
+        var read = await ssl.ReadAsync(buffer);
+        return new ConnectResult(client, Encoding.ASCII.GetString(buffer, 0, read), ssl);
+    }
+
+    private static VpnSnapshot Snapshot(bool enabled, string? token) =>
+        new(enabled, true, false, "Blue Heron", "192.0.2.10:51820", enabled ? "192.0.2.20" : null, enabled ? 48732 : null, token, ExitCertSha256: token is null ? null : TestPin);
+
+    private static async Task<VpnSelfTestReport> HangSelfTestAsync(CancellationToken cancellationToken)
+    {
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return new VpnSelfTestReport(
+            true, true, null, null, "203.0.113.50", null, null, null, Array.Empty<VpnSelfTestHop>());
+    }
+
+    private sealed record ConnectResult(TcpClient Client, string Text, Stream Stream);
+
+    private sealed class ExitHarness(
+        Mock<IVpnDirectory> directory,
+        Mock<IVpnExitHost> exit,
+        Mock<IVpnCarrierHost> carrier,
+        Mock<IVpnTunnelProgram> tunnel,
+        VpnCoordinator sut,
+        VpnClientTransport transport)
+    {
+        public Mock<IVpnDirectory> Directory { get; } = directory;
+
+        public Mock<IVpnExitHost> Exit { get; } = exit;
+
+        public Mock<IVpnCarrierHost> Carrier { get; } = carrier;
+
+        public Mock<IVpnTunnelProgram> Tunnel { get; } = tunnel;
+
+        public VpnCoordinator Sut { get; } = sut;
+
+        public VpnClientTransport Transport { get; } = transport;
+    }
+
+    [Fact]
+    public async Task VpnTunnelCarrier_SlowOpen_DoesNotBlockParallelStream()
+    {
+        // Arrange
+        using var echo = new TcpListener(IPAddress.Loopback, 0);
+        echo.Start();
+        var echoPort = ((IPEndPoint)echo.LocalEndpoint).Port;
+        var echoTask = Task.Run(async () =>
+        {
+            using var client = await echo.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            var buf = new byte[64];
+            var read = await stream.ReadAsync(buf);
+            await stream.WriteAsync(buf.AsMemory(0, read));
+        });
+
+        var slowGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialer = new SplitDialer(echoPort, slowGate.Task);
+        await using var exitProxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "access-token", dialer);
+
+        using var wsListener = new HttpListener();
+        int wsPort;
+        using (var probe = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            wsPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+
+        wsListener.Prefixes.Add($"http://127.0.0.1:{wsPort}/vpn/tunnel/");
+        wsListener.Start();
+
+        var serverSocketTcs = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptTask = Task.Run(async () =>
+        {
+            var ctx = await wsListener.GetContextAsync();
+            var wsCtx = await ctx.AcceptWebSocketAsync(null);
+            serverSocketTcs.TrySetResult(wsCtx.WebSocket);
+        });
+
+        var carrier = new VpnTunnelCarrier();
+        await carrier.StartAsync(
+            new VpnCarrierRequest(
+                new Uri($"ws://127.0.0.1:{wsPort}/vpn/tunnel/"),
+                "access-token",
+                "conn-1",
+                "127.0.0.1",
+                exitProxy.LocalEndpoint.Port,
+                "tok-123",
+                ExitCertSha256: exitProxy.CertSha256),
+            CancellationToken.None);
+
+        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Act: open a stalled host first (id=1), then immediately open a fast host (id=2) and echo data.
+        var openSlow = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "open", id = 1, host = "slow.invalid", port = 443 }));
+        var openFast = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "open", id = 2, host = "fast.invalid", port = 443 }));
+        await serverSocket.SendAsync(openSlow, WebSocketMessageType.Text, true, CancellationToken.None);
+        await serverSocket.SendAsync(openFast, WebSocketMessageType.Text, true, CancellationToken.None);
+
+        var receiveBuf = new byte[1024];
+        var openedFast = false;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!openedFast)
+        {
+            var res = await serverSocket.ReceiveAsync(receiveBuf, deadline.Token);
+            if (res.MessageType == WebSocketMessageType.Text)
+            {
+                var json = Encoding.UTF8.GetString(receiveBuf, 0, res.Count);
+                if (json.Contains("\"opened\"", StringComparison.Ordinal) && json.Contains("\"id\":2", StringComparison.Ordinal))
+                {
+                    openedFast = true;
+                }
+            }
+        }
+
+        var payload = Encoding.UTF8.GetBytes("ping-vpn");
+        var dataFrame = VpnRelayFrames.EncodeData(2, payload);
+        await serverSocket.SendAsync(dataFrame, WebSocketMessageType.Binary, true, deadline.Token);
+
+        byte[]? echoed = null;
+        while (echoed is null)
+        {
+            var res = await serverSocket.ReceiveAsync(receiveBuf, deadline.Token);
+            if (res.MessageType == WebSocketMessageType.Binary
+                && VpnRelayFrames.TryDecodeData(receiveBuf.AsSpan(0, res.Count), out var streamId, out var body)
+                && streamId == 2)
+            {
+                echoed = body;
+            }
+        }
+
+        slowGate.TrySetResult();
+        await carrier.StopAsync();
+        await acceptTask;
+        await echoTask;
+
+        // Assert
+        Assert.True(openedFast);
+        Assert.Equal("ping-vpn", Encoding.UTF8.GetString(echoed));
+    }
+
+    private sealed class SplitDialer(int fastPort, Task slowGate) : IVpnDialer
+    {
+        public async Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken)
+        {
+            if (string.Equals(host, "slow.invalid", StringComparison.Ordinal))
+            {
+                await slowGate.WaitAsync(cancellationToken);
+                throw new IOException("stalled");
+            }
+
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, fastPort, cancellationToken);
+            return client.GetStream();
+        }
+    }
+
+    private sealed class StubRoute(IPAddress local) : IVpnRouteTable
+    {
+        public IPAddress? Remote { get; private set; }
+
+        public IPAddress? LocalAddressToward(IPAddress remote)
+        {
+            Remote = remote;
+            return local;
+        }
+    }
+
+    private sealed class OriginDialer(int port) : IVpnDialer
+    {
+        public string? Host { get; private set; }
+
+        public int Port { get; private set; }
+
+        public async Task<Stream> DialAsync(string host, int dialPort, CancellationToken cancellationToken)
+        {
+            Host = host;
+            Port = dialPort;
+            var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port, cancellationToken);
+            return new Owned(client.GetStream(), client);
+        }
+
+        private sealed class Owned(Stream inner, TcpClient client) : Stream
+        {
+            public override bool CanRead => inner.CanRead;
+            public override bool CanSeek => false;
+            public override bool CanWrite => inner.CanWrite;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() => inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                inner.ReadAsync(buffer, offset, count, cancellationToken);
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+                inner.ReadAsync(buffer, cancellationToken);
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                inner.WriteAsync(buffer, offset, count, cancellationToken);
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+                inner.WriteAsync(buffer, cancellationToken);
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    inner.Dispose();
+                    client.Dispose();
+                }
+
+                base.Dispose(disposing);
+            }
+        }
+    }
+
+    private sealed class CapturingLogger : ILogger<VpnCoordinator>
+    {
+        public List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                lock (Warnings)
+                {
+                    Warnings.Add(formatter(state, exception));
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAnotherKeyHoldersClaimIsNotLive_WaitsStaleGraceThenTakesOver()
+    {
+        // Arrange — LocalService restored a flagged claim with no owner after
+        // a restart; the first holder is gone. This focused Android is already
+        // on its own tunnel (standalone).
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time, supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        await ctx.Sut.RefreshAsync();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(
+                true, true, false, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null,
+                OwnerKeepsKey: true));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act — inside the stale grace: do not attempt a doomed no-takeover attach.
+        await ctx.Sut.RefreshAsync();
+        time.Advance(VpnCoordinator.StaleClaimGrace - TimeSpan.FromSeconds(1));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.True(ctx.Sut.Enabled);
+
+        // Act — past grace: one takeover.
+        time.Advance(TimeSpan.FromSeconds(2));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()), Times.Once);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_WhenAFocusedKeyHoldersReattachFails_RetriesOnTheNextPollBeforeStaleGrace()
+    {
+        // Arrange — LocalService just came back; the first attach fails (still
+        // warming up). A focused key holder must retry on the 5s poll, not
+        // after the 1-minute back-off, so a Windows watcher never reaches the
+        // 30s stale-claim grace first.
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time, supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        await ctx.Sut.RefreshAsync();
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ThrowsAsync(new HttpRequestException("503"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act — first attach fails, then one 5s poll later.
+        await ctx.Sut.RefreshAsync();
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Once);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — retried well before StaleClaimGrace (30s) and well before
+        // DeferredAttachRetry (1 minute). The own tunnel stayed up.
+        Assert.True(TimeSpan.FromSeconds(5) < VpnCoordinator.StaleClaimGrace);
+        Assert.True(TimeSpan.FromSeconds(5) < VpnCoordinator.DeferredAttachRetry);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Exactly(2));
+        Assert.True(ctx.Sut.Enabled);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task Refresh_TwoFocusedKeyHolders_FirstHolderKeepsTheKeyAndTheSecondStandsDown()
+    {
+        // Arrange — A is already the attached exit and keeps the key. B is a
+        // second focused Android that started on its own tunnel while
+        // LocalService was away, then sees A's live ownerKeepsKey claim.
+        var time = new ManualTimeProvider();
+        var state = new SharedExitState();
+        var keyGate = new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true);
+        var first = NewSharedSupplier(state, "tv-1", "192.0.2.20", keyGate, time);
+        await first.Sut.SupplyProfileAsync(first.Conf);
+        Assert.IsType<WireProxyDialer>(first.Transport.CurrentDialer);
+        Assert.True(state.Current is { OwnerKeepsKey: true, Enabled: true });
+        var firstEnable = state.EnableCalls;
+        var firstTakeover = state.EnableTakeoverCalls;
+
+        state.GetThrows = true;
+        var second = NewSharedSupplier(state, "phone-1", "192.0.2.30", keyGate, time);
+        await second.Sut.SupplyProfileAsync(second.Conf);
+        Assert.IsType<WireProxyDialer>(second.Transport.CurrentDialer);
+        state.GetThrows = false;
+        first.Tunnel.Invocations.Clear();
+        second.Tunnel.Invocations.Clear();
+
+        // Act — several polls on both; the first holder must not be swapped.
+        for (var i = 0; i < 5; i++)
+        {
+            await second.Sut.RefreshAsync();
+            await first.Sut.RefreshAsync();
+        }
+
+        // Assert
+        Assert.Equal(firstEnable, state.EnableCalls);
+        Assert.Equal(firstTakeover, state.EnableTakeoverCalls);
+        first.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        second.Tunnel.Verify(t => t.StopAsync(), Times.Once);
+        Assert.IsType<WireProxyDialer>(first.Transport.CurrentDialer);
+        Assert.IsNotType<WireProxyDialer>(second.Transport.CurrentDialer);
+        Assert.True(state.Current is { ListenHost: "192.0.2.20", OwnerKeepsKey: true });
+        first.Sut.Dispose();
+        second.Sut.Dispose();
+    }
+
+    private static Func<CancellationToken, Task<string?>> Token(string value) => _ => Task.FromResult<string?>(value);
+
+    private const string TestPin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _utc = new(2026, 12, 5, 18, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _utc;
+
+        public void Advance(TimeSpan delta) => _utc += delta;
+    }
+
+    private sealed class SharedExitState
+    {
+        public VpnSnapshot? Current { get; set; }
+
+        public bool GetThrows { get; set; }
+
+        public int EnableCalls { get; set; }
+
+        public int EnableTakeoverCalls { get; set; }
+    }
+
+    private sealed class SharedExitDirectory(SharedExitState state, string connectionId) : IVpnDirectory
+    {
+        public string ConnectionId { get; } = connectionId;
+
+        public string? ServiceBaseUrl => "http://192.0.2.10:8756";
+
+        public Task<VpnSnapshot?> GetAsync(CancellationToken cancellationToken)
+        {
+            if (state.GetThrows)
+            {
+                throw new InvalidOperationException("local-service was not found.");
+            }
+
+            return Task.FromResult(state.Current);
+        }
+
+        public Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false)
+        {
+            state.Current = new VpnSnapshot(false, true, false, "Blue Heron", "192.0.2.10:51820", null, null, null);
+            return Task.FromResult(state.Current);
+        }
+
+        public Task<VpnSnapshot> EnableAsync(
+            string listenHost,
+            int listenPort,
+            CancellationToken cancellationToken,
+            bool takeover = false,
+            bool ownerKeepsKey = false,
+            string? exitCertSha256 = null)
+        {
+            state.EnableCalls++;
+            if (takeover)
+            {
+                state.EnableTakeoverCalls++;
+            }
+
+            state.Current = new VpnSnapshot(
+                true, true, true, "Blue Heron", "192.0.2.10:51820", listenHost, listenPort,
+                "token-" + state.EnableCalls, OwnerKeepsKey: ownerKeepsKey, ExitCertSha256: exitCertSha256);
+            return Task.FromResult(state.Current);
+        }
+
+        public Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken)
+        {
+            if (state.Current is { } current)
+            {
+                state.Current = current with { ExitReady = ready };
+            }
+
+            return Task.FromResult(true);
+        }
+
+        public Task DisableAsync(CancellationToken cancellationToken, bool takeover = false)
+        {
+            state.Current = new VpnSnapshot(false, true, false, "Blue Heron", "192.0.2.10:51820", null, null, null);
+            return Task.CompletedTask;
+        }
+
+        public Task<string?> FetchProfileAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<string?>(null);
+
+        public Task<VpnSelfTestReport> RunSelfTestAsync(CancellationToken cancellationToken) =>
+            HangSelfTestAsync(cancellationToken);
+
+        public Task<string?> AccessTokenAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<string?>("access-token");
+    }
+
+    private static (VpnCoordinator Sut, VpnClientTransport Transport, Mock<IVpnTunnelProgram> Tunnel, string Conf) NewSharedSupplier(
+        SharedExitState state,
+        string connectionId,
+        string lanHost,
+        IVpnSupplyGate supply,
+        TimeProvider time)
+    {
+        var privateKey = Convert.ToBase64String(new byte[32]);
+        var publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray());
+        var conf = $"""
+            [Interface]
+            # Device: Blue Heron
+            PrivateKey = {privateKey}
+            Address = 10.64.0.2/32
+            DNS = 100.64.0.0
+
+            [Peer]
+            PublicKey = {publicKey}
+            AllowedIPs = 0.0.0.0/0,::0/0
+            Endpoint = 192.0.2.10:51820
+            """;
+        var directory = new SharedExitDirectory(state, connectionId);
+        var exit = new Mock<IVpnExitHost>();
+        exit.Setup(e => e.SelectHost("http://192.0.2.10:8756")).Returns(lanHost);
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), "http://192.0.2.10:8756", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding(lanHost, 48732, TestPin));
+        var carrier = new Mock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var tunnel = new Mock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        var sut = new VpnCoordinator(
+            directory,
+            exit.Object,
+            carrier.Object,
+            tunnel.Object,
+            supply,
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            time: time);
+        return (sut, transport, tunnel, conf);
+    }
+}

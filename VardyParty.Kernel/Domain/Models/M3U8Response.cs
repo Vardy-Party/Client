@@ -25,4 +25,17 @@ public class M3U8Response
 
     [JsonPropertyName("streams")]
     public List<string>? Streams { get; set; }
+
+    /// <summary>
+    /// Set by the client (never read from the wire) when LocalService loaded the page
+    /// cleanly and reported that it has no player and no stream chips
+    /// (<c>reason: "no-player"</c> on <c>POST /mp</c>). That is a verdict about the page,
+    /// not a transient miss, so the live sweeps stop re-asking it for the session
+    /// (docs/STREAM_PLAYBACK_RULES.md, "Confirmed-empty <c>/mp</c> pages").
+    /// </summary>
+    [JsonIgnore]
+    public bool ConfirmedEmpty { get; private init; }
+
+    /// <summary>An empty response for a page LocalService confirmed has no player and no chips.</summary>
+    public static M3U8Response ForConfirmedEmptyPage() => new() { ConfirmedEmpty = true };
 }

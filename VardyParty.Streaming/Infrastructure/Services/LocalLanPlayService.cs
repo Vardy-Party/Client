@@ -49,7 +49,8 @@ public class LocalLanPlayService(
     IOptions<APISettings>? apiSettings = null,
     SelectionState? selectionState = null,
     IStreamHealthClientEnvironment? clientEnvironment = null,
-    MpHarvestHub? mpHub = null) : ILocalLanPlayService, IMpHarvestProbe
+    MpHarvestHub? mpHub = null,
+    ILocalServiceTrust? localServiceTrust = null) : ILocalLanPlayService, IMpHarvestProbe
 {
     /// <summary>Shared <c>/mp</c> lane state (<see cref="MpHarvestHub"/>): one per app, not per instance.</summary>
     private readonly MpHarvestHub _mp = mpHub ?? new MpHarvestHub();
@@ -101,6 +102,9 @@ public class LocalLanPlayService(
 
     internal LocalServiceEndpointCache EndpointsForTests => _endpoints;
 
+    /// <summary>Test seam for the credential-free TLS handshake used to learn the certificate.</summary>
+    internal LocalServiceEndpointPolicy.CertificateProbe ProbeCertificate { get; set; } = LocalServiceTls.ProbeCertificateAsync;
+
     /// <summary>Test seam for the discovery retry waits.</summary>
     internal Func<TimeSpan, CancellationToken, Task> DelayAsync { get; set; } = Task.Delay;
 
@@ -115,6 +119,7 @@ public class LocalLanPlayService(
     /// Test seam so a failed /play can invalidate discovery without a real UDP probe.
     /// </summary>
     internal Func<CancellationToken, Task<string?>>? DiscoverOverrideForTests { get; set; }
+    private long _trustResetsSeen = localServiceTrust?.ResetCount ?? 0;
     private string[] _cachedCapabilities = [];
     private DateTimeOffset _capabilitiesCachedAt = DateTimeOffset.MinValue;
     private string? _cachedServiceVersion;
@@ -1013,7 +1018,12 @@ public class LocalLanPlayService(
         return await HandOverAsync(harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>A labeled wait on the harvest, logged as a <c>[probe-timing]</c> chip handover.</summary>
+    /// <summary>
+    /// A labeled wait on the harvest, logged as a <c>[probe-timing]</c> chip handover.
+    /// A page LocalService confirmed empty (<c>no-player</c>, no chips, no playlist) answers
+    /// with an empty response flagged <see cref="M3U8Response.ConfirmedEmpty"/> instead of a
+    /// bare <c>null</c>, so the resolver can tell it from a transient miss.
+    /// </summary>
     private async Task<M3U8Response?> HandOverAsync(
         MpHarvestSession harvest,
         string streamUrl,
@@ -1021,6 +1031,14 @@ public class LocalLanPlayService(
         CancellationToken cancellationToken)
     {
         var response = await harvest.WaitForAsync(label, cancellationToken).ConfigureAwait(false);
+        if (response is null && harvest.IsConfirmedEmpty)
+        {
+            logger.LogInformation(
+                "[LocalLanPlay] {Page} is confirmed empty (reason {Reason}); no player and no chips",
+                ProbeTimingLog.Host(streamUrl), harvest.Reason);
+            return M3U8Response.ForConfirmedEmptyPage();
+        }
+
         if (!string.IsNullOrWhiteSpace(label) && response is not null)
         {
             Timing.Log(logger, "chip-handover",
@@ -1591,9 +1609,40 @@ public class LocalLanPlayService(
     {
         for (var attempt = 0; ; attempt++)
         {
+            if (localServiceTrust is { } resetTrust)
+            {
+                var resets = resetTrust.ResetCount;
+                if (Interlocked.Exchange(ref _trustResetsSeen, resets) != resets)
+                {
+                    // The user reset trust: whatever endpoint was learned before must be learned afresh.
+                    InvalidateDiscoveryCache();
+                }
+            }
+
             var url = await LookupServiceBaseUrlOnceAsync(cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(url)
+                && localServiceTrust is not null
+                && url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                // New clients (which always have a trust service) are HTTPS-only: never
+                // hand out a cleartext LocalService URL, even before a pin and even if
+                // one was cached. Tests that do not wire trust may still use HTTP hosts.
+                localServiceTrust.NoteRefusal(LocalServiceTls.HttpOnlyMessage);
+                InvalidateDiscoveryCache();
+                url = null;
+            }
+
             if (!string.IsNullOrWhiteSpace(url) || attempt >= DiscoveryRetryDelays.Length)
+            {
+                if (!string.IsNullOrWhiteSpace(url)
+                    && localServiceTrust is { } known
+                    && Uri.TryCreate(url, UriKind.Absolute, out var chosen))
+                {
+                    known.RememberHost(chosen.Host);
+                }
+
                 return url;
+            }
 
             logger.LogInformation("[LocalLanPlay] Discovery attempt {Attempt} found no local service; retrying in {Delay}s",
                 attempt + 1, DiscoveryRetryDelays[attempt].TotalSeconds);
@@ -1710,7 +1759,35 @@ public class LocalLanPlayService(
                 }
 
                 var host = received.RemoteEndPoint.Address.ToString();
-                var discoveredUrl = $"http://{host}:{httpPort}";
+                var httpsPort = root.TryGetProperty("httpsPort", out var httpsElement)
+                    && httpsElement.ValueKind == JsonValueKind.Number
+                    && httpsElement.TryGetInt32(out var parsedHttpsPort)
+                    && parsedHttpsPort is > 0 and <= 65535
+                        ? parsedHttpsPort
+                        : 0;
+                var advertisedSha = root.TryGetProperty("certSha256", out var shaElement)
+                    && shaElement.ValueKind == JsonValueKind.String
+                        ? shaElement.GetString()
+                        : null;
+                var instanceId = root.TryGetProperty("instanceId", out var instanceElement)
+                    && instanceElement.ValueKind == JsonValueKind.String
+                        ? instanceElement.GetString()
+                        : null;
+                var discoveredUrl = await LocalServiceEndpointPolicy.ChooseAsync(
+                    host,
+                    httpPort,
+                    httpsPort,
+                    advertisedSha,
+                    instanceId,
+                    localServiceTrust,
+                    ProbeCertificate,
+                    logger,
+                    cancellationToken).ConfigureAwait(false);
+                if (discoveredUrl is null)
+                {
+                    continue;
+                }
+
                 ApplyHealthPayload(root);
                 _capabilitiesCachedAt = DateTimeOffset.UtcNow;
                 logger.LogInformation("[LocalLanPlay] Successfully discovered local service endpoint: {Endpoint}", discoveredUrl);

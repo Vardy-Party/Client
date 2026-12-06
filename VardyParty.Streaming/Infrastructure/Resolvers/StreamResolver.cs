@@ -784,9 +784,16 @@ public class StreamResolver(
             {
                 V2StreamExpander.ApplySelectedChip(stream, m3u8Response?.SelectedStream);
                 enriched.Status = StreamResolutionStatus.Failed;
+                // A page LocalService loaded cleanly and found empty (no player, no
+                // chips) is a verdict on the page. Only that is flagged: a plain miss,
+                // a captcha, a 5xx or a timeout stays an ordinary Failed/Deferred row.
+                if (m3u8Response?.ConfirmedEmpty == true)
+                    enriched.MarkConfirmedEmpty();
                 enriched.ErrorMessage = localLanPlayService.UsesRemoteCompute
                     ? localLanPlayService.LastRemoteComputeError ?? "No playlist from the paired computer"
-                    : "No m3u8 URL returned from local LAN play service";
+                    : enriched.ConfirmedEmpty
+                        ? "Stream page has no player (confirmed empty)"
+                        : "No m3u8 URL returned from local LAN play service";
                 logger.LogWarning("[StreamResolver] Failed to get m3u8 URL for {Channel}: {Error}",
                     stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, SiblingsFrom(stream, m3u8Response));

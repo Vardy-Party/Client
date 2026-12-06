@@ -212,9 +212,26 @@ public static partial class PlayerChromeText
             // Game title from the host; never substitute the MP chip here.
             Title = string.IsNullOrWhiteSpace(title) ? null : title.Trim(),
             Buffer = buffer.HasValue ? $"Buffer {buffer}%" : null,
+            VpnEnabled = overlay?.VpnEnabled,
+            Location = overlay?.VpnEnabled == true ? overlay.Location : null,
+            VpnDevice = overlay?.VpnEnabled == true ? overlay.VpnDevice : null,
+            VpnExit = overlay?.VpnEnabled == true ? overlay.VpnExit : null,
             SourceUrl = StripQuery(sourceUrl ?? overlay?.M3u8Url ?? current?.ResolvedM3U8Url),
             RefererHost = RefererHost(refererUrl ?? overlay?.RefererUrl)
         };
+    }
+
+    /// <summary>
+    /// <c>VPN: On · Good Eel</c> (the provider device name when the profile has
+    /// one), <c>VPN: On</c>, or <c>VPN: Off</c>.
+    /// </summary>
+    public static string FormatVpnLine(VideoInfoPanelModel model)
+    {
+        if (model.VpnEnabled != true)
+            return "VPN: Off";
+        return string.IsNullOrWhiteSpace(model.VpnDevice)
+            ? "VPN: On"
+            : $"VPN: On \u00b7 {model.VpnDevice.Trim()}";
     }
 
     /// <summary>Status line shared by Android / Windows / Linux video-info panels.</summary>
@@ -334,6 +351,15 @@ public static partial class PlayerChromeText
         if (!string.IsNullOrWhiteSpace(model.Buffer))
             lines.Add(model.Buffer);
 
+        if (model.VpnEnabled is not null)
+            lines.Add(FormatVpnLine(model));
+
+        if (model.VpnEnabled == true && !string.IsNullOrWhiteSpace(model.VpnExit))
+            lines.Add($"Exit: {model.VpnExit.Trim()}");
+
+        if (model.VpnEnabled == true && !string.IsNullOrWhiteSpace(model.Location))
+            lines.Add($"Location: {model.Location.Trim()}");
+
         var codecParts = new List<string>();
         if (!string.IsNullOrWhiteSpace(model.VideoCodec))
             codecParts.Add($"Video: {model.VideoCodec}");
@@ -427,6 +453,14 @@ public sealed class VideoInfoPanelModel
     public string? AudioCodec { get; init; }
     public string? Title { get; init; }
     public string? Buffer { get; init; }
+    /// <summary>Whether client traffic runs through the WireGuard exit; null when unknown.</summary>
+    public bool? VpnEnabled { get; init; }
+    /// <summary>Exit location from the geo probe; null until a probe lands.</summary>
+    public string? Location { get; init; }
+    /// <summary>VPN provider device name, e.g. <c>Good Eel</c>; only while VPN is on.</summary>
+    public string? VpnDevice { get; init; }
+    /// <summary>Exit relay and place, e.g. <c>fr-mrs-wg-001 · Marseille, France</c>; only while VPN is on.</summary>
+    public string? VpnExit { get; init; }
     public string? SourceUrl { get; init; }
     public string? RefererHost { get; init; }
 }

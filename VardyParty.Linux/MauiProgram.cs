@@ -45,6 +45,7 @@ public static class MauiProgram
             "VardyParty",
             "logs")));
         builder.Logging.SetMinimumLevel(LogLevel.Information);
+        builder.Logging.AddFilter("System.Net.Http", LogLevel.Warning);
 
         builder.Services.AddSingleton<ILeagueFilterPreferencesStore, InMemoryLeagueFilterPreferencesStore>();
         builder.Services.AddVardyParty();
@@ -76,6 +77,21 @@ public static class MauiProgram
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "VardyParty",
                 "remote-compute.json")));
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnProfileStore>(_ =>
+            new VardyParty.Hosting.FileVpnProfileStore(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "VardyParty",
+                "vpn-profile.conf")));
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnUsePreferencesStore>(_ =>
+            new VardyParty.Ports.FileVpnUsePreferencesStore(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "VardyParty",
+                "vpn-use-preferences.json")));
+        builder.Services.AddSingleton<VardyParty.Ports.ILocalServiceTrustStore>(_ =>
+            new VardyParty.Ports.FileLocalServiceTrustStore(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "VardyParty",
+                "local-service-pin.json")));
         builder.Services.AddVardyPartyHttpClients(apiSettings?.IgnoreSslCertificateErrors ?? false);
 
         builder.Services.AddSingleton<IHomeAssetLocator, LinuxHomeAssetLocator>();

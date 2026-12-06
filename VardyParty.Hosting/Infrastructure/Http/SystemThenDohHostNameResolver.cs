@@ -8,10 +8,13 @@ namespace VardyParty.Hosting;
 
 /// <summary>
 /// Resolves host names for internet <see cref="HttpClient"/> (health probes,
-/// CDN fetches, API). When the DoH preference is on, queries Cloudflare first
-/// — same order as <see cref="PhonePathDns"/> — then system DNS. A "successful"
-/// carrier/hijack system answer must not skip DoH; that was preventing CDN
-/// health checks from ever using 1.1.1.1. When DoH is off, system DNS only.
+/// CDN fetches, API). When the DoH preference is on, queries the configured
+/// resolver first — same order as <see cref="PhonePathDns"/> — then system
+/// DNS. A "successful" carrier/hijack system answer must not skip DoH; that
+/// was preventing CDN health checks from ever using 1.1.1.1. When DoH is off,
+/// system DNS only.
+/// LAN/local names (router.local, RFC1918 literals aside) never go to DoH:
+/// a public resolver can never answer them, so they go straight to system DNS.
 /// </summary>
 public sealed class SystemThenDohHostNameResolver : IHostNameResolver
 {
@@ -42,7 +45,10 @@ public sealed class SystemThenDohHostNameResolver : IHostNameResolver
         if (_cache.TryGetValue(host, out var cached) && cached.ExpiresUtc > DateTimeOffset.UtcNow)
             return cached.Addresses;
 
-        var dohEnabled = _preferences.LoadDnsOverHttpsFallbackEnabled();
+        // Local/LAN names can only be answered by system DNS; DoH must not
+        // even be consulted (a public resolver can never know them, and a
+        // hijacked wildcard answer would hide the real local one).
+        var dohEnabled = _preferences.LoadDnsOverHttpsFallbackEnabled() && !LocalHostClassifier.IsLocal(host);
         PhonePathDns.Result result;
         try
         {
@@ -51,7 +57,7 @@ public sealed class SystemThenDohHostNameResolver : IHostNameResolver
                 dohEnabled,
                 doh: async (h, ct) =>
                 {
-                    _logger?.LogInformation("[DoH] Preferring Cloudflare 1.1.1.1 for {Host}", h);
+                    _logger?.LogInformation("[DoH] Preferring DoH for {Host}", h);
                     return await _doh.ResolveAsync(h, ct).ConfigureAwait(false);
                 },
                 system: async (h, ct) =>
@@ -80,7 +86,7 @@ public sealed class SystemThenDohHostNameResolver : IHostNameResolver
         if (result.Via == PhonePathDns.Source.System && dohEnabled)
         {
             _logger?.LogInformation(
-                "[DoH] Cloudflare missed {Host}; using system DNS ({Count} address(es))",
+                "[DoH] DoH missed {Host}; using system DNS ({Count} address(es))",
                 host,
                 result.Addresses.Length);
         }

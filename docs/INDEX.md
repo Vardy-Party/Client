@@ -12,6 +12,7 @@ superseded phase plans were removed.
 | [architecture/README.md](architecture/README.md) | Architecture folder pointer |
 | [STREAM_PLAYBACK_RULES.md](STREAM_PLAYBACK_RULES.md) | Playback session / `IMediaEngine` contract |
 | [STREAM_HEALTH_PROTOCOL.md](STREAM_HEALTH_PROTOCOL.md) | Stream health checking |
+| [MULLVAD_VPN_PLAN.md](MULLVAD_VPN_PLAN.md) | Mullvad profile on the local-service, TV tunnel, Auth0, DNS |
 
 ## Build & run
 

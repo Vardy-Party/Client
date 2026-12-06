@@ -96,6 +96,7 @@ namespace VardyParty.Platforms.Android
             if (_chrome != null) return _chrome;
 
             _chrome = new PlaybackChromePresenter(
+                toastBlock: VpnToastPolicy,
                 reportBadStream: async (reason, _) =>
                 {
                     if (_orchestrator is null)
@@ -275,6 +276,10 @@ namespace VardyParty.Platforms.Android
         private IDisposable? _healthySub;
         private IDisposable? _indexSub;
         private IDisposable? _gamesSub;
+        private VardyParty.Ports.IGeoLocationProbe? _geoProbe;
+        private Action? _geoProbeUpdatedHandler;
+        private VardyParty.Ports.IVpnExitDescriber? _vpnExitDescriber;
+        private Action? _vpnExitUpdatedHandler;
         private readonly object _gamesLock = new();
         private Dictionary<string, List<Game>>? _latestGamesByLeague;
         private string _currentLeague = string.Empty;
@@ -821,6 +826,7 @@ namespace VardyParty.Platforms.Android
             SubscribeToGamesSnapshot();
             SubscribeToStreamSwitching();
             InitializeMatchToast(root, density);
+            InitializeVpnReconnectToast(root, density);
 
             if (!string.IsNullOrEmpty(_m3u8Url))
             {
@@ -871,6 +877,23 @@ namespace VardyParty.Platforms.Android
 
                 UpdateOverlayFromCurrentStream();
                 SyncHealthyStreamCount();
+
+                try
+                {
+                    _geoProbe = ResolveGeoProbe();
+                    _geoProbeUpdatedHandler = () => RunOnUiThread(() => UpdateOverlayFromCurrentStream());
+                    _geoProbe?.Updated += _geoProbeUpdatedHandler;
+                }
+                catch (Exception ex) { LogIgnored("SubscribeGeoProbe", ex); }
+
+                try
+                {
+                    _vpnExitDescriber = ResolveVpnExitDescriber();
+                    _vpnExitUpdatedHandler = () => RunOnUiThread(() => UpdateOverlayFromCurrentStream());
+                    _vpnExitDescriber?.Updated += _vpnExitUpdatedHandler;
+                    _ = _vpnExitDescriber?.EnsureFreshAsync();
+                }
+                catch (Exception ex) { LogIgnored("SubscribeVpnExitDescriber", ex); }
             }
             catch (Exception ex)
             {
@@ -1225,6 +1248,12 @@ namespace VardyParty.Platforms.Android
             _indexSub = null;
             try { _gamesSub?.Dispose(); } catch { }
             _gamesSub = null;
+            try { if (_geoProbeUpdatedHandler is not null) _geoProbe?.Updated -= _geoProbeUpdatedHandler; } catch { }
+            _geoProbeUpdatedHandler = null;
+            _geoProbe = null;
+            try { if (_vpnExitUpdatedHandler is not null) _vpnExitDescriber?.Updated -= _vpnExitUpdatedHandler; } catch { }
+            _vpnExitUpdatedHandler = null;
+            _vpnExitDescriber = null;
         }
 
         private void ReportPlaybackClosed(string message)
@@ -1272,6 +1301,7 @@ namespace VardyParty.Platforms.Android
                 _healthReportTimer?.Dispose();
                 _healthReportTimer = null;
                 RemoveCallback(_overlayHandler, _overlayHideRunnable);
+                VpnReconnectToastOnDestroy();
                 MatchToastOnDestroy();
                 DisposeSubscriptions();
                 _switchBack?.Stop();
