@@ -12,6 +12,8 @@
   -->
   <PropertyGroup>
     <WireProxyVersion>1.1.3</WireProxyVersion>
+    <!-- SHA-256 of github.com/windtf/wireproxy/archive/refs/tags/v$(WireProxyVersion).tar.gz (Android source build). -->
+    <WireProxyAndroidSourceSha256>B62E925D9EFE402A14C6501DFA56137C49ECE6A5BE264095295D2565D747B1C7</WireProxyAndroidSourceSha256>
     <WireProxyBaseUrl>https://github.com/windtf/wireproxy/releases/download/v$(WireProxyVersion)</WireProxyBaseUrl>
     <WireProxyCacheRoot>$([System.IO.Path]::Combine($([System.IO.Path]::GetTempPath()), 'vardyparty-wireproxy-v$(WireProxyVersion)'))</WireProxyCacheRoot>
     <WireProxyAndroidBuildScript>$([System.IO.Path]::Combine($(MSBuildThisFileDirectory), 'Tools', 'wireproxy-android', 'build.ps1'))</WireProxyAndroidBuildScript>
@@ -53,12 +55,14 @@
   <!--
     Android APK: GOOS=android libwireproxy.so (not the Linux release ELF).
     ExpectedSha256 is of the built .so from Tools/wireproxy-android/build.ps1
-    (Go 1.26 toolchain + NDK r27c for cgo ABIs). Rebuild and bump hashes when
-    the source tag, drop-sandbox patch, Go, or NDK changes.
+    (Go 1.26.0 + NDK r27c for cgo ABIs). The build is host-independent: the
+    same hashes come out on Windows and Linux, and the ci.yml wireproxy-android
+    job rebuilds every ABI on ubuntu-latest and checks these pins. Rebuild and
+    bump hashes when the source tag, a patch, Go, NDK or the build flags change.
   -->
   <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND '$(TargetFramework)' == 'net11.0-android' AND ('$(RuntimeIdentifier)' == 'android-arm64' OR ('$(RuntimeIdentifier)' == '' AND $([System.String]::Copy(';$(RuntimeIdentifiers);').Contains(';android-arm64;'))))">
     <_WireProxySpec Include="android-arm64-v8a">
-      <ExpectedSha256>9E7C63B61B968A60E294DE06EA32C5B0CD503E4C2A081FDEB4557684477DA367</ExpectedSha256>
+      <ExpectedSha256>C254193EDAE1E9F0431D5E77358404F28A74ACDE3137684F6C17D762CBDFB1B5</ExpectedSha256>
       <OutputName>libwireproxy.so</OutputName>
       <Abi>arm64-v8a</Abi>
       <Kind>AndroidNative</Kind>
@@ -66,7 +70,7 @@
   </ItemGroup>
   <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND '$(TargetFramework)' == 'net11.0-android' AND ('$(RuntimeIdentifier)' == 'android-arm' OR ('$(RuntimeIdentifier)' == '' AND $([System.String]::Copy(';$(RuntimeIdentifiers);').Contains(';android-arm;'))))">
     <_WireProxySpec Include="android-armeabi-v7a">
-      <ExpectedSha256>321998408FFBED7151FFBAC27B5C4D2E4000855137B3A2601B8B1F705E931212</ExpectedSha256>
+      <ExpectedSha256>3E0ECE96DC7C868C910D5B7BF0EE6EAD97ABD88521DC3573C03D157A62115391</ExpectedSha256>
       <OutputName>libwireproxy.so</OutputName>
       <Abi>armeabi-v7a</Abi>
       <Kind>AndroidNative</Kind>
@@ -74,7 +78,7 @@
   </ItemGroup>
   <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND '$(TargetFramework)' == 'net11.0-android' AND ('$(RuntimeIdentifier)' == 'android-x64' OR ('$(RuntimeIdentifier)' == '' AND $([System.String]::Copy(';$(RuntimeIdentifiers);').Contains(';android-x64;'))))">
     <_WireProxySpec Include="android-x86_64">
-      <ExpectedSha256>797651DB948D14A96DAA9E033E4DD9ADEEC3414B00707E8C2F30700975AF705A</ExpectedSha256>
+      <ExpectedSha256>D3C7A0F778C6DD884F49064EBC5091D44A09FE1B790BCB5A8119BA2B103E2A15</ExpectedSha256>
       <OutputName>libwireproxy.so</OutputName>
       <Abi>x86_64</Abi>
       <Kind>AndroidNative</Kind>
@@ -115,7 +119,7 @@
            Text="Android wireproxy build script missing: $(WireProxyAndroidBuildScript)" />
 
     <Exec Condition="'$(_WpKind)' == 'AndroidNative'"
-          Command="pwsh -NoProfile -File &quot;$(WireProxyAndroidBuildScript)&quot; -Version $(WireProxyVersion) -CacheRoot &quot;$(WireProxyCacheRoot)&quot; -Abis $(_WpAbi)"
+          Command="pwsh -NoProfile -File &quot;$(WireProxyAndroidBuildScript)&quot; -Version $(WireProxyVersion) -SourceSha256 $(WireProxyAndroidSourceSha256) -CacheRoot &quot;$(WireProxyCacheRoot)&quot; -Abis $(_WpAbi)"
           ConsoleToMSBuild="true" />
 
     <GetFileHash Files="$(_WpFinalFile)" Algorithm="SHA256" Condition="'$(_WpKind)' == 'AndroidNative' AND Exists('$(_WpFinalFile)')">

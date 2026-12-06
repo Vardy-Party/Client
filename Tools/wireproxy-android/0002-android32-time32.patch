@@ -1,18 +1,23 @@
+Android-32 seccomp: always use the 32-bit futex and timer_settime calls
+(golang/go#83366). Applied by build.ps1 to a private clone of the Go 1.26.0
+GOROOT for armeabi-v7a and x86 only.
+
+diff --git a/src/runtime/os_linux32.go b/src/runtime/os_linux32.go
 --- a/src/runtime/os_linux32.go
 +++ b/src/runtime/os_linux32.go
-@@ -21,6 +21,12 @@
+@@ -21,6 +21,11 @@
  
  //go:nosplit
  func futex(addr unsafe.Pointer, op int32, val uint32, ts *timespec, addr2 unsafe.Pointer, val3 uint32) int32 {
 +	// Android app seccomp (API <= 10) KILLs futex_time64 instead of ENOSYS.
-+	// Kernel 4.x on those devices still needs the 32-bit futex. See golang/go#83366.
++	// See golang/go#83366 / Vardy Party Android TV.
 +	if GOOS == "android" {
 +		isFutexTime32bitOnly.Store(true)
 +	}
  	if !isFutexTime32bitOnly.Load() {
  		ret := futex_time64(addr, op, val, ts, addr2, val3)
  		// futex_time64 is only supported on Linux 5.0+
-@@ -49,6 +55,9 @@
+@@ -49,6 +54,9 @@
  
  //go:nosplit
  func timer_settime(timerid int32, flags int32, new, old *itimerspec) int32 {

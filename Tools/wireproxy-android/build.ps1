@@ -1,16 +1,33 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-  Builds windtf/wireproxy v1.1.3 for Android (GOOS=android) with Landlock disabled.
+  Builds windtf/wireproxy for Android (GOOS=android) with the Landlock sandbox
+  disabled, reproducibly on Windows, Linux and macOS hosts.
 
 .DESCRIPTION
   Produces libwireproxy.so per ABI under the WireProxy cache root used by
-  Directory.WireProxy.targets. Requires go on PATH.
+  Directory.WireProxy.targets, which checks each one against a pinned SHA-256.
+  The output is the same on every build host: -trimpath, -buildvcs=false,
+  an empty Go build id and -fno-ident for cgo C objects (the NDK clang on
+  Windows and Linux otherwise stamp different .comment strings).
+
+  Patches are the committed files next to this script, applied with git apply:
+    0001-drop-sandbox.patch     wireproxy cmd/wireproxy/main.go (every ABI)
+    0002-android32-time32.patch Go runtime, applied to a private GOROOT clone
+                                for 32-bit ABIs (armeabi-v7a, x86)
+
+  Requires go and git on PATH, and the Android NDK (r27c) for cgo ABIs
+  (armeabi-v7a, x86_64): ANDROID_NDK_HOME / ANDROID_NDK_ROOT, or ndk/<version>
+  under ANDROID_HOME / ANDROID_SDK_ROOT / the default SDK folder for the OS.
 #>
 param(
     # Named-only so stray ABI tokens never bind as Version (pwsh -File arg splitting).
     [Parameter(Mandatory = $false)]
     [string]$Version = "1.1.3",
+
+    # SHA-256 of the GitHub source archive for the v$Version tag.
+    [Parameter(Mandatory = $false)]
+    [string]$SourceSha256 = "B62E925D9EFE402A14C6501DFA56137C49ECE6A5BE264095295D2565D747B1C7",
 
     [Parameter(Mandatory = $false)]
     [string]$CacheRoot = "",
@@ -23,19 +40,23 @@ param(
 
 $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$patchPath = Join-Path $scriptDir "0001-drop-sandbox.patch"
+$sandboxPatch = Join-Path $scriptDir "0001-drop-sandbox.patch"
+$time32Patch = Join-Path $scriptDir "0002-android32-time32.patch"
 
-if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-    throw "Go is required to build Android wireproxy. Install from https://go.dev/dl/ and ensure 'go' is on PATH."
+# windtf/wireproxy v1.1.3 go.mod needs this toolchain; pin so every host builds the same bytes.
+$GoToolchain = "go1.26.0"
+$GoExeName = if ($IsWindows) { "go.exe" } else { "go" }
+
+foreach ($tool in @("go", "git", "tar")) {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+        throw "'$tool' is required to build Android wireproxy and was not found on PATH."
+    }
 }
 
-# windtf/wireproxy v1.1.3 go.mod needs this toolchain; pin so CI/local hashes match.
-if ([string]::IsNullOrWhiteSpace($env:GOTOOLCHAIN)) {
-    $env:GOTOOLCHAIN = "go1.26.0"
-}
-
-if (-not (Test-Path -LiteralPath $patchPath)) {
-    throw "Missing patch file: $patchPath"
+foreach ($patch in @($sandboxPatch, $time32Patch)) {
+    if (-not (Test-Path -LiteralPath $patch)) {
+        throw "Missing patch file: $patch"
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($CacheRoot)) {
@@ -48,8 +69,56 @@ $tag = "v$Version"
 
 New-Item -ItemType Directory -Force -Path $CacheRoot, $srcRoot | Out-Null
 
+function Get-TextSha256([string]$Text) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+    return [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+}
+
+function Read-Lf([string]$Path) {
+    return ([System.IO.File]::ReadAllText($Path)) -replace "`r`n", "`n"
+}
+
+# Any change to this script, a patch, the tag or the source pin invalidates
+# cached trees and .so files (a stale cache would otherwise fail the pin check).
+$recipe = Get-TextSha256 ((Read-Lf $MyInvocation.MyCommand.Path) + (Read-Lf $sandboxPatch) + (Read-Lf $time32Patch) + $Version + $SourceSha256.ToUpperInvariant())
+
+function Test-Stamp([string]$StampPath) {
+    return (Test-Path -LiteralPath $StampPath) -and ((Get-Content -LiteralPath $StampPath -Raw).Trim() -eq $recipe)
+}
+
+function Write-Stamp([string]$StampPath) {
+    Set-Content -LiteralPath $StampPath -Value $recipe -NoNewline
+}
+
+# git apply with LF patch text (a CRLF checkout must not break the hunks), and
+# no git repository discovery above the target (paths stay relative to it).
+function Invoke-GitApply([string]$TargetDir, [string]$PatchPath) {
+    $lfPatch = Join-Path $CacheRoot ("_" + [System.IO.Path]::GetFileName($PatchPath))
+    [System.IO.File]::WriteAllText($lfPatch, (Read-Lf $PatchPath), (New-Object System.Text.UTF8Encoding $false))
+    $previousCeiling = $env:GIT_CEILING_DIRECTORIES
+    $env:GIT_CEILING_DIRECTORIES = Split-Path -Parent $TargetDir
+    try {
+        & git -C $TargetDir apply --check --whitespace=nowarn $lfPatch
+        if ($LASTEXITCODE -ne 0) {
+            throw "Patch $([System.IO.Path]::GetFileName($PatchPath)) does not apply to $TargetDir (upstream source changed?)."
+        }
+
+        & git -C $TargetDir apply --whitespace=nowarn $lfPatch
+        if ($LASTEXITCODE -ne 0) {
+            throw "git apply failed for $([System.IO.Path]::GetFileName($PatchPath)) in $TargetDir"
+        }
+    }
+    finally {
+        if ($null -eq $previousCeiling) { Remove-Item Env:GIT_CEILING_DIRECTORIES -ErrorAction SilentlyContinue } else { $env:GIT_CEILING_DIRECTORIES = $previousCeiling }
+        Remove-Item -LiteralPath $lfPatch -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host "[wireproxy-android] Applied $([System.IO.Path]::GetFileName($PatchPath)) to $TargetDir"
+}
+
 function Ensure-Source {
-    if ((Test-Path -LiteralPath (Join-Path $repoDir "cmd\wireproxy\main.go")) -and -not $Force) {
+    $stamp = Join-Path $repoDir ".vardyparty-recipe"
+    if ((Test-Path -LiteralPath (Join-Path $repoDir "cmd/wireproxy/main.go")) -and (Test-Stamp $stamp) -and -not $Force) {
         return
     }
 
@@ -62,12 +131,20 @@ function Ensure-Source {
     Write-Host "[wireproxy-android] Downloading $archiveUrl"
     Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
 
+    $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+    if ($archiveHash -ne $SourceSha256.ToUpperInvariant()) {
+        throw "wireproxy source archive $archiveUrl has SHA-256 $archiveHash, expected $($SourceSha256.ToUpperInvariant()). The upstream tag or GitHub's archive changed; check it before updating the pin."
+    }
+
     $extractDir = Join-Path $srcRoot "_extract-$Version"
     if (Test-Path -LiteralPath $extractDir) {
         Remove-Item -LiteralPath $extractDir -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
     tar -xzf $archivePath -C $extractDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to extract wireproxy source from $archivePath"
+    }
     $extracted = Get-ChildItem -LiteralPath $extractDir -Directory | Select-Object -First 1
     if (-not $extracted) {
         throw "Failed to extract wireproxy source from $archivePath"
@@ -76,68 +153,8 @@ function Ensure-Source {
     Move-Item -LiteralPath $extracted.FullName -Destination $repoDir
     Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 
-    Write-Host "[wireproxy-android] Applying drop-sandbox patch"
-    Apply-DropSandboxPatch -RepoDir $repoDir
-}
-
-function Apply-DropSandboxPatch([string]$RepoDir) {
-    $mainPath = Join-Path $RepoDir "cmd\wireproxy\main.go"
-    if (-not (Test-Path -LiteralPath $mainPath)) {
-        throw "Missing $mainPath"
-    }
-
-    $text = [System.IO.File]::ReadAllText($mainPath)
-    if ($text -match 'runtime\.GOOS == "android"') {
-        Write-Host "[wireproxy-android] Patch already applied"
-        return
-    }
-
-    if ($text -notmatch '(?m)^\t"os/signal"\r?\n\t"strconv"') {
-        throw "Unexpected import block in $mainPath; cannot insert runtime import"
-    }
-
-    $text = [regex]::Replace(
-        $text,
-        '(?m)^(\t"os/signal"\r?\n)(\t"strconv")',
-        { param($m) $m.Groups[1].Value + "`t`"runtime`"`n" + $m.Groups[2].Value },
-        1)
-
-    $androidGuard = @"
-	// Do not use sandbox-related operations on Android (seccomp SIGSYS).
-	if runtime.GOOS == "android" {
-		return
-	}
-
-"@
-
-    if ($text -notmatch '(?m)^func lock\(stage string, roFilles \.\.\.string\) \{\r?\n') {
-        throw "Could not find lock() in $mainPath"
-    }
-
-    $text = [regex]::Replace(
-        $text,
-        '(?m)^(func lock\(stage string, roFilles \.\.\.string\) \{\r?\n)',
-        { param($m) $m.Groups[1].Value + $androidGuard },
-        1)
-
-    if ($text -notmatch '(?m)^func lockNetwork\(sections \[\]wireproxy\.RoutineSpawner, infoAddr \*string\) \{\r?\n') {
-        throw "Could not find lockNetwork() in $mainPath"
-    }
-
-    $text = [regex]::Replace(
-        $text,
-        '(?m)^(func lockNetwork\(sections \[\]wireproxy\.RoutineSpawner, infoAddr \*string\) \{\r?\n)',
-        { param($m) $m.Groups[1].Value + $androidGuard },
-        1)
-
-    if ($text -notmatch 'runtime\.GOOS == "android"') {
-        throw "Failed to apply Android sandbox skip to $mainPath"
-    }
-
-    # Keep LF to match upstream Go sources.
-    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
-    [System.IO.File]::WriteAllText($mainPath, ($text -replace "`r`n", "`n"), $utf8NoBom)
-    Write-Host "[wireproxy-android] Patched $mainPath"
+    Invoke-GitApply -TargetDir $repoDir -PatchPath $sandboxPatch
+    Write-Stamp $stamp
 }
 
 function Get-GoArch([string]$Abi) {
@@ -153,46 +170,78 @@ function Get-GoArch([string]$Abi) {
     }
 }
 
-function Ensure-Android32PatchedGoRoot([string]$CacheRoot) {
-    $srcToolchain = Join-Path $env:USERPROFILE "go\pkg\mod\golang.org\toolchain@v0.0.1-go1.26.0.windows-amd64"
-    if (-not (Test-Path -LiteralPath (Join-Path $srcToolchain "bin\go.exe"))) {
-        # Trigger download via the default go, then re-check.
-        & go env GOROOT | Out-Null
-        $env:GOTOOLCHAIN = "go1.26.0"
-        & go version | Out-Null
+# The pinned stock toolchain's GOROOT; `go` downloads it on first use (same on every OS).
+function Get-StockGoRoot {
+    $previous = $env:GOTOOLCHAIN
+    $env:GOTOOLCHAIN = $GoToolchain
+    try {
+        $root = (& go env GOROOT | Select-Object -Last 1)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($root)) {
+            throw "Could not resolve the $GoToolchain toolchain (go env GOROOT failed)."
+        }
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $srcToolchain "bin\go.exe"))) {
-        throw "Go 1.26.0 toolchain not found at $srcToolchain (needed to patch 32-bit Android futex)."
+    finally {
+        if ($null -eq $previous) { Remove-Item Env:GOTOOLCHAIN -ErrorAction SilentlyContinue } else { $env:GOTOOLCHAIN = $previous }
     }
 
-    $patched = Join-Path $CacheRoot "go1.26.0-android32"
-    $osFile = Join-Path $patched "src\runtime\os_linux32.go"
-    if (-not (Test-Path -LiteralPath (Join-Path $patched "bin\go.exe"))) {
-        Write-Host "[wireproxy-android] Cloning Go 1.26 toolchain for Android-32 time32 patch"
-        if (Test-Path -LiteralPath $patched) {
-            Remove-Item -LiteralPath $patched -Recurse -Force
-        }
-        Copy-Item -LiteralPath $srcToolchain -Destination $patched -Recurse
+    $root = $root.Trim()
+    if (-not (Test-Path -LiteralPath (Join-Path $root "bin/$GoExeName"))) {
+        throw "$GoToolchain toolchain not found at $root"
+    }
+
+    return $root
+}
+
+function Ensure-Android32PatchedGoRoot {
+    $patched = Join-Path $CacheRoot "$GoToolchain-android32"
+    $stamp = Join-Path $patched ".vardyparty-recipe"
+    if ((Test-Path -LiteralPath (Join-Path $patched "bin/$GoExeName")) -and (Test-Stamp $stamp) -and -not $Force) {
+        return $patched
+    }
+
+    $stock = Get-StockGoRoot
+    Write-Host "[wireproxy-android] Cloning $stock for the Android-32 time32 patch"
+    if (Test-Path -LiteralPath $patched) {
+        if (-not $IsWindows) { & chmod -R u+w $patched }
+        Remove-Item -LiteralPath $patched -Recurse -Force
+    }
+
+    Copy-Item -LiteralPath $stock -Destination $patched -Recurse
+    # The module cache is read-only; the clone must be writable to patch and to delete later.
+    if ($IsWindows) {
         Get-ChildItem -LiteralPath $patched -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
     }
-
-    $text = [System.IO.File]::ReadAllText($osFile) -replace "`r`n", "`n"
-    if ($text -notmatch 'Android app seccomp') {
-        $oldFutex = "//go:nosplit`nfunc futex(addr unsafe.Pointer, op int32, val uint32, ts *timespec, addr2 unsafe.Pointer, val3 uint32) int32 {`n`tif !isFutexTime32bitOnly.Load() {"
-        $newFutex = "//go:nosplit`nfunc futex(addr unsafe.Pointer, op int32, val uint32, ts *timespec, addr2 unsafe.Pointer, val3 uint32) int32 {`n`t// Android app seccomp (API <= 10) KILLs futex_time64 instead of ENOSYS.`n`t// See golang/go#83366 / Vardy Party Android TV.`n`tif GOOS == `"android`" {`n`t`tisFutexTime32bitOnly.Store(true)`n`t}`n`tif !isFutexTime32bitOnly.Load() {"
-        $oldTimer = "//go:nosplit`nfunc timer_settime(timerid int32, flags int32, new, old *itimerspec) int32 {`n`tif !isSetTime32bitOnly.Load() {"
-        $newTimer = "//go:nosplit`nfunc timer_settime(timerid int32, flags int32, new, old *itimerspec) int32 {`n`tif GOOS == `"android`" {`n`t`tisSetTime32bitOnly.Store(true)`n`t}`n`tif !isSetTime32bitOnly.Load() {"
-        if (-not $text.Contains($oldFutex) -or -not $text.Contains($oldTimer)) {
-            throw "Could not patch $osFile for Android-32 time32 (Go toolchain layout changed?)."
-        }
-        $text = $text.Replace($oldFutex, $newFutex).Replace($oldTimer, $newTimer)
-        Get-Item -LiteralPath $osFile | ForEach-Object { $_.IsReadOnly = $false }
-        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
-        [System.IO.File]::WriteAllText($osFile, $text, $utf8NoBom)
-        Write-Host "[wireproxy-android] Patched runtime futex/timer for Android-32 seccomp"
+    else {
+        & chmod -R u+w $patched
+        if ($LASTEXITCODE -ne 0) { throw "chmod failed for $patched" }
     }
 
+    Invoke-GitApply -TargetDir $patched -PatchPath $time32Patch
+    Write-Stamp $stamp
     return $patched
+}
+
+function Get-DefaultAndroidSdk {
+    if ($IsWindows) { return Join-Path $env:LOCALAPPDATA "Android/Sdk" }
+    if ($IsMacOS) { return Join-Path $HOME "Library/Android/sdk" }
+    return Join-Path $HOME "Android/Sdk"
+}
+
+function Get-NdkHostTags {
+    if ($IsWindows) { return @("windows-x86_64") }
+    if ($IsMacOS) { return @("darwin-x86_64", "darwin-arm64") }
+    return @("linux-x86_64")
+}
+
+function Get-NdkClangDir([string]$Ndk) {
+    foreach ($hostName in (Get-NdkHostTags)) {
+        $dir = Join-Path $Ndk "toolchains/llvm/prebuilt/$hostName/bin"
+        if ((Test-Path -LiteralPath (Join-Path $dir "clang")) -or (Test-Path -LiteralPath (Join-Path $dir "clang.exe"))) {
+            return $dir
+        }
+    }
+
+    return $null
 }
 
 function Resolve-AndroidNdk {
@@ -203,30 +252,22 @@ function Resolve-AndroidNdk {
         }
     }
 
-    $sdk = $env:ANDROID_HOME
-    if ([string]::IsNullOrWhiteSpace($sdk)) {
-        $sdk = $env:ANDROID_SDK_ROOT
-    }
-    if ([string]::IsNullOrWhiteSpace($sdk)) {
-        $sdk = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+    foreach ($sdk in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, (Get-DefaultAndroidSdk))) {
+        if ([string]::IsNullOrWhiteSpace($sdk)) {
+            continue
+        }
+
+        $ndkSideBySide = Join-Path $sdk "ndk"
+        if (Test-Path -LiteralPath $ndkSideBySide) {
+            $candidates += Get-ChildItem -LiteralPath $ndkSideBySide -Directory |
+                Sort-Object Name -Descending |
+                ForEach-Object { $_.FullName }
+        }
     }
 
-    $ndkSideBySide = Join-Path $sdk "ndk"
-    if (Test-Path -LiteralPath $ndkSideBySide) {
-        $candidates += Get-ChildItem -LiteralPath $ndkSideBySide -Directory |
-            Sort-Object Name -Descending |
-            ForEach-Object { $_.FullName }
-    }
-
-    $prebuiltHosts = @("windows-x86_64", "linux-x86_64", "darwin-x86_64", "darwin-arm64")
     foreach ($c in $candidates) {
-        foreach ($hostName in $prebuiltHosts) {
-            $clangDir = Join-Path $c "toolchains/llvm/prebuilt/$hostName/bin"
-            $clang = Join-Path $clangDir "clang"
-            $clangExe = Join-Path $clangDir "clang.exe"
-            if ((Test-Path -LiteralPath $clang) -or (Test-Path -LiteralPath $clangExe)) {
-                return $c
-            }
+        if (Get-NdkClangDir $c) {
+            return $c
         }
     }
 
@@ -245,107 +286,99 @@ foreach ($abi in $Abis) {
     $arch = Get-GoArch $abi
     $outDir = Join-Path $CacheRoot "android-$abi"
     $outFile = Join-Path $outDir "libwireproxy.so"
+    $outStamp = Join-Path $outDir "libwireproxy.recipe"
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-    if ((Test-Path -LiteralPath $outFile) -and -not $Force) {
+    if ((Test-Path -LiteralPath $outFile) -and (Test-Stamp $outStamp) -and -not $Force) {
         $hash = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash
         Write-Host "[wireproxy-android] Cached $abi -> $outFile ($hash)"
         $built += [pscustomobject]@{ Abi = $abi; Path = $outFile; Sha256 = $hash }
         continue
     }
 
-    $env:GOOS = "android"
-    $env:GOARCH = $arch.GOARCH
-    if ($arch.GOARM) {
-        $env:GOARM = $arch.GOARM
-    }
-    else {
-        Remove-Item Env:GOARM -ErrorAction SilentlyContinue
+    $saved = @{}
+    foreach ($name in @("GOOS", "GOARCH", "GOARM", "CGO_ENABLED", "CGO_CFLAGS", "CC", "CXX", "GOROOT", "GOTOOLCHAIN", "GOFLAGS")) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     }
 
-    $cgo = [bool]$arch.NeedsCgo
-    if ($cgo) {
-        if (-not $ndkHome) {
-            throw "ABI $abi requires the Android NDK (cgo). Set ANDROID_NDK_HOME or install an NDK under %LOCALAPPDATA%\Android\Sdk\ndk."
-        }
+    try {
+        $env:GOOS = "android"
+        $env:GOARCH = $arch.GOARCH
+        $env:GOFLAGS = ""
+        if ($arch.GOARM) { $env:GOARM = $arch.GOARM } else { Remove-Item Env:GOARM -ErrorAction SilentlyContinue }
 
-        $prebuiltHosts = @("windows-x86_64", "linux-x86_64", "darwin-x86_64", "darwin-arm64")
-        $clangDir = $null
-        foreach ($hostName in $prebuiltHosts) {
-            $candidate = Join-Path $ndkHome "toolchains/llvm/prebuilt/$hostName/bin"
-            if ((Test-Path -LiteralPath (Join-Path $candidate "clang")) -or
-                (Test-Path -LiteralPath (Join-Path $candidate "clang.exe"))) {
-                $clangDir = $candidate
-                break
+        if ([bool]$arch.NeedsCgo) {
+            if (-not $ndkHome) {
+                throw "ABI $abi requires the Android NDK (cgo). Set ANDROID_NDK_HOME or install NDK r27c under $(Get-DefaultAndroidSdk)/ndk."
             }
-        }
-        if (-not $clangDir) {
-            throw "NDK clang bin directory not found under $ndkHome"
-        }
 
-        $cc = Join-Path $clangDir "$($arch.ClangTriple)-clang.cmd"
-        if (-not (Test-Path -LiteralPath $cc)) {
-            $cc = Join-Path $clangDir "$($arch.ClangTriple)-clang"
-        }
-        if (-not (Test-Path -LiteralPath $cc)) {
-            throw "NDK clang not found for $($arch.ClangTriple) under $clangDir"
-        }
+            $clangDir = Get-NdkClangDir $ndkHome
+            if (-not $clangDir) {
+                throw "NDK clang bin directory not found under $ndkHome"
+            }
 
-        $env:CGO_ENABLED = "1"
-        $env:CC = $cc
-        if ($cc.EndsWith(".cmd")) {
-            $env:CXX = $cc -replace '-clang\.cmd$', '-clang++.cmd'
+            $cc = $null
+            $names = if ($IsWindows) { @("$($arch.ClangTriple)-clang.cmd", "$($arch.ClangTriple)-clang") } else { @("$($arch.ClangTriple)-clang") }
+            foreach ($name in $names) {
+                $candidate = Join-Path $clangDir $name
+                if (Test-Path -LiteralPath $candidate) { $cc = $candidate; break }
+            }
+            if (-not $cc) {
+                throw "NDK clang not found for $($arch.ClangTriple) under $clangDir"
+            }
+
+            $env:CGO_ENABLED = "1"
+            # -fno-ident: no compiler version string in .comment, which differs
+            # between the Windows and Linux NDK clang builds.
+            $env:CGO_CFLAGS = "-O2 -g -fno-ident"
+            $env:CC = $cc
+            $env:CXX = if ($cc.EndsWith(".cmd")) { $cc -replace '-clang\.cmd$', '-clang++.cmd' } else { $cc -replace '-clang$', '-clang++' }
         }
         else {
-            $env:CXX = $cc -replace '-clang$', '-clang++'
+            $env:CGO_ENABLED = "0"
+            Remove-Item Env:CGO_CFLAGS, Env:CC, Env:CXX -ErrorAction SilentlyContinue
         }
-    }
-    else {
-        $env:CGO_ENABLED = "0"
-        Remove-Item Env:CC -ErrorAction SilentlyContinue
-        Remove-Item Env:CXX -ErrorAction SilentlyContinue
-    }
 
-    $goExe = "go"
-    $previousGoroot = $env:GOROOT
-    $previousGotoolchain = $env:GOTOOLCHAIN
-    if ([bool]$arch.NeedsAndroid32TimePatch) {
-        $patchedRoot = Ensure-Android32PatchedGoRoot -CacheRoot $CacheRoot
-        $env:GOROOT = $patchedRoot
+        if ([bool]$arch.NeedsAndroid32TimePatch) {
+            $goRoot = Ensure-Android32PatchedGoRoot
+            Write-Host "[wireproxy-android] Using patched GOROOT for Android-32: $goRoot"
+        }
+        else {
+            $goRoot = Get-StockGoRoot
+        }
+
+        $env:GOROOT = $goRoot
         $env:GOTOOLCHAIN = "local"
-        $goExe = Join-Path $patchedRoot "bin\go.exe"
-        Write-Host "[wireproxy-android] Using patched GOROOT for Android-32: $patchedRoot"
-    }
+        $goExe = Join-Path $goRoot "bin/$GoExeName"
 
-    Write-Host "[wireproxy-android] Building $abi (GOOS=android GOARCH=$($arch.GOARCH) CGO=$($env:CGO_ENABLED))"
-    Push-Location $repoDir
-    try {
-        & $goExe build -trimpath -ldflags "-s -w" -o $outFile ./cmd/wireproxy
-        if ($LASTEXITCODE -ne 0) {
-            throw "go build failed for $abi (exit $LASTEXITCODE)"
+        Write-Host "[wireproxy-android] Building $abi (GOOS=android GOARCH=$($arch.GOARCH) CGO=$($env:CGO_ENABLED))"
+        Push-Location $repoDir
+        try {
+            & $goExe build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o $outFile ./cmd/wireproxy
+            if ($LASTEXITCODE -ne 0) {
+                throw "go build failed for $abi (exit $LASTEXITCODE)"
+            }
+        }
+        finally {
+            Pop-Location
         }
     }
     finally {
-        Pop-Location
-        Remove-Item Env:GOOS -ErrorAction SilentlyContinue
-        Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
-        Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
-        Remove-Item Env:GOARM -ErrorAction SilentlyContinue
-        Remove-Item Env:CC -ErrorAction SilentlyContinue
-        Remove-Item Env:CXX -ErrorAction SilentlyContinue
-        if ($null -eq $previousGoroot) { Remove-Item Env:GOROOT -ErrorAction SilentlyContinue } else { $env:GOROOT = $previousGoroot }
-        if ($null -eq $previousGotoolchain) { Remove-Item Env:GOTOOLCHAIN -ErrorAction SilentlyContinue } else { $env:GOTOOLCHAIN = $previousGotoolchain }
+        foreach ($name in $saved.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
     }
 
     if (-not (Test-Path -LiteralPath $outFile)) {
         throw "Expected output missing: $outFile"
     }
 
+    Write-Stamp $outStamp
     $hash = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash
     Write-Host "[wireproxy-android] Built $abi -> $outFile ($hash)"
     $built += [pscustomobject]@{ Abi = $abi; Path = $outFile; Sha256 = $hash }
 }
 
 Write-Host "[wireproxy-android] Done."
-$built | Format-Table -AutoSize
+$built | Format-Table -AutoSize | Out-String | Write-Host
 return $built
