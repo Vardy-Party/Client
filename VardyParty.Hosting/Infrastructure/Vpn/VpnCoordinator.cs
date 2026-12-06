@@ -650,14 +650,37 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 // sees another key holder's live claim stands down instead of
                 // taking over. A key holder still takes the claim back from a
                 // non-holder (e.g. Windows after a LocalService restart).
+                // A flagged claim that is not live is not a holder still
+                // serving: wait StaleClaimGrace, then take over (same rule
+                // as SupplyProfileAsync and the watcher branch). A no-takeover
+                // attach would be refused and would retry forever.
                 if (HasLiveExit(current) && (!keepsKey || IsOtherKeyHolder(current)))
                 {
+                    ClearStaleClaimClock();
                     await StandDownForLiveExitAsync(current!, cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
-                var reclaimOwn = IsOwnClaim(current)
-                    || (keepsKey && current is { Enabled: true } && !IsOtherKeyHolder(current));
+                bool reclaimOwn;
+                if (IsOtherKeyHolder(current) && !HasLiveExit(current))
+                {
+                    NoteStaleClaim();
+                    if (!ShouldTakeOverStaleClaim())
+                    {
+                        return;
+                    }
+
+                    _logger.LogInformation(
+                        "VPN standalone: stale key-holder claim by {ExitDevice}; taking over as exit",
+                        current!.ExitDevice);
+                    reclaimOwn = true;
+                }
+                else
+                {
+                    ClearStaleClaimClock();
+                    reclaimOwn = IsOwnClaim(current)
+                        || (keepsKey && current is { Enabled: true } && !IsOtherKeyHolder(current));
+                }
 
                 // Reserve before attaching so a failure backs off instead of
                 // repeating a store/enable/disable cycle on every 5s tick.
@@ -1378,9 +1401,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private bool KeepsKeyWhileFocused => _supply.KeepsKeyWhileFocused && !_exitRoleSuspended;
 
     /// <summary>
-    /// A live or enabled claim whose owner is a focused key holder, and
-    /// whose listen host is not this device's. The first such holder keeps
-    /// the key; this device must not take that claim over.
+    /// An enabled claim whose owner is a focused key holder, and whose
+    /// listen host is not this device's. A live one means the first holder
+    /// still has the key (stand down). A not-live one is a dead claim: wait
+    /// <see cref="StaleClaimGrace"/>, then take over.
     /// </summary>
     private bool IsOtherKeyHolder(VpnSnapshot? snapshot) =>
         snapshot is { Enabled: true, OwnerKeepsKey: true }

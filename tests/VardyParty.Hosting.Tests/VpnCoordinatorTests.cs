@@ -4314,6 +4314,52 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task Refresh_WhenAnotherKeyHoldersClaimIsNotLive_WaitsStaleGraceThenTakesOver()
+    {
+        // Arrange — LocalService restored a flagged claim with no owner after
+        // a restart; the first holder is gone. This focused Android is already
+        // on its own tunnel (standalone).
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time, supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        await ctx.Sut.RefreshAsync();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(
+                true, true, false, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null,
+                OwnerKeepsKey: true));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act — inside the stale grace: do not attempt a doomed no-takeover attach.
+        await ctx.Sut.RefreshAsync();
+        time.Advance(VpnCoordinator.StaleClaimGrace - TimeSpan.FromSeconds(1));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>()), Times.Never);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.True(ctx.Sut.Enabled);
+
+        // Act — past grace: one takeover.
+        time.Advance(TimeSpan.FromSeconds(2));
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true), Times.Once);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
     public async Task Refresh_WhenAFocusedKeyHoldersReattachFails_RetriesOnTheNextPollBeforeStaleGrace()
     {
         // Arrange — LocalService just came back; the first attach fails (still
