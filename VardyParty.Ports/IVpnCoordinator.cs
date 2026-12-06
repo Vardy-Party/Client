@@ -64,10 +64,11 @@ public interface IVpnCoordinator
 
     /// <summary>
     /// The app came to the foreground or went to the background (Android: no
-    /// activity started). In the background this device gives up being the
-    /// local-service exit and does not take it again; Use VPN and its own
-    /// tunnel stay as the user set them. Back in front it re-attaches only
-    /// if the exit is free. Heads that are always in front ignore it.
+    /// activity started). In the background this is a lifecycle pause: the
+    /// exit claim is released, this device's own tunnel process is stopped,
+    /// and Use VPN stays on (never a user switch-off). Back in front, if Use
+    /// VPN is on, the tunnel restarts and this device re-attaches only if the
+    /// exit is free. Heads that are always in front ignore it.
     /// </summary>
     Task SetForegroundAsync(bool foreground, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }

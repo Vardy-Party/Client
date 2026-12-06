@@ -2985,11 +2985,12 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public async Task SetForeground_False_WhenThisDeviceIsTheAttachedExit_ReleasesTheClaimAndKeepsItsTunnelAndSwitch()
+    public async Task SetForeground_False_WhenThisDeviceIsTheAttachedExit_StopsTheOwnTunnelReleasesTheClaimAndKeepsTheSwitch()
     {
-        // Arrange
+        // Arrange — Jon, 6 Dec 2026: when the Android client goes to the
+        // background the tunnel process is ended and the stream is stopped.
+        // Use VPN stays on (lifecycle pause, not a user switch-off).
         var ctx = await SupplyExitAsync();
-        var ownRoute = ctx.Transport.CurrentDialer;
         ctx.Directory.Invocations.Clear();
         ctx.Exit.Invocations.Clear();
         ctx.Tunnel.Invocations.Clear();
@@ -2997,14 +2998,14 @@ public sealed class VpnCoordinatorTests
         // Act
         await ctx.Sut.SetForegroundAsync(false);
 
-        // Assert — the normal release path, only the exit role goes.
+        // Assert
         ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
         ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
-        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
-        Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        Assert.IsType<FailClosedDialer>(ctx.Transport.CurrentDialer);
         Assert.True(ctx.Sut.Enabled);
-        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
-        Assert.Equal("VPN is on (this device).", ctx.Sut.Status);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", ctx.Sut.Status);
         ctx.Sut.Dispose();
     }
 
@@ -3018,6 +3019,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null, ReleaseReason: "owner-released"));
         ctx.Directory.Invocations.Clear();
         ctx.Exit.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
 
         // Act
         await ctx.Sut.RefreshAsync();
@@ -3027,8 +3029,10 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Exit.Verify(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.True(ctx.Sut.Enabled);
-        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", ctx.Sut.Status);
         ctx.Sut.Dispose();
     }
 
@@ -3043,14 +3047,18 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Invocations.Clear();
 
         // Act
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act — resume itself restarts the tunnel and re-attaches.
         await ctx.Sut.SetForegroundAsync(true);
-        await ctx.Sut.RefreshAsync();
 
         // Assert
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), false), Times.Once);
         ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false), Times.Once);
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), true), Times.Never);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         ctx.Sut.Dispose();
     }
@@ -3070,14 +3078,58 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.SetForegroundAsync(true);
         await ctx.Sut.RefreshAsync();
 
-        // Assert — never claimed, never released on their behalf; this
-        // device keeps its own tunnel.
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetForegroundAsync(true);
+
+        // Assert — adopt the live exit (one key, one session), never claim
+        // it, and do not start a second tunnel on the same Mullvad key.
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.IsType<RemoteExitProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Equal("VPN is on. Exit is Red Kite.", ctx.Sut.Status);
         Assert.True(ctx.Sut.Enabled);
         ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SetForeground_False_WhenStandalone_StopsTheOwnTunnelAndKeepsTheSwitch()
+    {
+        // Arrange — this device was on its own tunnel with no local-service.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var directory = new Mock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var tunnel = new Mock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            new Mock<IVpnExitHost>().Object,
+            new Mock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        await sut.SupplyProfileAsync(conf);
+        Assert.Equal("VPN is on (this device).", sut.Status);
+        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        tunnel.Invocations.Clear();
+
+        // Act
+        await sut.SetForegroundAsync(false);
+
+        // Assert
+        tunnel.Verify(t => t.StopAsync(), Times.Once);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.True(sut.Enabled);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", sut.Status);
     }
 
     [Fact]
@@ -3131,7 +3183,7 @@ public sealed class VpnCoordinatorTests
         tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.True(sut.Enabled);
         Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
-        Assert.Equal("VPN is on. Waiting for an exit while the app is in the background; traffic is blocked.", sut.Status);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", sut.Status);
     }
 
     private static VpnSelfTestReport FailedAt(string hop, string error) =>

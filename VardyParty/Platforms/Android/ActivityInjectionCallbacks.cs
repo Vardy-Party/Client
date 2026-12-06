@@ -10,8 +10,9 @@ namespace VardyParty.Platforms.Android
     {
         /// <summary>
         /// Every activity's start/stop. In the background (no started
-        /// activity) the TV must not be the local-service VPN exit; Use VPN
-        /// and its own tunnel stay as the user set them.
+        /// activity) the TV releases the local-service exit and stops its
+        /// own tunnel process; Use VPN stays on and there is no foreground
+        /// service. Playback is stopped by the player on OnPause/OnStop.
         /// </summary>
         static readonly VardyParty.Hosting.AppForegroundTracker Foreground = new(OnForegroundChanged);
 

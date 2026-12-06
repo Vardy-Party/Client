@@ -590,14 +590,18 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // Paused in the background: do not start a tunnel, adopt, or
+            // become the exit. SetForegroundAsync resumes.
+            if (_exitRoleSuspended)
+            {
+                return;
+            }
+
             // Standalone mode (this device is running local wireproxy without local-service):
             // keep local VPN active, and attach to local-service if it appears on the LAN.
             if (_weAreExit && !_attachedToLocalService)
             {
-                // In the background this device keeps its own tunnel but must
-                // not become the local-service exit; SetForegroundAsync resumes.
-                if (_exitRoleSuspended
-                    || _time.GetUtcNow() < _nextDeferredAttachUtc
+                if (_time.GetUtcNow() < _nextDeferredAttachUtc
                     || string.IsNullOrWhiteSpace(_conf)
                     || _activeLocalTunnelPort <= 0)
                 {
@@ -1488,12 +1492,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     /// <summary>
     /// The app went to the background (<paramref name="foreground"/> false) or
-    /// came back. In the background this device gives up the local-service
-    /// exit role through the normal release path (<c>DisableAsync</c> on the
-    /// claim it owns) and does not take it again; its own WireGuard tunnel,
-    /// the route through it and Use VPN stay exactly as the user set them.
-    /// Back in front, the next poll re-attaches only if Use VPN is on and the
-    /// exit is free; it never takes over another device's exit.
+    /// came back. In the background this is a lifecycle pause, not a user
+    /// switch-off: the exit claim is released, this device's own wireproxy
+    /// process is stopped (one Mullvad key, one session), and Use VPN stays
+    /// on — never <see cref="SetEnabledAsync"/> false, and no foreground
+    /// service. Playback is stopped by the Android player on OnPause/OnStop.
+    /// Back in front, if Use VPN is still on, this device restarts its own
+    /// tunnel and re-attaches as the exit only when it is free (no takeover);
+    /// a live exit on another device is adopted instead of starting a second
+    /// session on the same key.
     /// </summary>
     public async Task SetForegroundAsync(bool foreground, CancellationToken cancellationToken = default)
     {
@@ -1509,7 +1516,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
                 _exitRoleSuspended = false;
                 _nextDeferredAttachUtc = DateTimeOffset.MinValue;
-                _logger.LogInformation("VPN: app is in the foreground; this device may be the local-service exit again if it is free");
+                _logger.LogInformation("VPN: app is in the foreground; resuming the tunnel if Use VPN is on");
+                if (_useVpn)
+                {
+                    await ResumeAfterBackgroundAsync(cancellationToken).ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -1519,31 +1531,90 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             _exitRoleSuspended = true;
-            if (!(_weAreExit && _attachedToLocalService))
+            if (_weAreExit && _attachedToLocalService)
             {
-                _logger.LogInformation("VPN: app is in the background; this device will not become the local-service exit");
-                return;
+                try
+                {
+                    await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+                {
+                    // local-service is gone or already released the claim; the
+                    // owner-gone grace there releases it either way.
+                    _logger.LogInformation(ex, "VPN exit release did not reach local-service");
+                }
             }
 
-            try
-            {
-                await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
-            {
-                // local-service is gone or already released the claim; the
-                // owner-gone grace there releases it either way.
-                _logger.LogInformation(ex, "VPN exit release did not reach local-service");
-            }
-
-            await DetachFromLocalServiceKeepTunnelAsync(
-                    "app is in the background",
-                    "VPN is on (this device).")
-                .ConfigureAwait(false);
+            await StopLocalTunnelAsync().ConfigureAwait(false);
+            ClearExit();
+            ClearRemoteTransport();
+            UseRoute(FailClosedDialer.Instance);
+            _logger.LogInformation("VPN: app is in the background; this device's tunnel is stopped and the exit claim is released; Use VPN stays on");
+            SetEnabledState(true, "VPN is on. Paused while the app is in the background.");
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Caller holds <see cref="_gate"/>. Use VPN is on and the app is in
+    /// front again: start this device's own tunnel and attach as the exit
+    /// only if it is free; if another device already holds a live exit,
+    /// adopt it so there is never a second session on the same Mullvad key.
+    /// </summary>
+    private async Task ResumeAfterBackgroundAsync(CancellationToken cancellationToken)
+    {
+        VpnSnapshot? current = null;
+        try
+        {
+            current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+            _lastSnapshot = current;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+        {
+            // No local-service: fall through and start this device's tunnel.
+            _logger.LogInformation(ex, "VPN resume: local-service was not reachable; starting this device's tunnel");
+        }
+
+        if (HasLiveExit(current))
+        {
+            await AdoptLiveExitAsync(current!, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await BecomeExitWhileHoldingGateAsync(cancellationToken, takeover: false).ConfigureAwait(false);
+        }
+        catch (VpnExitInUseException ex)
+        {
+            _logger.LogInformation(ex, "VPN resume: another device claimed the exit first");
+            try
+            {
+                current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+                _lastSnapshot = current;
+            }
+            catch (Exception readEx) when (readEx is InvalidOperationException or IOException or HttpRequestException)
+            {
+                current = null;
+            }
+
+            if (HasLiveExit(current))
+            {
+                await AdoptLiveExitAsync(current!, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            UseRoute(FailClosedDialer.Instance);
+            SetEnabledState(true, "VPN exit is in use on another device; reconnecting.");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            _logger.LogInformation(ex, "VPN resume after background did not finish");
+            UseRoute(FailClosedDialer.Instance);
+            SetEnabledState(true, "VPN is on. Reconnecting (retrying).");
         }
     }
 
