@@ -3133,6 +3133,65 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task SetForeground_True_WhenTheBackgroundReleaseNeverReachedLocalService_ReclaimsItsOwnClaimAtOnce()
+    {
+        // Arrange — DisableAsync failed on the way to the background, so
+        // local-service still shows this device's own claim (its listen host
+        // is this device's LAN address), not live, no token.
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Setup(d => d.DisableAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ThrowsAsync(new HttpRequestException("network unreachable"));
+        ctx.Exit.Setup(e => e.SelectHost("http://192.0.2.10:8756")).Returns("192.0.2.20");
+        await ctx.Sut.SetForegroundAsync(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        ctx.Directory.Invocations.Clear();
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetForegroundAsync(true);
+
+        // Assert — re-claimed with takeover, tunnel started once, no
+        // "in use on another device" fail-closed row.
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true), Times.Once);
+        ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.DoesNotContain("in use on another device", ctx.Sut.Status, StringComparison.Ordinal);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task SupplyProfile_WhenTheAppIsInTheBackground_NeverStartsTheTunnelOrClaimsTheExit()
+    {
+        // Arrange — Use VPN on, then Home: SetForegroundAsync(false) wins the
+        // race and SupplyProfileAsync only gets the gate afterwards.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var (sut, directory, tunnel, transport) = NewSupplier(
+            conf,
+            new VpnSnapshot(false, false, false, null, null, null, null, null),
+            ourLanHost: "192.0.2.20");
+        await sut.SetForegroundAsync(false);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        Assert.True(sut.Enabled);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.Equal("VPN is on. Paused while the app is in the background.", sut.Status);
+        sut.Dispose();
+    }
+
+    [Fact]
     public async Task SetForeground_False_AWatcherWhoseExitIsReleased_DoesNotBecomeTheExit()
     {
         // Arrange — a device that could supply is watching another device's

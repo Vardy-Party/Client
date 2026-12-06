@@ -360,6 +360,19 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         {
             _lastError = null;
 
+            if (_exitRoleSuspended)
+            {
+                // The app went to the background while this call was waiting
+                // for the gate (Use VPN on, then Home). Never start a tunnel
+                // or claim the exit from the background: keep Use VPN on,
+                // keep the conf, block traffic; resume starts the tunnel.
+                _conf = conf;
+                await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+                UseRoute(FailClosedDialer.Instance);
+                SetEnabledState(true, "VPN is on. Paused while the app is in the background.");
+                return;
+            }
+
             // LocalService is the authority: if another Client already claimed
             // the profile (enabled) or holds a live exit, never start a second
             // Mullvad WireGuard process — adopt or wait fail-closed (unless the
@@ -1584,9 +1597,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             return;
         }
 
+        // If the release on the way to the background never reached
+        // local-service, the claim there is still this device's own: re-claim
+        // it at once (same rule as the refresh path and SupplyProfileAsync).
+        // A claim that is not ours is never taken over.
         try
         {
-            await BecomeExitWhileHoldingGateAsync(cancellationToken, takeover: false).ConfigureAwait(false);
+            await BecomeExitWhileHoldingGateAsync(cancellationToken, takeover: IsOwnClaim(current)).ConfigureAwait(false);
         }
         catch (VpnExitInUseException ex)
         {
@@ -2305,10 +2322,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
         finally
         {
-            // Release the in-flight slot first so a Diagnose press that
-            // arrived while we were ending can start a run. Clearing the
-            // request flag first was the race that lost the press and
-            // painted "did not finish".
             // Serve Diagnose presses seen during this run before releasing
             // the in-flight slot. A press that arrives after this (the
             // window the previous clear-request-first finally lost) stays
