@@ -88,10 +88,60 @@ public static class StreamTestOrderPolicy
         return ordered;
     }
 
+    /// <summary>
+    /// Known-working tier for one row (Jon, 6 Dec 2026: "should be recommending
+    /// known working streams first"). Lower tests first.
+    /// </summary>
+    public static StreamKnownWorkingTier Classify(
+        RecommendationConfidence? crowdConfidence,
+        bool workedHereRecently,
+        bool hostWorkedBefore,
+        bool hostDemoted)
+    {
+        // This device saw the page work for this match: nothing beats that.
+        if (workedHereRecently)
+            return StreamKnownWorkingTier.WorkingForThisMatch;
+
+        // Repeated recent no-player / 404 / timeout on this host: last.
+        if (hostDemoted)
+            return StreamKnownWorkingTier.Demoted;
+
+        if (crowdConfidence is RecommendationConfidence.High or RecommendationConfidence.Medium)
+            return StreamKnownWorkingTier.WorkingForThisMatch;
+
+        if (hostWorkedBefore || crowdConfidence is RecommendationConfidence.Low)
+            return StreamKnownWorkingTier.WorkedBefore;
+
+        return StreamKnownWorkingTier.Unknown;
+    }
+
+    /// <summary>
+    /// Stable re-order of <paramref name="order"/> by tier: pages working for
+    /// this match first, then hosts that worked on other matches, then the
+    /// rest, then demoted hosts. Within a tier the incoming order is kept.
+    /// </summary>
+    public static List<int> PrioritiseKnownWorking(
+        IReadOnlyList<int> order,
+        Func<int, StreamKnownWorkingTier> tierOf) =>
+        order.Select((index, position) => (index, position, tier: tierOf(index)))
+            .OrderBy(entry => (int)entry.tier)
+            .ThenBy(entry => entry.position)
+            .Select(entry => entry.index)
+            .ToList();
+
     public static List<int> Build(
         RecommendationResponse? recommendations,
         int totalStreams,
         Func<string, string?, int> resolveIndex,
         Func<int, StreamModel> getStream) =>
         Build(recommendations, totalStreams, resolveIndex, getStream, sessionSalt: 0);
+}
+
+/// <summary>Find-streams try-order tier (lower is tested first).</summary>
+public enum StreamKnownWorkingTier
+{
+    WorkingForThisMatch = 0,
+    WorkedBefore = 1,
+    Unknown = 2,
+    Demoted = 3
 }

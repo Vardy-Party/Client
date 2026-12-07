@@ -25,7 +25,8 @@ public class StreamResolutionOrchestrator(
     WarmPlaybackUrlCache? warmUrls,
     IUpcomingStreamPrewarmer? prewarmer,
     ResolverRaceThrottle? raceThrottle,
-    IRacePlaylistProbe? playlistProbe) : IStreamResolutionOrchestrator
+    IRacePlaylistProbe? playlistProbe,
+    StreamVpnRouteJudge? vpnRouteJudge) : IStreamResolutionOrchestrator
 {
     private static readonly TimeSpan PlaybackHealthInterval = TimeSpan.FromSeconds(30);
 
@@ -120,6 +121,7 @@ public class StreamResolutionOrchestrator(
 
     private bool _hasBufferingOccurred;
     private int _healthyStreamCount;
+    private int _sameStreamPages;
     private bool _isResolving;
     private string _status = string.Empty;
     private int _streamsTested;
@@ -289,7 +291,14 @@ public class StreamResolutionOrchestrator(
             EnrichedStream? startOn = null;
             lock (playbackLock)
             {
+                var poolBefore = streamSwitchingService.GetHealthyStreams();
+                var poolCountBefore = poolBefore?.Count ?? 0;
+                var alreadyPooled = poolBefore?.Any(existing => ReferenceEquals(existing, readyStream)) == true;
                 streamSwitchingService.AddHealthyStream(readyStream);
+                // Same stream as a page already in the pool (dedup merged it): count it
+                // so the overlay can say "+N same stream" instead of hiding the page.
+                if (!alreadyPooled && StreamPoolDedupCount.WasMerged(poolCountBefore, streamSwitchingService.GetHealthyStreams()?.Count ?? 0))
+                    Interlocked.Increment(ref _sameStreamPages);
                 if (!hasPlayedFirstStream)
                 {
                     hasPlayedFirstStream = true;
@@ -386,6 +395,8 @@ public class StreamResolutionOrchestrator(
                     case StreamResolutionStatus.Healthy:
                         // The client's own probe passed: report "working". It used to
                         // send "unknown", which looked like no verdict.
+                        // Judge the route before this verdict joins the history (CLI-RB-01).
+                        JudgeRoute(enrichedStream);
                         _ = ReportHealthAsync(game, enrichedStream.Stream, "working", null, enrichedStream.Health,
                             cancellationToken);
                         JoinPool(enrichedStream);
@@ -410,6 +421,7 @@ public class StreamResolutionOrchestrator(
             {
                 if (enriched.Stream == null)
                     return;
+                JudgeRoute(enriched);
                 _ = ReportHealthAsync(game, enriched.Stream, "working", null, enriched.Health, enumerationCts.Token);
                 JoinPool(enriched);
             }
@@ -815,6 +827,7 @@ public class StreamResolutionOrchestrator(
         _totalStreams = 0;
         _streamsTested = 0;
         _healthyStreamCount = 0;
+        _sameStreamPages = 0;
         _isResolving = false;
         _status = string.Empty;
         _progressSubject.OnNext(new StreamResolutionProgress());
@@ -835,6 +848,10 @@ public class StreamResolutionOrchestrator(
             reason,
             cancellationToken);
     }
+
+    /// <summary>CLI-RB-01: mark a stream just found healthy that only the VPN made playable.</summary>
+    private void JudgeRoute(EnrichedStream healthy) =>
+        healthy.VpnMadePlayable = vpnRouteJudge?.VpnMadePlayable(healthy.Stream?.Url) == true;
 
     private Task ReportHealthAsync(
         Game game,
@@ -2612,7 +2629,8 @@ public class StreamResolutionOrchestrator(
             Status = _status,
             TotalStreams = _totalStreams,
             StreamsTested = _streamsTested,
-            HealthyStreams = _healthyStreamCount
+            HealthyStreams = _healthyStreamCount,
+            SameStreamPages = _sameStreamPages
         });
     }
 

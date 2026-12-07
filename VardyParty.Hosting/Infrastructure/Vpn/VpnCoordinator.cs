@@ -125,8 +125,26 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// paint "Exit is …" over a real failure.
     /// </summary>
     private int _connectFaultSticky;
+    /// <summary>A tunnel or exit dialer (not the blocking one) is the installed route.</summary>
+    private volatile bool _realRouteInstalled;
+    /// <summary>
+    /// 1 once a connection through the installed route succeeded. Reset whenever the route
+    /// changes, so the chip never says connected for a tunnel nobody has proven works.
+    /// </summary>
+    private int _routeVerified;
+    /// <summary>Furthest WireGuard stage this device's own tunnel reached since it was last started.</summary>
+    private int _tunnelStage = (int)VpnPhase.Off;
+    /// <summary>Short reason for the last failure, shown with the failed stage.</summary>
+    private volatile string? _failureReason;
     /// <summary>The <see cref="ConnectionState"/> subscribers were last told about.</summary>
     private int _publishedState = (int)VpnConnectionState.Off;
+    private int _reportedExitStageKey = -1;
+    /// <summary>The last stage written to the log (one info line per transition).</summary>
+    private string _loggedPhaseKey = "";
+    /// <summary>1 while this device is bringing its own tunnel up and has not switched VPN on yet.</summary>
+    private int _tunnelStarting;
+    /// <summary>Polls the tunnel's WireGuard stats (handshake, rx/tx) while it comes up.</summary>
+    private CancellationTokenSource? _stageMonitor;
     private long _changeCount;
     private int _restartInProgress;
     private int _selfTestInFlight;
@@ -219,12 +237,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _profileStore = profileStore ?? new InMemoryVpnProfileStore();
         _usePreferences = usePreferences;
         _useVpn = usePreferences?.LoadUseVpn() ?? true;
+        _directory.SetUseVpn(_useVpn);
         _logger = logger ?? NullLogger<VpnCoordinator>.Instance;
         _time = time ?? TimeProvider.System;
         _pollInterval = pollInterval is { } interval && interval > TimeSpan.Zero
             ? interval
             : TimeSpan.FromSeconds(5);
         _tunnel.ExitedUnexpectedly += OnTunnelExitedUnexpectedly;
+        _tunnel.StageReached += OnTunnelStageReached;
         if (_transport is not null)
         {
             _transport.ConnectFailed += OnTransportConnectFailed;
@@ -251,9 +271,307 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     public VpnConnectionState ConnectionState =>
         !Enabled
             ? VpnConnectionState.Off
-            : _failClosedInstalled || Volatile.Read(ref _connectFaultSticky) != 0
+            : _failClosedInstalled
+              || Volatile.Read(ref _connectFaultSticky) != 0
+              || !_realRouteInstalled
+              || Volatile.Read(ref _routeVerified) == 0
+              || CarrierDown
                 ? VpnConnectionState.Reconnecting
                 : VpnConnectionState.Connected;
+
+    /// <summary>
+    /// This device is LocalService's exit but its carrier (the link LocalService relays through)
+    /// is down: LocalService cannot use the VPN, so the chip must not say connected even though
+    /// this device's own tunnel is verified (Jon, 6 Dec 2026).
+    /// </summary>
+    private bool CarrierDown => _weAreExit && _attachedToLocalService && !_carrier.IsConnected;
+
+    /// <summary>
+    /// The WireGuard stage behind <see cref="ConnectionState"/>. Connected only when the state is
+    /// (a proven route); a latched fault is <see cref="VpnPhase.Failed"/> at the stage reached.
+    /// </summary>
+    public VpnPhaseStatus PhaseStatus
+    {
+        get
+        {
+            var state = ConnectionState;
+            if (state == VpnConnectionState.Connected)
+            {
+                return new VpnPhaseStatus(VpnPhase.Connected);
+            }
+
+            var stage = (VpnPhase)Volatile.Read(ref _tunnelStage);
+            if (state == VpnConnectionState.Off)
+            {
+                // Bringing this device's own tunnel up before VPN is switched on: show the
+                // real WireGuard stage reached so far, never connected.
+                return Volatile.Read(ref _tunnelStarting) == 1
+                       && stage is >= VpnPhase.LoadingConfig and <= VpnPhase.VerifyingTraffic
+                    ? new VpnPhaseStatus(stage)
+                    : new VpnPhaseStatus(VpnPhase.Off);
+            }
+
+            // Playing through another device's exit: show that device's WireGuard stage
+            // (from LocalService's /vpn), named, never a provider name.
+            if (RemoteExitPhase() is { } remote)
+            {
+                return remote;
+            }
+
+            var reached = StageReachedSoFar(stage);
+            return Volatile.Read(ref _connectFaultSticky) != 0
+                ? new VpnPhaseStatus(VpnPhase.Failed, reached, _failureReason)
+                : new VpnPhaseStatus(reached);
+        }
+    }
+
+    /// <summary>
+    /// The stage to show: this device's own tunnel reports its own handshake stages; a route
+    /// through another device's exit (or a tunnel past its handshake) is verifying traffic.
+    /// </summary>
+    private VpnPhase StageReachedSoFar(VpnPhase tunnelStage)
+    {
+        // A route through another device's exit has no handshake of its own to show.
+        if (_realRouteInstalled && _activeLocalTunnelPort <= 0)
+        {
+            return VpnPhase.VerifyingTraffic;
+        }
+
+        return tunnelStage is VpnPhase.Off or VpnPhase.Connected or VpnPhase.Failed
+            ? VpnPhase.BringingTunnelUp
+            : tunnelStage;
+    }
+
+    /// <summary>Moves this device's tunnel stage forward (or resets it) and tells subscribers.</summary>
+    private void SetTunnelStage(VpnPhase stage, bool reset = false)
+    {
+        int current;
+        do
+        {
+            current = Volatile.Read(ref _tunnelStage);
+            if (!reset && (int)stage <= current)
+            {
+                return;
+            }
+        }
+        while (Interlocked.CompareExchange(ref _tunnelStage, (int)stage, current) != current);
+
+        if (reset && stage == VpnPhase.LoadingConfig)
+        {
+            Volatile.Write(ref _tunnelStarting, 1);
+        }
+
+        PublishStateIfMoved(force: true);
+    }
+
+    /// <summary>How often the tunnel's WireGuard stats are read while it comes up.</summary>
+    internal static readonly TimeSpan StageMonitorInterval = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>How long the stats are watched for a handshake and proven traffic.</summary>
+    internal static readonly TimeSpan StageMonitorBudget = TimeSpan.FromSeconds(45);
+
+    /// <summary>
+    /// Where the traffic check dials through the tunnel (an IP, so no DNS): a TCP connect that
+    /// completes through WireGuard is real two-way traffic, and also triggers the handshake,
+    /// which WireGuard otherwise only starts on the first packet.
+    /// </summary>
+    internal const string TrafficCheckHost = "1.1.1.1";
+
+    internal const int TrafficCheckPort = 443;
+
+    /// <summary>
+    /// Moves the stage forward from the tunnel's real WireGuard stats: bytes sent means a
+    /// handshake initiation went out; a latest-handshake time means it completed.
+    /// </summary>
+    internal void ApplyTunnelStats(WireGuardTunnelStats stats)
+    {
+        if (stats.TxBytes > 0 || stats.HasHandshake)
+        {
+            SetTunnelStage(VpnPhase.HandshakeInitiated);
+        }
+
+        if (stats.HasHandshake)
+        {
+            OnTunnelStageReached(VpnPhase.HandshakeComplete);
+        }
+    }
+
+    private void StartTunnelStageMonitor(int port)
+    {
+        var monitor = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _stageMonitor, monitor);
+        previous?.Cancel();
+        _ = Task.Run(() => MonitorTunnelStagesAsync(port, monitor.Token));
+    }
+
+    private void StopTunnelStageMonitor() => Interlocked.Exchange(ref _stageMonitor, null)?.Cancel();
+
+    /// <summary>
+    /// Watches this device's tunnel come up: handshake stages from WireGuard's own stats, and
+    /// traffic verified by a real TCP connect through the tunnel. A tunnel program without
+    /// stats (older build) falls back to its log lines.
+    /// </summary>
+    internal async Task MonitorTunnelStagesAsync(int port, CancellationToken cancellationToken)
+    {
+        var deadline = _time.GetUtcNow() + StageMonitorBudget;
+        var sawStats = false;
+        var checkedTraffic = false;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested && _time.GetUtcNow() < deadline)
+            {
+                var stats = await _tunnel.ReadStatsAsync(cancellationToken).ConfigureAwait(false);
+                if (stats is { } read)
+                {
+                    sawStats = true;
+                    ApplyTunnelStats(read);
+                    if (!checkedTraffic)
+                    {
+                        checkedTraffic = true;
+                        _ = CheckTrafficThroughTunnelAsync(port, cancellationToken);
+                    }
+
+                    if (read.HasHandshake && Volatile.Read(ref _routeVerified) == 1)
+                    {
+                        return;
+                    }
+                }
+                else if (!sawStats)
+                {
+                    return;
+                }
+
+                await Task.Delay(StageMonitorInterval, _time, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "VPN stage monitor stopped");
+        }
+    }
+
+    private async Task CheckTrafficThroughTunnelAsync(int port, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            var stream = await new WireProxyDialer(port)
+                .DialAsync(TrafficCheckHost, TrafficCheckPort, timeout.Token)
+                .ConfigureAwait(false);
+            await stream.DisposeAsync().ConfigureAwait(false);
+            if (_activeLocalTunnelPort == port)
+            {
+                _logger.LogInformation("VPN traffic verified: a TCP connection completed through this device's WireGuard tunnel");
+                OnTransportConnectSucceeded();
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("VPN traffic check through this device's tunnel failed: {Error}",
+                VpnLogText.Clean(ex.GetType().Name + ": " + ex.Message));
+        }
+    }
+
+    /// <summary>One info line per WireGuard stage transition (logcat adds the time). No provider name.</summary>
+    private void LogPhaseIfChanged()
+    {
+        var phase = PhaseStatus;
+        var key = VpnStageWire.ToWire(phase.Phase) + "|" + VpnStageWire.ToWire(phase.FailedAt) + "|" + phase.ExitDevice;
+        if (string.Equals(Interlocked.Exchange(ref _loggedPhaseKey, key), key, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var whose = string.IsNullOrWhiteSpace(phase.ExitDevice)
+            ? "this device"
+            : VpnLogText.Clean(phase.ExitDevice) + " exit";
+        if (phase.Phase == VpnPhase.Failed)
+        {
+            _logger.LogWarning("VPN stage: failed at {Stage} ({Whose}): {Reason}",
+                VpnStageWire.ToWire(phase.FailedAt), whose, VpnLogText.Clean(phase.Reason ?? ""));
+        }
+        else
+        {
+            _logger.LogInformation("VPN stage: {Stage} ({Whose})", VpnStageWire.ToWire(phase.Phase), whose);
+        }
+    }
+
+    /// <summary>
+    /// The remote exit's stage while this device routes through another device's exit and
+    /// is not connected. A remote "connected" still reads as verifying traffic here: this
+    /// device has not proven its own route through it yet.
+    /// </summary>
+    private VpnPhaseStatus? RemoteExitPhase()
+    {
+        if (_weAreExit)
+        {
+            return null;
+        }
+
+        var snapshot = _lastSnapshot;
+        if (snapshot is null || string.IsNullOrWhiteSpace(snapshot.ExitDevice))
+        {
+            return null;
+        }
+
+        var reported = snapshot.ExitStage?.ToPhaseStatus(snapshot.ExitDevice)
+                       ?? new VpnPhaseStatus(snapshot.ExitReady ? VpnPhase.VerifyingTraffic : VpnPhase.BringingTunnelUp, ExitDevice: snapshot.ExitDevice);
+        return reported.Phase is VpnPhase.Connected or VpnPhase.Off
+            ? reported with { Phase = VpnPhase.VerifyingTraffic }
+            : reported;
+    }
+
+    /// <summary>
+    /// The exit owner reports each new WireGuard stage to LocalService (best effort; an older
+    /// LocalService without <c>/vpn/stage</c> just ignores it).
+    /// </summary>
+    private void ReportExitStageIfOwner()
+    {
+        var token = _tunnelToken;
+        if (!_weAreExit || string.IsNullOrWhiteSpace(token))
+        {
+            return;
+        }
+
+        var phase = PhaseStatus;
+        var key = ((int)phase.Phase * 8) + (int)phase.FailedAt;
+        if (Interlocked.Exchange(ref _reportedExitStageKey, key) == key)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await _directory.ReportExitStageAsync(token, phase, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "VPN exit stage report to local-service failed ({Stage})", VpnStageWire.ToWire(phase.Phase));
+                Interlocked.CompareExchange(ref _reportedExitStageKey, -1, key);
+            }
+        });
+    }
+
+    /// <summary>The tunnel program reported a WireGuard stage (internal so tests can report one).</summary>
+    internal void OnTunnelStageReached(VpnPhase stage)
+    {
+        SetTunnelStage(stage);
+        if (stage == VpnPhase.HandshakeComplete)
+        {
+            // Handshake done: the next stage is proving traffic through the tunnel.
+            SetTunnelStage(VpnPhase.VerifyingTraffic);
+        }
+    }
 
     public event Action? Changed;
 
@@ -443,9 +761,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             ClearRemoteTransport();
             SetEnabledFlag(false, "starting this device's WireGuard tunnel");
 
+            SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
+            SetTunnelStage(VpnPhase.BringingTunnelUp);
             await _tunnel.StartAsync(conf, WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
             var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
             _activeLocalTunnelPort = boundPort;
+            StartTunnelStageMonitor(boundPort);
             _conf = conf;
             await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
 
@@ -456,6 +777,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             {
                 ClearStaleClaimClock();
                 _weAreExit = true;
+                _reportedExitStageKey = -1;
                 _hasAdoptedExit = true;
                 _attachedToLocalService = false;
                 SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
@@ -488,6 +810,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             ClearStaleClaimClock();
 
             _weAreExit = true;
+            _reportedExitStageKey = -1;
             _hasAdoptedExit = true;
             _attachedToLocalService = true;
             _exitHost = binding.Host;
@@ -845,7 +1168,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     // a non-holder took the claim, so keep the tunnel and
                     // route; the next tick takes the claim back with takeover.
                     await DetachFromLocalServiceKeepTunnelAsync(
-                            "another device took the exit claim; this device keeps the Mullvad key while in front")
+                            "another device took the exit claim; this device keeps the VPN key while in front")
                         .ConfigureAwait(false);
                     return;
                 }
@@ -1036,6 +1359,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _watch.Cancel();
         _tunnel.ExitedUnexpectedly -= OnTunnelExitedUnexpectedly;
+        _tunnel.StageReached -= OnTunnelStageReached;
         if (_transport is not null)
         {
             _transport.ConnectFailed -= OnTransportConnectFailed;
@@ -1216,6 +1540,18 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     private async Task AdoptLiveExitAsync(VpnSnapshot snapshot, CancellationToken cancellationToken)
     {
+        if (IsThisDevicesLiveExit(snapshot))
+        {
+            // The live exit is the one this device just became (a second flow, e.g. the profile
+            // supply racing the poll, read it back). Adopting it would stop this device's own
+            // tunnel and then route through its now-closed listener: keep running it.
+            _logger.LogInformation(
+                "VPN live exit at {ListenHost}:{ListenPort} is this device's own; keeping it",
+                snapshot.ListenHost,
+                snapshot.ListenPort);
+            return;
+        }
+
         await StopLocalTunnelAsync().ConfigureAwait(false);
         ClearExit();
         _weAreExit = false;
@@ -1337,9 +1673,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         ClearExit();
         ClearRemoteTransport();
 
+        SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
+        SetTunnelStage(VpnPhase.BringingTunnelUp);
         await _tunnel.StartAsync(_conf, WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
         var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
         _activeLocalTunnelPort = boundPort;
+        StartTunnelStageMonitor(boundPort);
         await _profileStore.SaveAsync(_conf, cancellationToken).ConfigureAwait(false);
         UseRoute(new WireProxyDialer(boundPort));
 
@@ -1347,6 +1686,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         {
             ClearStaleClaimClock();
             _weAreExit = true;
+            _reportedExitStageKey = -1;
             _hasAdoptedExit = true;
             _attachedToLocalService = false;
             SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
@@ -1381,6 +1721,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         var (binding, storedSnapshot, enabled) = attached;
         ClearStaleClaimClock();
         _weAreExit = true;
+        _reportedExitStageKey = -1;
         _hasAdoptedExit = true;
         _attachedToLocalService = true;
         _exitHost = binding.Host;
@@ -1439,7 +1780,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // Per-Client: every off persists "do not use VPN on this device",
             // including the owner. A later exit supplied by another device must
             // not silently switch this device back on.
-            var isExitOwner = _weAreExit && _attachedToLocalService;
+            // The claim is ours whenever this device is the exit and holds its token, even
+            // while the LAN attach is between retries: release it with that token, or
+            // LocalService keeps failing every play call closed for a VPN nobody wants.
+            var ownClaimToken = _weAreExit ? _tunnelToken : null;
             SetUseVpn(false);
             ClearStaleClaimClock();
 
@@ -1454,15 +1798,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
             try
             {
-                if (isExitOwner)
+                if (!string.IsNullOrWhiteSpace(ownClaimToken))
                 {
                     try
                     {
-                        await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
+                        await _directory.DisableOwnClaimAsync(ownClaimToken, cancellationToken).ConfigureAwait(false);
+                        _logger.LogWarning("VPN claim released on local-service: turned off on this device");
                     }
-                    catch (InvalidOperationException ex)
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
                     {
-                        _logger.LogInformation(ex, "VPN disable did not reach the local-service");
+                        _logger.LogWarning(ex, "VPN claim release did not reach the local-service; play calls go direct with the VPN-off flag");
                     }
                 }
 
@@ -1486,6 +1831,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void SetUseVpn(bool enabled)
     {
         _useVpn = enabled;
+        _directory.SetUseVpn(enabled);
         try
         {
             _usePreferences?.SaveUseVpn(enabled);
@@ -1499,6 +1845,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     private async Task StopExitAsync()
     {
+        StopTunnelStageMonitor();
+        Volatile.Write(ref _tunnelStarting, 0);
         await _tunnel.StopAsync().ConfigureAwait(false);
         await _exit.StopAsync().ConfigureAwait(false);
     }
@@ -1527,6 +1875,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         Enabled = enabled;
+        if (enabled)
+        {
+            Volatile.Write(ref _tunnelStarting, 0);
+        }
+
         _logger.LogWarning("VPN switched {State}: {Reason}", enabled ? "on" : "off", reason);
     }
 
@@ -1549,6 +1902,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         await _carrier.StopAsync().ConfigureAwait(false);
         ClearStaleClaimClock();
         _weAreExit = true;
+        _reportedExitStageKey = -1;
         _hasAdoptedExit = true;
         _attachedToLocalService = false;
         _exitHost = null;
@@ -1639,7 +1993,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             {
                 try
                 {
-                    await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
+                    // Present the claim's token: without it LocalService refuses the release
+                    // (409, logged below) and keeps failing play calls closed.
+                    if (!string.IsNullOrWhiteSpace(_tunnelToken))
+                    {
+                        await _directory.DisableOwnClaimAsync(_tunnelToken, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
+                    }
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
                 {
@@ -1775,9 +2138,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         // Routing through the exit is what adopts it (see _hasAdoptedExit).
         _hasAdoptedExit = true;
+        // Skip only when this very exit's dialer is still installed. A route cleared since
+        // (stopping this device's own tunnel clears it) must be reinstalled, or traffic would
+        // go direct while VPN is wanted (CLI-FC-01, CLI-KEY-02).
         if (string.Equals(_remoteExitHost, listenHost, StringComparison.Ordinal)
             && _remoteExitPort == listenPort
             && string.Equals(_remoteTunnelToken, pinSha256, StringComparison.Ordinal)
+            && _realRouteInstalled
             && !_failClosedInstalled)
         {
             return;
@@ -1792,6 +2159,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void UseRoute(IVpnDialer dialer)
     {
         _failClosedInstalled = dialer is FailClosedDialer;
+        _realRouteInstalled = dialer is not FailClosedDialer;
+        Interlocked.Exchange(ref _routeVerified, 0);
         // Failures against the previous route say nothing about the new one.
         ResetConnectFailures();
         _transport?.Use(dialer);
@@ -1801,6 +2170,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void ClearRoute()
     {
         _failClosedInstalled = false;
+        _realRouteInstalled = false;
+        Interlocked.Exchange(ref _routeVerified, 0);
         Interlocked.Exchange(ref _connectFaultSticky, 0);
         ResetConnectFailures();
         _transport?.Clear();
@@ -1813,15 +2184,24 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// already installed when this runs, so a Connected event never precedes
     /// a working dialer and a Reconnecting event never precedes the block.
     /// </summary>
-    private void PublishStateIfMoved()
+    private int PublishKey()
     {
-        var state = (int)ConnectionState;
-        if (Interlocked.Exchange(ref _publishedState, state) == state)
+        var phase = PhaseStatus;
+        return ((int)ConnectionState * 64) + ((int)phase.Phase * 8) + (int)phase.FailedAt
+               + (phase.ExitDevice is null ? 0 : 1024);
+    }
+
+    private void PublishStateIfMoved(bool force = false)
+    {
+        var state = PublishKey();
+        if (Interlocked.Exchange(ref _publishedState, state) == state && !force)
         {
             return;
         }
 
         Interlocked.Increment(ref _changeCount);
+        LogPhaseIfChanged();
+        ReportExitStageIfOwner();
         Changed?.Invoke();
     }
 
@@ -1839,6 +2219,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             UseRoute(new WireProxyDialer(_activeLocalTunnelPort));
         }
     }
+
+    /// <summary>The snapshot's live exit is the exit this device is running right now.</summary>
+    private bool IsThisDevicesLiveExit(VpnSnapshot snapshot) =>
+        _weAreExit
+        && _attachedToLocalService
+        && _exitPort is not null
+        && !string.IsNullOrWhiteSpace(_exitHost)
+        && string.Equals(_exitHost, snapshot.ListenHost, StringComparison.Ordinal)
+        && _exitPort == snapshot.ListenPort;
 
     private static bool HasLiveExit(VpnSnapshot? snapshot) =>
         snapshot is { Enabled: true, ExitReady: true }
@@ -2053,9 +2442,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                             return;
                         }
 
+                        SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
+                        SetTunnelStage(VpnPhase.BringingTunnelUp);
                         await _tunnel.StartAsync(_conf, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
                         var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
                         _activeLocalTunnelPort = port;
+                        StartTunnelStageMonitor(port);
 
                         if (!Enabled || !_weAreExit)
                         {
@@ -2133,6 +2525,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         try
         {
             await RefreshAsync(cancellationToken).ConfigureAwait(false);
+
+            // The carrier to LocalService has no change event: each poll re-checks it so the
+            // chip leaves Connected within one poll of the carrier dropping (and comes back).
+            PublishStateIfMoved();
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -2145,8 +2541,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void SetStatus(string status)
     {
         Status = status;
-        Interlocked.Exchange(ref _publishedState, (int)ConnectionState);
+        Interlocked.Exchange(ref _publishedState, PublishKey());
         Interlocked.Increment(ref _changeCount);
+        LogPhaseIfChanged();
+        ReportExitStageIfOwner();
         Changed?.Invoke();
     }
 
@@ -2199,6 +2597,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             failures,
             (int)ConnectFailureWindow.TotalSeconds,
             detail);
+        _failureReason = detail;
         Interlocked.Exchange(ref _connectFaultSticky, 1);
         SetStatus("VPN CONNECT failed: " + detail + " — diagnosing…");
         ScheduleSelfTestDiagnostics();
@@ -2239,11 +2638,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// clear the sticky CONNECT fault so the chip can return to Connected and
     /// directory polls may set Exit status.
     /// </summary>
+    /// <summary>What a dial that got through the route does (tests have no real exit to dial).</summary>
+    internal void MarkRouteVerified() => OnTransportConnectSucceeded();
+
     private void OnTransportConnectSucceeded()
     {
         ResetConnectFailures();
+        var firstProof = _realRouteInstalled && Interlocked.Exchange(ref _routeVerified, 1) == 0;
         if (Interlocked.Exchange(ref _connectFaultSticky, 0) == 0)
         {
+            if (firstProof)
+            {
+                PublishStateIfMoved();
+            }
+
             return;
         }
 

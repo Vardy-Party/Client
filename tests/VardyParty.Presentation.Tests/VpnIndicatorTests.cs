@@ -30,6 +30,52 @@ public class VpnIndicatorTests
     }
 
     [Theory]
+    [InlineData(VpnPhase.LoadingConfig, "⚠ VPN not connected · loading WireGuard config")]
+    [InlineData(VpnPhase.BringingTunnelUp, "⚠ VPN not connected · bringing the tunnel up")]
+    [InlineData(VpnPhase.HandshakeInitiated, "⚠ VPN not connected · handshake initiated")]
+    [InlineData(VpnPhase.HandshakeComplete, "⚠ VPN not connected · handshake complete")]
+    [InlineData(VpnPhase.VerifyingTraffic, "⚠ VPN not connected · verifying traffic")]
+    public void From_WhileReconnecting_ShowsTheWireGuardStage(VpnPhase phase, string expected)
+    {
+        // Act
+        var indicator = VpnIndicator.From(VpnConnectionState.Reconnecting, new VpnPhaseStatus(phase));
+
+        // Assert
+        Assert.Equal(VpnIndicatorKind.NotConnected, indicator.Kind);
+        Assert.Equal(expected, indicator.Glyph + " " + indicator.Text);
+    }
+
+    [Fact]
+    public void From_WhenAStageFailed_NamesTheStageAndAShortReasonWithoutTheProvider()
+    {
+        // Arrange
+        var phase = new VpnPhaseStatus(VpnPhase.Failed, VpnPhase.HandshakeInitiated,
+            "Mullvad relay did not answer the handshake within the time this device allows for it, after retries");
+
+        // Act
+        var indicator = VpnIndicator.From(VpnConnectionState.Reconnecting, phase);
+
+        // Assert
+        Assert.StartsWith("VPN not connected · failed at handshake initiated: VPN relay did not answer", indicator.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("mullvad", indicator.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("…", indicator.Text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(VpnPhase.VerifyingTraffic)]
+    [InlineData(VpnPhase.HandshakeComplete)]
+    public void From_ConnectedIsOnlyDrawnForAProvenRoute(VpnPhase phase)
+    {
+        // Act — a stage short of verified traffic never draws connected, whatever the phase
+        var reconnecting = VpnIndicator.From(VpnConnectionState.Reconnecting, new VpnPhaseStatus(phase));
+        var connected = VpnIndicator.From(VpnConnectionState.Connected, new VpnPhaseStatus(VpnPhase.Connected));
+
+        // Assert
+        Assert.Equal(VpnIndicatorKind.NotConnected, reconnecting.Kind);
+        Assert.Equal(VpnIndicator.Connected, connected);
+    }
+
+    [Theory]
     [InlineData(VpnConnectionState.Connected, true)]
     [InlineData(VpnConnectionState.Reconnecting, false)]
     [InlineData(VpnConnectionState.Off, false)]

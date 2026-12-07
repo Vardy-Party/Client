@@ -1376,7 +1376,8 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.Equal(visible, sut.ShowVpnIndicator);
         Assert.Equal(connected, sut.VpnIndicatorIsConnected);
         Assert.Equal(notConnected, sut.VpnIndicatorIsNotConnected);
-        Assert.Equal(VpnIndicator.From(state), indicator);
+        Assert.Equal(VpnIndicator.From(state, vpn.Object.PhaseStatus), indicator);
+        Assert.Equal(VpnIndicator.From(state).Kind, indicator.Kind);
         Assert.Equal(indicator.Text, sut.VpnIndicatorText);
         Assert.Equal(indicator.Glyph, sut.VpnIndicatorGlyph);
     }
@@ -1648,6 +1649,136 @@ public sealed class HomeViewModelTests : IDisposable
             localServiceUpdates: null,
             remoteCompute: remote,
             vpn: vpn);
+    }
+
+    [Fact]
+    public async Task UseVpn_TurnedOn_TheSwitchNeverBouncesOffWhileTheTunnelStarts()
+    {
+        // Arrange — Jon, 6 Dec 2026 (build 295): pressing on showed ON, OFF, ON. The coordinator
+        // keeps Enabled false while it starts the tunnel and raises Changed several times.
+        var vpn = new SlowStartVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+        var shown = new List<bool>();
+        sut.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(HomeViewModel.UseVpnEnabled))
+            {
+                shown.Add(sut.UseVpnEnabled);
+            }
+        };
+
+        // Act
+        sut.UseVpnEnabled = true;
+        vpn.RaiseStarting("loading WireGuard config");
+        sut.FlushPendingApply();
+        vpn.RaiseStarting("bringing the tunnel up");
+        sut.FlushPendingApply();
+        vpn.FinishOn();
+        await vpn.Finished.Task;
+        await WaitUntilAsync(() => { sut.FlushPendingApply(); return vpn.Enabled && sut.UseVpnEnabled; });
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.NotEmpty(shown);
+        Assert.All(shown, Assert.True);
+        Assert.True(sut.UseVpnEnabled);
+    }
+
+    [Fact]
+    public async Task UseVpn_TurnedOn_ShowsTheChipAsNotConnectedWhileStarting_NeverConnected()
+    {
+        // Arrange
+        var vpn = new SlowStartVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.UseVpnEnabled = true;
+        vpn.RaiseStarting("loading WireGuard config");
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.True(sut.ShowVpnIndicator);
+        Assert.False(sut.VpnIndicatorIsConnected);
+        Assert.True(sut.VpnIndicatorIsNotConnected);
+        Assert.Contains("loading WireGuard config", sut.VpnIndicatorText, StringComparison.Ordinal);
+        vpn.FinishOn();
+        await vpn.Finished.Task;
+    }
+
+    [Fact]
+    public async Task UseVpn_TurnedOnButTheCoordinatorStaysOff_SnapsBackOnlyAfterItFinishes()
+    {
+        // Arrange — the snap-back rule still holds: it happens once, when the request is done.
+        var vpn = new SlowStartVpn();
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.UseVpnEnabled = true;
+        vpn.RaiseStarting("checking the local-service exit");
+        sut.FlushPendingApply();
+        var whileStarting = sut.UseVpnEnabled;
+        vpn.FinishOff();
+        await vpn.Finished.Task;
+        await WaitUntilAsync(() => { sut.FlushPendingApply(); return !sut.UseVpnEnabled; });
+
+        // Assert
+        Assert.True(whileStarting);
+        Assert.False(sut.UseVpnEnabled);
+        Assert.False(sut.ShowVpnIndicator);
+    }
+
+    /// <summary>A coordinator whose start takes a while and raises Changed with Enabled still false.</summary>
+    private sealed class SlowStartVpn : IVpnCoordinator
+    {
+        private readonly TaskCompletionSource<bool> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Action? _changed;
+
+        public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Enabled { get; private set; }
+
+        public bool CanSupply => true;
+
+        public string Status { get; private set; } = "";
+
+        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+
+        public VpnPhaseStatus PhaseStatus => Enabled ? new(VpnPhase.Connected) : new(VpnPhase.Off);
+
+        public event Action? Changed
+        {
+            add => _changed += value;
+            remove => _changed -= value;
+        }
+
+        public event Action? ProfileRequested { add { } remove { } }
+
+        public void RaiseStarting(string status)
+        {
+            Status = status;
+            _changed?.Invoke();
+        }
+
+        public void FinishOn() => _result.TrySetResult(true);
+
+        public void FinishOff() => _result.TrySetResult(false);
+
+        public void Start()
+        {
+        }
+
+        public async Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+        {
+            Enabled = await _result.Task;
+            _changed?.Invoke();
+            Finished.TrySetResult();
+        }
+
+        public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task RunDiagnosticsAsync(CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class SettingsVpn : IVpnCoordinator

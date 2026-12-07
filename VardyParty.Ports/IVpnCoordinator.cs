@@ -22,6 +22,66 @@ public enum VpnConnectionState
 }
 
 /// <summary>
+/// WireGuard stage the VPN has reached. Shown while it is not connected so the user can see
+/// how far bringing the tunnel up got; <see cref="Failed"/> carries the stage that failed.
+/// </summary>
+public enum VpnPhase
+{
+    Off,
+    LoadingConfig,
+    BringingTunnelUp,
+    HandshakeInitiated,
+    HandshakeComplete,
+    VerifyingTraffic,
+    Connected,
+    Failed,
+}
+
+/// <summary>
+/// The current <see cref="VpnPhase"/>, and for <see cref="VpnPhase.Failed"/> where and why.
+/// <see cref="ExitDevice"/> is set when the stage is another device's exit (this device
+/// plays through it), so every platform can say whose WireGuard stage it is showing.
+/// </summary>
+public readonly record struct VpnPhaseStatus(
+    VpnPhase Phase,
+    VpnPhase FailedAt = VpnPhase.Off,
+    string? Reason = null,
+    string? ExitDevice = null);
+
+/// <summary>
+/// Wire names for <see cref="VpnPhase"/> shared by Android, Windows and LocalService
+/// (<c>POST /vpn/stage</c>, <c>GET /vpn</c> <c>exitStage</c>). Keep in step with
+/// LocalService's VpnExitStage.
+/// </summary>
+public static class VpnStageWire
+{
+    public static string ToWire(VpnPhase phase) => phase switch
+    {
+        VpnPhase.LoadingConfig => "config",
+        VpnPhase.BringingTunnelUp => "tunnel-up",
+        VpnPhase.HandshakeInitiated => "handshake-initiated",
+        VpnPhase.HandshakeComplete => "handshake-complete",
+        VpnPhase.VerifyingTraffic => "verifying-traffic",
+        VpnPhase.Connected => "connected",
+        VpnPhase.Failed => "failed",
+        _ => "off",
+    };
+
+    public static VpnPhase? Parse(string? wire) => wire?.Trim().ToLowerInvariant() switch
+    {
+        "off" => VpnPhase.Off,
+        "config" => VpnPhase.LoadingConfig,
+        "tunnel-up" => VpnPhase.BringingTunnelUp,
+        "handshake-initiated" => VpnPhase.HandshakeInitiated,
+        "handshake-complete" => VpnPhase.HandshakeComplete,
+        "verifying-traffic" => VpnPhase.VerifyingTraffic,
+        "connected" => VpnPhase.Connected,
+        "failed" => VpnPhase.Failed,
+        _ => null,
+    };
+}
+
+/// <summary>
 /// Use VPN for this device. The device that supplies the Mullvad profile is
 /// the exit. Other devices, including Android TV, only carry connections to
 /// that exit. Turning off is per-Client: only the exit owner stops the shared
@@ -43,6 +103,14 @@ public interface IVpnCoordinator
     /// <see cref="Changed"/> is raised on every transition.
     /// </summary>
     VpnConnectionState ConnectionState { get; }
+
+    /// <summary>The WireGuard stage behind <see cref="ConnectionState"/>; raised with <see cref="Changed"/>.</summary>
+    VpnPhaseStatus PhaseStatus => ConnectionState switch
+    {
+        VpnConnectionState.Connected => new(VpnPhase.Connected),
+        VpnConnectionState.Off => new(VpnPhase.Off),
+        _ => new(VpnPhase.VerifyingTraffic),
+    };
 
     event Action? Changed;
 

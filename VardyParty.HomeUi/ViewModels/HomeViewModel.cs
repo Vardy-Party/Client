@@ -27,6 +27,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly ILogger<HomeViewModel> _logger;
     private readonly MatchEventDetector _matchEvents = new();
     private readonly object _pendingLock = new();
+    /// <summary>
+    /// What the user last asked the Use VPN switch to be, while the coordinator works on it.
+    /// The switch shows this instead of <see cref="IVpnCoordinator.Enabled"/> until the
+    /// request finishes, so it never bounces on→off→on while the tunnel starts.
+    /// </summary>
+    private bool? _vpnIntent;
+    private int _vpnIntentVersion;
+    private int _vpnStageStepScheduled;
     private readonly Queue<Action> _pendingUiAssign = new();
     private readonly Queue<Action> _pendingUpdateUi = new();
     private readonly Queue<StagedStrip> _stagedStrips = new();
@@ -387,17 +395,49 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     public bool UseVpnEnabled
     {
-        get => _vpn?.Enabled ?? false;
+        get => _vpnIntent ?? _vpn?.Enabled ?? false;
         set
         {
-            if (_vpn is null || _vpn.Enabled == value)
+            var vpn = _vpn;
+            if (vpn is null || UseVpnEnabled == value)
             {
                 return;
             }
 
-            _ = ObserveVpnAsync(() => _vpn.SetEnabledAsync(value));
+            // The switch follows the user at once and holds that until the coordinator has
+            // finished; then it shows the real Enabled (snapping back only if VPN stayed off).
+            _vpnIntent = value;
+            var version = Interlocked.Increment(ref _vpnIntentVersion);
+            Raise(nameof(UseVpnEnabled));
+            Raise(nameof(ShowVpnDiagnostics));
+            RaiseVpnIndicator();
+            _ = ObserveVpnAsync(async () =>
+            {
+                try
+                {
+                    await vpn.SetEnabledAsync(value).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_pendingLock)
+                    {
+                        _pendingUpdateUi.Enqueue(() =>
+                        {
+                            if (Volatile.Read(ref _vpnIntentVersion) == version)
+                            {
+                                _vpnIntent = null;
+                            }
+                        });
+                    }
+
+                    OnVpnChanged();
+                }
+            });
         }
     }
+
+    /// <summary>Paces the chip through each WireGuard stage. Replaceable so tests can drive the clock.</summary>
+    public VpnStageDisplay VpnStageDisplay { get; set; } = new();
 
     public bool CanSupplyVpn => _vpn?.CanSupply ?? false;
 
@@ -438,8 +478,36 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// switch (<see cref="UseVpnEnabled"/>), so it reads connected only while a
     /// real tunnel or exit carries traffic. See <see cref="VpnIndicator"/>.
     /// </summary>
-    public VpnIndicator VpnIndicatorState =>
-        VpnIndicator.From(_vpn?.ConnectionState ?? VpnConnectionState.Off);
+    public VpnIndicator VpnIndicatorState
+    {
+        get
+        {
+            var vpn = _vpn;
+            if (vpn is null)
+            {
+                return VpnIndicator.From(VpnConnectionState.Off);
+            }
+
+            var state = vpn.ConnectionState;
+            var phase = vpn.PhaseStatus;
+            if (state == VpnConnectionState.Off && !UseVpnEnabled)
+            {
+                // Use VPN is off: the chip is off (and hidden), whatever a tunnel is doing.
+                phase = new VpnPhaseStatus(VpnPhase.Off);
+            }
+            else if (_vpnIntent == true && state == VpnConnectionState.Off)
+            {
+                // Switched on, coordinator still starting: not connected, at the stage it reached.
+                state = VpnConnectionState.Reconnecting;
+                if (phase.Phase is VpnPhase.Off or VpnPhase.Connected)
+                {
+                    phase = new VpnPhaseStatus(VpnPhase.LoadingConfig);
+                }
+            }
+
+            return VpnStageDisplay.Update(state, phase);
+        }
+    }
 
     /// <summary>
     /// The chip is drawn only while Use VPN is on (the coordinator is
@@ -447,7 +515,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// or when the probe found no exit and the switch snapped back — the
     /// header shows no chip at all; the status row still explains why.
     /// </summary>
-    public bool ShowVpnIndicator => _vpn?.Enabled ?? false;
+    public bool ShowVpnIndicator => _vpn is not null && UseVpnEnabled;
 
     public string VpnIndicatorGlyph => VpnIndicatorState.Glyph;
 
@@ -779,12 +847,32 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     private void RaiseVpnIndicator()
     {
+        _ = VpnIndicatorState; // advance the paced stage before the chip reads it
         Raise(nameof(VpnIndicatorState));
         Raise(nameof(ShowVpnIndicator));
         Raise(nameof(VpnIndicatorGlyph));
         Raise(nameof(VpnIndicatorText));
         Raise(nameof(VpnIndicatorIsConnected));
         Raise(nameof(VpnIndicatorIsNotConnected));
+        ScheduleVpnStageStep();
+    }
+
+    /// <summary>When the chip is still catching up through stages, redraw it when the next is due.</summary>
+    private void ScheduleVpnStageStep()
+    {
+        if (VpnStageDisplay.NextStepIn is not { } wait
+            || Interlocked.Exchange(ref _vpnStageStepScheduled, 1) == 1)
+        {
+            return;
+        }
+
+        _ = Task.Delay(wait + TimeSpan.FromMilliseconds(15)).ContinueWith(
+            _ =>
+            {
+                Volatile.Write(ref _vpnStageStepScheduled, 0);
+                OnVpnChanged();
+            },
+            TaskScheduler.Default);
     }
 
     /// <summary>

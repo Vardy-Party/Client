@@ -483,7 +483,7 @@
                     <VerticalStackLayout Spacing="10"
                                           IsVisible="{Binding ShowGuestCompute}">
                         <Grid ColumnDefinitions="*,Auto">
-                            <Label Text="Use another user's local device"
+                            <Label Text="Use another user's local-service"
                                    TextColor="#E5E7EB"
                                    FontSize="15"
                                    VerticalOptions="Center" />

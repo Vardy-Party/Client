@@ -30,6 +30,7 @@ public sealed class VpnCoordinatorTests
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-04")]
     public async Task SupplyProfile_StoresBeforeEnable_AndDoesNotEchoTheKey()
     {
         // Arrange
@@ -86,6 +87,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task SupplyProfile_WhenExitReadyIsFalse_KeepsTheOwnTunnelOn()
     {
         // Arrange
@@ -212,6 +214,52 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-FC-01")]
+    [Trait("Protocol", "CLI-KEY-02")]
+    public async Task AdoptingTheSameLiveExitAgain_KeepsTheRouteThroughIt_NeverDirect()
+    {
+        // Arrange: a device that can supply is routed through another device's
+        // live exit, then hands over its profile and turns VPN on. Every
+        // re-adoption stops this device's own tunnel, which clears the route, so
+        // the same exit's dialer must be installed again each time.
+        var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
+        var live = new VpnSnapshot(
+            true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-2");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(live);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport: transport);
+
+        // Act + Assert: the poll routes through the exit first, then the profile
+        // supply re-adopts the same exit; the route survives every re-adoption.
+        await sut.RefreshAsync();
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+
+        await sut.SupplyProfileAsync(conf);
+        Assert.True(transport.IsActive);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+
+        await sut.SetEnabledAsync(true);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+
+        await sut.RefreshAsync();
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+    }
+
+    [Fact]
     public async Task Refresh_AfterStartupFailure_PreservesErrorStatusUntilDisabled()
     {
         // Arrange
@@ -240,6 +288,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task Refresh_WhenLocalServiceReleasesTheOwnersClaim_KeepsTheTunnelAndTheSwitchOn()
     {
         // Arrange — this device owns the exit and plays through its own
@@ -265,10 +314,12 @@ public sealed class VpnCoordinatorTests
         ctx.Carrier.Verify(c => c.StopAsync(), Times.Once);
         Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
         Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task Refresh_AfterLocalServiceReleasedTheClaim_ReattachesWithoutRestartingTheTunnel()
     {
         // Arrange
@@ -295,6 +346,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task Refresh_WhenLocalServiceIsMissing_KeepsTheOwnersTunnelAndTheSwitchOn()
     {
         // Arrange — local-service is no longer discovered (null snapshot).
@@ -314,6 +366,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task Refresh_WhenLocalServiceIsDown_KeepsTheOwnersTunnelAndTheSwitchOn()
     {
         // Arrange — local-service unreachable for several minutes (reboot).
@@ -337,6 +390,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task Refresh_WhenTheReattachFails_StaysOnTheOwnTunnelAndRetriesAfterTheBackoff()
     {
         // Arrange — claim released, then local-service rejects the re-attach.
@@ -374,6 +428,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task SupplyProfile_WhenTheLocalServiceAttachFails_KeepsTheOwnTunnelOn()
     {
         // Arrange — this device's tunnel starts; local-service rejects enable.
@@ -485,6 +540,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Theory]
+    [Trait("Protocol", "CLI-IND-01")]
     [InlineData(false, null, null, null)]
     [InlineData(true, "10.1.2.3", 4000, null)]
     [InlineData(false, "10.1.2.3", 4000, "their-token")]
@@ -510,6 +566,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert — only the local-service exit role is dropped.
         Assert.True(ctx.Sut.Enabled);
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.StartsWith("VPN is on (this device).", ctx.Sut.Status, StringComparison.Ordinal);
         Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
@@ -520,6 +577,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-02")]
     public async Task Refresh_WhenAnotherDeviceHoldsALiveExitOnADifferentPort_StandsDownAndRoutesThroughIt()
     {
         // Arrange — another device runs the live exit now (ready, listen
@@ -538,6 +596,7 @@ public sealed class VpnCoordinatorTests
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
         Assert.IsType<RemoteExitProxyDialer>(ctx.Transport.CurrentDialer);
         Assert.True(ctx.Sut.Enabled);
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.Equal("VPN is on. Exit is Red Kite.", ctx.Sut.Status);
         ctx.Carrier.Verify(
@@ -641,6 +700,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-02")]
     public async Task Refresh_WhenThisDeviceIsNotTheExit_OpensTheCarrierOnce()
     {
         // Arrange
@@ -704,6 +764,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-FC-01")]
     public async Task Refresh_WhenTheTokenDisappearsAfterAdoption_FailsClosed()
     {
         // Arrange
@@ -724,6 +785,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-FC-01")]
     public async Task Refresh_AfterFailClosed_RestoresRouteOnNextCompleteSnapshot()
     {
         // Arrange
@@ -772,6 +834,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-OFF-02")]
     public async Task Refresh_WhenAWatchingClientTurnsOff_MovesTheSwitch()
     {
         // Arrange
@@ -1007,6 +1070,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-OFF-02")]
     public async Task SetEnabled_WhenAWatcherTurnsOff_DoesNotDisableTheSharedExit()
     {
         // Arrange — per-Client semantics: a watcher detaches only itself; the
@@ -1027,6 +1091,8 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-OFF-02")]
+    [Trait("Protocol", "CLI-ST-05")]
     public async Task SetEnabled_WhenAWatcherTurnsOff_PersistsTheOptOut()
     {
         // Arrange
@@ -1142,6 +1208,8 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-OFF-02")]
+    [Trait("Protocol", "CLI-ST-05")]
     public async Task Refresh_WhenTheDevicePersistedOptOut_StaysOffAcrossRestart()
     {
         // Arrange — new process, remembered "off".
@@ -1161,6 +1229,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-OFF-02")]
     public async Task SetEnabled_WhenTheExitOwnerTurnsOff_DisablesTheSharedExit()
     {
         // Arrange
@@ -1170,21 +1239,22 @@ public sealed class VpnCoordinatorTests
         // Act
         await ctx.Sut.SetEnabledAsync(false);
 
-        // Assert — only the owner stops the shared exit.
-        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        // Assert — only the owner stops the shared exit, proving the claim with its token.
+        ctx.Directory.Verify(d => d.DisableOwnClaimAsync(It.Is<string>(s => !string.IsNullOrEmpty(s)), It.IsAny<CancellationToken>()), Times.Once);
         Assert.False(ctx.Sut.Enabled);
         Assert.Equal("VPN is off.", ctx.Sut.Status);
         ctx.Sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-OFF-02")]
     public async Task Disable_WhenTheServerDisableIsSlow_PublishesOffFirst()
     {
         // Arrange — the DoH row reads Enabled via Changed; it must flip before
         // the slow local-service disable above completes.
         var ctx = await SupplyExitAsync();
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        ctx.Directory.Setup(d => d.DisableAsync(It.IsAny<CancellationToken>()))
+        ctx.Directory.Setup(d => d.DisableOwnClaimAsync(It.Is<string>(s => !string.IsNullOrEmpty(s)), It.IsAny<CancellationToken>()))
             .Returns(() => gate.Task);
 
         // Act — start (do not await) the off: capture the held state, then finish.
@@ -1199,7 +1269,7 @@ public sealed class VpnCoordinatorTests
         Assert.False(enabledWhileHeld);
         Assert.Equal("VPN is off.", statusWhileHeld);
         Assert.False(completedWhileHeld);
-        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        ctx.Directory.Verify(d => d.DisableOwnClaimAsync(It.Is<string>(s => !string.IsNullOrEmpty(s)), It.IsAny<CancellationToken>()), Times.Once);
         Assert.False(ctx.Sut.Enabled);
         ctx.Sut.Dispose();
     }
@@ -1237,7 +1307,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public void WireProxyHost_BuildArguments_PassesSilentAndConfigFlags()
+    public void WireProxyHost_BuildArguments_PassesTheConfigAndKeepsHandshakeLogging()
     {
         // Arrange
         var configPath = Path.Combine(Path.GetTempPath(), "wireproxy.conf");
@@ -1246,7 +1316,379 @@ public sealed class VpnCoordinatorTests
         var args = WireProxyHost.BuildArguments(configPath);
 
         // Assert
-        Assert.Equal(["-s", "-c", configPath], args);
+        Assert.Equal(["-c", configPath], args);
+    }
+
+    [Theory]
+    [Trait("Protocol", "CLI-ST-01")]
+    [InlineData("DEBUG: 2026/12/06 18:30:01 peer(Ab12…Cd34) - Sending handshake initiation", VpnPhase.HandshakeInitiated)]
+    [InlineData("DEBUG: 2026/12/06 18:30:01 peer(Ab12…Cd34) - Received handshake response", VpnPhase.HandshakeComplete)]
+    [InlineData("DEBUG: 2026/12/06 18:30:01 peer(Ab12…Cd34) - Sending keepalive packet", null)]
+    [InlineData(null, null)]
+    public void WireProxyHost_ReadStage_MapsWireGuardLogLinesToStages(string? line, VpnPhase? expected)
+    {
+        // Act
+        var stage = WireProxyHost.ReadStage(line);
+
+        // Assert
+        Assert.Equal(expected, stage);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-OFF-02")]
+    public async Task SetEnabled_WhenTheExitOwnerTurnsOff_StopsFailingPlayClosedForThisDevice()
+    {
+        // Arrange — Jon, 6 Dec 2026: VPN off on the TV left LocalService in VPN mode,
+        // so every play call came back "vpn exit is offline" in about 3 seconds.
+        var ctx = await SupplyExitAsync();
+        ctx.Directory.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.SetEnabledAsync(false);
+
+        // Assert — the claim is released with its token, and play calls carry the VPN-off flag.
+        ctx.Directory.Verify(d => d.DisableOwnClaimAsync(It.Is<string>(s => !string.IsNullOrEmpty(s)), It.IsAny<CancellationToken>()), Times.Once);
+        ctx.Directory.Verify(d => d.SetUseVpn(false), Times.AtLeastOnce);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public async Task PhaseStatus_ForTheExitOwner_IsVerifyingTrafficUntilADialGetsThrough()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Sut.OnTunnelStageReached(VpnPhase.HandshakeInitiated);
+        var initiated = ctx.Sut.PhaseStatus;
+        ctx.Sut.OnTunnelStageReached(VpnPhase.HandshakeComplete);
+        var before = ctx.Sut.PhaseStatus;
+
+        // Act
+        ctx.Sut.MarkRouteVerified();
+
+        // Assert
+        Assert.Equal(VpnPhase.HandshakeInitiated, initiated.Phase);
+        Assert.Equal(VpnPhase.VerifyingTraffic, before.Phase);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.Equal(VpnPhase.Connected, ctx.Sut.PhaseStatus.Phase);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-ST-02")]
+    public async Task ExitWhoseCarrierIsDown_IsNeverConnected_EvenWithItsOwnTunnelVerified()
+    {
+        // Arrange — Jon, 6 Dec 2026 (TV 296): the chip said connected while LocalService could
+        // not relay through this device. Connected = tunnel verified AND carrier up.
+        var ctx = await SupplyExitAsync();
+        ctx.Sut.OnTunnelStageReached(VpnPhase.HandshakeComplete);
+        ctx.Sut.MarkRouteVerified();
+        var withCarrier = ctx.Sut.ConnectionState;
+
+        // Act
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        var carrierDown = ctx.Sut.ConnectionState;
+        var phaseDown = ctx.Sut.PhaseStatus.Phase;
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(true);
+        var carrierBack = ctx.Sut.ConnectionState;
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, withCarrier);
+        Assert.Equal(VpnConnectionState.Reconnecting, carrierDown);
+        Assert.NotEqual(VpnPhase.Connected, phaseDown);
+        Assert.Equal(VpnConnectionState.Connected, carrierBack);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-ST-01")]
+    public async Task TunnelStats_DriveEveryStageInOrder_AndConnectedOnlyAfterTrafficIsVerified()
+    {
+        // Arrange — Jon, 6 Dec 2026 (build 295): the chip went from "bringing tunnel up" straight
+        // to connected. Stages now come from WireGuard's own stats (tx bytes, latest handshake).
+        var ctx = await SupplyExitAsync();
+        var phases = new List<VpnPhase>();
+        ctx.Sut.Changed += () =>
+        {
+            lock (phases)
+            {
+                var phase = ctx.Sut.PhaseStatus.Phase;
+                if (phases.Count == 0 || phases[^1] != phase)
+                {
+                    phases.Add(phase);
+                }
+            }
+        };
+        ctx.Sut.OnTunnelStageReached(VpnPhase.BringingTunnelUp);
+
+        // Act
+        ctx.Sut.ApplyTunnelStats(new WireGuardTunnelStats(0, 148, 0));   // initiation sent
+        var beforeHandshake = ctx.Sut.ConnectionState;
+        ctx.Sut.ApplyTunnelStats(new WireGuardTunnelStats(1_765_000_000, 148, 92)); // response received
+        var beforeTraffic = ctx.Sut.ConnectionState;
+        ctx.Sut.MarkRouteVerified();                                      // a TCP connect got through
+
+        // Assert
+        lock (phases)
+        {
+            var from = phases.IndexOf(VpnPhase.HandshakeInitiated);
+            Assert.True(from >= 0, string.Join(",", phases));
+            Assert.Equal(
+                [VpnPhase.HandshakeInitiated, VpnPhase.HandshakeComplete, VpnPhase.VerifyingTraffic, VpnPhase.Connected],
+                phases.Skip(from));
+        }
+
+        Assert.NotEqual(VpnConnectionState.Connected, beforeHandshake);
+        Assert.NotEqual(VpnConnectionState.Connected, beforeTraffic);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-UI-01")]
+    public async Task EachStageTransition_IsLoggedOnceAtInfo_InOrder_WithoutTheProviderName()
+    {
+        // Arrange
+        var logger = new CapturingLogger();
+        var ctx = await SupplyExitAsync(logger: logger);
+        lock (logger.All)
+        {
+            logger.All.Clear();
+        }
+
+        // Act
+        ctx.Sut.ApplyTunnelStats(new WireGuardTunnelStats(0, 148, 0));
+        ctx.Sut.ApplyTunnelStats(new WireGuardTunnelStats(0, 296, 0));   // same stage again: no new line
+        ctx.Sut.ApplyTunnelStats(new WireGuardTunnelStats(1_765_000_000, 296, 92));
+        ctx.Sut.MarkRouteVerified();
+
+        // Assert
+        List<string> stages;
+        lock (logger.All)
+        {
+            stages = logger.All.Where(l => l.StartsWith("VPN stage:", StringComparison.Ordinal)).ToList();
+            Assert.All(logger.All, l => Assert.DoesNotContain("mullvad", l, StringComparison.OrdinalIgnoreCase));
+        }
+
+        Assert.Equal(
+            [
+                "VPN stage: handshake-initiated (this device)",
+                "VPN stage: handshake-complete (this device)",
+                "VPN stage: verifying-traffic (this device)",
+                "VPN stage: connected (this device)",
+            ],
+            stages);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-ST-01")]
+    public async Task StageMonitor_ReadsTheTunnelsRealStats_AndMovesTheStage()
+    {
+        // Arrange — the monitor polls the tunnel program's stats while the tunnel comes up.
+        var ctx = await SupplyExitAsync();
+        var reads = new Queue<WireGuardTunnelStats?>(
+        [
+            new WireGuardTunnelStats(0, 0, 0),
+            new WireGuardTunnelStats(0, 148, 0),
+            new WireGuardTunnelStats(1_765_000_000, 148, 92),
+        ]);
+        ctx.Tunnel.Setup(t => t.ReadStatsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => reads.Count > 1 ? reads.Dequeue() : reads.Peek());
+        using var stop = new CancellationTokenSource();
+
+        // Act
+        var monitor = ctx.Sut.MonitorTunnelStagesAsync(1, stop.Token);
+        await WaitForAsync(() => ctx.Sut.PhaseStatus.Phase == VpnPhase.VerifyingTraffic, TimeSpan.FromSeconds(10));
+        await stop.CancelAsync();
+        await monitor;
+
+        // Assert
+        Assert.Equal(VpnPhase.VerifyingTraffic, ctx.Sut.PhaseStatus.Phase);
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    public void WireGuardTunnelStats_Parse_ReadsHandshakeAndBytes_FromTheIpcText()
+    {
+        // Arrange — wireproxy /metrics: WireGuard IPC "get", keys redacted.
+        const string ipc = "private_key=REDACTED\nlisten_port=51820\npublic_key=abcd\nendpoint=192.0.2.10:51820\n"
+            + "last_handshake_time_sec=1765049000\nlast_handshake_time_nsec=5\ntx_bytes=1480\nrx_bytes=920\n";
+
+        // Act
+        var stats = WireGuardTunnelStats.Parse(ipc);
+
+        // Assert
+        Assert.Equal(new WireGuardTunnelStats(1765049000, 1480, 920), stats);
+        Assert.True(stats!.Value.HasHandshake);
+        Assert.Null(WireGuardTunnelStats.Parse("private_key=REDACTED\nlisten_port=1\n"));
+        Assert.False(WireGuardTunnelStats.Parse("public_key=x\nlast_handshake_time_sec=0\ntx_bytes=148\n")!.Value.HasHandshake);
+    }
+
+    [Fact]
+    public async Task WireProxyHost_ReadMetrics_ReadsTheBodyOverALoopbackSocket()
+    {
+        // Arrange — a stand-in for wireproxy's health endpoint.
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serve = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            var buffer = new byte[1024];
+            _ = await stream.ReadAsync(buffer);
+            var body = "public_key=abcd\nlast_handshake_time_sec=1765049000\ntx_bytes=10\nrx_bytes=20\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n" + body));
+        });
+
+        // Act
+        var text = await WireProxyHost.ReadMetricsAsync(port, CancellationToken.None);
+        await serve;
+
+        // Assert
+        Assert.Equal(new WireGuardTunnelStats(1765049000, 10, 20), WireGuardTunnelStats.Parse(text));
+    }
+
+    [Fact]
+    public void WireProxyHost_BuildArguments_WithAnInfoPort_ExposesStatsOnLoopbackOnly()
+    {
+        // Act
+        var args = WireProxyHost.BuildArguments("/tmp/w.conf", 41234);
+
+        // Assert
+        Assert.Equal(["-c", "/tmp/w.conf", "-i", "127.0.0.1:41234"], args);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-ST-03")]
+    public async Task ExitOwner_ReportsEachNewWireGuardStageToLocalServiceWithItsToken()
+    {
+        // Arrange — shared stage model: the exit device tells LocalService its stage so
+        // every other device can show it.
+        var ctx = await SupplyExitAsync();
+        var reported = new List<VpnPhaseStatus>();
+        string? reportedToken = null;
+        ctx.Directory.Setup(d => d.ReportExitStageAsync(It.IsAny<string>(), It.IsAny<VpnPhaseStatus>(), It.IsAny<CancellationToken>()))
+            .Callback((string token, VpnPhaseStatus status, CancellationToken _) =>
+            {
+                lock (reported)
+                {
+                    reportedToken = token;
+                    reported.Add(status);
+                }
+            })
+            .Returns(Task.CompletedTask);
+
+        // Act
+        ctx.Sut.OnTunnelStageReached(VpnPhase.HandshakeInitiated);
+        await WaitForAsync(() => { lock (reported) return reported.Any(r => r.Phase == VpnPhase.HandshakeInitiated); }, TimeSpan.FromSeconds(5));
+        ctx.Sut.MarkRouteVerified();
+        await WaitForAsync(() => { lock (reported) return reported.Any(r => r.Phase == VpnPhase.Connected); }, TimeSpan.FromSeconds(5));
+
+        // Assert
+        lock (reported)
+        {
+            Assert.False(string.IsNullOrEmpty(reportedToken));
+            Assert.Contains(reported, r => r.Phase == VpnPhase.HandshakeInitiated);
+            Assert.Contains(reported, r => r.Phase == VpnPhase.Connected);
+            Assert.All(reported, r => Assert.Null(r.ExitDevice));
+        }
+
+        ctx.Sut.Dispose();
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-ST-03")]
+    public async Task Watcher_ShowsTheRemoteExitsStageAndName_AndIsConnectedOnlyOnceItsOwnRouteIsProven()
+    {
+        // Arrange — this device (e.g. Windows) plays through another device's exit (the TV).
+        var stage = "handshake-complete";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("windows-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new VpnSnapshot(
+                true, true, true, "Good Eel", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token",
+                ExitCertSha256: TestPin,
+                ExitStage: new VpnExitStageSnapshot(stage)));
+        var transport = new VpnClientTransport();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+
+        // Act
+        await sut.RefreshAsync();
+        var stateBefore = sut.ConnectionState;
+        var phaseBefore = sut.PhaseStatus;
+        stage = "connected";
+        await sut.RefreshAsync();
+        var phaseRemoteConnected = sut.PhaseStatus;
+        var stateRemoteConnected = sut.ConnectionState;
+        sut.MarkRouteVerified();
+
+        // Assert
+        Assert.NotEqual(VpnConnectionState.Connected, stateBefore);
+        Assert.Equal(VpnPhase.HandshakeComplete, phaseBefore.Phase);
+        Assert.Equal("Good Eel", phaseBefore.ExitDevice);
+        // The exit says connected, but this device has not proven its own route yet.
+        Assert.NotEqual(VpnConnectionState.Connected, stateRemoteConnected);
+        Assert.Equal(VpnPhase.VerifyingTraffic, phaseRemoteConnected.Phase);
+        Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.Equal(VpnPhase.Connected, sut.PhaseStatus.Phase);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-ST-03")]
+    public async Task Watcher_WhenTheExitReportsAFailure_ShowsWhereItFailedAndNeverConnected()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("windows-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(
+                true, true, true, "Good Eel", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token",
+                ExitCertSha256: TestPin,
+                ExitStage: new VpnExitStageSnapshot("failed", "handshake-initiated", "no handshake reply")));
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport());
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.NotEqual(VpnConnectionState.Connected, sut.ConnectionState);
+        Assert.Equal(new VpnPhaseStatus(VpnPhase.Failed, VpnPhase.HandshakeInitiated, "no handshake reply", "Good Eel"), sut.PhaseStatus);
+    }
+
+    [Theory]
+    [Trait("Protocol", "CLI-ST-01")]
+    [InlineData(VpnPhase.Off, "off")]
+    [InlineData(VpnPhase.LoadingConfig, "config")]
+    [InlineData(VpnPhase.BringingTunnelUp, "tunnel-up")]
+    [InlineData(VpnPhase.HandshakeInitiated, "handshake-initiated")]
+    [InlineData(VpnPhase.HandshakeComplete, "handshake-complete")]
+    [InlineData(VpnPhase.VerifyingTraffic, "verifying-traffic")]
+    [InlineData(VpnPhase.Connected, "connected")]
+    [InlineData(VpnPhase.Failed, "failed")]
+    public void VpnStageWire_RoundTripsEveryStage(VpnPhase phase, string wire)
+    {
+        Assert.Equal(wire, VpnStageWire.ToWire(phase));
+        Assert.Equal(phase, VpnStageWire.Parse(wire));
+        Assert.Null(VpnStageWire.Parse("mullvad-connected"));
     }
 
     [Fact]
@@ -1421,6 +1863,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task SupplyProfile_WithoutLocalService_RunsStandaloneAndActivatesClientTransport()
     {
         // Arrange
@@ -1492,6 +1935,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-02")]
     public async Task Refresh_StandaloneDevice_DoesNotTakeOverLiveExitAndStandsDownForIt()
     {
         // Arrange — the device supplied standalone when no service was up,
@@ -1530,6 +1974,8 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-03")]
+    [Trait("Protocol", "CLI-FC-01")]
     public async Task SupplyProfile_WhenClaimedNotReady_WaitsFailClosedWithoutTakeover()
     {
         // Arrange
@@ -1562,6 +2008,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-03")]
     public async Task Refresh_WhenStaleClaimPastGrace_TakeoverEnablesAsExit()
     {
         // Arrange
@@ -1608,6 +2055,8 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-02")]
+    [Trait("Protocol", "CLI-KEY-03")]
     public async Task Refresh_WhenLiveExitReady_DoesNotTakeover()
     {
         // Arrange — enabled + ready must never be stolen by a CanSupply poll.
@@ -1641,6 +2090,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-FC-01")]
     public async Task FailClosedDialer_RefusesConnectionsButIsActive()
     {
         // Arrange
@@ -2179,6 +2629,7 @@ public sealed class VpnCoordinatorTests
         // A later successful dial clears the sticky fault and releases held Status.
         transport.Use(new SucceedingDialer());
         await using var _ = await transport.ConnectAsync("api.example", 443, CancellationToken.None);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         Assert.DoesNotContain("self-test failed", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
@@ -2186,6 +2637,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-ST-04")]
     public async Task TransportConnectFailed_Once_StaysConnectedAndKeepsStatus()
     {
         // Arrange — 5 Dec 20:21: one "tunnel closed before completing CONNECT"
@@ -2199,6 +2651,7 @@ public sealed class VpnCoordinatorTests
         await WaitForSelfTestToSettleAsync(directory);
 
         // Assert
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         Assert.Equal(statusBefore, sut.Status);
         Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
@@ -2206,6 +2659,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-ST-04")]
     public async Task TransportConnectFailed_ThresholdWithinWindow_LatchesReconnecting()
     {
         // Arrange
@@ -2227,6 +2681,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-ST-04")]
     public async Task TransportConnectFailed_SpreadBeyondWindow_StaysConnected()
     {
         // Arrange
@@ -2240,11 +2695,13 @@ public sealed class VpnCoordinatorTests
         await WaitForSelfTestToSettleAsync(directory);
 
         // Assert — the old failures aged out, so the count restarted at 1.
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-ST-04")]
     public async Task TransportConnectFailed_SuccessfulDialInBetween_ResetsTheCount()
     {
         // Arrange
@@ -2262,11 +2719,13 @@ public sealed class VpnCoordinatorTests
         await WaitForSelfTestToSettleAsync(directory);
 
         // Assert
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-ST-04")]
     public async Task TransportConnectFailed_OnceWithFailedHealthProbe_LatchesReconnecting()
     {
         // Arrange — the quiet probe proves the tunnel path is broken.
@@ -2325,6 +2784,7 @@ public sealed class VpnCoordinatorTests
             profileStore: new InMemoryVpnProfileStore(),
             time: time);
         await sut.SetEnabledAsync(true);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         transport.Use(new ThrowingDialer(new IOException("WireGuard tunnel closed before completing CONNECT.")));
         return (sut, transport, directory);
@@ -2372,6 +2832,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.True(sut.Enabled);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         Assert.Same(dialerBefore, transport.CurrentDialer);
         Assert.Contains("Refreshing sign-in", sut.Status, StringComparison.Ordinal);
@@ -2404,6 +2865,7 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             transport: transport);
         await sut.SetEnabledAsync(true);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         using var cts = new CancellationTokenSource();
         cts.Cancel();
@@ -2420,6 +2882,7 @@ public sealed class VpnCoordinatorTests
         }
 
         // Assert — stay Connected; no sticky reconnect toast.
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -2461,6 +2924,8 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-03")]
+    [Trait("Protocol", "CLI-FC-01")]
     public async Task SupplyProfile_WhenEnableConflictsAndClaimedNotReady_WaitsFailClosed()
     {
         // Arrange — race: WireGuard started, then 409; GET shows enabled but not live.
@@ -2505,6 +2970,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-ST-04")]
     public async Task FailClosedDialer_ConnectRefusal_DoesNotLatchStickyOrRunSelfTest()
     {
         // Arrange — intentional block while waiting for a claimed exit.
@@ -2675,6 +3141,7 @@ public sealed class VpnCoordinatorTests
         // Assert — OK diagnostic yields to Exit poll; chip stays Connected; no throttle wording.
         Assert.Contains("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain("VPN self-test", sut.Status, StringComparison.Ordinal);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
     }
 
@@ -2734,6 +3201,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-03")]
     public async Task SupplyProfile_WhenTheEnabledClaimIsThisDevicesOwnEarlierOne_ReclaimsItWithoutTheGrace()
     {
         // Arrange — local-service still shows this device's claim from before
@@ -2753,6 +3221,7 @@ public sealed class VpnCoordinatorTests
         directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
         tunnel.Verify(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
         Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         sut.Dispose();
     }
@@ -2811,6 +3280,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.True(sut.Enabled);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         Assert.StartsWith("VPN is on (this device).", sut.Status, StringComparison.Ordinal);
         Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
@@ -2831,6 +3301,7 @@ public sealed class VpnCoordinatorTests
         await WaitForSelfTestToSettleAsync(ctx.Directory);
 
         // Assert
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         ctx.Sut.Dispose();
     }
@@ -2985,6 +3456,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-LIFE-01")]
     public async Task SetForeground_False_WhenThisDeviceIsTheAttachedExit_StopsTheOwnTunnelReleasesTheClaimAndKeepsTheSwitch()
     {
         // Arrange — Jon, 6 Dec 2026: when the Android client goes to the
@@ -2999,7 +3471,7 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.SetForegroundAsync(false);
 
         // Assert
-        ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), false), Times.Once);
+        ctx.Directory.Verify(d => d.DisableOwnClaimAsync(It.Is<string>(s => !string.IsNullOrEmpty(s)), It.IsAny<CancellationToken>()), Times.Once);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Once);
         ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
         Assert.IsType<FailClosedDialer>(ctx.Transport.CurrentDialer);
@@ -3059,6 +3531,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
         Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         ctx.Sut.Dispose();
     }
@@ -3096,6 +3569,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-LIFE-01")]
     public async Task SetForeground_False_WhenStandalone_StopsTheOwnTunnelAndKeepsTheSwitch()
     {
         // Arrange — this device was on its own tunnel with no local-service.
@@ -3133,6 +3607,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-LIFE-02")]
     public async Task SetForeground_True_WhenTheBackgroundReleaseNeverReachedLocalService_ReclaimsItsOwnClaimAtOnce()
     {
         // Arrange — DisableAsync failed on the way to the background, so
@@ -3161,12 +3636,14 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
         ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
         Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.DoesNotContain("in use on another device", ctx.Sut.Status, StringComparison.Ordinal);
         ctx.Sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-LIFE-01")]
     public async Task SupplyProfile_WhenTheAppIsInTheBackground_NeverStartsTheTunnelOrClaimsTheExit()
     {
         // Arrange — Use VPN on, then Home: SetForegroundAsync(false) wins the
@@ -3192,6 +3669,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-LIFE-01")]
     public async Task SetForeground_False_AWatcherWhoseExitIsReleased_DoesNotBecomeTheExit()
     {
         // Arrange — a device that could supply is watching another device's
@@ -3279,6 +3757,7 @@ public sealed class VpnCoordinatorTests
         var carrier = new Mock<IVpnCarrierHost>();
         carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(true); // LocalService's carrier comes up
         var tunnel = new Mock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
@@ -3511,6 +3990,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-ST-02")]
     public async Task ConnectionState_ForAWatcher_GoesConnectedReconnectingConnectedOff_RaisingChangedEachTime()
     {
         // Arrange
@@ -3520,6 +4000,8 @@ public sealed class VpnCoordinatorTests
 
         // Act — complete snapshot, then the exit loses its token, then it returns, then the user turns VPN off.
         await sut.RefreshAsync();
+        var beforeProof = sut.ConnectionState;
+        sut.MarkRouteVerified();
         var afterAdopt = sut.ConnectionState;
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
@@ -3528,22 +4010,26 @@ public sealed class VpnCoordinatorTests
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
         await sut.RefreshAsync();
+        sut.MarkRouteVerified();
         var afterReturn = sut.ConnectionState;
         await sut.SetEnabledAsync(false);
 
         // Assert — every transition was announced, in order.
+        Assert.Equal(VpnConnectionState.Reconnecting, beforeProof);
         Assert.Equal(VpnConnectionState.Connected, afterAdopt);
         Assert.Equal(VpnConnectionState.Reconnecting, afterDrop);
         Assert.Equal(VpnConnectionState.Connected, afterReturn);
         Assert.Equal(VpnConnectionState.Off, sut.ConnectionState);
         Assert.Equal(
-            [VpnConnectionState.Connected, VpnConnectionState.Reconnecting, VpnConnectionState.Connected, VpnConnectionState.Off],
+            [VpnConnectionState.Reconnecting, VpnConnectionState.Connected, VpnConnectionState.Reconnecting, VpnConnectionState.Connected, VpnConnectionState.Off],
             log.Transitions());
         Assert.False(transport.IsActive);
         sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-FC-01")]
+    [Trait("Protocol", "CLI-ST-02")]
     public async Task ConnectionState_WhenTheFailClosedDialerIsInstalled_IsReconnectingAlready()
     {
         // Arrange — the event must never precede the block: when a subscriber
@@ -3630,6 +4116,7 @@ public sealed class VpnCoordinatorTests
     {
         // Arrange — the exit's own tunnel keeps serving, so nothing is reconnecting.
         var ctx = await SupplyExitAsync();
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         var log = new StateLog(ctx.Sut);
         ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
@@ -3639,6 +4126,7 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.RefreshAsync();
 
         // Assert
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.DoesNotContain(VpnConnectionState.Reconnecting, log.Transitions());
         ctx.Sut.Dispose();
@@ -3691,6 +4179,7 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             transport);
         await sut.SupplyProfileAsync(conf);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         var blockedWhenReconnecting = new List<bool>();
         sut.Changed += () =>
@@ -3714,14 +4203,18 @@ public sealed class VpnCoordinatorTests
 
         for (var i = 0; i < 250 && sut.ConnectionState != VpnConnectionState.Connected; i++)
         {
+            sut.MarkRouteVerified(); // a dial got through once the route is back
             await Task.Delay(20);
         }
 
         // Assert
         Assert.Equal(2, starts);
         Assert.Equal([VpnConnectionState.Reconnecting, VpnConnectionState.Connected], log.Transitions());
+        // Traffic is blocked as soon as the crash is seen. Once the restart installs the
+        // real route the chip still reads reconnecting (verifying traffic) until a dial
+        // proves it, so only the first reconnecting notifications must be blocked.
         Assert.NotEmpty(blockedWhenReconnecting);
-        Assert.All(blockedWhenReconnecting, Assert.True);
+        Assert.True(blockedWhenReconnecting[0]);
         Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
     }
 
@@ -3764,12 +4257,14 @@ public sealed class VpnCoordinatorTests
             Times.Once);
         Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
         Assert.NotSame(before, transport.CurrentDialer);
+        sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         Assert.Equal("VPN is on. Exit is Red Kite.", sut.Status);
         sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-02")]
     public async Task Refresh_WhenAClaimGoesLiveAfterTheOwnerDetached_ADeviceThatDoesNotKeepTheKeyStandsDown()
     {
         // Arrange — this device owned the exit, then another device claimed
@@ -3780,6 +4275,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null));
         await ctx.Sut.RefreshAsync();
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
         var ownRoute = ctx.Transport.CurrentDialer;
@@ -3803,6 +4299,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-04")]
     public async Task Refresh_WhenAClaimGoesLiveAfterTheOwnerDetached_AFocusedKeyHolderKeepsItsTunnelAndTakesTheClaimBack()
     {
         // Arrange — a focused Android on its own tunnel keeps the shared key.
@@ -3834,11 +4331,15 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
         ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()), Times.Once);
         Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState); // exit again, carrier not up yet
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(true);
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         ctx.Sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-04")]
     public async Task Refresh_AFocusedKeyHolderDisplacedAsTheAttachedExit_KeepsItsTunnelAndTakesTheClaimBack()
     {
         // Arrange — a focused Android is the attached exit; another device
@@ -3869,11 +4370,13 @@ public sealed class VpnCoordinatorTests
             c => c.StartAsync(It.Is<VpnCarrierRequest>(r => r.TunnelToken == "their-token"), It.IsAny<CancellationToken>()),
             Times.Never);
         Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
+        ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         ctx.Sut.Dispose();
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-02")]
     public async Task Refresh_AnotherDeviceWhileTheKeyHolderIsFocused_StandsDownThenTakesTheExitOnceItIsReleased()
     {
         // Arrange — this is the other device (Windows: does not keep the key).
@@ -3916,6 +4419,8 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
+    [Trait("Protocol", "CLI-ST-05")]
     public async Task Refresh_WhenServiceReportsCarrierNotConnected_RestartsCarrierWithoutToggle()
     {
         // Arrange — client thinks its websocket is still connected, but the
@@ -4120,8 +4625,14 @@ public sealed class VpnCoordinatorTests
         var carrier = _fixture.GetMock<IVpnCarrierHost>();
         carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
+        // The exit's carrier to LocalService is up unless a test drops it.
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        // No WireGuard stats unless a test feeds them: AutoFixture would otherwise invent random
+        // handshake/byte counts and the background stage monitor would race the test's own stages.
+        tunnel.Setup(t => t.ReadStatsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((WireGuardTunnelStats?)null);
         var transport = new VpnClientTransport();
         var sut = new VpnCoordinator(
             directory.Object,
@@ -4219,6 +4730,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-RLY-02")]
     public async Task VpnTunnelCarrier_SlowOpen_DoesNotBlockParallelStream()
     {
         // Arrange
@@ -4398,6 +4910,8 @@ public sealed class VpnCoordinatorTests
     {
         public List<string> Warnings { get; } = [];
 
+        public List<string> All { get; } = [];
+
         public IDisposable? BeginScope<TState>(TState state)
             where TState : notnull => null;
 
@@ -4410,17 +4924,24 @@ public sealed class VpnCoordinatorTests
             Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
+            var text = formatter(state, exception);
+            lock (All)
+            {
+                All.Add(text);
+            }
+
             if (logLevel == LogLevel.Warning)
             {
                 lock (Warnings)
                 {
-                    Warnings.Add(formatter(state, exception));
+                    Warnings.Add(text);
                 }
             }
         }
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-03")]
     public async Task Refresh_WhenAnotherKeyHoldersClaimIsNotLive_WaitsStaleGraceThenTakesOver()
     {
         // Arrange — LocalService restored a flagged claim with no owner after
@@ -4467,6 +4988,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-04")]
     public async Task Refresh_WhenAFocusedKeyHoldersReattachFails_RetriesOnTheNextPollBeforeStaleGrace()
     {
         // Arrange — LocalService just came back; the first attach fails (still
@@ -4501,6 +5023,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-KEY-01")]
     public async Task Refresh_TwoFocusedKeyHolders_FirstHolderKeepsTheKeyAndTheSecondStandsDown()
     {
         // Arrange — A is already the attached exit and keeps the key. B is a

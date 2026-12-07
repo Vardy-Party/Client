@@ -2555,7 +2555,11 @@ public class StreamResolutionOrchestratorTests
             .With(e => e.Status, StreamResolutionStatus.Healthy)
             .With(e => e.Referer, "https://streams.example.com/south.html")
             .With(e => e.RequestHeaders, new Dictionary<string, string> { ["Referer"] = "https://player.example.test/south" })
+            // Neither row holds an unused /play link (pinned: AutoFixture's alternating
+            // bools shift whenever EnrichedStream gains a bool, e.g. VpnMadePlayable).
+            .With(e => e.UnusedResolvedUrl, false)
             .Create();
+        first.UnusedResolvedUrl = false;
         var bothYielded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ArrangeCommon(game, first.Stream);
         var warm = new WarmPlaybackUrlCache();

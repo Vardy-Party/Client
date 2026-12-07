@@ -50,7 +50,8 @@ public class LocalLanPlayService(
     SelectionState? selectionState = null,
     IStreamHealthClientEnvironment? clientEnvironment = null,
     MpHarvestHub? mpHub = null,
-    ILocalServiceTrust? localServiceTrust = null) : ILocalLanPlayService, IMpHarvestProbe
+    ILocalServiceTrust? localServiceTrust = null,
+    ILocalServiceAnnouncementSource? announcements = null) : ILocalLanPlayService, IMpHarvestProbe
 {
     /// <summary>Shared <c>/mp</c> lane state (<see cref="MpHarvestHub"/>): one per app, not per instance.</summary>
     private readonly MpHarvestHub _mp = mpHub ?? new MpHarvestHub();
@@ -103,7 +104,27 @@ public class LocalLanPlayService(
     internal LocalServiceEndpointCache EndpointsForTests => _endpoints;
 
     /// <summary>Test seam for the credential-free TLS handshake used to learn the certificate.</summary>
-    internal LocalServiceEndpointPolicy.CertificateProbe ProbeCertificate { get; set; } = LocalServiceTls.ProbeCertificateAsync;
+    internal LocalServiceEndpointPolicy.CertificateProbe ProbeCertificate { get; set; } =
+        (host, port, cancellationToken) => LocalServiceTls.ProbeCertificateAsync(
+            host,
+            port,
+            ex => logger.LogWarning(
+                "[LocalLanPlay] TLS handshake with {Host}:{Port} failed: {Error}",
+                host,
+                port,
+                DescribeProbeFailure(ex)),
+            cancellationToken);
+
+    internal static string DescribeProbeFailure(Exception ex)
+    {
+        var parts = new List<string>();
+        for (var current = ex; current is not null && parts.Count < 5; current = current.InnerException)
+        {
+            parts.Add(current.GetType().Name + ": " + current.Message);
+        }
+
+        return string.Join(" -> ", parts);
+    }
 
     /// <summary>Test seam for the discovery retry waits.</summary>
     internal Func<TimeSpan, CancellationToken, Task> DelayAsync { get; set; } = Task.Delay;
@@ -281,9 +302,7 @@ public class LocalLanPlayService(
     /// </summary>
     private async Task<string?> ProbeForMovedServiceAsync(string currentBaseUrl, CancellationToken cancellationToken)
     {
-        var discovered = DiscoverOverrideForTests is { } discover
-            ? await discover(cancellationToken).ConfigureAwait(false)
-            : await DiscoverViaUdpAsync(cancellationToken).ConfigureAwait(false);
+        var discovered = await DiscoverAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(discovered))
             return null;
 
@@ -1547,6 +1566,9 @@ public class LocalLanPlayService(
         if (!string.IsNullOrWhiteSpace(connection?.Id))
             request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
 
+        if (connection is { WantsVpn: false })
+            request.Headers.TryAddWithoutValidation(LocalServiceConnection.VpnHeaderName, "0");
+
         if (dnsPreferences is null)
             return;
 
@@ -1653,10 +1675,7 @@ public class LocalLanPlayService(
     private async Task<string?> LookupServiceBaseUrlOnceAsync(CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
-        var lookup = _endpoints.LookupOrJoin(now, cancellationToken, ct =>
-            DiscoverOverrideForTests is { } discover
-                ? discover(ct)
-                : DiscoverViaUdpAsync(ct));
+        var lookup = _endpoints.LookupOrJoin(now, cancellationToken, DiscoverAsync);
         switch (lookup.Kind)
         {
             case EndpointLookupKind.Cached:
@@ -1682,6 +1701,111 @@ public class LocalLanPlayService(
 
                 return discovered;
         }
+    }
+
+    private Task<string?> DiscoverAsync(CancellationToken cancellationToken) =>
+        DiscoverOverrideForTests is { } discover
+            ? discover(cancellationToken)
+            : announcements is not null
+                ? DiscoverViaAnnouncementsAsync(announcements, cancellationToken)
+                : DiscoverViaUdpAsync(cancellationToken);
+
+    /// <summary>
+    /// Discovery through an injected announcement source (headless hosts and conformance runs).
+    /// Each announcement goes through the same endpoint and pin policy as a UDP reply.
+    /// </summary>
+    private async Task<string?> DiscoverViaAnnouncementsAsync(ILocalServiceAnnouncementSource source, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<LocalServiceAnnouncement> received;
+        try
+        {
+            received = await source.ReceiveAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "[LocalLanPlay] Announcement source failed");
+            return null;
+        }
+
+        foreach (var announcement in received)
+        {
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(announcement.Json);
+            }
+            catch (JsonException)
+            {
+                logger.LogDebug("[LocalLanPlay] Ignored announcement with invalid JSON from {Host}", announcement.Host);
+                continue;
+            }
+
+            using (doc)
+            {
+                var url = await ChooseFromAnnouncementAsync(announcement.Host, doc.RootElement, cancellationToken).ConfigureAwait(false);
+                if (url is not null)
+                {
+                    return url;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The endpoint a discovery reply leads to, through the endpoint and pin policy, or null
+    /// when the reply is not usable. Records the reply's capabilities when it is.
+    /// </summary>
+    private async Task<string?> ChooseFromAnnouncementAsync(string host, JsonElement root, CancellationToken cancellationToken)
+    {
+        if (!root.TryGetProperty("type", out var typeElement) ||
+            !string.Equals(typeElement.GetString(), DiscoveryProtocol.ResponseType, StringComparison.Ordinal))
+        {
+            logger.LogDebug("[LocalLanPlay] Ignored discovery response with unexpected type from {Host}", host);
+            return null;
+        }
+
+        if (!root.TryGetProperty("httpPort", out var portElement) || !portElement.TryGetInt32(out var httpPort) ||
+            httpPort <= 0)
+        {
+            logger.LogDebug("[LocalLanPlay] Ignored discovery response without valid httpPort from {Host}", host);
+            return null;
+        }
+
+        var httpsPort = root.TryGetProperty("httpsPort", out var httpsElement)
+            && httpsElement.ValueKind == JsonValueKind.Number
+            && httpsElement.TryGetInt32(out var parsedHttpsPort)
+            && parsedHttpsPort is > 0 and <= 65535
+                ? parsedHttpsPort
+                : 0;
+        var advertisedSha = root.TryGetProperty("certSha256", out var shaElement)
+            && shaElement.ValueKind == JsonValueKind.String
+                ? shaElement.GetString()
+                : null;
+        var instanceId = root.TryGetProperty("instanceId", out var instanceElement)
+            && instanceElement.ValueKind == JsonValueKind.String
+                ? instanceElement.GetString()
+                : null;
+        var discoveredUrl = await LocalServiceEndpointPolicy.ChooseAsync(
+            host,
+            httpPort,
+            httpsPort,
+            advertisedSha,
+            instanceId,
+            localServiceTrust,
+            ProbeCertificate,
+            logger,
+            cancellationToken).ConfigureAwait(false);
+        if (discoveredUrl is null)
+        {
+            return null;
+        }
+
+        ApplyHealthPayload(root);
+        _capabilitiesCachedAt = DateTimeOffset.UtcNow;
+        logger.LogInformation("[LocalLanPlay] Successfully discovered local service endpoint: {Endpoint}", discoveredUrl);
+        return discoveredUrl;
     }
 
     private async Task<string?> DiscoverViaUdpAsync(CancellationToken cancellationToken)
@@ -1740,58 +1864,12 @@ public class LocalLanPlayService(
 
                 var text = Encoding.UTF8.GetString(received.Buffer);
                 using var doc = JsonDocument.Parse(text);
-                var root = doc.RootElement;
-
-                if (!root.TryGetProperty("type", out var typeElement) ||
-                    !string.Equals(typeElement.GetString(), DiscoveryProtocol.ResponseType, StringComparison.Ordinal))
+                var discoveredUrl = await ChooseFromAnnouncementAsync(
+                    received.RemoteEndPoint.Address.ToString(), doc.RootElement, cancellationToken).ConfigureAwait(false);
+                if (discoveredUrl is not null)
                 {
-                    logger.LogDebug("[LocalLanPlay] Ignored UDP discovery response with unexpected type from {Endpoint}",
-                        received.RemoteEndPoint);
-                    continue;
+                    return discoveredUrl;
                 }
-
-                if (!root.TryGetProperty("httpPort", out var portElement) || !portElement.TryGetInt32(out var httpPort) ||
-                    httpPort <= 0)
-                {
-                    logger.LogDebug("[LocalLanPlay] Ignored UDP discovery response without valid httpPort from {Endpoint}",
-                        received.RemoteEndPoint);
-                    continue;
-                }
-
-                var host = received.RemoteEndPoint.Address.ToString();
-                var httpsPort = root.TryGetProperty("httpsPort", out var httpsElement)
-                    && httpsElement.ValueKind == JsonValueKind.Number
-                    && httpsElement.TryGetInt32(out var parsedHttpsPort)
-                    && parsedHttpsPort is > 0 and <= 65535
-                        ? parsedHttpsPort
-                        : 0;
-                var advertisedSha = root.TryGetProperty("certSha256", out var shaElement)
-                    && shaElement.ValueKind == JsonValueKind.String
-                        ? shaElement.GetString()
-                        : null;
-                var instanceId = root.TryGetProperty("instanceId", out var instanceElement)
-                    && instanceElement.ValueKind == JsonValueKind.String
-                        ? instanceElement.GetString()
-                        : null;
-                var discoveredUrl = await LocalServiceEndpointPolicy.ChooseAsync(
-                    host,
-                    httpPort,
-                    httpsPort,
-                    advertisedSha,
-                    instanceId,
-                    localServiceTrust,
-                    ProbeCertificate,
-                    logger,
-                    cancellationToken).ConfigureAwait(false);
-                if (discoveredUrl is null)
-                {
-                    continue;
-                }
-
-                ApplyHealthPayload(root);
-                _capabilitiesCachedAt = DateTimeOffset.UtcNow;
-                logger.LogInformation("[LocalLanPlay] Successfully discovered local service endpoint: {Endpoint}", discoveredUrl);
-                return discoveredUrl;
             }
 
             logger.LogInformation("[LocalLanPlay] UDP discovery timed out after {Timeout}ms across ports {Ports}. " +

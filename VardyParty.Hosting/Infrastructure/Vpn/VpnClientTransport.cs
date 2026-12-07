@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
+using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
 
@@ -151,7 +152,7 @@ public sealed class VpnClientTransport : IVpnClientTransport
         }
     }
 
-    private void NotifyConnectSucceeded()
+    internal void NotifyConnectSucceeded()
     {
         try
         {
@@ -210,7 +211,19 @@ internal static class HttpConnectTunnel
             }
 
             Stream stream = client.GetStream();
-            if (!string.IsNullOrWhiteSpace(pinSha256))
+            if (!string.IsNullOrWhiteSpace(pinSha256) && LocalServiceTls.UseCallbackFreeTls)
+            {
+                // Android 8.1/9: a validation callback breaks the handshake; trust only the pin as root.
+                stream = await LocalServiceTls.AuthenticateCallbackFreeAsync(
+                        stream,
+                        proxyHost,
+                        proxyPort,
+                        pinSha256,
+                        cancellationToken,
+                        VpnExitTls.TlsHostName)
+                    .ConfigureAwait(false);
+            }
+            else if (!string.IsNullOrWhiteSpace(pinSha256))
             {
                 var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
                 try
@@ -243,7 +256,7 @@ internal static class HttpConnectTunnel
             var statusLine = await ReadStatusLineAndDrainHeadersAsync(stream, cancellationToken).ConfigureAwait(false);
             if (!IsSuccessStatusLine(statusLine))
             {
-                throw new IOException("WireGuard tunnel rejected the connection.");
+                throw new IOException($"WireGuard tunnel rejected the connection ({statusLine.Trim()}).");
             }
 
             return new OwnedTcpStream(stream, client);

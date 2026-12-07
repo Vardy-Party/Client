@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+	  Headless protocol agent: the real shared Client libraries (VPN coordinator, carrier,
+	  exit proxy, LocalService trust and transport) composed per platform profile, with the
+	  tunnel program, identity and relay-list lookups replaced by mocks. Driven by JSON lines
+	  on stdin; used by tests/VardyParty.Protocol.Conformance.Tests. Never shipped.
+	-->
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net11.0</TargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<IsPackable>false</IsPackable>
+		<RootNamespace>VardyParty.ProtocolAgent</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.*" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\VardyParty.Auth\VardyParty.Auth.csproj" />
+		<ProjectReference Include="..\..\VardyParty.Hosting\VardyParty.Hosting.csproj" />
+		<ProjectReference Include="..\..\VardyParty.Ports\VardyParty.Ports.csproj" />
+		<ProjectReference Include="..\..\VardyParty.Streaming\VardyParty.Streaming.csproj" />
+	</ItemGroup>
+
+</Project>

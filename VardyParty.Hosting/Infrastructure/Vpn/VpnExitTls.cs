@@ -37,6 +37,13 @@ public static class VpnExitTls
         var request = new CertificateRequest("CN=" + TlsHostName, key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(
             new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        // SAN + server EKU so a client that validates without a callback (Android 8.1/9, see
+        // LocalServiceTls.UseCallbackFreeTls) can check the name and purpose.
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            [new Oid("1.3.6.1.5.5.7.3.1", "Server Authentication")], critical: false));
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName(TlsHostName);
+        request.CertificateExtensions.Add(names.Build());
         using var cert = request.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddDays(-1),
             DateTimeOffset.UtcNow.AddDays(30));

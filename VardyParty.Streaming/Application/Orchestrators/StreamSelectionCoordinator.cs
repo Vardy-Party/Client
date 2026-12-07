@@ -8,7 +8,8 @@ namespace VardyParty.Streaming;
 public class StreamSelectionCoordinator(
     IApiService apiService,
     IStreamHealthService streamHealthService,
-    ILogger<StreamSelectionCoordinator> logger) : IStreamSelectionCoordinator
+    ILogger<StreamSelectionCoordinator> logger,
+    StreamOutcomeHistory? outcomeHistory = null) : IStreamSelectionCoordinator
 {
     private readonly BehaviorSubject<StreamSelectionProgress> _progressSubject =
         new(new StreamSelectionProgress());
@@ -99,13 +100,18 @@ public class StreamSelectionCoordinator(
                 .ToList();
 
             List<int> testOrder;
+            string? knownWorkingSummary;
             lock (_gate)
             {
                 _latestRecommendations = recommendations;
                 _totalStreams = expandedStreams.Count;
                 BuildCandidates(expandedStreams);
                 testOrder = BuildTestOrder(recommendations, _totalStreams);
+                testOrder = ApplyKnownWorkingOrder(game, recommendations, testOrder, out knownWorkingSummary);
             }
+
+            if (knownWorkingSummary != null)
+                logger.LogInformation("[StreamSelection] Known-working order: {Summary}", knownWorkingSummary);
 
             string LabelForIndex(int index)
             {
@@ -311,6 +317,54 @@ public class StreamSelectionCoordinator(
                 _streamIndexByKey[stream.Url] = i;
             }
         }
+    }
+
+    /// <summary>
+    /// Known working first: this match's working pages (crowd High/Medium or seen
+    /// working here), then hosts that worked on other matches, then the rest;
+    /// hosts with repeated recent failures go last. Caller holds <c>_gate</c>.
+    /// </summary>
+    private List<int> ApplyKnownWorkingOrder(
+        Game game,
+        RecommendationResponse? recommendations,
+        List<int> order,
+        out string? summary)
+    {
+        summary = null;
+        if (order.Count == 0)
+            return order;
+
+        var crowd = new Dictionary<int, RecommendationConfidence>();
+        foreach (var item in recommendations?.Recommended ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(item.Url))
+                continue;
+            var index = ResolveRecommendationIndex(item.Url, item.StreamName);
+            if (index >= 0 && (!crowd.TryGetValue(index, out var seen)
+                               || StreamTestOrderPolicy.RankConfidence(item.Confidence) > StreamTestOrderPolicy.RankConfidence(seen)))
+                crowd[index] = item.Confidence;
+        }
+
+        var matchKey = StreamOutcomeHistory.MatchKey(game.ApiLeague, game.Home, game.Away);
+        var tiers = new Dictionary<int, StreamKnownWorkingTier>();
+        foreach (var index in order)
+        {
+            var stream = _candidates.FirstOrDefault(c => c.Index == index)?.Stream;
+            var url = stream?.Url;
+            var name = stream is null ? null : StreamHealthIdentity.GetStreamName(stream);
+            tiers[index] = StreamTestOrderPolicy.Classify(
+                crowd.TryGetValue(index, out var confidence) ? confidence : null,
+                outcomeHistory?.WorkedHereRecently(matchKey, url, name) == true,
+                outcomeHistory?.HostWorkedBefore(url) == true,
+                outcomeHistory?.IsHostDemoted(url) == true);
+        }
+
+        var reordered = StreamTestOrderPolicy.PrioritiseKnownWorking(order, index => tiers[index]);
+        summary = string.Join(", ", tiers.Values
+            .GroupBy(tier => tier)
+            .OrderBy(group => group.Key)
+            .Select(group => $"{group.Key}={group.Count()}"));
+        return reordered;
     }
 
     private List<int> BuildTestOrder(RecommendationResponse? recommendations, int totalStreams)

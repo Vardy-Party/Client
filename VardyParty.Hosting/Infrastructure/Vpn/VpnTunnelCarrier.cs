@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
@@ -57,9 +58,20 @@ internal sealed class VpnSocketSendGate : IDisposable
 /// Holds the websocket the local-service uses for CONNECT. Each open is carried
 /// to the exit device, which is the only place the Mullvad tunnel runs.
 /// </summary>
-public sealed class VpnTunnelCarrier : IVpnCarrierHost
+public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) : IVpnCarrierHost
 {
+    /// <summary>How often (in opens) the per-host relay counts are written to the log.</summary>
+    internal const int CountsLogEvery = 25;
+
+    /// <summary>Per-host relay outcomes this carrier carried for LocalService (TV log, Jon 6 Dec 2026).</summary>
+    public VpnRelayHostStats RelayStats { get; } = new();
+
+    /// <summary>Dial cap, failed-host backoff and warning rate limit for relays.</summary>
+    internal VpnRelayGuard RelayGuard { get; } = new();
+
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
+    internal const int DialAttempts = 2;
+    internal static readonly TimeSpan DialRetryDelay = TimeSpan.FromMilliseconds(300);
     internal static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(15);
     internal static readonly TimeSpan KeepAliveTimeout = TimeSpan.FromSeconds(15);
 
@@ -96,8 +108,9 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
     {
         // The access token goes in the upgrade request: never over cleartext to a LocalService
         // this device trusts over HTTPS.
-        if (!string.IsNullOrWhiteSpace(request.LocalServicePinSha256)
-            && !string.Equals(request.TunnelUri.Scheme, "wss", StringComparison.OrdinalIgnoreCase))
+        // CLI-SEC-02: nor to an unpinned one across the LAN. Plain ws:// is allowed only to
+        // loopback (this machine), where nothing crosses the network.
+        if (RefusesCleartext(request))
         {
             throw new LocalServiceDowngradeException(LocalServiceTls.DowngradeMessage);
         }
@@ -190,11 +203,53 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         }
     }
 
+    /// <summary>
+    /// On devices where a TLS validation callback breaks the handshake, wss to LocalService goes
+    /// through a handler that trusts only the pinned certificate as its root (no callback).
+    /// </summary>
+    internal static HttpMessageInvoker? CallbackFreeInvoker(VpnCarrierRequest request)
+    {
+        if (request.TunnelUri.Scheme != "wss"
+            || string.IsNullOrWhiteSpace(request.LocalServicePinSha256)
+            || !LocalServiceTls.UseCallbackFreeTls)
+        {
+            return null;
+        }
+
+        var pin = request.LocalServicePinSha256;
+        return new HttpMessageInvoker(
+            new LocalServiceCallbackFreeTlsHandler(_ => true, () => pin)
+            {
+                InnerHandler = LocalServiceCallbackFreeTlsHandler.CreateInner()
+            },
+            disposeHandler: true);
+    }
+
+    private sealed class InvokerLifetime(Func<HttpMessageInvoker?> invoker) : IDisposable
+    {
+        public void Dispose() => invoker()?.Dispose();
+    }
+
+    /// <summary>
+    /// True when the upgrade request (Auth0 token, tunnel token) would travel in clear text
+    /// over the network: any ws:// to a non-loopback host, or ws:// to a pinned LocalService.
+    /// </summary>
+    internal static bool RefusesCleartext(VpnCarrierRequest request)
+    {
+        if (string.Equals(request.TunnelUri.Scheme, "wss", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return !string.IsNullOrWhiteSpace(request.LocalServicePinSha256) || !request.TunnelUri.IsLoopback;
+    }
+
     internal static void ConfigureSocket(ClientWebSocket socket, VpnCarrierRequest request)
     {
         socket.Options.KeepAliveInterval = KeepAliveInterval;
         socket.Options.KeepAliveTimeout = KeepAliveTimeout;
-        if (request.TunnelUri.Scheme == "wss" && !string.IsNullOrWhiteSpace(request.LocalServicePinSha256))
+        if (request.TunnelUri.Scheme == "wss" && !string.IsNullOrWhiteSpace(request.LocalServicePinSha256)
+            && !LocalServiceTls.UseCallbackFreeTls)
         {
             // LocalService's certificate is self-signed: accept exactly the pinned one, nothing else.
             var pin = request.LocalServicePinSha256;
@@ -214,6 +269,8 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
     private async Task RunAsync(VpnCarrierRequest request, CancellationToken cancellationToken, TaskCompletionSource connected)
     {
         using var socket = new ClientWebSocket();
+        HttpMessageInvoker? callbackFreeInvoker = null;
+        using var invokerLifetime = new InvokerLifetime(() => callbackFreeInvoker);
         ConfigureSocket(socket, request);
         using var send = new VpnSocketSendGate();
         var links = new ConcurrentDictionary<int, Stream>();
@@ -227,7 +284,16 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
                 connectCts.CancelAfter(ConnectTimeout);
                 try
                 {
-                    await socket.ConnectAsync(request.TunnelUri, connectCts.Token).ConfigureAwait(false);
+                    if (CallbackFreeInvoker(request) is { } invoker)
+                    {
+                        // Owned by the socket's connection for its lifetime; disposed with this run.
+                        callbackFreeInvoker = invoker;
+                        await socket.ConnectAsync(request.TunnelUri, invoker, connectCts.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await socket.ConnectAsync(request.TunnelUri, connectCts.Token).ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -326,7 +392,7 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         }
     }
 
-    private static void DispatchText(
+    private void DispatchText(
         ClientWebSocket socket,
         VpnSocketSendGate send,
         VpnCarrierRequest request,
@@ -385,7 +451,7 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         tasks[taskId] = task;
     }
 
-    private static async Task OpenAndRelayAsync(
+    private async Task OpenAndRelayAsync(
         ClientWebSocket socket,
         VpnSocketSendGate send,
         VpnCarrierRequest request,
@@ -398,6 +464,16 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
     {
         if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535)
         {
+            logger?.LogWarning("[VpnCarrier] relay open refused: bad target {Host}:{Port}", host, port);
+            await TrySendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (RelayGuard.IsBackedOff(host))
+        {
+            // Failed several times in a row: refuse at once for a while rather than dial again.
+            RelayStats.Record(host, opened: false);
+            logger?.LogDebug("[VpnCarrier] relay {Host}:{Port} refused: backing off after repeated failures", host, port);
             await TrySendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -407,32 +483,65 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         pendingOpens[id] = openCts;
 
         Stream? stream = null;
+        IDisposable? dialSlot = null;
         try
         {
-            // Resolve per open: the websocket outlives any one access token.
-            var bearer = request.AccessTokenProvider is { } provider
-                ? await provider(openCts.Token).ConfigureAwait(false)
-                : request.AccessToken;
-            stream = await HttpConnectTunnel.DialAsync(
-                request.ListenHost,
-                request.ListenPort,
-                host,
-                port,
-                bearer,
-                openCts.Token,
-                request.ExitCertSha256).ConfigureAwait(false);
+            // Bounded dials: a page that opens dozens of hosts at once queues here (inside its
+            // own open timeout) instead of starving the device's CPU.
+            dialSlot = await RelayGuard.EnterDialAsync(host, openCts.Token).ConfigureAwait(false);
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    // Resolve per open: the websocket outlives any one access token.
+                    var bearer = request.AccessTokenProvider is { } provider
+                        ? await provider(openCts.Token).ConfigureAwait(false)
+                        : request.AccessToken;
+                    stream = await HttpConnectTunnel.DialAsync(
+                        request.ListenHost,
+                        request.ListenPort,
+                        host,
+                        port,
+                        bearer,
+                        openCts.Token,
+                        request.ExitCertSha256).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception ex) when (attempt < DialAttempts
+                                           && !openCts.IsCancellationRequested
+                                           && ex is not OperationCanceledException)
+                {
+                    // A quick refusal through the tunnel is often a one-off (a slow lookup in the
+                    // tunnel's resolver: statics2.tcpwe138stya.ru, 21:08): try once more inside
+                    // the same open timeout before answering open-failed.
+                    logger?.LogDebug("[VpnCarrier] relay {Host}:{Port} attempt {Attempt} failed ({Error}); retrying",
+                        host, port, attempt, VpnRelayHostStats.Describe(ex));
+                    await Task.Delay(DialRetryDelay, openCts.Token).ConfigureAwait(false);
+                }
+            }
         }
-        catch (Exception ex) when (ex is SocketException or IOException or OperationCanceledException)
+        catch (Exception ex)
         {
+            // Any failure (exit refused CONNECT, TLS, timeout...) answers open-failed: an
+            // unanswered open would leave LocalService's page waiting with no verdict.
+            dialSlot?.Dispose();
             pendingOpens.TryRemove(id, out _);
             if (!cancellationToken.IsCancellationRequested)
             {
+                var counts = RelayStats.Record(host, opened: false);
+                var level = RelayGuard.RecordFailure(host) ? LogLevel.Warning : LogLevel.Debug;
+                logger?.Log(
+                    level,
+                    "[VpnCarrier] relay {Host}:{Port} failed through the exit: {Error} ({Counts})",
+                    host, port, VpnRelayHostStats.Describe(ex), counts);
+                LogCountsIfDue();
                 await TrySendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
             }
 
             return;
         }
 
+        dialSlot?.Dispose();
         if (!pendingOpens.TryRemove(id, out _) || openCts.IsCancellationRequested)
         {
             stream.Dispose();
@@ -440,6 +549,9 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         }
 
         links[id] = stream;
+        RelayStats.Record(host, opened: true);
+        RelayGuard.RecordSuccess(host);
+        LogCountsIfDue();
         if (!await TrySendTextAsync(socket, send, new { t = "opened", id }, cancellationToken).ConfigureAwait(false))
         {
             CloseLink(id, links, pendingOpens);
@@ -447,6 +559,12 @@ public sealed class VpnTunnelCarrier : IVpnCarrierHost
         }
 
         await CopyToSocketAsync(socket, send, links, id, stream, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void LogCountsIfDue()
+    {
+        if (logger is not null && RelayStats.Total % CountsLogEvery == 0)
+            logger.LogInformation("[VpnCarrier] relay counts per host: {Counts}", RelayStats.Summary());
     }
 
     private static void CloseLink(

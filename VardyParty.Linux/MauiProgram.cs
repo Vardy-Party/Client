@@ -93,6 +93,8 @@ public static class MauiProgram
                 "VardyParty",
                 "local-service-pin.json")));
         builder.Services.AddVardyPartyHttpClients(apiSettings?.IgnoreSslCertificateErrors ?? false);
+        // Linux desktop: supplies the exit, may prompt for a profile, not focus-keyed.
+        builder.Services.AddVpnPlatform(() => VardyParty.Hosting.VpnPlatformProfile.Linux);
 
         builder.Services.AddSingleton<IHomeAssetLocator, LinuxHomeAssetLocator>();
 

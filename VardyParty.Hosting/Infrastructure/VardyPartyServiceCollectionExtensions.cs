@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using VardyParty.Catalog;
 using VardyParty.Kernel;
 using VardyParty.LocalService.V1;
@@ -28,7 +29,16 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<ILeagueFilterService, LeagueFilterService>();
         services.AddSingleton<IHomePagePresentationService, HomePagePresentationService>();
         services.AddSingleton<IStreamSwitchingService, StreamSwitchingService>();
+        // Find-streams memory of which pages/hosts worked on this device (known working first).
+        services.TryAddSingleton(_ => StreamOutcomeHistory.ForFile(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "VardyParty",
+            "stream-outcomes.tsv")));
         services.AddSingleton<IStreamSelectionCoordinator, StreamSelectionCoordinator>();
+        // VAR-6 / CLI-RB-01: "VPN made this stream playable", from VPN-off history only.
+        services.TryAddSingleton(sp => new StreamVpnRouteJudge(
+            sp.GetService<StreamOutcomeHistory>(),
+            sp.GetService<LocalServiceConnection>()));
         services.AddSingleton<WarmPlaybackUrlCache>();
         services.AddSingleton<ResolverRaceThrottle>();
         services.AddSingleton<IUpcomingStreamPrewarmer>(sp =>

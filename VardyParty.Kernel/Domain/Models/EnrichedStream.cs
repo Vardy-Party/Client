@@ -48,6 +48,13 @@ public class EnrichedStream
     public StreamHealth? Health { get; set; }
 
     /// <summary>
+    /// Protocol CLI-RB-01 (VAR-6): set when this stream was found healthy with Use VPN on and
+    /// this device's VPN-off history says its host failed without the VPN. Hosts show it as a
+    /// route badge and the "VPN made this stream playable" video-info line, only while VPN is on.
+    /// </summary>
+    public bool VpnMadePlayable { get; set; }
+
+    /// <summary>
     /// Error message if resolution or testing failed
     /// </summary>
     public string? ErrorMessage { get; set; }

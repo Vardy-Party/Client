@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
+using System.Security.Authentication;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -264,6 +266,100 @@ public sealed class LocalServiceTrust(ILocalServiceTrustStore store, TimeProvide
 
 public static class LocalServiceTls
 {
+    /// <summary>The DNS name in LocalService's self-signed certificate (CN and SAN).</summary>
+    public const string CertificateDnsName = "vardy-party-local-service";
+
+    /// <summary>
+    /// True where a <see cref="RemoteCertificateValidationCallback"/> breaks the TLS handshake.
+    /// On Android 8.1 and 9 (API 27/28) .NET asks the half-built handshake session for its cipher
+    /// before calling the callback, gets SSL_NULL_WITH_NULL_NULL, fails validation and the
+    /// handshake dies (dotnet/runtime#136456, fixed after .NET 11.0). There LocalService is
+    /// reached with its pinned certificate as the only custom root and no callback at all.
+    /// </summary>
+    public static bool UseCallbackFreeTls =>
+        OperatingSystem.IsAndroid() && !OperatingSystem.IsAndroidVersionAtLeast(29);
+
+    /// <summary>Reads the certificate (DER) a TLS server presents, without sending any data.</summary>
+    public delegate Task<byte[]?> CertificateFetcher(string host, int port, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Platform reader for the certificate, used on <see cref="UseCallbackFreeTls"/> devices where
+    /// .NET cannot complete a handshake with an untrusted certificate (Android: javax.net.ssl).
+    /// </summary>
+    public static CertificateFetcher? PlatformCertificateFetcher { get; set; }
+
+    private static readonly ConcurrentDictionary<string, byte[]> s_certificates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Keeps a certificate LocalService presented and returns its SHA-256.</summary>
+    public static string RememberCertificate(byte[] der)
+    {
+        var fingerprint = Convert.ToHexString(SHA256.HashData(der)).ToLowerInvariant();
+        s_certificates[fingerprint] = der;
+        return fingerprint;
+    }
+
+    /// <summary>
+    /// TLS to LocalService with no validation callback: the pinned certificate is the only trusted
+    /// root and the name checked is <see cref="CertificateDnsName"/>. Anything else is refused.
+    /// </summary>
+    public static async Task<SslStream> AuthenticateCallbackFreeAsync(
+        Stream inner,
+        string host,
+        int port,
+        string pinSha256,
+        CancellationToken cancellationToken,
+        string targetHost = CertificateDnsName)
+    {
+        var der = await PinnedCertificateAsync(host, port, pinSha256, cancellationToken).ConfigureAwait(false);
+        var policy = new X509ChainPolicy
+        {
+            TrustMode = X509ChainTrustMode.CustomRootTrust,
+            RevocationMode = X509RevocationMode.NoCheck
+        };
+        policy.CustomTrustStore.Add(X509CertificateLoader.LoadCertificate(der));
+        var ssl = new SslStream(inner, leaveInnerStreamOpen: false);
+        try
+        {
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = targetHost,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                CertificateChainPolicy = policy
+            }, cancellationToken).ConfigureAwait(false);
+            return ssl;
+        }
+        catch
+        {
+            await ssl.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static async Task<byte[]> PinnedCertificateAsync(string host, int port, string pinSha256, CancellationToken cancellationToken)
+    {
+        if (s_certificates.TryGetValue(pinSha256, out var known))
+        {
+            return known;
+        }
+
+        var fetcher = PlatformCertificateFetcher
+            ?? throw new AuthenticationException("This device cannot read the local-service certificate.");
+        var der = await fetcher(host, port, cancellationToken).ConfigureAwait(false);
+        if (der is not { Length: > 0 })
+        {
+            throw new AuthenticationException("The local-service presented no certificate.");
+        }
+
+        if (!string.Equals(RememberCertificate(der), pinSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new AuthenticationException(
+                "The local-service certificate is not the one this device trusts. Reset trust in settings if you reinstalled it.");
+        }
+
+        return der;
+    }
+
     /// <summary>Stand-in for a pin file that exists but cannot be read: matches no certificate.</summary>
     public const string UnreadablePin = "unreadable";
 
@@ -373,9 +469,21 @@ public static class LocalServiceTls
     /// </summary>
     public static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
 
-    public static async Task<string?> ProbeCertificateAsync(string host, int port, CancellationToken cancellationToken)
+    public static Task<string?> ProbeCertificateAsync(string host, int port, CancellationToken cancellationToken) =>
+        ProbeCertificateAsync(host, port, onFailure: null, cancellationToken);
+
+    /// <summary>
+    /// <see cref="ProbeCertificateAsync(string, int, CancellationToken)"/> that also reports why a
+    /// handshake failed, so a device that cannot reach LocalService over HTTPS logs the cause.
+    /// </summary>
+    public static async Task<string?> ProbeCertificateAsync(
+        string host,
+        int port,
+        Action<Exception>? onFailure,
+        CancellationToken cancellationToken)
     {
         string? presented = null;
+        var sawCertificate = false;
         // A peer that accepts TCP but never answers the ClientHello must not stall discovery.
         var caller = cancellationToken;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(caller);
@@ -383,27 +491,40 @@ public static class LocalServiceTls
         cancellationToken = timeout.Token;
         try
         {
+            if (UseCallbackFreeTls && PlatformCertificateFetcher is { } fetcher)
+            {
+                var der = await fetcher(host, port, cancellationToken).ConfigureAwait(false);
+                return der is { Length: > 0 } ? RememberCertificate(der) : null;
+            }
+
             using var client = new TcpClient();
             await client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
-            await using var ssl = new SslStream(client.GetStream(), false, (_, certificate, _, _) =>
-            {
-                presented = certificate is null ? null : Fingerprint(certificate);
-                return presented is not null;
-            });
+            await using var ssl = new SslStream(client.GetStream(), false);
             await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = host,
-                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+                {
+                    sawCertificate = true;
+                    presented = certificate is null ? null : Fingerprint(certificate);
+                    return presented is not null;
+                }
             }, cancellationToken).ConfigureAwait(false);
-            return presented;
+            return presented ?? (ssl.RemoteCertificate is { } remote ? Fingerprint(remote) : null);
         }
         catch (OperationCanceledException) when (caller.IsCancellationRequested)
         {
             throw;
         }
         catch (Exception ex) when (ex is IOException or SocketException or System.Security.Authentication.AuthenticationException
-                                       or OperationCanceledException or InvalidOperationException)
+                                       or OperationCanceledException or InvalidOperationException
+                                       or PlatformNotSupportedException or CryptographicException)
         {
+            onFailure?.Invoke(sawCertificate && presented is null
+                ? new System.Security.Authentication.AuthenticationException("LocalService presented no certificate.", ex)
+                : ex);
             return null;
         }
     }

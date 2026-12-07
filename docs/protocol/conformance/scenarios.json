@@ -1,0 +1,329 @@
+{
+  "spec": "docs/protocol/vpn-localservice-protocol.md",
+  "rules": [
+    "CLI-FC-01",
+    "CLI-FS-01",
+    "CLI-IND-01",
+    "CLI-KEY-01",
+    "CLI-KEY-02",
+    "CLI-KEY-03",
+    "CLI-KEY-04",
+    "CLI-LIFE-01",
+    "CLI-LIFE-02",
+    "CLI-OFF-01",
+    "CLI-OFF-02",
+    "CLI-RB-01",
+    "CLI-RB-02",
+    "CLI-RB-03",
+    "CLI-RLY-01",
+    "CLI-RLY-02",
+    "CLI-SEC-01",
+    "CLI-SEC-02",
+    "CLI-SEC-03",
+    "CLI-SEC-04",
+    "CLI-ST-01",
+    "CLI-ST-02",
+    "CLI-ST-03",
+    "CLI-ST-04",
+    "CLI-ST-05",
+    "CLI-UI-01",
+    "SRV-EG-01",
+    "SRV-FC-01",
+    "SRV-FC-02",
+    "SRV-GR-01",
+    "SRV-GR-02",
+    "SRV-GR-03",
+    "SRV-KEY-01",
+    "SRV-KEY-02",
+    "SRV-KEY-03",
+    "SRV-KEY-04",
+    "SRV-KEY-05",
+    "SRV-KEY-06",
+    "SRV-KEY-07",
+    "SRV-MSG-02",
+    "SRV-MSG-03",
+    "SRV-MSG-04",
+    "SRV-MSG-05",
+    "SRV-OFF-01",
+    "SRV-RLY-01",
+    "SRV-RLY-02",
+    "SRV-SEC-01",
+    "SRV-SEC-02",
+    "SRV-SEC-03",
+    "SRV-SEC-04",
+    "SRV-SEC-05",
+    "SRV-V2-01",
+    "SRV-V2-02",
+    "SRV-V2-03"
+  ],
+  "clients": {
+    "all": [
+      "android-tv",
+      "android",
+      "windows",
+      "linux"
+    ],
+    "focus-keyed": [
+      "android-tv",
+      "android"
+    ],
+    "server": [
+      "android-tv"
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "B2B-DISC-01",
+      "title": "Discovery reply leads to HTTPS pinned on first contact; no bearer or token in cleartext",
+      "clients": "all",
+      "rules": [
+        "CLI-SEC-01",
+        "SRV-SEC-01"
+      ],
+      "intermediary": "observer relay",
+      "needsLan": false
+    },
+    {
+      "id": "B2B-SEC-01",
+      "title": "Bearer rules end to end: none, expired, foreign key, wrong audience, missing role, valid",
+      "clients": "all",
+      "rules": [
+        "SRV-SEC-01"
+      ],
+      "intermediary": "observer relay",
+      "needsLan": false
+    },
+    {
+      "id": "B2B-SEC-02",
+      "title": "Downgrade: a discovery reply stripped of HTTPS is ignored; nothing is sent to the cleartext port",
+      "clients": "all",
+      "rules": [
+        "CLI-SEC-01"
+      ],
+      "intermediary": "fault relay on cleartext port",
+      "needsLan": false
+    },
+    {
+      "id": "B2B-SEC-03",
+      "title": "MITM after pinning: the Client refuses a different certificate and sends no request through it",
+      "clients": "all",
+      "rules": [
+        "CLI-SEC-01"
+      ],
+      "intermediary": "TLS MITM",
+      "needsLan": false
+    },
+    {
+      "id": "B2B-SEC-04",
+      "title": "MITM on first contact with a genuine fingerprint advertised: refused",
+      "clients": "all",
+      "rules": [
+        "CLI-SEC-01"
+      ],
+      "intermediary": "TLS MITM",
+      "needsLan": false
+    },
+    {
+      "id": "B2B-SEC-05",
+      "title": "Secret routes over the cleartext listener from a LAN peer answer 426 before any handler; loopback is allowed",
+      "clients": "server",
+      "rules": [
+        "SRV-SEC-02"
+      ],
+      "intermediary": "raw socket from LAN address",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-01",
+      "title": "Owner: supply profile, VPN on, stages reported in order, exitReady, Connected; no token or key in cleartext or on GET /vpn",
+      "clients": "all",
+      "rules": [
+        "CLI-SEC-04",
+        "CLI-ST-01",
+        "CLI-ST-02",
+        "CLI-ST-03",
+        "CLI-KEY-01",
+        "SRV-KEY-05",
+        "SRV-KEY-06",
+        "SRV-SEC-03",
+        "SRV-MSG-03"
+      ],
+      "intermediary": "observer relay",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-02",
+      "title": "Owner play: page/probe fetches go through the Exit and the egress echo proves the Exit's address",
+      "clients": "all",
+      "rules": [
+        "SRV-FC-02",
+        "SRV-EG-01",
+        "SRV-SEC-05"
+      ],
+      "intermediary": "observer relay",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-03",
+      "title": "Leaking Exit: the egress echo shows the Server's own address and play fails closed",
+      "clients": "server",
+      "rules": [
+        "SRV-EG-01"
+      ],
+      "intermediary": "mock Exit leak",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-04",
+      "title": "Fail-closed: VPN wanted and the claim is not live: 503, never direct; the Client is not Connected",
+      "clients": "all",
+      "rules": [
+        "SRV-FC-01",
+        "CLI-FC-01",
+        "CLI-ST-02"
+      ],
+      "intermediary": "scripted stale claim",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-05",
+      "title": "VPN preference off: X-Vardy-Vpn: 0 is sent and play is served directly while another claim is not live",
+      "clients": "all",
+      "rules": [
+        "SRV-OFF-01"
+      ],
+      "intermediary": "scripted stale claim",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-06",
+      "title": "Watcher: stands down, is gated until its own carrier is up, then routes through the Owner's Exit and never direct",
+      "clients": "all",
+      "rules": [
+        "CLI-KEY-02",
+        "SRV-KEY-07",
+        "SRV-KEY-01",
+        "SRV-MSG-05",
+        "CLI-SEC-03",
+        "CLI-ST-03",
+        "CLI-FC-01"
+      ],
+      "intermediary": "two Clients",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-07",
+      "title": "Owner turns VPN off: releases with its token; the Server holds no claim",
+      "clients": "all",
+      "rules": [
+        "CLI-OFF-02",
+        "SRV-KEY-02",
+        "SRV-KEY-06"
+      ],
+      "intermediary": "observer relay",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-08",
+      "title": "Two focused key holders: the first keeps the key, the second stands down",
+      "clients": "focus-keyed",
+      "rules": [
+        "CLI-KEY-01",
+        "SRV-KEY-03",
+        "CLI-KEY-02"
+      ],
+      "intermediary": "two Clients",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-09",
+      "title": "Background and resume: a focus-keyed Client ends its tunnel and releases, then restarts and re-claims; desktop Clients keep their claim",
+      "clients": "all",
+      "rules": [
+        "CLI-LIFE-01",
+        "CLI-LIFE-02"
+      ],
+      "intermediary": "lifecycle",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-10",
+      "title": "Owner lost: the Server releases after the grace with releaseReason owner-gone and keeps the profile",
+      "clients": "server",
+      "rules": [
+        "SRV-GR-01",
+        "SRV-KEY-05"
+      ],
+      "intermediary": "Client killed",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-VPN-12",
+      "title": "Owner lost: a takeover by another Client is allowed once the Owner's carrier is gone",
+      "clients": "server",
+      "rules": [
+        "SRV-KEY-04"
+      ],
+      "intermediary": "scripted claim, carrier dropped",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-EXIT-01",
+      "title": "The Owner's Exit listener refuses cleartext CONNECT (TLS only)",
+      "clients": "all",
+      "rules": [
+        "CLI-SEC-03"
+      ],
+      "intermediary": "raw socket",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-FLT-01",
+      "title": "Carrier flap mid-play: exitReady clears at once, Watchers get 503, the Owner reconnects and exitReady returns",
+      "clients": "all",
+      "rules": [
+        "SRV-KEY-05",
+        "SRV-FC-01",
+        "CLI-ST-02",
+        "CLI-ST-05"
+      ],
+      "intermediary": "fault relay flap",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-FLT-02",
+      "title": "Partial writes and delay on the Client-Server leg: requests and the carrier still work",
+      "clients": "all",
+      "rules": [
+        "CLI-SEC-01",
+        "SRV-KEY-05"
+      ],
+      "intermediary": "fault relay partial/delay",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-REC-01",
+      "title": "Recording proxy: message order and headers of the owner flow match the spec",
+      "clients": "all",
+      "rules": [
+        "SRV-SEC-04",
+        "CLI-ST-03",
+        "CLI-SEC-01",
+        "SRV-SEC-03",
+        "SRV-MSG-02"
+      ],
+      "intermediary": "TLS recording proxy",
+      "needsLan": true
+    },
+    {
+      "id": "B2B-REC-02",
+      "title": "Recording proxy: the VPN-off header is sent while VPN is off and absent while it is on",
+      "clients": "all",
+      "rules": [
+        "CLI-OFF-01"
+      ],
+      "intermediary": "TLS recording proxy",
+      "needsLan": false
+    }
+  ]
+}

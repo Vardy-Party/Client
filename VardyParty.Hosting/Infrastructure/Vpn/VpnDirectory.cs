@@ -33,7 +33,30 @@ public sealed record VpnSnapshot(
     string? ReleaseReason = null,
     DateTimeOffset? ReleasedAtUtc = null,
     bool OwnerKeepsKey = false,
-    string? ExitCertSha256 = null);
+    string? ExitCertSha256 = null,
+    VpnExitStageSnapshot? ExitStage = null);
+
+/// <summary>
+/// The exit device's WireGuard stage as LocalService last heard it (<c>GET /vpn</c>
+/// <c>exitStage</c>); wire names are <see cref="VpnStageWire"/>.
+/// </summary>
+public sealed record VpnExitStageSnapshot(
+    string? Stage,
+    string? FailedAt = null,
+    string? Reason = null,
+    DateTimeOffset? AtUtc = null)
+{
+    public VpnPhaseStatus? ToPhaseStatus(string? exitDevice)
+    {
+        if (VpnStageWire.Parse(Stage) is not { } phase)
+            return null;
+        return new VpnPhaseStatus(
+            phase,
+            VpnStageWire.Parse(FailedAt) ?? VpnPhase.Off,
+            Reason,
+            exitDevice);
+    }
+}
 
 /// <summary>One hop from <c>POST /vpn/self-test</c>.</summary>
 public sealed record VpnSelfTestHop(string Id, bool Ok, string? Detail);
@@ -84,6 +107,22 @@ public sealed class VpnAuthException(string message) : InvalidOperationException
 public interface IVpnDirectory
 {
     string ConnectionId { get; }
+
+    /// <summary>Tells LocalService (on play calls) whether this device wants VPN.</summary>
+    void SetUseVpn(bool enabled)
+    {
+    }
+
+    /// <summary>Releases this device's own claim; the tunnel token proves the claim is ours.</summary>
+    /// <summary>
+    /// The exit owner tells LocalService its WireGuard stage so every other device can show
+    /// it (<c>POST /vpn/stage</c>, tunnel token in the header). Older LocalService: no-op.
+    /// </summary>
+    Task ReportExitStageAsync(string tunnelToken, VpnPhaseStatus status, CancellationToken cancellationToken) =>
+        Task.CompletedTask;
+
+    Task DisableOwnClaimAsync(string tunnelToken, CancellationToken cancellationToken) =>
+        DisableAsync(cancellationToken);
 
     string? ServiceBaseUrl { get; }
 
@@ -213,6 +252,35 @@ public sealed class VpnHttpDirectory(
             cancellationToken,
             tunnelToken).ConfigureAwait(false);
         return snapshot?.ExitReady == true;
+    }
+
+    public void SetUseVpn(bool enabled) => connection.WantsVpn = enabled;
+
+    public async Task ReportExitStageAsync(string tunnelToken, VpnPhaseStatus status, CancellationToken cancellationToken)
+    {
+        _ = await SendAsync<VpnSnapshot>(
+                HttpMethod.Post,
+                "/vpn/stage",
+                new
+                {
+                    stage = VpnStageWire.ToWire(status.Phase),
+                    failedAt = status.Phase == VpnPhase.Failed ? VpnStageWire.ToWire(status.FailedAt) : null,
+                    reason = status.Reason
+                },
+                cancellationToken,
+                tunnelToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task DisableOwnClaimAsync(string tunnelToken, CancellationToken cancellationToken)
+    {
+        _ = await SendAsync<VpnSnapshot>(
+                HttpMethod.Post,
+                "/vpn/disable",
+                new { takeover = false },
+                cancellationToken,
+                tunnelToken)
+            .ConfigureAwait(false);
     }
 
     public async Task DisableAsync(CancellationToken cancellationToken, bool takeover = false)

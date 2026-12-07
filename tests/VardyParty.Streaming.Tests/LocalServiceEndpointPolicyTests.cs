@@ -111,6 +111,7 @@ public class LocalServiceEndpointPolicyTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-01")]
     public async Task Pinned_WhenTheServiceOffersOnlyPlainHttp_IsRefused_NoDowngrade()
     {
         var (trust, _) = NewTrust(Pinned);
@@ -122,6 +123,7 @@ public class LocalServiceEndpointPolicyTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-01")]
     public async Task Unpinned_WhenTheServiceOffersOnlyPlainHttp_IsIgnored_AndPinsNothing()
     {
         var (trust, _) = NewTrust();
@@ -159,6 +161,7 @@ public class LocalServiceEndpointPolicyTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-01")]
     public async Task WithoutATrustService_StillDoesNotUsePlainHttp()
     {
         var https = await ChooseAsync(trust: null, httpsPort: 5020, presented: Pinned);
@@ -169,6 +172,7 @@ public class LocalServiceEndpointPolicyTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-01")]
     public async Task Resolve_WhenACleartextEndpointWasCachedBeforeThePin_RediscoversAndNeverReturnsHttp()
     {
         var (trust, _) = NewTrust(Pinned);
@@ -196,6 +200,7 @@ public class LocalServiceEndpointPolicyTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-01")]
     public async Task Resolve_WhenOnlyCleartextIsOffered_BeforeAPin_ReturnsNull()
     {
         var (trust, _) = NewTrust();

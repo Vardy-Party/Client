@@ -322,11 +322,7 @@ public static class MauiProgram
         // Android reports focus, so while in front on its own tunnel it keeps
         // the shared Mullvad key (no other device becomes the exit); it gives
         // the key up in the background.
-        builder.Services.AddSingleton<VardyParty.Hosting.IVpnSupplyGate>(
-            _ => new VardyParty.Hosting.FixedVpnSupplyGate(
-                !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst(),
-                !IsTv && !OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst(),
-                keepsKeyWhileFocused: OperatingSystem.IsAndroid()));
+        builder.Services.AddVpnPlatform(() => VardyParty.Hosting.VpnPlatformProfile.ForCurrentDevice(IsTv));
 
         // Configure logging for all builds to diagnose startup issues
         builder.Logging

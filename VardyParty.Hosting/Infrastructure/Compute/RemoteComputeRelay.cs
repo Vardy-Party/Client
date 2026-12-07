@@ -377,6 +377,10 @@ public sealed class RemoteComputePlayClient(
         {
             headers[LocalServiceConnection.HeaderName] = connection.Id;
         }
+        if (connection is { WantsVpn: false })
+        {
+            headers[LocalServiceConnection.VpnHeaderName] = "0";
+        }
         if (enabled && dnsEndpoint?.Address is not null)
         {
             headers["X-Vardy-Doh-Resolver"] = dnsEndpoint.Address.ToString();

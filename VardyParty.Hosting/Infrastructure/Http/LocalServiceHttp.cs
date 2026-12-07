@@ -10,10 +10,22 @@ namespace VardyParty.Hosting;
 /// </summary>
 public static class LocalServiceHttp
 {
-    public static HttpMessageHandler CreateHandler(ILocalServiceTrust trust) =>
+    /// <param name="trust">The device's LocalService pin.</param>
+    /// <param name="callbackFree">
+    /// Use <see cref="LocalServiceCallbackFreeTlsHandler"/>; defaults to
+    /// <see cref="LocalServiceTls.UseCallbackFreeTls"/> (Android 8.1/9).
+    /// </param>
+    public static HttpMessageHandler CreateHandler(ILocalServiceTrust trust, bool? callbackFree = null) =>
         new LocalServiceTlsGuardHandler(trust)
         {
-            InnerHandler = CreateSockets(trust)
+            InnerHandler = callbackFree ?? LocalServiceTls.UseCallbackFreeTls
+                ? new LocalServiceCallbackFreeTlsHandler(
+                    host => LocalServiceTls.IsLocalService(trust, host),
+                    () => trust.Pin?.Sha256)
+                {
+                    InnerHandler = LocalServiceCallbackFreeTlsHandler.CreateInner()
+                }
+                : CreateSockets(trust)
         };
 
     /// <summary>Wraps an existing primary handler (e.g. the VPN-switchable one) with the downgrade guard.</summary>

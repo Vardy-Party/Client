@@ -129,6 +129,7 @@ public sealed class VpnExitProxyHardeningTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-03")]
     public async Task RemoteExitProxyDialer_ResolvesTheAccessTokenOnEveryDial()
     {
         var authenticator = new CountingAuthenticator(true);
@@ -152,6 +153,7 @@ public sealed class VpnExitProxyHardeningTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-03")]
     public async Task RemoteExitProxyDialer_WhenNotSignedIn_ThrowsWithoutConnecting()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -168,6 +170,7 @@ public sealed class VpnExitProxyHardeningTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-03")]
     public async Task HttpConnectTunnel_WhenACredentialHasNoPin_RefusesWithoutOpeningASocket()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -184,6 +187,7 @@ public sealed class VpnExitProxyHardeningTests
     }
 
     [Fact]
+    [Trait("Protocol", "CLI-SEC-03")]
     public async Task TunnelCarrier_ResolvesTheAccessTokenForEveryRelayOpen()
     {
         // Arrange — an exit proxy that records the bearer of each CONNECT.

@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
 
@@ -182,6 +183,8 @@ public sealed class VpnExitProxy : IAsyncDisposable
         var listener = new TcpListener(address, port);
         listener.Start();
         var certificate = VpnExitTls.CreateSessionCertificate();
+        // Callback-free clients in this process (the carrier relay on Android 8.1/9) need the DER.
+        LocalServiceTls.RememberCertificate(certificate.RawData);
         var proxy = new VpnExitProxy(listener, authenticator, dialer, certificate, limits ?? VpnExitProxyLimits.Default)
         {
             CertSha256 = VpnExitTls.Fingerprint(certificate)

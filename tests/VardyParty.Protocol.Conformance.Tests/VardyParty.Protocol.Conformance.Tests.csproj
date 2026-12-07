@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Protocol conformance suite for docs/protocol/vpn-localservice-protocol.md.
+    Binary-to-binary: the built LocalService (sibling M3U8-resolver checkout, or
+    VARDY_LOCALSERVICE_DLL) against the protocol agent (shared Client libraries per platform
+    profile), with mocks for the Identity Provider, Exit and address echo, and intermediaries
+    (observing/fault-injecting TCP relay, TLS MITM/recording proxy) between them.
+    Filter: Category=Conformance. Results matrix: TestResults/conformance/.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.*" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Tools\VardyParty.ProtocolAgent\VardyParty.ProtocolAgent.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\docs\protocol\vpn-localservice-protocol.md" Link="protocol\vpn-localservice-protocol.md" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\docs\protocol\conformance\scenarios.json" Link="protocol\scenarios.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

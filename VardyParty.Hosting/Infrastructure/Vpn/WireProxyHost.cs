@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using VardyParty.Ports;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -15,9 +16,74 @@ public interface IVpnTunnelProgram : IDisposable
     /// <summary>Raised when the tunnel process exits while running (not via StopAsync).</summary>
     event Action? ExitedUnexpectedly;
 
+    /// <summary>WireGuard handshake stages the tunnel program reports (initiated, complete).</summary>
+    event Action<VpnPhase>? StageReached
+    {
+        add { }
+        remove { }
+    }
+
     Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken);
 
     Task StopAsync();
+
+    /// <summary>
+    /// The running tunnel's WireGuard stats (latest handshake, bytes sent and received), or
+    /// null when the program does not expose them.
+    /// </summary>
+    Task<WireGuardTunnelStats?> ReadStatsAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<WireGuardTunnelStats?>(null);
+}
+
+/// <summary>
+/// WireGuard's own counters for the tunnel's peer, from the device's IPC "get" output
+/// (<c>last_handshake_time_sec</c>, <c>tx_bytes</c>, <c>rx_bytes</c>). Keys are never kept.
+/// </summary>
+public readonly record struct WireGuardTunnelStats(long LastHandshakeUnixSeconds, long TxBytes, long RxBytes)
+{
+    /// <summary>A handshake with the peer has completed.</summary>
+    public bool HasHandshake => LastHandshakeUnixSeconds > 0;
+
+    /// <summary>Reads the IPC "get" text; null when it names no peer.</summary>
+    public static WireGuardTunnelStats? Parse(string? ipc)
+    {
+        if (string.IsNullOrWhiteSpace(ipc))
+        {
+            return null;
+        }
+
+        long handshake = 0, tx = 0, rx = 0;
+        var sawPeer = false;
+        foreach (var raw in ipc.Split('\n'))
+        {
+            var line = raw.Trim();
+            var eq = line.IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+
+            var key = line[..eq];
+            var value = line[(eq + 1)..];
+            switch (key)
+            {
+                case "public_key":
+                    sawPeer = true;
+                    break;
+                case "last_handshake_time_sec" when long.TryParse(value, out var h):
+                    handshake = Math.Max(handshake, h);
+                    break;
+                case "tx_bytes" when long.TryParse(value, out var t):
+                    tx += t;
+                    break;
+                case "rx_bytes" when long.TryParse(value, out var r):
+                    rx += r;
+                    break;
+            }
+        }
+
+        return sawPeer ? new WireGuardTunnelStats(handshake, tx, rx) : null;
+    }
 }
 
 /// <summary>
@@ -118,7 +184,78 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         }
     }
 
-    internal static string[] BuildArguments(string configPath) => ["-s", "-c", configPath];
+    // Not silent: wireguard-go's log lines are the only signal for the handshake stages
+    // (see ReadStage). They go to stdout, are parsed, and are never logged.
+    internal static string[] BuildArguments(string configPath, int infoPort = 0) =>
+        infoPort > 0
+            ? ["-c", configPath, "-i", "127.0.0.1:" + infoPort.ToString(System.Globalization.CultureInfo.InvariantCulture)]
+            : ["-c", configPath];
+
+    /// <summary>Loopback port of the tunnel program's health endpoint (<c>/metrics</c>); 0 when none.</summary>
+    public int InfoPort { get; private set; }
+
+    /// <inheritdoc />
+    public async Task<WireGuardTunnelStats?> ReadStatsAsync(CancellationToken cancellationToken)
+    {
+        var port = InfoPort;
+        if (port <= 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            return WireGuardTunnelStats.Parse(await ReadMetricsAsync(port, timeout.Token).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException
+                                       && !cancellationToken.IsCancellationRequested)
+        {
+            // Not listening yet: the next poll tries again.
+            return new WireGuardTunnelStats(0, 0, 0);
+        }
+    }
+
+    /// <summary>
+    /// Plain HTTP/1.0 GET of <c>/metrics</c> over a loopback socket (no platform HTTP stack,
+    /// so Android's cleartext policy does not apply). Keys arrive redacted.
+    /// </summary>
+    internal static async Task<string> ReadMetricsAsync(int port, CancellationToken cancellationToken)
+    {
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port, cancellationToken).ConfigureAwait(false);
+        await using var stream = client.GetStream();
+        await stream.WriteAsync("GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"u8.ToArray(), cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, Encoding.ASCII);
+        var response = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        var body = response.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        return body >= 0 ? response[(body + 4)..] : "";
+    }
+
+    /// <summary>The WireGuard stage a wireguard-go log line reports, if any.</summary>
+    internal static VpnPhase? ReadStage(string? line) =>
+        line is null ? null
+        : line.Contains("Sending handshake initiation", StringComparison.Ordinal) ? VpnPhase.HandshakeInitiated
+        : line.Contains("Received handshake response", StringComparison.Ordinal) ? VpnPhase.HandshakeComplete
+        : null;
+
+    public event Action<VpnPhase>? StageReached;
+
+    private void OnTunnelOutput(string? line)
+    {
+        if (ReadStage(line) is { } stage)
+        {
+            try
+            {
+                StageReached?.Invoke(stage);
+            }
+            catch
+            {
+                // Subscribers must not break the tunnel's output pump.
+            }
+        }
+    }
 
     /// <summary>
     /// On Android the extracted <c>libwireproxy.so</c> under the native library
@@ -152,6 +289,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         }
 
         var bindPort = ChooseAvailablePort(httpPort);
+        var infoPort = ChooseAvailablePort(0);
         var config = WireProxyConfig.Build(conf, bindPort);
         SweepStaleWorkDirectories(
             _workRoot,
@@ -196,7 +334,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 RedirectStandardOutput = true
             }
         };
-        foreach (var arg in BuildArguments(configPath))
+        foreach (var arg in BuildArguments(configPath, infoPort))
         {
             process.StartInfo.ArgumentList.Add(arg);
         }
@@ -204,6 +342,14 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         process.ErrorDataReceived += (_, e) =>
         {
             if (string.IsNullOrEmpty(e.Data))
+            {
+                return;
+            }
+
+            OnTunnelOutput(e.Data);
+            if (ReadStage(e.Data) is not null
+                || e.Data.StartsWith("DEBUG:", StringComparison.Ordinal)
+                || e.Data.Contains("Health metric request", StringComparison.Ordinal))
             {
                 return;
             }
@@ -218,7 +364,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 stderr.AppendLine(SanitizeTunnelOutput(e.Data));
             }
         };
-        process.OutputDataReceived += (_, _) => { };
+        process.OutputDataReceived += (_, e) => OnTunnelOutput(e.Data);
 
         if (!process.Start())
         {
@@ -236,6 +382,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         }
 
         HttpPort = bindPort;
+        InfoPort = infoPort;
 
         try
         {
@@ -265,6 +412,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             _process = null;
             _stderr = null;
             HttpPort = 0;
+            InfoPort = 0;
         }
 
         CancelWatchdog();

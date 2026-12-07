@@ -76,4 +76,74 @@ public sealed record VpnIndicator(VpnIndicatorKind Kind, string Glyph, string Te
         VpnConnectionState.Off => Off,
         _ => NotConnected,
     };
+
+    /// <summary>
+    /// Like <see cref="From(VpnConnectionState)"/>, with the WireGuard stage in the not-connected
+    /// text (e.g. "VPN not connected · handshake initiated"). Connected and off never change:
+    /// connected is still only drawn for <see cref="VpnConnectionState.Connected"/>.
+    /// </summary>
+    public static VpnIndicator From(VpnConnectionState state, VpnPhaseStatus phase) => state switch
+    {
+        VpnConnectionState.Connected => Connected,
+        VpnConnectionState.Off => Off,
+        _ => DescribePhase(phase) is { } text
+            ? new VpnIndicator(VpnIndicatorKind.NotConnected, "⚠", "VPN not connected · " + text)
+            : NotConnected,
+    };
+
+    /// <summary>Short words for a WireGuard stage; null when there is nothing more specific than reconnecting.</summary>
+    public static string? DescribePhase(VpnPhaseStatus phase)
+    {
+        var text = phase.Phase switch
+        {
+            VpnPhase.Failed => "failed at " + (StageText(phase.FailedAt) ?? "verifying traffic")
+                               + (ShortReason(phase.Reason) is { } reason ? ": " + reason : ""),
+            _ => StageText(phase.Phase),
+        };
+
+        // Another device is the exit: say whose stage this is ("Good Eel exit: handshake complete").
+        if (text is not null && ShortDevice(phase.ExitDevice) is { } device)
+        {
+            return device + " exit: " + text;
+        }
+
+        return text;
+    }
+
+    private static string? ShortDevice(string? device)
+    {
+        if (string.IsNullOrWhiteSpace(device))
+        {
+            return null;
+        }
+
+        var text = System.Text.RegularExpressions.Regex.Replace(device.Trim(), "mullvad", "VPN",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return text.Length <= 24 ? text : text[..23].TrimEnd() + "…";
+    }
+
+    private static string? StageText(VpnPhase phase) => phase switch
+    {
+        VpnPhase.LoadingConfig => "loading WireGuard config",
+        VpnPhase.BringingTunnelUp => "bringing the tunnel up",
+        VpnPhase.HandshakeInitiated => "handshake initiated",
+        VpnPhase.HandshakeComplete => "handshake complete",
+        VpnPhase.VerifyingTraffic => "verifying traffic",
+        _ => null,
+    };
+
+    private const int MaxReasonLength = 60;
+
+    private static string? ShortReason(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return null;
+        }
+
+        // Never name the VPN provider on screen.
+        var text = System.Text.RegularExpressions.Regex.Replace(reason.Trim(), "mullvad", "VPN",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return text.Length <= MaxReasonLength ? text : text[..(MaxReasonLength - 1)].TrimEnd() + "…";
+    }
 }

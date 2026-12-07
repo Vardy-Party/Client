@@ -289,6 +289,109 @@ public sealed class VpnHttpDirectoryTests
         Assert.True(report.Ok);
     }
 
+    [Fact]
+    public async Task DisableOwnClaimAsync_ReleasesTheClaimWithTheTunnelTokenHeader()
+    {
+        // Arrange — VPN off / app backgrounded on the exit device: release with proof of ownership.
+        HttpRequestMessage? seen = null;
+        string? body = null;
+        var sut = NewSut(async request =>
+        {
+            seen = request;
+            body = await request.Content!.ReadAsStringAsync();
+            return Reply(HttpStatusCode.OK, "{\"enabled\":false}");
+        });
+
+        // Act
+        await sut.DisableOwnClaimAsync("tunnel-token-1", CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(seen);
+        Assert.Equal(HttpMethod.Post, seen!.Method);
+        Assert.Equal("/vpn/disable", seen.RequestUri!.AbsolutePath);
+        Assert.Equal("tunnel-token-1", Assert.Single(seen.Headers.GetValues(VpnProtocol.TunnelTokenHeader)));
+        Assert.Contains("\"takeover\":false", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReportExitStageAsync_PostsTheSharedStageNamesWithTheTunnelToken()
+    {
+        // Arrange
+        HttpRequestMessage? seen = null;
+        string? body = null;
+        var sut = NewSut(async request =>
+        {
+            seen = request;
+            body = await request.Content!.ReadAsStringAsync();
+            return Reply(HttpStatusCode.OK, "{}");
+        });
+
+        // Act
+        await sut.ReportExitStageAsync(
+            "tunnel-token-1",
+            new VpnPhaseStatus(VpnPhase.Failed, VpnPhase.HandshakeInitiated, "no reply"),
+            CancellationToken.None);
+
+        // Assert
+        Assert.Equal("/vpn/stage", seen!.RequestUri!.AbsolutePath);
+        Assert.Equal("tunnel-token-1", Assert.Single(seen.Headers.GetValues(VpnProtocol.TunnelTokenHeader)));
+        Assert.Contains("\"stage\":\"failed\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"failedAt\":\"handshake-initiated\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"reason\":\"no reply\"", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetAsync_ReadsTheExitDevicesStage()
+    {
+        // Arrange
+        var sut = NewSut(_ => Task.FromResult(Reply(
+            HttpStatusCode.OK,
+            "{\"enabled\":true,\"hasProfile\":true,\"exitReady\":true,\"exitDevice\":\"Good Eel\",\"exitStage\":{\"stage\":\"handshake-complete\",\"atUtc\":\"2026-12-06T18:41:11Z\"}}")));
+
+        // Act
+        var snapshot = await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        var phase = snapshot!.ExitStage!.ToPhaseStatus(snapshot.ExitDevice);
+        Assert.Equal(new VpnPhaseStatus(VpnPhase.HandshakeComplete, ExitDevice: "Good Eel"), phase);
+    }
+
+    [Fact]
+    public async Task GetAsync_FromAnOlderLocalServiceWithoutExitStage_LeavesItEmpty()
+    {
+        // Arrange
+        var sut = NewSut(_ => Task.FromResult(Reply(HttpStatusCode.OK, "{\"enabled\":true,\"hasProfile\":true,\"exitReady\":true}")));
+
+        // Act
+        var snapshot = await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Null(snapshot!.ExitStage);
+    }
+
+    [Fact]
+    public void SetUseVpn_DrivesTheVpnOffFlagOnThisDevicesPlayCalls()
+    {
+        // Arrange
+        var connection = new LocalServiceConnection();
+        var sut = new VpnHttpDirectory(
+            _fixture.GetMock<IHttpClientFactory>().Object,
+            _fixture.GetMock<ILocalLanPlayService>().Object,
+            _fixture.GetMock<IAuthTokenProvider>().Object,
+            connection);
+        var initially = connection.WantsVpn;
+
+        // Act
+        sut.SetUseVpn(false);
+        var off = connection.WantsVpn;
+        sut.SetUseVpn(true);
+
+        // Assert
+        Assert.True(initially);
+        Assert.False(off);
+        Assert.True(connection.WantsVpn);
+    }
+
     private VpnHttpDirectory NewSut(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();

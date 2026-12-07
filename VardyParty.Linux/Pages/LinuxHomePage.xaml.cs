@@ -1918,7 +1918,8 @@ public partial class LinuxHomePage : ContentPage
             progress.StreamsTested,
             progress.HealthyStreams,
             progress.TotalStreams,
-            indeterminate);
+            indeterminate,
+            progress.SameStreamPages);
         ResolveCountLabel.Text = count;
         ResolveCountLabel.IsVisible = count.Length > 0;
         // Keep the modal up for the whole owned session — progress.IsResolving
