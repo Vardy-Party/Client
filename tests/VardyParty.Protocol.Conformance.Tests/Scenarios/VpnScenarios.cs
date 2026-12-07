@@ -56,17 +56,11 @@ public sealed class VpnScenarios
                 state = await owner.StateAsync();
             }
 
-            // Stages shown in order, each in-progress one for at least the minimum dwell.
+            // Stages reached in order. The minimum on-screen dwell is a presentation rule
+            // (VpnStageDisplay, CLI-ST-01) and is covered by VpnStageDisplayTests, not here.
             var chip = state["chip"]!.AsArray().Select(c => c!.GetValue<string>().Split('@')).Select(p => (Stage: p[0], At: long.Parse(p[1]))).ToList();
             var shown = chip.Select(c => c.Stage).Where(s => s != "off").ToList();
             Assert.True(InOrder.SequenceEqual(shown), "chip stages: " + string.Join(",", shown));
-            for (var i = 1; i < chip.Count; i++)
-            {
-                if (chip[i - 1].Stage is not "off")
-                {
-                    Assert.True(chip[i].At - chip[i - 1].At >= 690, $"{chip[i - 1].Stage} shown for {chip[i].At - chip[i - 1].At}ms");
-                }
-            }
 
             Assert.True(Rig.Flag(status, "enabled") && Rig.Flag(status, "exitReady"));
             Assert.Null(status["tunnelToken"]?.GetValue<string>());

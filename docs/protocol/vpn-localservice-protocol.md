@@ -95,7 +95,7 @@ only over HTTPS or loopback (SRV-SEC-02).
 | `POST /vpn/stage` **secret** | Owner→S | `{stage, failedAt?, reason?}` + token | 200 · 400 unknown stage · 401 · 409 |
 | `POST /vpn/disable` **secret** | C→S | `{takeover}` + token (release-with-token) | 200 `{enabled:false}` · 409 in use |
 | `GET /vpn/tunnel` (WebSocket) **secret** | C↔S | Identity Provider bearer + `X-Vardy-Connection` | Frames: S→C `open{id,host,port}`, `data`, `close{id}`; C→S `opened{id}`, `open-failed{id}`, `data`, `close{id}` |
-| `POST /vpn/self-test` | C→S | `X-Vardy-Connection` | Hop report (`vpn-enabled`, `tunnel-connected`, `egress-probe`) |
+| `POST /vpn/self-test` | C→S | `X-Vardy-Connection` | Hop report (`conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`) |
 | `GET /play/{url}` · `POST /mp` | C→S | `X-Vardy-Connection`; `X-Vardy-Vpn: 0` only while VPN preference is off | 200 stream · **503** while VPN is wanted and the Exit is not live |
 | Exit proxy `CONNECT <origin>:<port>` | S or Watcher → Owner | TLS pinned to `exitCertSha256`. The Identity Provider bearer or tunnel token is sent only after the handshake. | 200 tunnel · 403 privileged port · 502 refused upstream |
 

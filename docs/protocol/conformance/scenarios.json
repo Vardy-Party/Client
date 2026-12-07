@@ -324,6 +324,26 @@
       ],
       "intermediary": "TLS recording proxy",
       "needsLan": false
+    },
+    {
+      "id": "B2B-MSG-01",
+      "title": "Self-test on a claim with no tunnel names the failed hop",
+      "clients": "server",
+      "rules": [
+        "SRV-MSG-04"
+      ],
+      "intermediary": "none",
+      "needsLan": false
+    },
+    {
+      "id": "B2B-GR-01",
+      "title": "A claim whose Owner was never seen is held past OwnerGoneGrace: no timer releases it",
+      "clients": "server",
+      "rules": [
+        "SRV-GR-02"
+      ],
+      "intermediary": "none",
+      "needsLan": false
     }
   ]
 }

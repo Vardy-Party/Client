@@ -1,16 +1,16 @@
-# Mullvad VPN through the local-service
+# VPN through the local-service
 
-One Mullvad profile is live at a time. The device that supplies it (a desktop, a phone, or Android TV) is the exit device and keeps the WireGuard tunnel up. The profile is stored on the local-service. Every Auth0-signed-in client of that local-service, including Android TV, uses that exit while **Use VPN** is on.
+One VPN profile is live at a time. The device that supplies it (a desktop, a phone, or Android TV) is the exit device and keeps the WireGuard tunnel up. The profile is stored on the local-service. Every Auth0-signed-in client of that local-service, including Android TV, uses that exit while **Use VPN** is on.
 
 > **Stop-gap note:** This single shared profile is a stop-gap until there is a profile per Auth0 user or profile management.
 
 The local-service reaches the exit device on the tunnel the watching client already holds. On Android TV that is the TV's tunnel. The local-service does not open a second connection to the exit device.
 
-A Mullvad account holds five keys. Each key can be live on one device. This plan uses one key: the exit device.
+A VPN provider account can hold several keys. Each key can be live on one device. This plan uses one key: the exit device.
 
 ## Supply the profile
 
-An Android phone scans the QR code on the Mullvad account page. Windows and Linux drop the `.conf`. Android TV runs the tunnel itself with the profile fetched via `GET /vpn/profile` and never shows a picker. iOS and Mac Catalyst do not supply.
+An Android phone scans the QR code on the provider's account page. Windows and Linux drop the `.conf`. Android TV runs the tunnel itself with the profile fetched via `GET /vpn/profile` and never shows a picker. iOS and Mac Catalyst do not supply.
 
 Which head does what:
 
@@ -35,10 +35,10 @@ The local-service copy is AES-GCM ciphertext. The key is sealed for the local-se
 ```mermaid
 sequenceDiagram
     participant Phone
-    participant Mullvad
+    participant Provider
     participant LocalService
-    Phone->>Mullvad: Scan the QR on the account page
-    Mullvad-->>Phone: WireGuard profile
+    Phone->>Provider: Scan the QR on the account page
+    Provider-->>Phone: WireGuard profile
     Phone->>Phone: Start wireproxy, then listen on the LAN interface that reaches the local-service
     Phone->>LocalService: PUT /vpn/profile with Auth0 Bearer
     LocalService-->>Phone: Stored. The previous exit is off
@@ -63,7 +63,7 @@ sequenceDiagram
     LocalService-->>Desktop: exitReady true. This desktop is the exit for every client
 ```
 
-While the profile is **enabled** (or a live exit is ready), LocalService refuses another Client's `PUT /vpn/profile` with `409` and `{error:"exit profile is in use", exitDevice}` unless `takeover: true`. `POST /vpn/enable` refuses only while `exitReady` (so the exit owner can rotate listen host/token after a tunnel restart). Clients probe `GET /vpn` before starting `wireproxy`: adopt a live exit, or wait fail-closed if enabled but not ready — never start a second Mullvad process on a claimed profile. Caller-cancelled CONNECTs (handler rotate / request abort) must not latch the reconnecting toast.
+While the profile is **enabled** (or a live exit is ready), LocalService refuses another Client's `PUT /vpn/profile` with `409` and `{error:"exit profile is in use", exitDevice}` unless `takeover: true`. `POST /vpn/enable` refuses only while `exitReady` (so the exit owner can rotate listen host/token after a tunnel restart). Clients probe `GET /vpn` before starting `wireproxy`: adopt a live exit, or wait fail-closed if enabled but not ready — never start a second tunnel process on a claimed profile. Caller-cancelled CONNECTs (handler rotate / request abort) must not latch the reconnecting toast.
 
 ## API
 
@@ -78,13 +78,13 @@ The local-service checks the Auth0 JWT locally, the same way it checks `/play` a
 | `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and the exit proxy certificate fingerprint (`exitCertSha256`). The tunnel token is **not** returned on this route (it is HTTP). No private key. A never-adopted client that gets neither a fingerprint nor a token stays direct and shows `VPN exit is not available.` (see [When traffic is blocked and when it is direct](#when-traffic-is-blocked-and-when-it-is-direct)). |
 | WebSocket `/vpn/tunnel` | The exit and every watching signed-in client | Headers `Authorization` and `X-Vardy-Connection` (the tunnel token header is optional). Auth0 is sufficient: the token does not need to be published on `GET /vpn`. The local-service sends `CONNECT` here. The client carries it to the exit over TLS, pinning `exitCertSha256` and presenting its Auth0 access token only after the handshake. |
 | `POST /vpn/disable` | Any signed-in client, including one that cannot supply | Stops forcing VPN for every device of the local-service. The exit device closes the tunnel. The saved profile can stay. |
-| `POST /vpn/self-test` | Any signed-in client (same `X-Vardy-Connection` as its `/vpn/tunnel`) | Walks each hop LocalService needs to fetch through that client's VPN tunnel (same path as `/play` and `/mp`), then probes a public IP. Returns `{ok, viaVpn, failedHop, error, ip, city, region, country, hops[]}`. Stops at the first broken hop so `failedHop` is precise (`vpn.enabled`, `profile.readable`, `conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`). `conf.valid` unseals the stored WireGuard file, parses it as a single Mullvad peer (PrivateKey / Address / DNS / PublicKey / Endpoint), and checks labels match — never returns the private key. The Client calls it automatically when VPN fails (including tunnel CONNECT timeouts that HTTP retries past) and from the **Run VPN diagnostics** menu button; result goes onto `VpnStatus` only (and also validates the conf this device feeds wireproxy as `conf.local`). |
+| `POST /vpn/self-test` | Any signed-in client (same `X-Vardy-Connection` as its `/vpn/tunnel`) | Walks each hop LocalService needs to fetch through that client's VPN tunnel (same path as `/play` and `/mp`), then probes a public IP. Returns `{ok, viaVpn, failedHop, error, ip, city, region, country, hops[]}`. Stops at the first broken hop so `failedHop` is precise (`vpn.enabled`, `profile.readable`, `conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`). `conf.valid` unseals the stored WireGuard file, parses it as a single WireGuard peer (PrivateKey / Address / DNS / PublicKey / Endpoint), and checks labels match — never returns the private key. The Client calls it automatically when VPN fails (including tunnel CONNECT timeouts that HTTP retries past) and from the **Run VPN diagnostics** menu button; result goes onto `VpnStatus` only (and also validates the conf this device feeds wireproxy as `conf.local`). |
 | `DELETE /vpn/profile` | A signed-in client | Removes the stored conf. |
 
-The client bundles the SHA-256-verified userspace `wireproxy` binary inside its Windows MSIX (`wireproxy.exe`), Linux package (`wireproxy`), and Android APK (`lib/<abi>/libwireproxy.so` with `android:extractNativeLibs="true"`), so no separate install is required. When **Use VPN** is on, all VardyParty Client internet requests (API, Auth0 refreshes, stream probes, and media playback on Windows, Android ExoPlayer, and Linux LibVLC) route through the active Mullvad tunnel without creating an OS-wide VPN. Loopback and private LAN hosts bypass the tunnel.
+The client bundles the SHA-256-verified userspace `wireproxy` binary inside its Windows MSIX (`wireproxy.exe`), Linux package (`wireproxy`), and Android APK (`lib/<abi>/libwireproxy.so` with `android:extractNativeLibs="true"`), so no separate install is required. When **Use VPN** is on, all VardyParty Client internet requests (API, Auth0 refreshes, stream probes, and media playback on Windows, Android ExoPlayer, and Linux LibVLC) route through the active VPN tunnel without creating an OS-wide VPN. Loopback and private LAN hosts bypass the tunnel.
 
-- **Standalone (no local-service on LAN):** the client runs its bundled `wireproxy` locally on `127.0.0.1`, stores the profile in OS-protected storage, and routes its own internet traffic through Mullvad.
-- **With local-service on LAN:** the exit device also opens its LAN-facing TLS CONNECT proxy (`VpnExitProxy`) and registers with `local-service`, including the per-session certificate fingerprint. Watching clients (including Android TV) route both `local-service` scrapes and their own internet HTTP/video traffic through that proxy after pinning the fingerprint and presenting their Auth0 access token inside TLS, so every device shares one Mullvad exit IP. Authorised callers may reach any remote host through that exit (no host allow-list).
+- **Standalone (no local-service on LAN):** the client runs its bundled `wireproxy` locally on `127.0.0.1`, stores the profile in OS-protected storage, and routes its own internet traffic through the VPN.
+- **With local-service on LAN:** the exit device also opens its LAN-facing TLS CONNECT proxy (`VpnExitProxy`) and registers with `local-service`, including the per-session certificate fingerprint. Watching clients (including Android TV) route both `local-service` scrapes and their own internet HTTP/video traffic through that proxy after pinning the fingerprint and presenting their Auth0 access token inside TLS, so every device shares one VPN exit IP. Authorised callers may reach any remote host through that exit (no host allow-list).
 
 ### Firewall rules for a LAN exit
 
@@ -107,7 +107,7 @@ Fail closed has one rule, stated once:
 
 > Fail closed applies to the **exit owner** and to any device that has **routed through the exit in this process** (an *adopted* device). A device that has never adopted an exit stays direct, does not turn Use VPN on, and shows `VPN exit is not available.`
 
-The code keeps this as one latch, `_hasAdoptedExit` in `VpnCoordinator`. It is set where the route is installed (a watcher installs the remote exit dialer, or an owner finishes supplying) and reset when VPN is turned off, an authoritative `enabled: false` snapshot arrives, or the exit is cleared. A displaced owner (another device became the exit) keeps the latch, so a device that was routing through Mullvad never silently goes direct.
+The code keeps this as one latch, `_hasAdoptedExit` in `VpnCoordinator`. It is set where the route is installed (a watcher installs the remote exit dialer, or an owner finishes supplying) and reset when VPN is turned off, an authoritative `enabled: false` snapshot arrives, or the exit is cleared. A displaced owner (another device became the exit) keeps the latch, so a device that was routing through the VPN exit never silently goes direct.
 
 ```mermaid
 stateDiagram-v2
@@ -132,7 +132,7 @@ stateDiagram-v2
 
 ## Who holds the key
 
-There is one Mullvad profile and therefore one session at a time. Who may run that session:
+There is one VPN profile and therefore one session at a time. Who may run that session:
 
 - **Android in the background** releases the LocalService exit claim and stops its own tunnel process and the stream. Use VPN stays on (it is never persisted off). On resume the tunnel restarts if Use VPN is still on, and this device re-attaches only if the exit is free, with no takeover of another device's live exit.
 - **A focused Android on its own tunnel keeps the key.** No other device becomes the exit while that is true, and nothing LocalService reports may stop this device's tunnel. After a LocalService restart it retries the attach on each 5s poll (not the 1-minute back-off used by other devices) so it reclaims the exit before the 30s stale-claim grace.
@@ -184,7 +184,7 @@ Residual risk: a machine on the LAN that answers the very first discovery and pr
 
 **Plain HTTP stays for one release** for older Clients. It is marked deprecated: every response over it carries `Deprecation: true` and a `Warning: 299` header, `/health` reports `httpDeprecated`, and the startup log says so. `Tls:HttpEnabled=false` turns LAN HTTP off now; a loopback listener stays so remote-compute self-calls to `http://127.0.0.1` keep working. Keeping it does not weaken the new Clients (they never use it once pinned); it only leaves older Clients as exposed as they were.
 
-**Platforms.** One code path serves all of them: Android and Android TV, Windows, Linux, macOS (Mac Catalyst) and iOS use `LocalServiceHttp` (a `SocketsHttpHandler` with the pin as its certificate callback) for LocalService calls and `ClientWebSocket` with the pin for the carrier. LocalService is covered on the Windows MSIX service, the Linux snap and the tarball: certificate storage follows the host-share file, the firewall range already covers the HTTPS ports, and the snap's `network-bind` plug covers the listener.
+**Platforms.** One code path serves all of them: Android and Android TV, Windows, Linux, macOS (Mac Catalyst) and iOS use `LocalServiceHttp` (a `SocketsHttpHandler` with the pin as its certificate callback) for LocalService calls and `ClientWebSocket` with the pin for the carrier. LocalService is covered on the Windows MSIX service, the Linux snap and the tarball: certificate storage follows the host-share file, the firewall range already covers the HTTPS ports. The Linux snaps are `confinement: classic`, so their interface plugs (`network-bind`, `avahi-observe`) are not enforced; inbound reachability is controlled by the host firewall (see "Firewall rules for a LAN exit").
 
 ## Android TV
 
@@ -201,16 +201,16 @@ Turning **Use VPN** on is the only place a profile is supplied. The 5s poll only
 When the TV is watching an exit another device runs, there are two tunnels:
 
 1. The TV tunnel, from the Android TV to the exit device. The local-service sends the hostname `CONNECT` along this tunnel.
-2. The Mullvad tunnel, from the exit device to Mullvad. One profile, so every client of that local-service shares this exit.
+2. The VPN tunnel, from the exit device to the provider. One profile, so every client of that local-service shares this exit.
 
-When the TV itself is the exit, the Mullvad tunnel runs on the TV and the local-service reaches it on the LAN exit proxy. Calls between the TV and the local-service stay ordinary Auth0 HTTP on the LAN. A second client adds a tunnel of its own to that same exit and still uses that one Mullvad tunnel.
+When the TV itself is the exit, the VPN tunnel runs on the TV and the local-service reaches it on the LAN exit proxy. Calls between the TV and the local-service stay ordinary Auth0 HTTP on the LAN. A second client adds a tunnel of its own to that same exit and still uses that one VPN tunnel.
 
 ```mermaid
 sequenceDiagram
     participant TV
     participant LocalService
     participant Exit as Exit device
-    participant Mullvad
+    participant Provider
     participant CDN
     TV->>Exit: Tunnel is up
     TV->>LocalService: GET /vpn
@@ -219,8 +219,8 @@ sequenceDiagram
     LocalService->>TV: CONNECT hostname
     TV->>Exit: CONNECT hostname, carried on the TV tunnel
     Exit->>Exit: Resolve with the profile DNS
-    Exit->>Mullvad: WireGuard
-    Mullvad->>CDN: The request
+    Exit->>Provider: WireGuard
+    Provider->>CDN: The request
     CDN-->>Exit: Response
     Exit-->>TV: Response on the same tunnel
     TV-->>LocalService: Response
@@ -233,7 +233,7 @@ If the exit device is offline, the local-service fails the stream. It does not f
 
 While **Use VPN** is on, DNS-over-HTTPS is suspended for connections that use the exit. The saved DoH switch is left as the user set it and applies again after VPN is turned off.
 
-`PlayDns.SuppressWhenPopProxy` already clears the client DoH template when a pop proxy is set. VPN uses that proxy, so Chrome on the local-service does not resolve the name itself. The exit device resolves with the `DNS` value in the Mullvad profile, inside the tunnel. That line is what carries Mullvad content blocking. Generate the profile with content blocking set to **None** so a blocker does not drop a CDN the player needs.
+`PlayDns.SuppressWhenPopProxy` already clears the client DoH template when a pop proxy is set. VPN uses that proxy, so Chrome on the local-service does not resolve the name itself. The exit device resolves with the `DNS` value in the VPN profile, inside the tunnel. That line is what carries provider content blocking. If the provider's profile generator offers content blocking, set it to **None** so a blocker does not drop a CDN the player needs.
 
 ```mermaid
 flowchart TD
@@ -241,14 +241,14 @@ flowchart TD
     vpn -->|no| doh[Client DNS-over-HTTPS preference]
     vpn -->|yes| clear[Clear the DoH template]
     clear --> connect[Send the hostname along the TV tunnel]
-    connect --> tunnel[Exit device resolves with the profile DNS inside the Mullvad tunnel]
+    connect --> tunnel[Exit device resolves with the profile DNS inside the VPN tunnel]
 ```
 
 ## Turn VPN off
 
-`POST /vpn/disable` stops forcing clients through the exit. The exit device closes the Mullvad tunnel. The stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again.
+`POST /vpn/disable` stops forcing clients through the exit. The exit device closes the VPN tunnel. The stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again.
 
-Off is **per-Client**, not household. This single shared profile is a stop-gap until there is a profile per Auth0 user or profile management. Turning **Use VPN** off on a device that is watching the exit (e.g. Android TV) only detaches its own route, stays at `VPN is off.` (or `VPN is off. A profile is available to use.` when the local-service holds a profile), flips the DoH row back on immediately, persists "off" for that device, and never calls `POST /vpn/disable` — the shared exit stays up for the other devices. Turning the same switch on again re-adopts the still-live exit (even on a device that can supply a profile, so it does not hijack a live exit). Only the exit owner stops the shared exit: `POST /vpn/disable` stops forcing clients through the exit, the exit device closes the Mullvad tunnel, and the stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again. The persisted per-device opt-out also survives an app restart: a device that turned VPN off does not silently re-adopt when the next complete snapshot arrives.
+Off is **per-Client**, not household. This single shared profile is a stop-gap until there is a profile per Auth0 user or profile management. Turning **Use VPN** off on a device that is watching the exit (e.g. Android TV) only detaches its own route, stays at `VPN is off.` (or `VPN is off. A profile is available to use.` when the local-service holds a profile), flips the DoH row back on immediately, persists "off" for that device, and never calls `POST /vpn/disable` — the shared exit stays up for the other devices. Turning the same switch on again re-adopts the still-live exit (even on a device that can supply a profile, so it does not hijack a live exit). Only the exit owner stops the shared exit: `POST /vpn/disable` stops forcing clients through the exit, the exit device closes the VPN tunnel, and the stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again. The persisted per-device opt-out also survives an app restart: a device that turned VPN off does not silently re-adopt when the next complete snapshot arrives.
 
 ## Bundled wireproxy
 
@@ -263,7 +263,7 @@ The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of th
 
 ## Location in the video overlay
 
-The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks a public IP/geo JSON host through the VPN-aware HTTP transport (provider exit-assert URL only when the loaded WireGuard Endpoint is a Mullvad relay — same rule as LocalService `egress.probe`), at most once every 10 minutes and only when `IVpnCoordinator.ConnectionState` is `VpnConnectionState.Connected`. When VPN is off, `EnsureFreshAsync` returns without making a network request so the device's real ISP IP is never sent. A failure is silent. Turning VPN off clears the cached result immediately (and discards any in-flight response), switching the tunnel drops the old result so a stale exit is never shown, and `PlayerChromeText` omits the `Location:` row whenever VPN is not on.
+The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks a public IP/geo JSON host through the VPN-aware HTTP transport (a provider exit-assert URL only when the loaded WireGuard Endpoint is a known provider relay — same rule as LocalService `egress.probe`), at most once every 10 minutes and only when `IVpnCoordinator.ConnectionState` is `VpnConnectionState.Connected`. When VPN is off, `EnsureFreshAsync` returns without making a network request so the device's real ISP IP is never sent. A failure is silent. Turning VPN off clears the cached result immediately (and discards any in-flight response), switching the tunnel drops the old result so a stale exit is never shown, and `PlayerChromeText` omits the `Location:` row whenever VPN is not on.
 
 ## VPN indicator on the home screen
 
@@ -290,7 +290,7 @@ The service checks hops in order and stops at the first break:
 5. `tunnel.connected` — this client's `/vpn/tunnel` websocket is open
 6. `exit.ready` — exit owner marked ready and its tunnel is still up
 7. `proxy.open` — LocalService opened the loopback CONNECT proxy for that tunnel
-8. `egress.probe` — HTTP geo/IP JSON through the proxy (CONNECT over the client tunnel). Generic WireGuard profiles use a public IP/geo host; when Peer Endpoint is a Mullvad relay, the provider exit-assert URL is used and a non-exit public IP fails the hop. Status text never names the provider.
+8. `egress.probe` — HTTP geo/IP JSON through the proxy (CONNECT over the client tunnel). Generic WireGuard profiles use a public IP/geo host; when Peer Endpoint is a known provider relay, the provider exit-assert URL is used and a non-exit public IP fails the hop. Status text never names the provider.
 
 The Client additionally validates the conf it loads into wireproxy (`conf.local`) with the same field rules before accepting a green service report, so a truncated or wrong file on the device is named even if LocalService still looks fine.
 
