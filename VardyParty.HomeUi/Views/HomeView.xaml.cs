@@ -404,7 +404,7 @@ public partial class HomeView : ContentView
         {
             var page = Window?.Page
                 ?? Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault()?.Page;
-            return page?.DisplayAlert(
+            return page?.DisplayAlertAsync(
                        "Reset trusted local-service?",
                        prompt,
                        "Reset",
