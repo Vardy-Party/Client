@@ -502,6 +502,7 @@ public class LocalLanPlayService(
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest
                    && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                    && harvest.IsChipReady(chip);
@@ -513,6 +514,7 @@ public class LocalLanPlayService(
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest
                    && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                    && harvest.RetryEarlyChip(chip, EarlyChipRetryDelay);
@@ -524,6 +526,7 @@ public class LocalLanPlayService(
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                 ? harvest.HandoverOf(chip)
                 : null;
@@ -535,6 +538,7 @@ public class LocalLanPlayService(
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                 ? harvest.Streams
                 : [];
@@ -546,6 +550,7 @@ public class LocalLanPlayService(
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             // A chip waiting for its early-chip retry (rule 7) would only wait in the lane.
             if (_mpHarvest is { } retrying && retrying.CanReuseFor(_mpHarvestPage, pageUrl) && retrying.IsRetryWaiting(chip))
                 return false;
@@ -1015,6 +1020,7 @@ public class LocalLanPlayService(
                 harvest = new V2HarvestSession(Time, handOverPlaylistOnlyNow: () => throttle?.BackupWanted == true);
                 harvestCts = new CancellationTokenSource();
                 _mpHarvest = harvest;
+                _mp.HarvestWantsVpn = CurrentWantsVpn;
                 _mpHarvestPage = streamUrl;
                 _mpHarvestCts = harvestCts;
                 started = _mpHarvestStarted;
@@ -1113,10 +1119,38 @@ public class LocalLanPlayService(
         }
     }
 
+    /// <summary>
+    /// Whether the connection currently routes LocalService through the VPN (the VPN header is
+    /// only sent when it does not, so no connection means the default: on).
+    /// </summary>
+    private bool CurrentWantsVpn => connection?.WantsVpn != false;
+
+    /// <summary>
+    /// A harvest's segment tokens are bound to the exit it was started under (the tunnel IP when
+    /// the VPN was on), so a direct fetch of its chips gets 471. When the VPN route has changed
+    /// since the harvest started, retire it (no stale chips, playlists or replays are served) and
+    /// let the next call POST afresh. Nothing is marked dead. Caller holds the harvest gate.
+    /// </summary>
+    private void RetireHarvestIfRouteChangedLocked()
+    {
+        if (_mpHarvest is null || _mp.HarvestWantsVpn == CurrentWantsVpn)
+            return;
+
+        var cts = _mpHarvestCts;
+        logger.LogInformation(
+            "[LocalLanPlay] VPN route changed (was {Was}, now {Now}); dropping the harvest started under the old route",
+            _mp.HarvestWantsVpn ? "vpn" : "direct", CurrentWantsVpn ? "vpn" : "direct");
+        _mpHarvest = null;
+        _mpHarvestPage = null;
+        _mpHarvestCts = null;
+        try { cts?.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
     private V2HarvestSession? TryReuseV2Harvest(string streamUrl)
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest?.CanReuseFor(_mpHarvestPage, streamUrl) == true ? _mpHarvest : null;
         }
     }

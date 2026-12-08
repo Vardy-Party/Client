@@ -5,11 +5,14 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AutoFixture;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using VardyParty.Kernel;
 using VardyParty.LocalService.Abstractions;
+using VardyParty.Ports;
 using VardyParty.Streaming;
+using VardyParty.TestSupport;
 using Xunit;
 
 namespace VardyParty.Streaming.Tests;
@@ -23,6 +26,8 @@ namespace VardyParty.Streaming.Tests;
 /// </summary>
 public class LocalLanPlayServiceV2InfrastructureTests
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     private const string Endpoint = "http://10.0.0.4:5070";
     private const string Page = "https://streams.example.test/mp-match";
     private const string Health = """{"capabilities":["play.stream","mp.chrome"],"version":"9.9.9"}""";
@@ -285,6 +290,57 @@ public class LocalLanPlayServiceV2InfrastructureTests
         Assert.Equal(LocalServiceUnavailableReason.Unauthorized, ex.Reason);
     }
 
+    [Fact]
+    public async Task HarvestStartedWithVpnOn_IsNotReused_WhenVpnIsThenOff_AndANewPostHappens()
+    {
+        // Arrange - the chips' segment tokens are bound to the tunnel IP, so a direct fetch would 471.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/a.m3u8"}""",
+                """{"type":"done"}""")),
+            out var counts,
+            connection: connection);
+        await ResolveMp(service);
+        Assert.Equal(1, counts.Mp);
+
+        // Act
+        connection.WantsVpn = false;
+        var listedAfterRouteChange = service.ListedV2Chips(Page);
+        await ResolveMp(service, chip: "Chip A");
+
+        // Assert
+        Assert.Empty(listedAfterRouteChange);
+        Assert.Equal(2, counts.Mp);
+    }
+
+    [Fact]
+    public async Task HarvestStartedWithVpnOn_IsReused_WhenTheRouteIsUnchanged()
+    {
+        // Arrange
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/a.m3u8"}""",
+                """{"type":"done"}""")),
+            out var counts,
+            connection: connection);
+        await ResolveMp(service);
+
+        // Act
+        var listed = service.ListedV2Chips(Page);
+        var chip = await ResolveMp(service, chip: "Chip A");
+
+        // Assert
+        Assert.Equal(["Chip A"], listed);
+        Assert.Equal("https://cdn.example.test/a.m3u8", chip?.Url);
+        Assert.Equal(1, counts.Mp);
+    }
+
     private static Task<M3U8Response?> ResolveMp(LocalLanPlayService service, string page = Page, string? chip = null)
         => service.ResolveM3U8UrlAsync(page, playerStreamName: chip, resolutionStrategy: "v2", source: "mp", CancellationToken.None);
 
@@ -296,17 +352,19 @@ public class LocalLanPlayServiceV2InfrastructureTests
     private static LocalLanPlayService CreateService(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> work,
         out Counts counts,
-        bool healthAnswers = true)
+        bool healthAnswers = true,
+        LocalServiceConnection? connection = null)
     {
         counts = new Counts();
-        return CreateService(work, counts, healthAnswers);
+        return CreateService(work, counts, healthAnswers, connection: connection);
     }
 
     private static LocalLanPlayService CreateService(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> work,
         Counts c,
         bool healthAnswers = true,
-        V2HarvestHub? hub = null)
+        V2HarvestHub? hub = null,
+        LocalServiceConnection? connection = null)
     {
         var service = new LocalLanPlayService(
             new HttpClient(new ScriptHandler((request, ct) =>
@@ -332,6 +390,7 @@ public class LocalLanPlayServiceV2InfrastructureTests
             }),
             Array.Empty<IPlaybackTransportPlugin>(),
             NullLogger<LocalLanPlayService>.Instance,
+            connection: connection,
             mpHub: hub);
         service.DiscoverOverrideForTests = _ => Task.FromResult<string?>(null);
         service.DelayAsync = (_, _) => Task.CompletedTask;

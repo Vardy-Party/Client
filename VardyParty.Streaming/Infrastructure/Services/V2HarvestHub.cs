@@ -17,6 +17,8 @@ public sealed class V2HarvestHub
     internal readonly object Gate = new();
     internal V2HarvestSession? Harvest;
     internal string? Page;
+    /// <summary>The VPN route the current harvest was started under; it is only reused while this still matches.</summary>
+    internal bool HarvestWantsVpn = true;
     internal CancellationTokenSource? Cts;
     internal TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly Dictionary<string, int> Wants = new(StringComparer.OrdinalIgnoreCase);
