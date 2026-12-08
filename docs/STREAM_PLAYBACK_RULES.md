@@ -675,25 +675,25 @@ On the Android TV on 31 Oct 2026 a premium261 feed played sound with no picture 
 - `StreamResolutionOrchestrator` never reports a Deferred row and never waits on it for first play; it is re-queued after 5s and 15s. Rows still deferred set `StreamResolutionOutcome.DeferredStreamCount`; with no healthy stream the outcome is `LocalServiceUnavailable`, not "no working streams".
 - Healthy rows are reported `working` (was `unknown`).
 
-### `/mp` harvest (`LocalLanPlayService`, `MpHarvestSession`)
+### `/mp` harvest (`LocalLanPlayService`, `V2HarvestSession`)
 
 - Only "the service answered and found no playlist" is a verdict (`null`): a 2xx with no URL, NDJSON `error` with a 4xx (e.g. 404 "M3U8 not captured from MP page."), or a plain 4xx other than 401/403.
-- Infrastructure fails the harvest with `MpHarvestSession.Fail`, and waiters with no playlist throw `LocalServiceUnavailableException`. Labels that already have a playlist still get it. A failed harvest is never reused.
+- Infrastructure fails the harvest with `V2HarvestSession.Fail`, and waiters with no playlist throw `LocalServiceUnavailableException`. Labels that already have a playlist still get it. A failed harvest is never reused.
   - HTTP 5xx or NDJSON `error` with a 5xx (e.g. 500 "mp play execution failed") → `ServiceError`.
   - Our 330s harvest timeout → `CallTimeout` (or `ConnectionFailed` if `/health` is also down).
   - Connection failure → `ConnectionFailed`.
   - 401/403 → `Unauthorized` (also on `/play`).
   - 503 "V2/MP scrape disabled on this local service" → `MpDisabled`. The client remembers it per endpoint for 60s (`MpDisabledMemory`), so other MP rows in the sweep are answered locally without a POST. The row is "unavailable here", not dead. The client never turns V2/MP on.
 - `MpDisabled` and `Unauthorized` are not retryable (`IsRetryable` false): the resolver defers them at once, without the 2s/5s retries.
-- **One harvest per app (13 Nov 2026).** `ILocalLanPlayService` is a transient typed HttpClient, so the resolver, `ApiService` (switch re-resolve) and the prewarmer each had their own `LocalLanPlayService` and their own harvest; a second `POST /mp` for the same page got nothing from LocalService and failed "sent nothing for 30s". The `/mp` lane state lives in the singleton `MpHarvestHub`, so every instance joins the running harvest (`LocalLanPlayServiceMpInfrastructureTests.Rule_TwoClientInstancesSharingTheHub_JoinOneHarvest_OnlyOnePostMp`).
+- **One harvest per app (13 Nov 2026).** `ILocalLanPlayService` is a transient typed HttpClient, so the resolver, `ApiService` (switch re-resolve) and the prewarmer each had their own `LocalLanPlayService` and their own harvest; a second `POST /mp` for the same page got nothing from LocalService and failed "sent nothing for 30s". The `/mp` lane state lives in the singleton `V2HarvestHub`, so every instance joins the running harvest (`LocalLanPlayServiceMpInfrastructureTests.Rule_TwoClientInstancesSharingTheHub_JoinOneHarvest_OnlyOnePostMp`).
 - **Confirmed-empty pages stop being re-asked (explicit exception, 4 Dec 2026).** See "Confirmed-empty `/mp` pages" below.
-- **Late joiners get their own wait.** A chip waiter's stall deadline counts from `max(last progress, when it joined)`, so a caller arriving after a silence is not failed instantly (`MpHarvestSessionTests.WaitForAsync_NamedChip_JoiningAfterASilence_GetsItsOwnWait_NotAnInstantFailure`).
+- **Late joiners get their own wait.** A chip waiter's stall deadline counts from `max(last progress, when it joined)`, so a caller arriving after a silence is not failed instantly (`V2HarvestSessionTests.WaitForAsync_NamedChip_JoiningAfterASilence_GetsItsOwnWait_NotAnInstantFailure`).
 
 ### Confirmed-empty `/mp` pages (4 Dec 2026)
 
-While fewer than two streams work, the live asks (`PriorityAskV2PagesAsync`, `SweepNewlyOnlinePagesAsync`) re-ask every catalog page each `ScanFloor` (30s, shorter near kickoff), because a page can come online later (rule 15 in `docs/PROBE_SCHEDULING_RULES.md`). Once `MpHarvestSession.VerdictMemory` (60s) lapses, each ask is a fresh `POST /mp` headless-Chrome scrape. For a page that has no player at all (for example a match mirror showing "No Data") that repeated for the full 4h `GameStillOpen` window and `StartAsync` never reached "No working streams found".
+While fewer than two streams work, the live asks (`PriorityAskV2PagesAsync`, `SweepNewlyOnlinePagesAsync`) re-ask every catalog page each `ScanFloor` (30s, shorter near kickoff), because a page can come online later (rule 15 in `docs/PROBE_SCHEDULING_RULES.md`). Once `V2HarvestSession.VerdictMemory` (60s) lapses, each ask is a fresh `POST /mp` headless-Chrome scrape. For a page that has no player at all (for example a match mirror showing "No Data") that repeated for the full 4h `GameStillOpen` window and `StartAsync` never reached "No working streams found".
 
-**Exception to "a page that answered no playlist stays on the scan path".** A page is *confirmed empty* when LocalService loaded it cleanly and the `/mp` stream ended with `reason: "no-player"` (`MpPlayEvent.ReasonNoPlayer`), with no chips listed and no playlist captured. That is a verdict on the page, so neither live ask asks it again for the rest of the session.
+**Exception to "a page that answered no playlist stays on the scan path".** A page is *confirmed empty* when LocalService loaded it cleanly and the `/mp` stream ended with `reason: "no-player"` (`V2PlayEvent.ReasonNoPlayer`), with no chips listed and no playlist captured. That is a verdict on the page, so neither live ask asks it again for the rest of the session.
 
 The exception is deliberately narrow:
 
@@ -707,7 +707,7 @@ Owned in Core/Streaming only; hosts and platform adapters learn nothing new:
 
 ```mermaid
 flowchart LR
-    LS["LocalService POST /mp<br/>error reason no-player"] --> H["MpHarvestSession<br/>IsConfirmedEmpty"]
+    LS["LocalService POST /mp<br/>error reason no-player"] --> H["V2HarvestSession<br/>IsConfirmedEmpty"]
     H --> L["LocalLanPlayService<br/>M3U8Response.ConfirmedEmpty"]
     L --> R["StreamResolver<br/>Failed + EnrichedStream.ConfirmedEmpty"]
     R --> O["StreamResolutionOrchestrator<br/>confirmed-empty set"]
@@ -716,13 +716,13 @@ flowchart LR
     P --> S["SweepNewlyOnlinePagesAsync"]
 ```
 
-- `MpHarvestSession.IsConfirmedEmpty` is true only for a finished, fault-free harvest whose reason is `no-player` and which has no chips and no playlist. `LocalLanPlayService.HandOverAsync` then answers with `M3U8Response.ForConfirmedEmptyPage()` instead of a bare `null`.
+- `V2HarvestSession.IsConfirmedEmpty` is true only for a finished, fault-free harvest whose reason is `no-player` and which has no chips and no playlist. `LocalLanPlayService.HandOverAsync` then answers with `M3U8Response.ForConfirmedEmptyPage()` instead of a bare `null`.
 - `StreamResolver` keeps the row `Failed` (it is still reported `failed` as before) and marks `EnrichedStream.ConfirmedEmpty`.
 - `StreamResolutionOrchestrator` records the page (by normalized URL) from the first pass, the re-queue passes, the priority ask and the sweep, and passes the set to `LivePageRefreshPolicy.PagesToAskAgain(..., confirmedEmptyPages)`, which mirrors `waitingOnCdnRecheck`.
 - With nothing askable and nothing waiting on the CDN recheck, the sweep and the priority ask stop and `StartAsync` ends with "No working streams found". Other pages keep being asked as before.
 - A new session (or a new `StartAsync`) asks the page again.
 
-Tests: `MpHarvestSessionTests` (`IsConfirmedEmpty` cases), `LocalLanPlayServiceMpInfrastructureTests` (`MpNdjsonNoPlayer_*`, other misses and a 5xx are not flagged), `StreamResolverTests` (`..._ConfirmedEmptyPage_MarksFailedAndConfirmedEmpty`), `LivePageRefreshPolicyTests` (`PagesToAskAgain_*ConfirmedEmpty*`), `StreamResolutionOrchestratorTests` (`Sweep_ConfirmedEmptyV2Page_*`, `Sweep_PlainFailedV2Page_*`, `PriorityAsk_ConfirmedEmptyV2Page_*`).
+Tests: `V2HarvestSessionTests` (`IsConfirmedEmpty` cases), `LocalLanPlayServiceMpInfrastructureTests` (`V2NdjsonNoPlayer_*`, other misses and a 5xx are not flagged), `StreamResolverTests` (`..._ConfirmedEmptyPage_MarksFailedAndConfirmedEmpty`), `LivePageRefreshPolicyTests` (`PagesToAskAgain_*ConfirmedEmpty*`), `StreamResolutionOrchestratorTests` (`Sweep_ConfirmedEmptyV2Page_*`, `Sweep_PlainFailedV2Page_*`, `PriorityAsk_ConfirmedEmptyV2Page_*`).
 
 ### First start and in-player fresh `/play` (`ApiService`, `InfrastructureRetryPolicy`)
 
