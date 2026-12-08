@@ -46,6 +46,7 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task ExitProxy_WhenTheHeaderStalls_ClosesTheConnectionAfterTheTimeout()
     {
+        // Arrange
         await using var proxy = VpnExitProxy.Start(
             IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
             new VpnExitProxyLimits(PreAuthTimeout: TimeSpan.FromMilliseconds(500)));
@@ -55,18 +56,21 @@ public sealed class VpnExitProxyHardeningTests
         await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(proxy.CertSha256));
         await ssl.WriteAsync(Encoding.ASCII.GetBytes("CONNECT a:443 HTTP/1.1\r\n"));
 
+        // Act
         var read = await Record.ExceptionAsync(async () =>
         {
             var n = await ssl.ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(0, n);
         });
 
+        // Assert
         Assert.Null(read);
     }
 
     [Fact]
     public async Task ExitProxy_WhenTheConnectionCapIsReached_ClosesTheExcessBeforeTheHandshake()
     {
+        // Arrange
         await using var proxy = VpnExitProxy.Start(
             IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
             new VpnExitProxyLimits(MaxConnections: 2, MaxUnauthenticated: 2, PreAuthTimeout: TimeSpan.FromSeconds(30)));
@@ -78,14 +82,17 @@ public sealed class VpnExitProxyHardeningTests
         using var third = new TcpClient();
         await third.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
 
+        // Act
         var read = await third.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
+        // Assert
         Assert.Equal(0, read);
     }
 
     [Fact]
     public async Task ExitProxy_WhenTheUnauthenticatedCapIsReached_ClosesTheExcessButKeepsTotalHeadroom()
     {
+        // Arrange
         await using var proxy = VpnExitProxy.Start(
             IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
             new VpnExitProxyLimits(MaxConnections: 10, MaxUnauthenticated: 1, PreAuthTimeout: TimeSpan.FromSeconds(30)));
@@ -95,14 +102,17 @@ public sealed class VpnExitProxyHardeningTests
         using var second = new TcpClient();
         await second.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
 
+        // Act
         var read = await second.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
+        // Assert
         Assert.Equal(0, read);
     }
 
     [Fact]
     public async Task ExitProxy_WhenTheHeaderIsOversized_Answers431AndNeverCallsTheAuthenticator()
     {
+        // Arrange
         var authenticator = new CountingAuthenticator(true);
         await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, authenticator, new EchoDialer());
         using var client = new TcpClient();
@@ -113,8 +123,10 @@ public sealed class VpnExitProxyHardeningTests
         await ssl.WriteAsync(Encoding.ASCII.GetBytes("CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Bearer " + huge + "\r\n\r\n"));
         var buffer = new byte[64];
 
+        // Act
         var read = await ssl.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
+        // Assert
         Assert.StartsWith("HTTP/1.1 431", Encoding.ASCII.GetString(buffer, 0, read), StringComparison.Ordinal);
         Assert.Equal(0, authenticator.Calls);
     }
@@ -122,13 +134,16 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task ExitProxy_Stop_DisposesTheCertificate_AndIsIdempotent()
     {
+        // Arrange
         var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer());
         Assert.False(proxy.CertificateDisposed);
 
+        // Act
         proxy.Stop();
         proxy.Stop();
         await proxy.DisposeAsync();
 
+        // Assert
         Assert.True(proxy.CertificateDisposed);
     }
 
@@ -136,6 +151,7 @@ public sealed class VpnExitProxyHardeningTests
     [Trait("Protocol", "CLI-SEC-03")]
     public async Task RemoteExitProxyDialer_ResolvesTheAccessTokenOnEveryDial()
     {
+        // Arrange
         var authenticator = new CountingAuthenticator(true);
         await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, authenticator, new EchoDialer());
         var issued = 0;
@@ -145,6 +161,7 @@ public sealed class VpnExitProxyHardeningTests
             _ => Task.FromResult<string?>("token-" + Interlocked.Increment(ref issued)),
             proxy.CertSha256);
 
+        // Act
         await using (await dialer.DialAsync("a.example", 443, CancellationToken.None))
         {
         }
@@ -153,6 +170,7 @@ public sealed class VpnExitProxyHardeningTests
         {
         }
 
+        // Assert
         Assert.Equal(["token-1", "token-2"], authenticator.Bearers.ToArray());
     }
 
@@ -160,6 +178,7 @@ public sealed class VpnExitProxyHardeningTests
     [Trait("Protocol", "CLI-SEC-03")]
     public async Task RemoteExitProxyDialer_WhenNotSignedIn_ThrowsWithoutConnecting()
     {
+        // Arrange
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var dialer = new RemoteExitProxyDialer(
@@ -168,8 +187,10 @@ public sealed class VpnExitProxyHardeningTests
             _ => Task.FromResult<string?>(null),
             new string('a', 64));
 
+        // Act
         await Assert.ThrowsAsync<IOException>(() => dialer.DialAsync("a.example", 443, CancellationToken.None));
 
+        // Assert
         Assert.False(listener.Pending());
     }
 
@@ -177,16 +198,20 @@ public sealed class VpnExitProxyHardeningTests
     [Trait("Protocol", "CLI-SEC-03")]
     public async Task HttpConnectTunnel_WhenACredentialHasNoPin_RefusesWithoutOpeningASocket()
     {
+        // Arrange
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
+        // Act
         await Assert.ThrowsAsync<IOException>(() =>
             HttpConnectTunnel.DialAsync("127.0.0.1", port, "a.example", 443, "secret-bearer", CancellationToken.None, pinSha256: null));
         await Assert.ThrowsAsync<IOException>(() =>
             HttpConnectTunnel.DialAsync("127.0.0.1", port, "a.example", 443, "secret-bearer", CancellationToken.None, pinSha256: " "));
 
         await Task.Delay(100);
+
+        // Assert
         Assert.False(listener.Pending());
     }
 
@@ -265,6 +290,7 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task Authenticator_WhenManyCallsPresentTheSameBadBearer_AsksLocalServiceOnce()
     {
+        // Arrange
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new StubHandler(async _ =>
         {
@@ -273,11 +299,13 @@ public sealed class VpnExitProxyHardeningTests
         });
         var sut = NewAuthenticator(handler, new FakeTimeProvider());
 
+        // Act
         var calls = Enumerable.Range(0, 25).Select(_ => sut.AcceptAsync("bad-bearer", CancellationToken.None)).ToArray();
         await Task.Delay(100);
         gate.SetResult();
         var results = await Task.WhenAll(calls);
 
+        // Assert
         Assert.All(results, Assert.False);
         Assert.Equal(1, handler.Calls);
     }
@@ -285,12 +313,16 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task Authenticator_CachesDenialsBrieflyAndThenAsksAgain()
     {
+        // Arrange
         var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)));
         var time = new FakeTimeProvider();
         var sut = NewAuthenticator(handler, time);
 
+        // Act
         Assert.False(await sut.AcceptAsync("bad", CancellationToken.None));
         Assert.False(await sut.AcceptAsync("bad", CancellationToken.None));
+
+        // Assert
         Assert.Equal(1, handler.Calls);
 
         time.Advance(LocalServiceVpnProxyAuthenticator.DenyCacheDuration + TimeSpan.FromSeconds(1));
@@ -301,12 +333,16 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task Authenticator_CachesAcceptedBearersUntilTheyExpire()
     {
+        // Arrange
         var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
         var time = new FakeTimeProvider();
         var sut = NewAuthenticator(handler, time);
 
+        // Act
         Assert.True(await sut.AcceptAsync("good", CancellationToken.None));
         Assert.True(await sut.AcceptAsync("good", CancellationToken.None));
+
+        // Assert
         Assert.Equal(1, handler.Calls);
 
         time.Advance(LocalServiceVpnProxyAuthenticator.AcceptCacheDuration + TimeSpan.FromSeconds(1));
@@ -317,14 +353,18 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task Authenticator_BoundsTheCache_AndPrunesExpiredEntries()
     {
+        // Arrange
         var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)));
         var time = new FakeTimeProvider();
         var sut = NewAuthenticator(handler, time);
+
+        // Act
         for (var i = 0; i < LocalServiceVpnProxyAuthenticator.MaxCacheEntries + 50; i++)
         {
             await sut.AcceptAsync("bearer-" + i, CancellationToken.None);
         }
 
+        // Assert
         Assert.True(sut.CacheCount <= LocalServiceVpnProxyAuthenticator.MaxCacheEntries);
 
         time.Advance(LocalServiceVpnProxyAuthenticator.DenyCacheDuration + TimeSpan.FromSeconds(1));
@@ -336,11 +376,14 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task Authenticator_RejectsAnOversizedBearerWithoutAskingLocalService()
     {
+        // Arrange
         var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
         var sut = NewAuthenticator(handler, new FakeTimeProvider());
 
+        // Act
         var accepted = await sut.AcceptAsync(new string('a', LocalServiceVpnProxyAuthenticator.MaxBearerChars + 1), CancellationToken.None);
 
+        // Assert
         Assert.False(accepted);
         Assert.Equal(0, handler.Calls);
     }
@@ -348,10 +391,15 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task Authenticator_WhenLocalServiceIsUnreachable_DeniesAndDoesNotThrow()
     {
+        // Arrange
         var handler = new StubHandler(_ => throw new HttpRequestException("down"));
         var sut = NewAuthenticator(handler, new FakeTimeProvider());
 
-        Assert.False(await sut.AcceptAsync("any", CancellationToken.None));
+        // Act
+        var accepted = await sut.AcceptAsync("any", CancellationToken.None);
+
+        // Assert
+        Assert.False(accepted);
     }
 
     private static LocalServiceVpnProxyAuthenticator NewAuthenticator(StubHandler handler, TimeProvider time)

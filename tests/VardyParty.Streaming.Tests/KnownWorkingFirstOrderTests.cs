@@ -46,7 +46,12 @@ public class KnownWorkingFirstOrderTests
         bool demoted,
         StreamKnownWorkingTier expected)
     {
-        Assert.Equal(expected, StreamTestOrderPolicy.Classify(crowd, workedHere, hostWorked, demoted));
+        // Arrange
+        // Act
+        var tier = StreamTestOrderPolicy.Classify(crowd, workedHere, hostWorked, demoted);
+
+        // Assert
+        Assert.Equal(expected, tier);
     }
 
     [Fact]

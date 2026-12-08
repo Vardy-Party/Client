@@ -243,9 +243,11 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             transport: transport);
 
-        // Act + Assert: the poll routes through the exit first, then the profile
+        // Act: the poll routes through the exit first, then the profile
         // supply re-adopts the same exit; the route survives every re-adoption.
         await sut.RefreshAsync();
+
+        // Assert
         Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
 
         await sut.SupplyProfileAsync(conf);
@@ -1327,6 +1329,7 @@ public sealed class VpnCoordinatorTests
     [InlineData(null, null)]
     public void WireProxyHost_ReadStage_MapsWireGuardLogLinesToStages(string? line, VpnPhase? expected)
     {
+        // Arrange
         // Act
         var stage = WireProxyHost.ReadStage(line);
 
@@ -1552,6 +1555,7 @@ public sealed class VpnCoordinatorTests
     [Fact]
     public void WireProxyHost_BuildArguments_WithAnInfoPort_ExposesStatsOnLoopbackOnly()
     {
+        // Arrange
         // Act
         var args = WireProxyHost.BuildArguments("/tmp/w.conf", 41234);
 
@@ -1686,9 +1690,16 @@ public sealed class VpnCoordinatorTests
     [InlineData(VpnPhase.Failed, "failed")]
     public void VpnStageWire_RoundTripsEveryStage(VpnPhase phase, string wire)
     {
-        Assert.Equal(wire, VpnStageWire.ToWire(phase));
-        Assert.Equal(phase, VpnStageWire.Parse(wire));
-        Assert.Null(VpnStageWire.Parse("mullvad-connected"));
+        // Arrange
+        // Act
+        var toWire = VpnStageWire.ToWire(phase);
+        var parsed = VpnStageWire.Parse(wire);
+        var unknown = VpnStageWire.Parse("mullvad-connected");
+
+        // Assert
+        Assert.Equal(wire, toWire);
+        Assert.Equal(phase, parsed);
+        Assert.Null(unknown);
     }
 
     [Fact]
@@ -3898,6 +3909,7 @@ public sealed class VpnCoordinatorTests
     [Fact]
     public async Task ExitProxy_DoesNotPutTheBearerOnTheWireInClearText()
     {
+        // Arrange
         var origin = new TcpListener(IPAddress.Loopback, 0);
         origin.Start();
         var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
@@ -3937,6 +3949,7 @@ public sealed class VpnCoordinatorTests
             await Task.WhenAny(CopyRecordAsync(a, b), CopyRecordAsync(b, a));
         });
 
+        // Act
         var remote = new RemoteExitProxyDialer("127.0.0.1", relayPort, Token("the-secret-bearer"), proxy.CertSha256);
         await using var tunnel = await remote.DialAsync("stream.example", 443, CancellationToken.None);
         await Task.Delay(300);
@@ -3946,6 +3959,7 @@ public sealed class VpnCoordinatorTests
             copy = captured.ToArray();
         }
 
+        // Assert
         var wire = Encoding.ASCII.GetString(copy);
         Assert.DoesNotContain("the-secret-bearer", wire, StringComparison.Ordinal);
         Assert.DoesNotContain("Proxy-Authorization", wire, StringComparison.Ordinal);
@@ -3956,6 +3970,7 @@ public sealed class VpnCoordinatorTests
     [Fact]
     public async Task RemoteExitProxyDialer_WhenTheFingerprintDoesNotMatch_RefusesToSendCredentials()
     {
+        // Arrange
         var origin = new TcpListener(IPAddress.Loopback, 0);
         origin.Start();
         var dialer = new OriginDialer(((IPEndPoint)origin.LocalEndpoint).Port);
@@ -3967,9 +3982,11 @@ public sealed class VpnCoordinatorTests
             Token("the-secret-bearer"),
             wrong);
 
+        // Act
         var error = await Assert.ThrowsAnyAsync<Exception>(
             () => remote.DialAsync("stream.example", 443, CancellationToken.None));
 
+        // Assert
         Assert.True(error is AuthenticationException or IOException, error.GetType().Name + ": " + error.Message);
         origin.Stop();
     }
