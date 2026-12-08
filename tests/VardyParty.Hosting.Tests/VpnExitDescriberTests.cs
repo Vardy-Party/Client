@@ -242,7 +242,7 @@ public sealed class VpnExitDescriberTests
         var coordinator = _fixture.GetMock<IVpnCoordinator>();
         coordinator.SetupGet(c => c.Enabled).Returns(true);
         coordinator.SetupGet(c => c.ConnectionState).Returns(VpnConnectionState.Connected);
-        var store = new Mock<IVpnProfileStore>();
+        var store = _fixture.GetMock<IVpnProfileStore>();
         store.Setup(s => s.LoadAsync(It.IsAny<CancellationToken>()))
             .ThrowsAsync(new UnauthorizedAccessException("profile is locked"));
         using var sut = new VpnExitDescriber(
@@ -274,16 +274,17 @@ public sealed class VpnExitDescriberTests
         Assert.Equal(0, handler.Requests);
     }
 
-    private async Task<(VpnExitDescriber Sut, Mock<IVpnCoordinator> Coordinator)> NewAsync(
+    private static async Task<(VpnExitDescriber Sut, Mock<IVpnCoordinator> Coordinator)> NewAsync(
         HttpMessageHandler handler,
         bool enabled = true,
         VpnConnectionState state = VpnConnectionState.Connected,
         TimeProvider? time = null)
     {
-        var factory = _fixture.GetMock<IHttpClientFactory>();
+        var fixture = AutoMoqFixture.Create();
+        var factory = fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(VpnExitDescriber.HttpName))
             .Returns(() => new HttpClient(handler, disposeHandler: false));
-        var coordinator = _fixture.GetMock<IVpnCoordinator>();
+        var coordinator = fixture.GetMock<IVpnCoordinator>();
         coordinator.SetupGet(c => c.Enabled).Returns(enabled);
         coordinator.SetupGet(c => c.ConnectionState).Returns(state);
         var store = new InMemoryVpnProfileStore();

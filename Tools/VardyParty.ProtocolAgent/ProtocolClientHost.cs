@@ -142,10 +142,10 @@ public sealed class ProtocolClientHost : IAsyncDisposable
                 Coordinator.Start();
                 return Ok();
             case "discover":
-            {
-                var url = await Lan.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
-                return Ok(new JsonObject { ["url"] = url, ["refusal"] = Trust.LastRefusal, ["pinned"] = Trust.Pin?.Sha256 });
-            }
+                {
+                    var url = await Lan.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
+                    return Ok(new JsonObject { ["url"] = url, ["refusal"] = Trust.LastRefusal, ["pinned"] = Trust.Pin?.Sha256 });
+                }
             case "supply":
                 await Coordinator.SupplyProfileAsync(command["conf"]!.GetValue<string>(), cancellationToken).ConfigureAwait(false);
                 return Ok();
@@ -153,25 +153,25 @@ public sealed class ProtocolClientHost : IAsyncDisposable
                 await Coordinator.SetEnabledAsync(command["on"]!.GetValue<bool>(), cancellationToken).ConfigureAwait(false);
                 return Ok();
             case "foreground":
-            {
-                var foreground = command["value"]!.GetValue<bool>();
-                if (_foreground is null)
                 {
-                    // Desktop heads report no focus; the coordinator never hears about it.
-                    return Ok(new JsonObject { ["applied"] = false });
-                }
+                    var foreground = command["value"]!.GetValue<bool>();
+                    if (_foreground is null)
+                    {
+                        // Desktop heads report no focus; the coordinator never hears about it.
+                        return Ok(new JsonObject { ["applied"] = false });
+                    }
 
-                if (foreground)
-                {
-                    _foreground.ActivityStarted();
-                }
-                else
-                {
-                    _foreground.ActivityStopped(isChangingConfigurations: false);
-                }
+                    if (foreground)
+                    {
+                        _foreground.ActivityStarted();
+                    }
+                    else
+                    {
+                        _foreground.ActivityStopped(isChangingConfigurations: false);
+                    }
 
-                return Ok(new JsonObject { ["applied"] = true });
-            }
+                    return Ok(new JsonObject { ["applied"] = true });
+                }
             case "exit":
                 ApplyExitRules(command);
                 return Ok();
@@ -202,10 +202,10 @@ public sealed class ProtocolClientHost : IAsyncDisposable
             case "fetch":
                 return await FetchAsync(command["url"]!.GetValue<string>(), cancellationToken).ConfigureAwait(false);
             case "play":
-            {
-                var m3u8 = await Lan.ResolveM3U8UrlAsync(command["url"]!.GetValue<string>(), cancellationToken).ConfigureAwait(false);
-                return Ok(new JsonObject { ["resolved"] = m3u8 is not null });
-            }
+                {
+                    var m3u8 = await Lan.ResolveM3U8UrlAsync(command["url"]!.GetValue<string>(), cancellationToken).ConfigureAwait(false);
+                    return Ok(new JsonObject { ["resolved"] = m3u8 is not null });
+                }
             case "state":
                 return State();
             case "chipReset":

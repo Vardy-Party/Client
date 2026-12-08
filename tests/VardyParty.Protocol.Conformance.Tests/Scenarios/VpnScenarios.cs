@@ -38,14 +38,17 @@ public sealed class VpnScenarios
     [Trait("Protocol", "SRV-KEY-06")]
     [Trait("Protocol", "SRV-SEC-03")]
     [Trait("Protocol", "SRV-MSG-03")]
-    public Task Owner_ComesUpThroughEveryStage_IsReady_AndNoSecretLeaks(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-01", platform, async () =>
+    public Task Owner_ComesUpThroughEveryStage_IsReady_AndNoSecretLeaks(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-01", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var conf = Rig.SampleConf();
             var owner = await rig.ClientAsync(platform);
             await owner.OkAsync(new JsonObject { ["op"] = "chipReset" });
 
+            // Act
             await owner.SupplyAsync(conf);
             await owner.VpnAsync(true);
             var state = await owner.WaitAsync("connection", "Connected");
@@ -60,6 +63,8 @@ public sealed class VpnScenarios
             // (VpnStageDisplay, CLI-ST-01) and is covered by VpnStageDisplayTests, not here.
             var chip = state["chip"]!.AsArray().Select(c => c!.GetValue<string>().Split('@')).Select(p => (Stage: p[0], At: long.Parse(p[1]))).ToList();
             var shown = chip.Select(c => c.Stage).Where(s => s != "off").ToList();
+
+            // Assert
             Assert.True(InOrder.SequenceEqual(shown), "chip stages: " + string.Join(",", shown));
 
             Assert.True(Rig.Flag(status, "enabled") && Rig.Flag(status, "exitReady"));
@@ -74,35 +79,43 @@ public sealed class VpnScenarios
             Assert.DoesNotContain(Rig.PrivateKeyOf(conf), rig.Server.Log);
             Assert.DoesNotContain(rig.Bearer, rig.Server.Log);
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.AllClients), MemberType = typeof(Catalogue))]
     [Trait("Protocol", "SRV-FC-02")]
     [Trait("Protocol", "SRV-EG-01")]
     [Trait("Protocol", "SRV-SEC-05")]
-    public Task OwnerPlay_GoesThroughTheExit_AndTheEgressIsProven(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-02", platform, async () =>
+    public Task OwnerPlay_GoesThroughTheExit_AndTheEgressIsProven(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-02", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var owner = await OwnerAsync(rig, platform);
 
+            // Act
             var play = await owner.RequestAsync(Scripted.PlayPath());
+            var status = await rig.StatusAsync();
 
+            // Assert
             // Past the VPN gate and the egress proof: this conformance host has no scrape plugin.
             Assert.True(play["status"]?.GetValue<int>() == 500 && play["body"]!.GetValue<string>().Contains("plugin not registered", StringComparison.Ordinal),
                 "play: " + play.ToJsonString() + "\n" + rig.Diagnostics());
-            var status = await rig.StatusAsync();
             Assert.True(status["egress"]?["verified"]?.GetValue<bool>() == true, "egress: " + status["egress"]?.ToJsonString());
             Assert.Equal(IpEcho.ExitIp, status["egress"]!["ip"]!.GetValue<string>());
             Assert.True(rig.ExitEcho.Requests > 0);
             Assert.Contains($"localhost:{rig.HostEcho.Port}", (await owner.StateAsync())["exitOpens"]!.AsArray().Select(o => o!.GetValue<string>()));
         }, Skip);
+    }
 
     [Fact]
     [Trait("Protocol", "SRV-EG-01")]
-    public Task LeakingExit_PlayFailsClosed() =>
-        Catalogue.RunAsync("B2B-VPN-03", "android-tv", async () =>
+    public Task LeakingExit_PlayFailsClosed()
+    {
+        return Catalogue.RunAsync("B2B-VPN-03", "android-tv", async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var owner = await rig.ClientAsync("android-tv");
             await owner.ExitRulesAsync(rig.LeakingEcho, rig.OriginThroughExit);
@@ -111,27 +124,33 @@ public sealed class VpnScenarios
             await owner.WaitAsync("connection", "Connected");
             await rig.WaitStatusAsync(s => Rig.Flag(s, "exitReady"), "exitReady");
 
+            // Act
             var play = await owner.RequestAsync(Scripted.PlayPath());
-
-            Assert.Equal(503, play["status"]?.GetValue<int>());
             var status = await rig.StatusAsync();
+
+            // Assert
+            Assert.Equal(503, play["status"]?.GetValue<int>());
             Assert.NotEqual(true, status["egress"]?["verified"]?.GetValue<bool>());
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.AllClients), MemberType = typeof(Catalogue))]
     [Trait("Protocol", "SRV-FC-01")]
     [Trait("Protocol", "CLI-FC-01")]
     [Trait("Protocol", "CLI-ST-02")]
-    public Task VpnWanted_ClaimNotLive_FailsClosed(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-04", platform, async () =>
+    public Task VpnWanted_ClaimNotLive_FailsClosed(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-04", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             await Scripted.ParkClaimAsync(rig);
             var client = await rig.ClientAsync(platform);
             await client.VpnAsync(true);
             await Task.Delay(1500);
 
+            // Act
             var play = await client.RequestAsync(Scripted.PlayPath());
             // A remote address (documentation range): the fail-closed dialer refuses at once;
             // a direct attempt would instead hang until the probe timeout.
@@ -140,29 +159,36 @@ public sealed class VpnScenarios
             var took = DateTime.UtcNow - started;
             var state = await client.StateAsync();
 
+            // Assert
             Assert.True(play["status"]?.GetValue<int>() == 503, "play: " + play.ToJsonString());
             Assert.NotEqual(true, fetched["ok"]?.GetValue<bool>());
             Assert.True(took < TimeSpan.FromSeconds(5), $"the VPN-wanted fetch was not refused at once ({took.TotalSeconds:F1}s): {fetched.ToJsonString()}");
             Assert.NotEqual("Connected", state["connection"]!.GetValue<string>());
             Assert.Equal(0, rig.HostEcho.Requests);
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.AllClients), MemberType = typeof(Catalogue))]
     [Trait("Protocol", "SRV-OFF-01")]
-    public Task VpnOff_IsServedDirect_WhileAnotherClaimIsNotLive(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-05", platform, async () =>
+    public Task VpnOff_IsServedDirect_WhileAnotherClaimIsNotLive(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-05", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             await Scripted.ParkClaimAsync(rig);
             var client = await rig.ClientAsync(platform);
             await client.VpnAsync(false);
 
+            // Act
             var play = await client.RequestAsync(Scripted.PlayPath());
 
+            // Assert
             Assert.True(play["status"]?.GetValue<int>() == 500 && play["body"]!.GetValue<string>().Contains("plugin not registered", StringComparison.Ordinal),
                 "VPN-off play was not served directly: " + play.ToJsonString());
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.AllClients), MemberType = typeof(Catalogue))]
@@ -173,9 +199,11 @@ public sealed class VpnScenarios
     [Trait("Protocol", "CLI-SEC-03")]
     [Trait("Protocol", "CLI-ST-03")]
     [Trait("Protocol", "CLI-FC-01")]
-    public Task Watcher_StandsDown_IsGatedUntilItsCarrierIsUp_ThenPlaysThroughTheExit(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-06", platform, async () =>
+    public Task Watcher_StandsDown_IsGatedUntilItsCarrierIsUp_ThenPlaysThroughTheExit(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-06", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var owner = await OwnerAsync(rig, "android-tv");
             var ownerListen = (await rig.StatusAsync())["listenPort"]!.GetValue<int>();
@@ -215,35 +243,43 @@ public sealed class VpnScenarios
             var second = await Scripted.TryOpenCarrierAsync(rig.Server, rig.Bearer, state["connectionId"]!.GetValue<string>());
             Assert.NotEqual("open", second);
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.AllClients), MemberType = typeof(Catalogue))]
     [Trait("Protocol", "CLI-OFF-02")]
     [Trait("Protocol", "SRV-KEY-02")]
     [Trait("Protocol", "SRV-KEY-06")]
-    public Task Owner_TurningVpnOff_ReleasesWithItsToken(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-07", platform, async () =>
+    public Task Owner_TurningVpnOff_ReleasesWithItsToken(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-07", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var owner = await OwnerAsync(rig, platform);
 
+            // Act
             await owner.VpnAsync(false);
             var status = await rig.WaitStatusAsync(s => !Rig.Flag(s, "enabled"), "claim released");
 
+            // Assert
             Assert.False(Rig.Flag(status, "exitReady"));
             Assert.Null(status["exitStage"]?["stage"]?.GetValue<string>());
             Assert.True(Rig.Flag(status, "hasProfile"));
             await owner.WaitAsync("tunnelRunning", false, 10000);
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.FocusKeyed), MemberType = typeof(Catalogue))]
     [Trait("Protocol", "CLI-KEY-01")]
     [Trait("Protocol", "SRV-KEY-03")]
     [Trait("Protocol", "CLI-KEY-02")]
-    public Task TwoFocusedKeyHolders_TheFirstKeepsTheKey(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-08", platform, async () =>
+    public Task TwoFocusedKeyHolders_TheFirstKeepsTheKey(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-08", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var first = await OwnerAsync(rig, platform);
             var before = await rig.StatusAsync();
@@ -254,33 +290,40 @@ public sealed class VpnScenarios
             await second.VpnAsync(true);
             await Task.Delay(3000);
             using var scripted = rig.Server.PinnedClient(rig.Bearer, "scripted-taker");
+
+            // Act
             var takeover = await Scripted.SendAsync(scripted, HttpMethod.Post, "/vpn/enable",
                 new { listenHost = Scripted.ParkedListenHost, listenPort = 48733, takeover = true });
             var after = await rig.StatusAsync();
 
+            // Assert
             Assert.Equal(before["listenPort"]!.GetValue<int>(), after["listenPort"]!.GetValue<int>());
             Assert.True(Rig.Flag(after, "exitReady"));
             Assert.Equal("Connected", (await first.StateAsync())["connection"]!.GetValue<string>());
             Assert.True(takeover.Status == 409, "takeover of a live focused key holder answered " + takeover.Status);
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.AllClients), MemberType = typeof(Catalogue))]
     [Trait("Protocol", "CLI-LIFE-01")]
     [Trait("Protocol", "CLI-LIFE-02")]
-    public Task BackgroundAndResume_FocusKeyedReleaseAndReclaim_DesktopKeeps(string platform) =>
-        Catalogue.RunAsync("B2B-VPN-09", platform, async () =>
+    public Task BackgroundAndResume_FocusKeyedReleaseAndReclaim_DesktopKeeps(string platform)
+    {
+        return Catalogue.RunAsync("B2B-VPN-09", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var owner = await OwnerAsync(rig, platform);
             var focusKeyed = Catalogue.FocusKeyedPlatforms.Contains(platform);
 
+            // Act
             await owner.ForegroundAsync(false);
             if (focusKeyed)
             {
                 await owner.WaitAsync("tunnelRunning", false, 10000);
                 await rig.WaitStatusAsync(s => !Rig.Flag(s, "enabled"), "claim released on background", 10000);
-                Assert.Equal(true, (await owner.StateAsync())["enabled"]!.GetValue<bool>());
+                Assert.True((await owner.StateAsync())["enabled"]!.GetValue<bool>());
 
                 await owner.ForegroundAsync(true);
                 try
@@ -293,6 +336,8 @@ public sealed class VpnScenarios
                 }
 
                 var back = await rig.WaitStatusAsync(s => Rig.Flag(s, "exitReady"), "re-claimed on resume");
+
+                // Assert
                 Assert.True((await owner.StateAsync())["tunnelStarts"]!.GetValue<int>() >= 2);
                 Assert.True(back["ownerKeepsKey"]!.GetValue<bool>());
             }
@@ -300,39 +345,51 @@ public sealed class VpnScenarios
             {
                 await Task.Delay(2000);
                 var status = await rig.StatusAsync();
+
+                // Assert
                 Assert.True(Rig.Flag(status, "exitReady"), "a desktop Client released on a focus change it does not report");
                 Assert.True((await owner.StateAsync())["tunnelRunning"]!.GetValue<bool>());
             }
         }, Skip);
+    }
 
     [Fact]
     [Trait("Protocol", "SRV-GR-01")]
     [Trait("Protocol", "SRV-KEY-05")]
-    public Task OwnerLost_IsReleasedAfterTheGrace_AndTheProfileKept() =>
-        Catalogue.RunAsync("B2B-VPN-10", "android-tv", async () =>
+    public Task OwnerLost_IsReleasedAfterTheGrace_AndTheProfileKept()
+    {
+        return Catalogue.RunAsync("B2B-VPN-10", "android-tv", async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var owner = await OwnerAsync(rig, "android-tv");
 
+            // Act
             await owner.KillAsync();
             await rig.WaitStatusAsync(s => !Rig.Flag(s, "exitReady"), "exitReady cleared when the carrier closed", 5000);
             var heldAt = DateTime.UtcNow;
             var released = await rig.WaitStatusAsync(s => !Rig.Flag(s, "enabled"), "released after the grace", 50000);
             var after = DateTime.UtcNow - heldAt;
 
+            // Assert
             Assert.True(after >= TimeSpan.FromSeconds(25), $"released after only {after.TotalSeconds:F0}s");
             Assert.Equal("owner-gone", released["releaseReason"]?.GetValue<string>());
             Assert.True(Rig.Flag(released, "hasProfile"));
         }, Skip);
+    }
 
     [Fact]
     [Trait("Protocol", "SRV-KEY-04")]
-    public Task OwnerLost_ATakeoverIsAllowedOnceItsCarrierIsGone() =>
-        Catalogue.RunAsync("B2B-VPN-12", "android-tv", async () =>
+    public Task OwnerLost_ATakeoverIsAllowedOnceItsCarrierIsGone()
+    {
+        return Catalogue.RunAsync("B2B-VPN-12", "android-tv", async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             var owner = await OwnerAsync(rig, "android-tv");
             using var scripted = rig.Server.PinnedClient(rig.Bearer, "scripted-taker");
+
+            // Act
             var whileLive = await Scripted.SendAsync(scripted, HttpMethod.Post, "/vpn/enable",
                 new { listenHost = Scripted.ParkedListenHost, listenPort = 48734, takeover = true });
             Assert.Equal(409, whileLive.Status);
@@ -342,22 +399,29 @@ public sealed class VpnScenarios
             var afterGone = await Scripted.SendAsync(scripted, HttpMethod.Post, "/vpn/enable",
                 new { listenHost = Scripted.ParkedListenHost, listenPort = 48734, takeover = true });
 
+            // Assert
             Assert.True(afterGone.Status == 200, "takeover after the holder's carrier closed answered " + afterGone.Status + " " + afterGone.Body);
         }, Skip);
+    }
 
     [Theory]
     [MemberData(nameof(Catalogue.AllClients), MemberType = typeof(Catalogue))]
     [Trait("Protocol", "CLI-SEC-03")]
-    public Task OwnersExit_RefusesCleartextAndUnauthorisedConnect(string platform) =>
-        Catalogue.RunAsync("B2B-EXIT-01", platform, async () =>
+    public Task OwnersExit_RefusesCleartextAndUnauthorisedConnect(string platform)
+    {
+        return Catalogue.RunAsync("B2B-EXIT-01", platform, async () =>
         {
+            // Arrange
             await using var rig = await Rig.StartAsync();
             await OwnerAsync(rig, platform);
             var status = await rig.StatusAsync();
             var host = IPAddress.Parse(status["listenHost"]!.GetValue<string>());
             var port = status["listenPort"]!.GetValue<int>();
 
+            // Act
             var plain = await Scripted.RawHttpAsync(host, port, $"CONNECT 127.0.0.1:{rig.ExitEcho.Port} HTTP/1.1\r\nHost: x\r\n\r\n");
+
+            // Assert
             Assert.False(plain.Text.StartsWith("HTTP/1.1 2", StringComparison.Ordinal), "the Exit answered cleartext CONNECT: " + plain.Text);
 
             using var tcp = new TcpClient();
@@ -377,7 +441,10 @@ public sealed class VpnScenarios
             }
 
             var answer = Encoding.ASCII.GetString(buffer, 0, n);
+
+            // Assert
             Assert.False(answer.StartsWith("HTTP/1.1 2", StringComparison.Ordinal), "the Exit opened a tunnel without a bearer: " + answer);
             Assert.Equal(0, rig.ExitEcho.Requests);
         }, Skip);
+    }
 }

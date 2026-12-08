@@ -51,10 +51,13 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task FirstContact_OverHttps_PinsTheCertificate_AndUsesHttps()
     {
+        // Arrange
         var (trust, store) = NewTrust();
 
+        // Act
         var url = await ChooseAsync(trust, 5020, Pinned, advertised: Pinned);
 
+        // Assert
         Assert.Equal("https://192.168.1.20:5020", url);
         Assert.Equal(Pinned, trust.Pin?.Sha256);
         Assert.Equal(Pinned, store.Load()?.Sha256);
@@ -63,10 +66,13 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task FirstContact_WhenTheCertificateIsNotTheOneAnnounced_PinsNothing()
     {
+        // Arrange
         var (trust, store) = NewTrust();
 
+        // Act
         var url = await ChooseAsync(trust, 5020, presented: Other, advertised: Pinned);
 
+        // Assert
         Assert.Null(url);
         Assert.False(trust.IsPinned);
         Assert.Null(store.Load());
@@ -76,10 +82,13 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task FirstContact_WithoutAnAnnouncedFingerprint_StillPins()
     {
+        // Arrange
         var (trust, _) = NewTrust();
 
+        // Act
         var url = await ChooseAsync(trust, 5020, Pinned);
 
+        // Assert
         Assert.Equal("https://192.168.1.20:5020", url);
         Assert.Equal(Pinned, trust.Pin?.Sha256);
     }
@@ -87,11 +96,14 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task Pinned_WhenTheServicePresentsThePin_UsesHttps()
     {
+        // Arrange
         var (trust, _) = NewTrust(Pinned);
         trust.NoteRefusal("stale");
 
+        // Act
         var url = await ChooseAsync(trust, 5020, Pinned, advertised: Other);
 
+        // Assert
         Assert.Equal("https://192.168.1.20:5020", url);
         Assert.True(trust.Remembers("192.168.1.20"));
         Assert.Null(trust.LastRefusal);
@@ -100,10 +112,13 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task Pinned_WhenTheCertificateChanged_IsRefused_AndThePinDoesNotMove()
     {
+        // Arrange
         var (trust, store) = NewTrust(Pinned);
 
+        // Act
         var url = await ChooseAsync(trust, 5020, Other, advertised: Other);
 
+        // Assert
         Assert.Null(url);
         Assert.Equal(Pinned, trust.Pin?.Sha256);
         Assert.Equal(Pinned, store.Load()?.Sha256);
@@ -114,10 +129,13 @@ public class LocalServiceEndpointPolicyTests
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Pinned_WhenTheServiceOffersOnlyPlainHttp_IsRefused_NoDowngrade()
     {
+        // Arrange
         var (trust, _) = NewTrust(Pinned);
 
+        // Act
         var url = await ChooseAsync(trust, httpsPort: 0, presented: null);
 
+        // Assert
         Assert.Null(url);
         Assert.Equal(LocalServiceTls.HttpOnlyMessage, trust.LastRefusal);
     }
@@ -126,10 +144,13 @@ public class LocalServiceEndpointPolicyTests
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Unpinned_WhenTheServiceOffersOnlyPlainHttp_IsIgnored_AndPinsNothing()
     {
+        // Arrange
         var (trust, _) = NewTrust();
 
+        // Act
         var url = await ChooseAsync(trust, httpsPort: 0, presented: null, httpPort: 5137);
 
+        // Assert
         Assert.Null(url);
         Assert.False(trust.IsPinned);
         Assert.Equal(LocalServiceTls.HttpOnlyMessage, trust.LastRefusal);
@@ -138,11 +159,14 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task Unpinned_WhenHttpOnlyArrivesFirst_ThenHttps_ChoosesHttpsAndPins()
     {
+        // Arrange
         var (trust, _) = NewTrust();
 
+        // Act
         var first = await ChooseAsync(trust, httpsPort: 0, presented: null);
         var second = await ChooseAsync(trust, 5020, Pinned);
 
+        // Assert
         Assert.Null(first);
         Assert.Equal("https://192.168.1.20:5020", second);
         Assert.Equal(Pinned, trust.Pin?.Sha256);
@@ -152,10 +176,13 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task WhenTheTlsHandshakeFails_TheResponderIsIgnored()
     {
+        // Arrange
         var (trust, _) = NewTrust();
 
+        // Act
         var url = await ChooseAsync(trust, 5020, presented: null);
 
+        // Assert
         Assert.Null(url);
         Assert.False(trust.IsPinned);
     }
@@ -164,9 +191,12 @@ public class LocalServiceEndpointPolicyTests
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task WithoutATrustService_StillDoesNotUsePlainHttp()
     {
+        // Arrange
+        // Act
         var https = await ChooseAsync(trust: null, httpsPort: 5020, presented: Pinned);
         var httpOnly = await ChooseAsync(trust: null, httpsPort: 0, presented: null);
 
+        // Assert
         Assert.Equal("https://192.168.1.20:5020", https);
         Assert.Null(httpOnly);
     }
@@ -175,27 +205,33 @@ public class LocalServiceEndpointPolicyTests
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Resolve_WhenACleartextEndpointWasCachedBeforeThePin_RediscoversAndNeverReturnsHttp()
     {
+        // Arrange
         var (trust, _) = NewTrust(Pinned);
         var service = NewService(trust);
         service.DelayAsync = (_, _) => Task.CompletedTask;
         service.EndpointsForTests.Remember("http://192.168.1.20:5019", DateTimeOffset.UtcNow);
         service.DiscoverOverrideForTests = _ => Task.FromResult<string?>("https://192.168.1.20:5020");
 
+        // Act
         var url = await service.GetServiceBaseUrlAsync();
 
+        // Assert
         Assert.Equal("https://192.168.1.20:5020", url);
     }
 
     [Fact]
     public async Task Resolve_WhenOnlyCleartextIsOffered_AfterAPin_ReturnsNull()
     {
+        // Arrange
         var (trust, _) = NewTrust(Pinned);
         var service = NewService(trust);
         service.DelayAsync = (_, _) => Task.CompletedTask;
         service.DiscoverOverrideForTests = _ => Task.FromResult<string?>("http://192.168.1.20:5019");
 
+        // Act
         var url = await service.GetServiceBaseUrlAsync();
 
+        // Assert
         Assert.Null(url);
     }
 
@@ -203,13 +239,16 @@ public class LocalServiceEndpointPolicyTests
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Resolve_WhenOnlyCleartextIsOffered_BeforeAPin_ReturnsNull()
     {
+        // Arrange
         var (trust, _) = NewTrust();
         var service = NewService(trust);
         service.DelayAsync = (_, _) => Task.CompletedTask;
         service.DiscoverOverrideForTests = _ => Task.FromResult<string?>("http://192.168.1.20:5019");
 
+        // Act
         var url = await service.GetServiceBaseUrlAsync();
 
+        // Assert
         Assert.Null(url);
         Assert.False(trust.IsPinned);
         Assert.Equal(LocalServiceTls.HttpOnlyMessage, trust.LastRefusal);
@@ -218,6 +257,7 @@ public class LocalServiceEndpointPolicyTests
     [Fact]
     public async Task Resolve_AfterTheUserResetsTrust_LearnsTheEndpointAfresh()
     {
+        // Arrange
         var (trust, _) = NewTrust(Pinned);
         var service = NewService(trust);
         service.DelayAsync = (_, _) => Task.CompletedTask;
@@ -229,9 +269,11 @@ public class LocalServiceEndpointPolicyTests
             return Task.FromResult<string?>("https://192.168.1.20:5020");
         };
 
+        // Act
         trust.Reset();
         var url = await service.GetServiceBaseUrlAsync();
 
+        // Assert
         Assert.Equal("https://192.168.1.20:5020", url);
         Assert.True(discoveries >= 1);
     }

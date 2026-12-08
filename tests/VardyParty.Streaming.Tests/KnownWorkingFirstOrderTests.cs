@@ -1,3 +1,5 @@
+using AutoFixture;
+using VardyParty.TestSupport;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -24,6 +26,8 @@ namespace VardyParty.Streaming.Tests;
 /// </summary>
 public class KnownWorkingFirstOrderTests
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     [Theory]
     [Trait("Protocol", "CLI-FS-01")]
     [InlineData(null, true, false, true, StreamKnownWorkingTier.WorkingForThisMatch)]
@@ -86,10 +90,10 @@ public class KnownWorkingFirstOrderTests
         var streams = new[] { "a", "b", "c", "d", "e", "f" }
             .Select(h => new StreamModel { Url = $"https://{h}.example/live", Channel = h, Source = "fb" })
             .ToList();
-        var api = new Mock<IApiService>();
+        var api = _fixture.GetMock<IApiService>();
         api.Setup(a => a.GetStreamsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
             .ReturnsAsync(new StreamResponse { Streams = streams });
-        var health = new Mock<IStreamHealthService>();
+        var health = _fixture.GetMock<IStreamHealthService>();
         health.Setup(h => h.GetRecommendationsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new RecommendationResponse
             {
@@ -115,10 +119,10 @@ public class KnownWorkingFirstOrderTests
         var streams = new[] { "a", "b", "c" }
             .Select(h => new StreamModel { Url = $"https://{h}.example/live", Channel = h, Source = "fb" })
             .ToList();
-        var api = new Mock<IApiService>();
+        var api = _fixture.GetMock<IApiService>();
         api.Setup(a => a.GetStreamsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
             .ReturnsAsync(new StreamResponse { Streams = streams });
-        var health = new Mock<IStreamHealthService>();
+        var health = _fixture.GetMock<IStreamHealthService>();
         health.Setup(h => h.GetRecommendationsAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new RecommendationResponse
             {

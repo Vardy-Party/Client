@@ -13,12 +13,20 @@ public class LocalServiceUpdatePolicyTests
     [InlineData("2.0.0", "1.9.9", true)]
     [InlineData("1.1.30", null, true)]
     [InlineData("not-a-version", "1.0.0", false)]
-    public void IsNewerVersion_ComparesSemVer(string published, string? installed, bool expected) =>
-        Assert.Equal(expected, LocalServiceUpdatePolicy.IsNewerVersion(published, installed));
+    public void IsNewerVersion_ComparesSemVer(string published, string? installed, bool expected)
+    {
+        // Arrange
+        // Act
+        var isNewer = LocalServiceUpdatePolicy.IsNewerVersion(published, installed);
+
+        // Assert
+        Assert.Equal(expected, isNewer);
+    }
 
     [Fact]
     public void SelectOffer_Windows_WhenCatalogAhead()
     {
+        // Arrange
         var catalog = new HelpersCatalogResponse
         {
             Windows = new HelperCatalogEntryResponse
@@ -28,11 +36,13 @@ public class LocalServiceUpdatePolicyTests
             }
         };
 
+        // Act
         var offer = LocalServiceUpdatePolicy.SelectOffer(
             catalog,
             "1.1.30",
             DesktopUpdatePlatform.Windows);
 
+        // Assert
         Assert.NotNull(offer);
         Assert.Equal("1.1.31", offer!.Version);
         Assert.Equal("/api/installers/helpers/windows", offer.DownloadPath);
@@ -42,6 +52,7 @@ public class LocalServiceUpdatePolicyTests
     [Fact]
     public void SelectOffer_LinuxArm64_PicksMatchingRow()
     {
+        // Arrange
         var catalog = new HelpersCatalogResponse
         {
             Linux = new HelperCatalogEntryResponse
@@ -56,11 +67,13 @@ public class LocalServiceUpdatePolicyTests
             }
         };
 
+        // Act
         var offer = LocalServiceUpdatePolicy.SelectOffer(
             catalog,
             "1.0.0",
             DesktopUpdatePlatform.LinuxArm64);
 
+        // Assert
         Assert.NotNull(offer);
         Assert.Equal("1.2.3", offer!.Version);
         Assert.Contains("linux-arm64", offer.DownloadPath, StringComparison.Ordinal);
@@ -69,6 +82,7 @@ public class LocalServiceUpdatePolicyTests
     [Fact]
     public void SelectOffer_ReturnsNull_WhenInstalledCurrent()
     {
+        // Arrange
         var catalog = new HelpersCatalogResponse
         {
             Windows = new HelperCatalogEntryResponse
@@ -78,10 +92,14 @@ public class LocalServiceUpdatePolicyTests
             }
         };
 
-        Assert.Null(LocalServiceUpdatePolicy.SelectOffer(
+        // Act
+        var offer = LocalServiceUpdatePolicy.SelectOffer(
             catalog,
             "1.1.30",
-            DesktopUpdatePlatform.Windows));
+            DesktopUpdatePlatform.Windows);
+
+        // Assert
+        Assert.Null(offer);
     }
 
     [Theory]
@@ -91,17 +109,30 @@ public class LocalServiceUpdatePolicyTests
     [InlineData("https://other-host.example.test:5019", false)]
     [InlineData("not-a-url", false)]
     [InlineData(null, false)]
-    public void IsSameMachineHost_Loopback(string? url, bool expected) =>
-        Assert.Equal(expected, LocalServiceUpdatePolicy.IsSameMachineHost(url));
+    public void IsSameMachineHost_Loopback(string? url, bool expected)
+    {
+        // Arrange
+        // Act
+        var isSameMachine = LocalServiceUpdatePolicy.IsSameMachineHost(url);
+
+        // Assert
+        Assert.Equal(expected, isSameMachine);
+    }
 
     [Fact]
     public void IsAllowedApiDownloadUrl_RequiresConfiguredHost()
     {
-        Assert.True(LocalServiceUpdatePolicy.IsAllowedApiDownloadUrl(
+        // Arrange
+        // Act
+        var allowed = LocalServiceUpdatePolicy.IsAllowedApiDownloadUrl(
             "https://vardyparty.jonbreen.uk/api/installers/helpers/windows",
-            "https://vardyparty.jonbreen.uk"));
-        Assert.False(LocalServiceUpdatePolicy.IsAllowedApiDownloadUrl(
+            "https://vardyparty.jonbreen.uk");
+        var rejected = LocalServiceUpdatePolicy.IsAllowedApiDownloadUrl(
             "https://evil.example/api/installers/helpers/windows",
-            "https://vardyparty.jonbreen.uk"));
+            "https://vardyparty.jonbreen.uk");
+
+        // Assert
+        Assert.True(allowed);
+        Assert.False(rejected);
     }
 }

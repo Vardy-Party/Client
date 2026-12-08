@@ -89,14 +89,22 @@ public sealed partial class CatalogueTests
     [Fact]
     public void EveryRuleDefinedInTheSpecIsInTheCatalogue()
     {
+        // Arrange
+        // Act
         var missing = SpecRules.Except(CatalogueRules).Order().ToList();
+
+        // Assert
         Assert.True(missing.Count == 0, "spec rules missing from scenarios.json: " + string.Join(", ", missing));
     }
 
     [Fact]
     public void EveryCatalogueRuleIsDefinedInTheSpec_AndListedOnce()
     {
+        // Arrange
+        // Act
         var unknown = CatalogueRules.Except(SpecRules).Order().ToList();
+
+        // Assert
         Assert.True(unknown.Count == 0, "catalogue rules not defined in the spec: " + string.Join(", ", unknown));
         Assert.Equal(CatalogueRules.Count, CatalogueRules.Distinct().Count());
     }
@@ -104,18 +112,27 @@ public sealed partial class CatalogueTests
     [Fact]
     public void EveryRuleReferencedInTheSpecIsDefined()
     {
+        // Arrange
+        // Act
         var undefined = RuleReference().Matches(Spec).Select(m => m.Value).Distinct().Except(SpecRules).Order().ToList();
+
+        // Assert
         Assert.True(undefined.Count == 0, "spec references undefined rules: " + string.Join(", ", undefined));
     }
 
     [Fact]
     public void EveryScenarioRuleIsACatalogueRule()
     {
+        // Arrange
         var known = CatalogueRules.ToHashSet();
+
+        // Act
         foreach (var scenario in HarnessCatalogue.Json["scenarios"]!.AsArray())
         {
             var id = scenario!["id"]!.GetValue<string>();
             var rules = HarnessCatalogue.RulesOf(id);
+
+            // Assert
             Assert.True(rules.Count > 0, id + " names no rule");
             Assert.All(rules, r => Assert.True(known.Contains(r), id + " names unknown rule " + r));
             Assert.Contains(scenario["clients"]!.GetValue<string>(), HarnessCatalogue.Json["clients"]!.AsObject().Select(kv => kv.Key));
@@ -125,9 +142,13 @@ public sealed partial class CatalogueTests
     [Fact]
     public void EveryCatalogueScenarioIsImplemented_AndEveryImplementedScenarioIsCatalogued()
     {
-        var implemented = ImplementedScenarios().Select(s => s.Scenario).ToHashSet();
+        // Arrange
         var catalogued = HarnessCatalogue.Json["scenarios"]!.AsArray().Select(s => s!["id"]!.GetValue<string>()).ToHashSet();
 
+        // Act
+        var implemented = ImplementedScenarios().Select(s => s.Scenario).ToHashSet();
+
+        // Assert
         Assert.True(catalogued.SetEquals(implemented),
             "not implemented: " + string.Join(", ", catalogued.Except(implemented))
             + "; not catalogued: " + string.Join(", ", implemented.Except(catalogued)));
@@ -136,10 +157,14 @@ public sealed partial class CatalogueTests
     [Fact]
     public void EveryScenarioTestCarriesExactlyTheCatalogueRulesAsProtocolTraits()
     {
+        // Arrange
+        // Act
         foreach (var (scenario, method) in ImplementedScenarios())
         {
             var traits = TraitRules(method);
             var rules = HarnessCatalogue.RulesOf(scenario).ToHashSet();
+
+            // Assert
             Assert.True(traits.SetEquals(rules),
                 $"{scenario} ({method.Name}): traits [{string.Join(", ", traits.Order())}] vs catalogue [{string.Join(", ", rules.Order())}]");
         }
@@ -152,15 +177,26 @@ public sealed partial class CatalogueTests
     [InlineData(@"\b(?!(?:10|127|192\.0\.2|198\.51\.100|203\.0\.113|0)\.)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")]
     public void TheSpecIsPureProtocol(string forbidden)
     {
+        // Arrange
+        // Act
         var hits = Regex.Matches(Spec, forbidden).Select(m => m.Value).Distinct().ToList();
+
+        // Assert
         Assert.True(hits.Count == 0, "spec mentions: " + string.Join(", ", hits));
     }
 
     [Fact]
     public void TheCatalogueClientGroupsMatchTheHarnessPlatforms()
     {
+        // Arrange
         var clients = HarnessCatalogue.Json["clients"]!.AsObject();
-        Assert.Equal(HarnessCatalogue.ClientPlatforms, clients["all"]!.AsArray().Select(c => c!.GetValue<string>()));
-        Assert.Equal(HarnessCatalogue.FocusKeyedPlatforms, clients["focus-keyed"]!.AsArray().Select(c => c!.GetValue<string>()));
+
+        // Act
+        var all = clients["all"]!.AsArray().Select(c => c!.GetValue<string>());
+        var focusKeyed = clients["focus-keyed"]!.AsArray().Select(c => c!.GetValue<string>());
+
+        // Assert
+        Assert.Equal(HarnessCatalogue.ClientPlatforms, all);
+        Assert.Equal(HarnessCatalogue.FocusKeyedPlatforms, focusKeyed);
     }
 }

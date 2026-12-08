@@ -1,4 +1,6 @@
 ﻿using System;
+using AutoFixture;
+using VardyParty.TestSupport;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -22,6 +24,8 @@ namespace VardyParty.Hosting.Tests;
 
 public sealed class VpnExitProxyHardeningTests
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     [Fact]
     public async Task ExitProxy_WhenTheHandshakeStalls_ClosesTheConnectionAfterTheTimeout()
     {
@@ -352,9 +356,10 @@ public sealed class VpnExitProxyHardeningTests
 
     private static LocalServiceVpnProxyAuthenticator NewAuthenticator(StubHandler handler, TimeProvider time)
     {
-        var factory = new Mock<IHttpClientFactory>();
+        var fixture = AutoMoqFixture.Create();
+        var factory = fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, disposeHandler: false));
-        var directory = new Mock<IVpnDirectory>();
+        var directory = fixture.GetMock<IVpnDirectory>();
         directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
         return new LocalServiceVpnProxyAuthenticator(factory.Object, directory.Object, time);
     }

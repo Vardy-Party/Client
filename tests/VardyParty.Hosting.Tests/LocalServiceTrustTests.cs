@@ -1,3 +1,5 @@
+using AutoFixture;
+using VardyParty.TestSupport;
 using System;
 using System.Collections.Concurrent;
 using System.IO;
@@ -23,6 +25,8 @@ namespace VardyParty.Hosting.Tests;
 
 public sealed class LocalServiceTrustTests : IDisposable
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     private static readonly string PinA = new('a', 64);
     private static readonly string PinB = new('b', 64);
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "vardy-trust-tests", Guid.NewGuid().ToString("N"));
@@ -41,11 +45,17 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public void Trust_IsLearnedOnce_AndSurvivesARestart()
     {
+        // Arrange
         var store = new InMemoryLocalServiceTrustStore();
         var trust = new LocalServiceTrust(store);
 
-        Assert.True(trust.Trust(PinA, "box"));
-        Assert.False(trust.Trust(PinB, "other"));
+        // Act
+        var firstAccepted = trust.Trust(PinA, "box");
+        var secondAccepted = trust.Trust(PinB, "other");
+
+        // Assert
+        Assert.True(firstAccepted);
+        Assert.False(secondAccepted);
 
         Assert.Equal(PinA, trust.Pin?.Sha256);
         Assert.Equal(PinA, new LocalServiceTrust(store).Pin?.Sha256);
@@ -54,20 +64,26 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public void Trust_RejectsAValueThatIsNotAFingerprint()
     {
+        // Arrange
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
 
+        // Act
+        // Assert
         Assert.Throws<ArgumentException>(() => trust.Trust("not-a-fingerprint", null));
     }
 
     [Fact]
     public void Reset_IsTheOnlyWayThePinChanges()
     {
+        // Arrange
         var store = new InMemoryLocalServiceTrustStore();
         var trust = new LocalServiceTrust(store);
         trust.Trust(PinA, null);
 
+        // Act
         trust.Reset();
 
+        // Assert
         Assert.False(trust.IsPinned);
         Assert.Null(store.Load());
         Assert.True(trust.Trust(PinB, null));
@@ -77,26 +93,33 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public void ResetCount_CountsResetsOnly()
     {
+        // Arrange
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
 
+        // Act
         trust.Trust(PinA, null);
-        Assert.Equal(0, trust.ResetCount);
+        var countBeforeReset = trust.ResetCount;
         trust.Reset();
         trust.Reset();
 
+        // Assert
+        Assert.Equal(0, countBeforeReset);
         Assert.Equal(2, trust.ResetCount);
     }
 
     [Fact]
     public void FileStore_RoundTrips_AndForgets()
     {
+        // Arrange
         var path = Path.Combine(_directory, "pin.json");
         var store = new FileLocalServiceTrustStore(path);
         Assert.Null(store.Load());
 
+        // Act
         store.Save(new LocalServicePin(PinA, "box", DateTimeOffset.UnixEpoch));
         var loaded = new FileLocalServiceTrustStore(path).Load();
 
+        // Assert
         Assert.Equal(PinA, loaded?.Sha256);
         Assert.Equal("box", loaded?.InstanceId);
         store.Save(null);
@@ -106,15 +129,22 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public void FileStore_WhenTheFileIsCorrupt_StaysPinnedToNothing_SoEverythingIsRefused()
     {
+        // Arrange
         var path = Path.Combine(_directory, "pin.json");
         Directory.CreateDirectory(_directory);
         File.WriteAllText(path, "{ not json");
         var trust = new LocalServiceTrust(new FileLocalServiceTrustStore(path));
-
-        Assert.True(trust.IsPinned);
         using var cert = VpnExitTls.CreateSessionCertificate();
-        Assert.False(trust.Matches(cert));
-        Assert.False(trust.Trust(PinA, null));
+
+        // Act
+        var pinned = trust.IsPinned;
+        var matches = trust.Matches(cert);
+        var accepted = trust.Trust(PinA, null);
+
+        // Assert
+        Assert.True(pinned);
+        Assert.False(matches);
+        Assert.False(accepted);
     }
 
     [Theory]
@@ -137,21 +167,34 @@ public sealed class LocalServiceTrustTests : IDisposable
     [InlineData("api.example.com", false)]
     [InlineData("", false)]
     [InlineData(null, false)]
-    public void IsLanHost_OnlyAcceptsPrivateAddressLiterals(string? host, bool expected) =>
-        Assert.Equal(expected, LocalServiceTls.IsLanHost(host));
+    public void IsLanHost_OnlyAcceptsPrivateAddressLiterals(string? host, bool expected)
+    {
+        // Arrange
+        // Act
+        var isLan = LocalServiceTls.IsLanHost(host);
+
+        // Assert
+        Assert.Equal(expected, isLan);
+    }
 
     [Fact]
     public void IsLocalService_UsesTheRememberedHost_NotJustTheAddressRange()
     {
+        // Arrange
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
         const string global = "2001:db8::20";
         const string cgnat = "100.64.0.5";
 
-        Assert.False(LocalServiceTls.IsLocalService(trust, global));
-        Assert.True(LocalServiceTls.IsLocalService(trust, cgnat));
+        // Act
+        var globalBeforeRemember = LocalServiceTls.IsLocalService(trust, global);
+        var cgnatBeforeRemember = LocalServiceTls.IsLocalService(trust, cgnat);
 
         trust.RememberHost(global);
         trust.RememberHost($"[{global}]");
+
+        // Assert
+        Assert.False(globalBeforeRemember);
+        Assert.True(cgnatBeforeRemember);
 
         Assert.True(LocalServiceTls.IsLocalService(trust, global));
         Assert.True(LocalServiceTls.IsLocalService(trust, $"[{global}]"));
@@ -165,12 +208,15 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Https_WithTheRightPin_ReachesTheService_AndCarriesTheBearer()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: true);
         var trust = TrustFor(server.Sha256);
         using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust));
 
+        // Act
         using var response = await Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer");
 
+        // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("Authorization: Bearer secret-bearer", Assert.Single(server.Requests), StringComparison.OrdinalIgnoreCase);
     }
@@ -179,13 +225,16 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Https_WithTheWrongPin_IsRefused_AndNoCredentialReachesTheService()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: true);
         var trust = TrustFor(PinB);
         using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust));
 
+        // Act
         await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
             Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
+        // Assert
         Assert.Empty(server.Requests);
     }
 
@@ -193,13 +242,16 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Https_WithNoPinYet_IsRefused_ByChain_SoNothingIsSent()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: true);
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
         using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust));
 
+        // Act
         await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
             Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
+        // Assert
         Assert.Empty(server.Requests);
     }
 
@@ -207,14 +259,18 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Http_OnceAPinExists_IsRefusedBeforeAnythingIsSent()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: false);
         var trust = TrustFor(PinA);
         using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust));
 
+        // Act
         await Assert.ThrowsAsync<LocalServiceDowngradeException>(() =>
             Get(client, $"http://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
         await Task.Delay(100);
+
+        // Assert
         Assert.Equal(0, server.Connections);
         Assert.Empty(server.Requests);
         Assert.Equal(LocalServiceTls.DowngradeMessage, trust.LastRefusal);
@@ -224,14 +280,18 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Http_BeforeAnyPin_IsRefusedAndSendsNoBearer()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: false);
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
         using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust));
 
+        // Act
         await Assert.ThrowsAsync<LocalServiceDowngradeException>(() =>
             Get(client, $"http://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
         await Task.Delay(100);
+
+        // Assert
         Assert.Equal(0, server.Connections);
         Assert.Empty(server.Requests);
         Assert.False(trust.IsPinned);
@@ -242,6 +302,7 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-01")]
     public async Task Http_OnceAPinExists_IsRefusedForCgNatAndARememberedGlobalIpv6()
     {
+        // Arrange
         var trust = TrustFor(PinA);
         var reached = 0;
         var inner = new StubHandler(_ =>
@@ -251,6 +312,7 @@ public sealed class LocalServiceTrustTests : IDisposable
         });
         using var client = new HttpClient(LocalServiceHttp.Guard(trust, inner));
 
+        // Act
         await Assert.ThrowsAsync<LocalServiceDowngradeException>(() =>
             Get(client, "http://100.64.0.5:5019/vpn", "secret-bearer"));
 
@@ -258,6 +320,7 @@ public sealed class LocalServiceTrustTests : IDisposable
         await Assert.ThrowsAsync<LocalServiceDowngradeException>(() =>
             Get(client, "http://[2001:db8::20]:5019/vpn", "secret-bearer"));
 
+        // Assert
         Assert.Equal(0, reached);
         Assert.Equal(LocalServiceTls.DowngradeMessage, trust.LastRefusal);
     }
@@ -265,6 +328,7 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public async Task Http_ToAPublicHost_IsNotTheGuardsBusiness_EvenWhenPinned()
     {
+        // Arrange
         var trust = TrustFor(PinA);
         var reached = false;
         var inner = new StubHandler(_ =>
@@ -274,52 +338,64 @@ public sealed class LocalServiceTrustTests : IDisposable
         });
         using var client = new HttpClient(LocalServiceHttp.Guard(trust, inner));
 
+        // Act
         using var response = await client.GetAsync("http://example.com/x");
 
+        // Assert
         Assert.True(reached);
     }
 
     [Fact]
     public async Task DualStackHandler_WithTrust_RefusesAWrongCertificate_EvenWhenSslErrorsAreIgnored()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: true);
         var trust = TrustFor(PinB);
         using var client = new HttpClient(DualStackSocketsHttpHandler.Create(
             ignoreSslCertificateErrors: true, localServiceTrust: trust));
 
+        // Act
         await Assert.ThrowsAnyAsync<HttpRequestException>(() =>
             Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
+        // Assert
         Assert.Empty(server.Requests);
     }
 
     [Fact]
     public async Task DualStackHandler_WithTrust_AcceptsThePinnedCertificate()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: true);
         var trust = TrustFor(server.Sha256);
         using var client = new HttpClient(DualStackSocketsHttpHandler.Create(localServiceTrust: trust));
 
+        // Act
         using var response = await Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer");
 
+        // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
     [Fact]
     public async Task ProbeCertificate_ReturnsTheFingerprint_WithoutSendingAnyApplicationBytes()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: true);
 
+        // Act
         var presented = await LocalServiceTls.ProbeCertificateAsync("127.0.0.1", server.Port, CancellationToken.None);
-
-        Assert.Equal(server.Sha256, presented);
         await Task.Delay(100);
+
+        // Assert
+        Assert.Equal(server.Sha256, presented);
         Assert.Empty(server.Requests);
     }
 
     [Fact]
     public async Task CallbackFreeHandler_ReachesLocalServiceOverTlsWithThePinAsTheOnlyRoot()
     {
+        // Arrange
         // Android 8.1/9 path (dotnet/runtime#136456): no validation callback anywhere.
         using var certificate = LocalServiceCertificate();
         await using var server = TestServer.Start(certificate);
@@ -334,9 +410,11 @@ public sealed class LocalServiceTrustTests : IDisposable
             var trust = TrustFor(server.Sha256);
             using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust, callbackFree: true));
 
+            // Act
             using var first = await Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer");
             using var second = await Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer");
 
+            // Assert
             Assert.Equal(HttpStatusCode.OK, first.StatusCode);
             Assert.Equal(HttpStatusCode.OK, second.StatusCode);
             Assert.Equal(new Uri($"https://127.0.0.1:{server.Port}/vpn"), first.RequestMessage?.RequestUri);
@@ -354,6 +432,7 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public async Task CallbackFreeHandler_WhenTheCertificateIsNotThePin_SendsNothing()
     {
+        // Arrange
         using var certificate = LocalServiceCertificate();
         await using var server = TestServer.Start(certificate);
         LocalServiceTls.PlatformCertificateFetcher = (_, _, _) => Task.FromResult<byte[]?>(certificate.RawData);
@@ -361,9 +440,11 @@ public sealed class LocalServiceTrustTests : IDisposable
         {
             using var client = new HttpClient(LocalServiceHttp.CreateHandler(TrustFor(PinB), callbackFree: true));
 
+            // Act
             await Assert.ThrowsAnyAsync<Exception>(() =>
                 Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
+            // Assert
             Assert.Empty(server.Requests);
         }
         finally
@@ -376,6 +457,7 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-02")]
     public async Task CallbackFreeCarrier_SecuresTheWebSocketUpgradeWithThePin()
     {
+        // Arrange
         using var certificate = LocalServiceCertificate();
         await using var server = TestServer.Start(certificate);
         LocalServiceTls.PlatformCertificateFetcher = (_, _, _) => Task.FromResult<byte[]?>(certificate.RawData);
@@ -388,11 +470,13 @@ public sealed class LocalServiceTrustTests : IDisposable
                 });
             using var socket = new ClientWebSocket();
 
+            // Act
             // The test server answers 200, not 101: the upgrade is refused, but only after the
             // request crossed TLS (it is recorded), never as plain ws.
             await Assert.ThrowsAsync<WebSocketException>(() =>
                 socket.ConnectAsync(new Uri($"wss://127.0.0.1:{server.Port}/vpn/tunnel"), invoker, CancellationToken.None));
 
+            // Assert
             Assert.Single(server.Requests);
             Assert.StartsWith("GET /vpn/tunnel HTTP/1.1", server.Requests.Single(), StringComparison.Ordinal);
         }
@@ -405,13 +489,16 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public async Task CallbackFreeHandler_WithoutAPin_NeverConnects()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: false);
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
         using var client = new HttpClient(LocalServiceHttp.CreateHandler(trust, callbackFree: true));
 
+        // Act
         await Assert.ThrowsAsync<HttpRequestException>(() =>
             Get(client, $"https://127.0.0.1:{server.Port}/vpn", "secret-bearer"));
 
+        // Assert
         Assert.Equal(0, server.Connections);
     }
 
@@ -432,11 +519,14 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Fact]
     public async Task ProbeCertificate_WhenThePeerNeverAnswersTheHandshake_GivesUpAndReturnsNull()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: false);
 
+        // Act
         var presented = await LocalServiceTls.ProbeCertificateAsync("127.0.0.1", server.Port, CancellationToken.None)
             .WaitAsync(LocalServiceTls.ProbeTimeout + TimeSpan.FromSeconds(10));
 
+        // Assert
         Assert.Null(presented);
     }
 
@@ -444,13 +534,19 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-03")]
     public async Task ProxyAuthenticator_OverHttps_UsesThePin()
     {
+        // Arrange
         await using var server = TestServer.Start(tls: true);
         var good = NewAuthenticator(server.Port, TrustFor(server.Sha256));
         var bad = NewAuthenticator(server.Port, TrustFor(PinB));
 
-        Assert.True(await good.AcceptAsync("bearer-1", CancellationToken.None));
+        // Act
+        var goodAccepted = await good.AcceptAsync("bearer-1", CancellationToken.None);
         var requestsAfterGood = server.Requests.Count;
-        Assert.False(await bad.AcceptAsync("bearer-2", CancellationToken.None));
+        var badAccepted = await bad.AcceptAsync("bearer-2", CancellationToken.None);
+
+        // Assert
+        Assert.True(goodAccepted);
+        Assert.False(badAccepted);
 
         Assert.Equal(1, requestsAfterGood);
         Assert.Single(server.Requests);
@@ -460,11 +556,14 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-02")]
     public async Task Carrier_WhenPinned_RefusesAClearTextTunnel_BeforeConnecting()
     {
+        // Arrange
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var carrier = new VpnTunnelCarrier();
 
+        // Act
+        // Assert
         await Assert.ThrowsAsync<LocalServiceDowngradeException>(() => carrier.StartAsync(
             new VpnCarrierRequest(
                 new Uri($"ws://127.0.0.1:{port}/vpn/tunnel"),
@@ -484,6 +583,7 @@ public sealed class LocalServiceTrustTests : IDisposable
     [Trait("Protocol", "CLI-SEC-02")]
     public void Carrier_OverWss_AcceptsExactlyThePinnedCertificate()
     {
+        // Arrange
         using var pinned = VpnExitTls.CreateSessionCertificate();
         using var other = VpnExitTls.CreateSessionCertificate();
         using var socket = new ClientWebSocket();
@@ -500,6 +600,8 @@ public sealed class LocalServiceTrustTests : IDisposable
                 LocalServicePinSha256: VpnExitTls.Fingerprint(pinned)));
         var validate = socket.Options.RemoteCertificateValidationCallback;
 
+        // Act
+        // Assert
         Assert.NotNull(validate);
         Assert.True(validate!(this, pinned, null, SslPolicyErrors.RemoteCertificateChainErrors));
         Assert.False(validate(this, other, null, SslPolicyErrors.None));
@@ -526,10 +628,11 @@ public sealed class LocalServiceTrustTests : IDisposable
 
     private static LocalServiceVpnProxyAuthenticator NewAuthenticator(int port, ILocalServiceTrust trust)
     {
-        var factory = new Mock<IHttpClientFactory>();
+        var fixture = AutoMoqFixture.Create();
+        var factory = fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(It.IsAny<string>()))
             .Returns(() => new HttpClient(LocalServiceHttp.CreateHandler(trust)));
-        var directory = new Mock<IVpnDirectory>();
+        var directory = fixture.GetMock<IVpnDirectory>();
         directory.SetupGet(d => d.ServiceBaseUrl).Returns($"https://127.0.0.1:{port}");
         return new LocalServiceVpnProxyAuthenticator(factory.Object, directory.Object, new FakeTimeProvider());
     }

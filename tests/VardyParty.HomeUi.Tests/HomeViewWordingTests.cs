@@ -30,17 +30,21 @@ public sealed class HomeViewWordingTests
     [Trait("Protocol", "CLI-UI-01")]
     public void GuestComputeSwitch_SaysLocalService()
     {
+        // Arrange
+        var expected = "Text=\"Use another user's local-service\"";
+
         // Act
         var xaml = HomeViewXaml();
 
         // Assert
-        Assert.Contains("Text=\"Use another user's local-service\"", xaml, StringComparison.Ordinal);
+        Assert.Contains(expected, xaml, StringComparison.Ordinal);
     }
 
     [Fact]
     [Trait("Protocol", "CLI-UI-01")]
     public void NoLabel_SaysLocalDevice_OrNamesTheVpnProvider()
     {
+        // Arrange
         // Act
         var texts = Regex.Matches(HomeViewXaml(), "Text=\"([^\"{]*)\"").Select(m => m.Groups[1].Value).ToList();
 
