@@ -1041,4 +1041,34 @@ public sealed class V2HarvestSessionTests
         Assert.True(harvest.HasPlaylist);
         Assert.False(harvest.IsConfirmedEmpty);
     }
+
+    [Fact]
+    public async Task Retire_WakesAWaiter_WithNoAnswer_AndIsNeverConfirmedEmpty()
+    {
+        // Arrange - a chip the harvest has not sent yet, so the waiter would hold for it.
+        var harvest = new V2HarvestSession();
+        var waiting = harvest.WaitForAsync("Chip A", CancellationToken.None);
+
+        // Act
+        harvest.Retire();
+        var answer = await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Null(answer);
+        Assert.True(harvest.IsRetired);
+        Assert.False(harvest.IsConfirmedEmpty);
+        Assert.False(harvest.CanReuseFor(Page, Page));
+    }
+
+    [Fact]
+    public void WantsVpn_DefaultsToOn_AndIsKeptOnTheHarvest()
+    {
+        // Arrange & Act
+        var defaulted = new V2HarvestSession();
+        var direct = new V2HarvestSession { WantsVpn = false };
+
+        // Assert
+        Assert.True(defaulted.WantsVpn);
+        Assert.False(direct.WantsVpn);
+    }
 }

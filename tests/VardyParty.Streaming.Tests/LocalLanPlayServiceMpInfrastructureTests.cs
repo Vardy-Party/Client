@@ -1,6 +1,8 @@
 using System;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -341,6 +343,71 @@ public class LocalLanPlayServiceV2InfrastructureTests
         Assert.Equal(1, counts.Mp);
     }
 
+    [Fact]
+    public async Task HarvestStartedWithVpnOn_InFlightWaiterIsNotHandedChips_WhenTheRouteFlips()
+    {
+        // Arrange - the first POST /mp lists its chip and then stalls on the wire. The route flips
+        // while a waiter is parked on that harvest; the second POST answers under the new route.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var stalled = new Pipe();
+        var posted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var service = CreateService(
+            async (_, _) =>
+            {
+                if (Interlocked.Increment(ref calls) > 1)
+                    return Ndjson(HttpStatusCode.OK,
+                        """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                        """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/direct.m3u8"}""",
+                        """{"type":"done"}""");
+
+                await WriteLineAsync(stalled.Writer,
+                    """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""");
+                posted.TrySetResult();
+                return StreamedNdjson(stalled.Reader);
+            },
+            out var counts,
+            connection: connection);
+        var waiter = ResolveMp(service, chip: "Chip A");
+        await posted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Act
+        connection.WantsVpn = false;
+        var answer = await waiter.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert - the VPN-route chip is never handed over; the call POSTed again under direct.
+        Assert.Equal("https://cdn.example.test/direct.m3u8", answer?.Url);
+        Assert.Equal(2, counts.Mp);
+    }
+
+    [Fact]
+    public async Task WaitForV2HarvestChangeAsync_WakesWhenTheVpnRouteFlips()
+    {
+        // Arrange - a running harvest that has said nothing yet.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var stalled = new Pipe();
+        var posted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = CreateService(
+            (_, _) =>
+            {
+                posted.TrySetResult();
+                return Task.FromResult(StreamedNdjson(stalled.Reader));
+            },
+            out _,
+            connection: connection);
+        _ = ResolveMp(service);
+        await posted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var changed = service.WaitForV2HarvestChangeAsync(CancellationToken.None);
+
+        // Act
+        connection.WantsVpn = false;
+
+        // Assert - the change wait wakes on the flip alone; no chip has arrived.
+        await changed.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private static Task<M3U8Response?> ResolveMp(LocalLanPlayService service, string page = Page, string? chip = null)
         => service.ResolveM3U8UrlAsync(page, playerStreamName: chip, resolutionStrategy: "v2", source: "mp", CancellationToken.None);
 
@@ -397,6 +464,20 @@ public class LocalLanPlayServiceV2InfrastructureTests
         service.EndpointsForTests.Remember(Endpoint, DateTimeOffset.UtcNow);
         return service;
     }
+
+    private static async Task WriteLineAsync(PipeWriter writer, string line)
+    {
+        await writer.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"));
+    }
+
+    private static HttpResponseMessage StreamedNdjson(PipeReader reader) =>
+        new(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(reader.AsStream())
+            {
+                Headers = { ContentType = MediaTypeHeaderValue.Parse(V2Ndjson.ContentType) },
+            },
+        };
 
     private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };

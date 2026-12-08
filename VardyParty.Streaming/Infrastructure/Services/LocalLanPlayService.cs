@@ -635,14 +635,21 @@ public class LocalLanPlayService(
     public Task WaitForV2HarvestChangeAsync(CancellationToken cancellationToken)
     {
         Task changed;
+        Task routeChanged;
         lock (_mpHarvestGate)
         {
+            // Captured before the route check, so a flip after this point wakes the waiter.
+            routeChanged = RouteChangeOrNever();
+            // A flip that already happened retires the harvest; the caller wakes and asks again.
+            if (RetireHarvestIfRouteChangedLocked())
+                return Task.CompletedTask;
+
             changed = _mpHarvest is { } harvest
                 ? Task.WhenAny(harvest.Changed, _mpHarvestStarted.Task)
                 : _mpHarvestStarted.Task;
         }
 
-        return changed.WaitAsync(cancellationToken);
+        return Task.WhenAny(changed, routeChanged).WaitAsync(cancellationToken);
     }
 
     /// <summary>Test seam: mark a resolve key slow, as our own <c>/play</c> timeout does.</summary>
@@ -982,7 +989,7 @@ public class LocalLanPlayService(
     {
         if (TryReuseV2Harvest(streamUrl) is { } running)
         {
-            return await HandOverAsync(running, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+            return await HandOverAsync(baseUrl, running, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
 
         // One POST /mp at LocalService at a time; the gate is released when that
@@ -1017,10 +1024,12 @@ public class LocalLanPlayService(
                 // Rule 7: while a stream plays with no backup (BackupWanted), playlist-only
                 // chips are handed over at once instead of after ProbeReadyWait.
                 var throttle = raceThrottle;
-                harvest = new V2HarvestSession(Time, handOverPlaylistOnlyNow: () => throttle?.BackupWanted == true);
+                harvest = new V2HarvestSession(Time, handOverPlaylistOnlyNow: () => throttle?.BackupWanted == true)
+                {
+                    WantsVpn = CurrentWantsVpn,
+                };
                 harvestCts = new CancellationTokenSource();
                 _mpHarvest = harvest;
-                _mp.HarvestWantsVpn = CurrentWantsVpn;
                 _mpHarvestPage = streamUrl;
                 _mpHarvestCts = harvestCts;
                 started = _mpHarvestStarted;
@@ -1036,12 +1045,12 @@ public class LocalLanPlayService(
             _mpPostGate.Release();
             if (reused is null)
                 throw V2DisabledException();
-            return await HandOverAsync(reused, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+            return await HandOverAsync(baseUrl, reused, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
 
         started!.TrySetResult();
         _ = ReadV2HarvestAsync(baseUrl, streamUrl, playerStreamName, harvest, harvestCts!, slot);
-        return await HandOverAsync(harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+        return await HandOverAsync(baseUrl, harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1051,12 +1060,34 @@ public class LocalLanPlayService(
     /// bare <c>null</c>, so the resolver can tell it from a transient miss.
     /// </summary>
     private async Task<M3U8Response?> HandOverAsync(
+        string baseUrl,
         V2HarvestSession harvest,
         string streamUrl,
         string? label,
         CancellationToken cancellationToken)
     {
-        var response = await harvest.WaitForAsync(label, cancellationToken).ConfigureAwait(false);
+        // A route flip wakes this waiter too: a harvest started under the other route is never handed
+        // over (its chips and playlists are bound to that route), so the call POSTs afresh instead.
+        M3U8Response? response;
+        try
+        {
+            if (IsStaleRoute(harvest))
+                return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+
+            var routeChanged = RouteChangeOrNever();
+            var waiting = harvest.WaitForAsync(label, cancellationToken);
+            await Task.WhenAny(waiting, routeChanged).ConfigureAwait(false);
+            if (IsStaleRoute(harvest))
+                return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+
+            response = await waiting.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && IsStaleRoute(harvest))
+        {
+            // The harvest was cancelled by the route retirement, not by the caller.
+            return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+        }
+
         if (response is null && harvest.IsConfirmedEmpty)
         {
             logger.LogInformation(
@@ -1125,25 +1156,59 @@ public class LocalLanPlayService(
     /// </summary>
     private bool CurrentWantsVpn => connection?.WantsVpn != false;
 
+    /// <summary>Never completes: the route signal when there is no connection (the route cannot change).</summary>
+    private static readonly Task NeverRouteChanges = new TaskCompletionSource().Task;
+
+    private Task RouteChangeOrNever() => connection?.RouteChanged ?? NeverRouteChanges;
+
     /// <summary>
-    /// A harvest's segment tokens are bound to the exit it was started under (the tunnel IP when
-    /// the VPN was on), so a direct fetch of its chips gets 471. When the VPN route has changed
-    /// since the harvest started, retire it (no stale chips, playlists or replays are served) and
-    /// let the next call POST afresh. Nothing is marked dead. Caller holds the harvest gate.
+    /// A harvest answers only for the route it started under: its segment tokens are bound to the
+    /// exit (the tunnel IP when the VPN was on), so a direct fetch of its chips gets 471. A retired
+    /// harvest, or one whose route no longer matches, must not answer anyone.
     /// </summary>
-    private void RetireHarvestIfRouteChangedLocked()
+    private bool IsStaleRoute(V2HarvestSession harvest) =>
+        harvest.IsRetired || harvest.WantsVpn != CurrentWantsVpn;
+
+    /// <summary>
+    /// When the VPN route has changed since the harvest started, retire it (no stale chips,
+    /// playlists or replays are served) and let the next call POST afresh. Nothing is marked dead.
+    /// Caller holds the harvest gate. Returns true when a harvest was retired.
+    /// </summary>
+    private bool RetireHarvestIfRouteChangedLocked()
     {
-        if (_mpHarvest is null || _mp.HarvestWantsVpn == CurrentWantsVpn)
-            return;
+        if (_mpHarvest is not { } harvest || harvest.WantsVpn == CurrentWantsVpn)
+            return false;
 
         var cts = _mpHarvestCts;
         logger.LogInformation(
             "[LocalLanPlay] VPN route changed (was {Was}, now {Now}); dropping the harvest started under the old route",
-            _mp.HarvestWantsVpn ? "vpn" : "direct", CurrentWantsVpn ? "vpn" : "direct");
+            harvest.WantsVpn ? "vpn" : "direct", CurrentWantsVpn ? "vpn" : "direct");
         _mpHarvest = null;
         _mpHarvestPage = null;
         _mpHarvestCts = null;
+        harvest.Retire();
         try { cts?.Cancel(); } catch (ObjectDisposedException) { }
+        return true;
+    }
+
+    /// <summary>
+    /// A waiter whose harvest went stale under a route flip asks again: the caller retires the
+    /// harvest (if it is still the current one) and runs the call afresh under the current route.
+    /// </summary>
+    private async Task<M3U8Response?> ReissueAfterRouteChangeAsync(
+        string baseUrl,
+        V2HarvestSession harvest,
+        string streamUrl,
+        string? label,
+        CancellationToken cancellationToken)
+    {
+        lock (_mpHarvestGate)
+            RetireHarvestIfRouteChangedLocked();
+        harvest.Retire();
+        logger.LogInformation(
+            "[LocalLanPlay] VPN route changed while waiting on {StreamUrl}; asking again under the current route",
+            ProbeTimingLog.Host(streamUrl));
+        return await CallV2EndpointCoreAsync(baseUrl, streamUrl, label, cancellationToken).ConfigureAwait(false);
     }
 
     private V2HarvestSession? TryReuseV2Harvest(string streamUrl)

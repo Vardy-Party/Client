@@ -66,6 +66,7 @@ public sealed class V2HarvestSession
     private ITimer? _stallTimer;
     private volatile bool _done;
     private volatile bool _cancelled;
+    private volatile bool _retired;
     private bool _legacy;
     private readonly bool _chipListSeed;
     private readonly Func<bool>? _handOverPlaylistOnlyNow;
@@ -151,16 +152,26 @@ public sealed class V2HarvestSession
 
     public bool IsCancelled => _cancelled;
 
+    /// <summary>
+    /// Whether the VPN was on for this device when the harvest started. Its segment tokens are
+    /// bound to that route, so the harvest answers only while the route still matches.
+    /// </summary>
+    public bool WantsVpn { get; init; } = true;
+
+    /// <summary>True once <see cref="Retire"/> has dropped this harvest for a VPN route change.</summary>
+    public bool IsRetired => _retired;
+
     public bool HasPlaylist => _byLabel.Values.Any(r => !string.IsNullOrWhiteSpace(r.Url));
 
     /// <summary>
     /// Keep one Chrome harvest for the same page while it is still running, already
     /// has a playlist, or finished fault-free less than <see cref="VerdictMemory"/>
     /// ago (its chips are verdicts: no re-POST per chip). An older completed miss must
-    /// not block the next tap.
+    /// not block the next tap. A retired harvest is never reused.
     /// </summary>
     public bool CanReuseFor(string? page, string streamUrl) =>
         !_cancelled
+        && !_retired
         && string.Equals(page, streamUrl, StringComparison.OrdinalIgnoreCase)
         && (!IsCompleted || (HasPlaylist && (_fault is null || WithinVerdictMemory)) || AnswersFromVerdicts);
 
@@ -416,6 +427,10 @@ public sealed class V2HarvestSession
         var joinedAt = _time.GetUtcNow();
         while (true)
         {
+            // A retired harvest answers nobody: the caller sees no playlist (never a verdict)
+            // and asks again under the current route.
+            if (_retired)
+                return null;
             var changed = Changed;
             ThrowIfCancelled(cancellationToken);
 
@@ -502,6 +517,17 @@ public sealed class V2HarvestSession
                 // Deadline reached: the loop answers with what the harvest has.
             }
         }
+    }
+
+    /// <summary>
+    /// The VPN route changed under this harvest: it no longer answers anyone. Its waiters wake
+    /// and get <c>null</c> (not <see cref="IsConfirmedEmpty"/>), and the next call POSTs afresh.
+    /// Nothing is marked dead.
+    /// </summary>
+    public void Retire()
+    {
+        _retired = true;
+        Signal();
     }
 
     /// <summary>
