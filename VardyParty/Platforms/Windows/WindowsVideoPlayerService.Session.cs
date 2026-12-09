@@ -131,6 +131,33 @@ namespace VardyParty.Platforms.Windows
             private TypedEventHandler<MediaPlaybackSession, object>? naturalVideoSizeChangedHandler;
             private TypedEventHandler<MediaPlaybackSession, object>? positionChangedHandler;
             private TypedEventHandler<MediaPlayer, object>? mediaEndedHandler;
+            /// <summary>
+            /// Hides or restores the stock <c>MediaTransportControls</c>, which show their own
+            /// error panel on any <c>MediaFailed</c>. Opacity and hit-testing only: the control
+            /// stays in the tree, so no state is lost.
+            /// </summary>
+            private void SuppressNativeTransportControls(bool suppressed)
+            {
+                MainThread.BeginInvokeOnMainThread(() =>
+                {
+                    try
+                    {
+                        var controls = mediaPlayerElement?.TransportControls;
+                        if (controls is null)
+                        {
+                            return;
+                        }
+
+                        controls.Opacity = suppressed ? 0 : 1;
+                        controls.IsHitTestVisible = !suppressed;
+                    }
+                    catch (Exception ex)
+                    {
+                        _host._logger.LogDebug(ex, "Could not change native transport controls visibility");
+                    }
+                });
+            }
+
             private TypedEventHandler<MediaPlayer, MediaPlayerFailedEventArgs>? mediaFailedHandler;
             private bool suppressIndexDrivenSwitch;
             /// <summary>True from switch status until the new attach finishes — video-info hides telemetry/URLs.</summary>
@@ -651,7 +678,11 @@ namespace VardyParty.Platforms.Windows
 
                             var errMsg = e?.ErrorMessage;
                             var ext = string.Empty;
-                            try { ext = e?.ExtendedErrorCode?.Message ?? string.Empty; } catch (Exception ex) { _host._logger.LogWarning(ex, "Failed to read extended media error"); }
+                            var extHResult = 0;
+                            try { ext = e?.ExtendedErrorCode?.Message ?? string.Empty; extHResult = e?.ExtendedErrorCode?.HResult ?? 0; } catch (Exception ex) { _host._logger.LogWarning(ex, "Failed to read extended media error"); }
+                            _host._logger.LogWarning(
+                                "MediaFailed: error={Error} message={Message} extended={Extended} hresult=0x{HResult:X8} lastDownloadStatus={Status} recoverable={Recoverable} generation={Generation}",
+                                e?.Error, errMsg, ext, extHResult, lastDownloadFailureStatus, IsRecoverableMediaFailure(e), session.Snapshot.AttachGeneration);
                             var detail = PlaybackPolicy.FormatWindowsMediaFailedMessage(
                                 isSourceNotSupported: e?.Error == MediaPlayerError.SourceNotSupported,
                                 errorMessage: errMsg,
@@ -666,6 +697,11 @@ namespace VardyParty.Platforms.Windows
                                 detail = $"{PlaybackPolicy.RefusedDownloadReason(refusedStatus)}: {detail}";
                             detail = PlaybackPolicy.ResolvePlayerErrorAfterPlaylistGiveUp(detail, playlistReloadSession);
                             CancelReadyWatchdog();
+                            // The stock transport controls draw their own "Error: ..." panel for
+                            // every MediaFailed, including the first-attach 403 that the engine
+                            // answers with one fresh resolve. Hide it; the app chrome states the
+                            // outcome (Recovering, Switching or Error) and playback shows it again.
+                            SuppressNativeTransportControls(true);
                             engine.Raise(MediaEngineEvent.Error(session.Snapshot.AttachGeneration, detail));
                         }
                         catch (Exception ex)
@@ -679,7 +715,10 @@ namespace VardyParty.Platforms.Windows
                     playbackStateChangedHandler = (playbackSession, _) =>
                     {
                         if (playbackSession.PlaybackState == MediaPlaybackState.Playing)
+                        {
+                            SuppressNativeTransportControls(false);
                             RaiseReadyIfPending();
+                        }
                         var isBuffering = playbackSession.PlaybackState == MediaPlaybackState.Buffering;
                         _host.BufferingStateChanged?.Invoke(_host, isBuffering);
                         engine.Raise(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, isBuffering));

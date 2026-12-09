@@ -60,6 +60,7 @@ internal sealed class WindowsFullScreenRestorer
         // Record the state now in case a change event has not arrived yet.
         Observe();
         var leaving = IsFullScreen;
+        WindowsEventLogger.Info("FullScreenRestore", $"toggle leaving={leaving} bounds={CurrentBounds()} mode={CurrentMode()}");
         // Default re-applies the window's own OverlappedPresenter (not a fresh one), so a
         // maximized window can go full screen directly - no Restore() first.
         _window.SetPresenter(leaving
@@ -105,6 +106,7 @@ internal sealed class WindowsFullScreenRestorer
     {
         if (_tracker.Pending is not { } plan || IsFullScreen) return;
         _applying = true;
+        WindowsEventLogger.Info("FullScreenRestore", $"apply bounds={plan.Bounds} maximize={plan.Maximize} current={CurrentBounds()} mode={CurrentMode()}");
         try
         {
             if (_window.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } maximized)
@@ -173,6 +175,7 @@ internal sealed class WindowsFullScreenRestorer
             try
             {
                 Observe();
+                WindowsEventLogger.Info("FullScreenRestore", $"verify step={_verifyStep} current={CurrentBounds()} mode={CurrentMode()} pending={_tracker.Pending?.Bounds}/{_tracker.Pending?.Maximize}");
                 // Pending cleared → restore stuck or nothing to do. Still FullScreen →
                 // presenter lag; keep the backoff chain going.
                 if (_tracker.Pending is null && !IsFullScreen)

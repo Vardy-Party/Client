@@ -117,6 +117,82 @@ public static class LocalServicePlayFailure
         return false;
     }
 
+    /// <summary>
+    /// A one-line account of a failed <c>GET /play</c> body for the log: the error, the worst
+    /// failed hosts (with their Chromium errors) and how far the scrape got (frames seen, play
+    /// controls clicked). The raw body is megabytes of network trace and is cut off before the
+    /// part that explains the failure. Logging only: it never decides CDN-unreachable.
+    /// </summary>
+    public static string Describe(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return "(empty body)";
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return Truncate(body);
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return Truncate(body);
+
+            var parts = new List<string> { Truncate(GetString(root, "error") ?? "(no error text)") };
+            if (!TryGetProperty(root, "diagnostics", out var diagnostics) || diagnostics.ValueKind != JsonValueKind.Object)
+                return string.Join("; ", parts);
+
+            if (TryGetProperty(diagnostics, "frameUrls", out var frames) && frames.ValueKind == JsonValueKind.Array)
+                parts.Add($"frames={frames.GetArrayLength()}");
+
+            if (TryGetProperty(diagnostics, "selectorClicks", out var clicks) && clicks.ValueKind == JsonValueKind.Array)
+            {
+                var clicked = clicks.EnumerateArray().Count(c =>
+                    c.ValueKind == JsonValueKind.Object
+                    && TryGetProperty(c, "clicked", out var ok)
+                    && ok.ValueKind == JsonValueKind.True);
+                parts.Add($"clicked={clicked}/{clicks.GetArrayLength()}");
+            }
+
+            if (TryGetProperty(diagnostics, "failedRequestHosts", out var hosts) && hosts.ValueKind == JsonValueKind.Array)
+            {
+                var described = new List<string>();
+                foreach (var host in hosts.EnumerateArray().Take(4))
+                {
+                    if (host.ValueKind != JsonValueKind.Object)
+                        continue;
+
+                    var name = GetString(host, "host") ?? "(unknown host)";
+                    var media = TryGetProperty(host, "mediaLike", out var m) && m.ValueKind == JsonValueKind.True ? " media" : "";
+                    var errors = new List<string>();
+                    if (TryGetProperty(host, "errors", out var errorList) && errorList.ValueKind == JsonValueKind.Array)
+                    {
+                        errors.AddRange(errorList.EnumerateArray()
+                            .Where(e => e.ValueKind == JsonValueKind.String)
+                            .Select(e => e.GetString()!)
+                            .Distinct()
+                            .Take(2));
+                    }
+
+                    var pending = TryGetProperty(host, "pending", out var pv) && pv.ValueKind == JsonValueKind.Number && pv.TryGetInt32(out var n) ? n : 0;
+                    var detail = string.Join(", ", errors.Concat(pending > 0 ? [$"{pending} pending"] : []));
+                    described.Add(detail.Length == 0 ? $"{name}{media}" : $"{name}{media} [{detail}]");
+                }
+
+                if (described.Count > 0)
+                    parts.Add("failed hosts: " + string.Join(" | ", described));
+            }
+
+            return string.Join("; ", parts);
+        }
+    }
+
     private static string Truncate(string text) => text.Length <= 200 ? text : text[..200];
 
     private static string? GetString(JsonElement element, string name) =>

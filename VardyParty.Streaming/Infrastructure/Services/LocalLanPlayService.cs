@@ -1547,8 +1547,8 @@ public class LocalLanPlayService(
                 else
                 {
                     logger.LogWarning(
-                        "[LocalLanPlay] GET /play returned {StatusCode} for {StreamUrl}: {Body}",
-                        response.StatusCode, streamUrl, json);
+                        "[LocalLanPlay] GET /play returned {StatusCode} for {StreamUrl}: {Failure}",
+                        response.StatusCode, streamUrl, LocalServicePlayFailure.Describe(json));
                 }
 
                 return null;
