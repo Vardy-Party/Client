@@ -437,6 +437,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
         var task = Task.Run(
             async () =>
             {
+                using var work = VardyParty.Kernel.WorkActivity.Begin("relay");
                 try
                 {
                     await OpenAndRelayAsync(socket, send, request, links, pendingOpens, id, host, port, cancellationToken)

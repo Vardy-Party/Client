@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using VardyParty.Catalog;
 using VardyParty.Kernel;
 using VardyParty.LocalService.V1;
@@ -53,7 +54,17 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<ISessionIdProvider, SessionIdProvider>();
         services.AddSingleton<SelectionState>();
         services.AddSingleton<ILocalLanServiceAvailabilityMonitor, LocalLanServiceAvailabilityMonitor>();
-        services.AddSingleton<IStreamResolver, StreamResolver>();
+        services.AddSingleton<IStreamResolver>(sp =>
+        {
+            // The first resolver use at startup installs the playback diagnostics log
+            // (what the device was doing when a stream stalled). The engines have no
+            // service provider, so they report to this one shared sampler.
+            PlaybackDiagnosticsSampler.Shared ??= new PlaybackDiagnosticsSampler(
+                message => sp.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>()
+                    .CreateLogger("PlaybackDiagnostics")
+                    .LogInformation("{Message}", message));
+            return ActivatorUtilities.CreateInstance<StreamResolver>(sp);
+        });
         services.AddSingleton<IPlaylistReloadRecoveryStrategy>(sp =>
         {
             string? name = null;

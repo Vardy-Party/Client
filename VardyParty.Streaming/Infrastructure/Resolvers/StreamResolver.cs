@@ -308,7 +308,9 @@ public class StreamResolver(
                 ("page", ProbeTimingLog.Host(stream.Url)),
                 ("fb_active", activeFb),
                 ("mp_active", activeMp));
+            var work = WorkActivity.Begin(isMp ? "resolve-mp" : "resolve-fb");
             var task = isMp ? ResolveAndTestStreamAsync(stream, cancellationToken) : StartFbAsync(stream);
+            _ = task.ContinueWith(static (_, state) => ((IDisposable)state!).Dispose(), work, TaskScheduler.Default);
             grantedAt[task] = grantMs;
             inFlight.Add((task, isMp));
         }

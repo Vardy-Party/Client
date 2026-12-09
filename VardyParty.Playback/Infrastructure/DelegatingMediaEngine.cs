@@ -28,5 +28,17 @@ public sealed class DelegatingMediaEngine : IMediaEngine
     public PlaybackMetrics? GetCurrentMetrics() => MetricsHandler?.Invoke();
 
     public void Raise(MediaEngineEvent engineEvent)
-        => EngineEvent?.Invoke(this, engineEvent);
+    {
+        // Measure only; a diagnostics fault must never reach the player.
+        try
+        {
+            PlaybackDiagnosticsSampler.Shared?.OnEngineEvent(engineEvent);
+        }
+        catch (Exception)
+        {
+            // Ignored on purpose.
+        }
+
+        EngineEvent?.Invoke(this, engineEvent);
+    }
 }
