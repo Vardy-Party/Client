@@ -65,51 +65,24 @@ public static class LocalServicePlayFailure
             var error = GetString(root, "error");
             if (CdnReachabilityPolicy.IsChromiumCdnUnreachable(error))
             {
-                reason = Truncate(error!);
+                reason = Safe(error!);
                 return true;
             }
 
-            if (TryGetProperty(root, "diagnostics", out var diagnostics)
-                && diagnostics.ValueKind == JsonValueKind.Object
-                && TryGetProperty(diagnostics, "failedRequestHosts", out var hosts)
-                && hosts.ValueKind == JsonValueKind.Array)
+            foreach (var host in ReadHosts(root).Where(h => h.MediaLike))
             {
-                foreach (var host in hosts.EnumerateArray())
+                var connectError = host.Errors.FirstOrDefault(CdnReachabilityPolicy.IsChromiumCdnUnreachable);
+                if (connectError != null)
                 {
-                    if (host.ValueKind != JsonValueKind.Object)
-                        continue;
-                    if (!TryGetProperty(host, "mediaLike", out var mediaLike) || mediaLike.ValueKind != JsonValueKind.True)
-                        continue;
+                    reason = Safe($"{host.Host}: {connectError}");
+                    return true;
+                }
 
-                    var errors = new List<string>();
-                    if (TryGetProperty(host, "errors", out var errorList) && errorList.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var item in errorList.EnumerateArray())
-                        {
-                            if (item.ValueKind == JsonValueKind.String && item.GetString() is { } text)
-                                errors.Add(text);
-                        }
-                    }
-
-                    var hostName = GetString(host, "host") ?? "(unknown host)";
-                    var connectError = errors.FirstOrDefault(CdnReachabilityPolicy.IsChromiumCdnUnreachable);
-                    if (connectError != null)
-                    {
-                        reason = $"{hostName}: {connectError}";
-                        return true;
-                    }
-
-                    var pending = TryGetProperty(host, "pending", out var pendingValue)
-                                  && pendingValue.ValueKind == JsonValueKind.Number
-                                  && pendingValue.TryGetInt32(out var count)
-                        ? count
-                        : 0;
-                    var dnsFailure = errors.Any(e => e.Contains("ERR_NAME_NOT_RESOLVED", StringComparison.OrdinalIgnoreCase));
-                    if (pending > 0 && !dnsFailure)
-                    {
-                        reason = $"{hostName}: {pending} media request(s) never answered";
-                        return true;
-                    }
+                var dnsFailure = host.Errors.Any(e => e.Contains("ERR_NAME_NOT_RESOLVED", StringComparison.OrdinalIgnoreCase));
+                if (host.Pending > 0 && !dnsFailure)
+                {
+                    reason = Safe($"{host.Host}: {host.Pending} media request(s) never answered");
+                    return true;
                 }
             }
         }
@@ -121,7 +94,9 @@ public static class LocalServicePlayFailure
     /// A one-line account of a failed <c>GET /play</c> body for the log: the error, the worst
     /// failed hosts (with their Chromium errors) and how far the scrape got (frames seen, play
     /// controls clicked). The raw body is megabytes of network trace and is cut off before the
-    /// part that explains the failure. Logging only: it never decides CDN-unreachable.
+    /// part that explains the failure. Logging only: it never decides CDN-unreachable. Any URL
+    /// in the text is cut down to scheme and host (<see cref="LogRedaction"/>), because a
+    /// playlist or segment URL carries the stream token.
     /// </summary>
     public static string Describe(string? body)
     {
@@ -135,16 +110,16 @@ public static class LocalServicePlayFailure
         }
         catch (JsonException)
         {
-            return Truncate(body);
+            return Safe(body);
         }
 
         using (doc)
         {
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
-                return Truncate(body);
+                return Safe(body);
 
-            var parts = new List<string> { Truncate(GetString(root, "error") ?? "(no error text)") };
+            var parts = new List<string> { Safe(GetString(root, "error") ?? "(no error text)") };
             if (!TryGetProperty(root, "diagnostics", out var diagnostics) || diagnostics.ValueKind != JsonValueKind.Object)
                 return string.Join("; ", parts);
 
@@ -160,40 +135,68 @@ public static class LocalServicePlayFailure
                 parts.Add($"clicked={clicked}/{clicks.GetArrayLength()}");
             }
 
-            if (TryGetProperty(diagnostics, "failedRequestHosts", out var hosts) && hosts.ValueKind == JsonValueKind.Array)
+            var described = new List<string>();
+            foreach (var host in ReadHosts(root).Take(4))
             {
-                var described = new List<string>();
-                foreach (var host in hosts.EnumerateArray().Take(4))
-                {
-                    if (host.ValueKind != JsonValueKind.Object)
-                        continue;
-
-                    var name = GetString(host, "host") ?? "(unknown host)";
-                    var media = TryGetProperty(host, "mediaLike", out var m) && m.ValueKind == JsonValueKind.True ? " media" : "";
-                    var errors = new List<string>();
-                    if (TryGetProperty(host, "errors", out var errorList) && errorList.ValueKind == JsonValueKind.Array)
-                    {
-                        errors.AddRange(errorList.EnumerateArray()
-                            .Where(e => e.ValueKind == JsonValueKind.String)
-                            .Select(e => e.GetString()!)
-                            .Distinct()
-                            .Take(2));
-                    }
-
-                    var pending = TryGetProperty(host, "pending", out var pv) && pv.ValueKind == JsonValueKind.Number && pv.TryGetInt32(out var n) ? n : 0;
-                    var detail = string.Join(", ", errors.Concat(pending > 0 ? [$"{pending} pending"] : []));
-                    described.Add(detail.Length == 0 ? $"{name}{media}" : $"{name}{media} [{detail}]");
-                }
-
-                if (described.Count > 0)
-                    parts.Add("failed hosts: " + string.Join(" | ", described));
+                var media = host.MediaLike ? " media" : "";
+                var detail = string.Join(", ", host.Errors.Distinct().Take(2)
+                    .Concat(host.Pending > 0 ? [$"{host.Pending} pending"] : []));
+                described.Add(detail.Length == 0 ? $"{host.Host}{media}" : $"{host.Host}{media} [{detail}]");
             }
+
+            if (described.Count > 0)
+                parts.Add("failed hosts: " + Safe(string.Join(" | ", described)));
 
             return string.Join("; ", parts);
         }
     }
 
-    private static string Truncate(string text) => text.Length <= 200 ? text : text[..200];
+    /// <summary>One entry of <c>diagnostics.failedRequestHosts</c>, read once for both the verdict and the log.</summary>
+    private sealed record FailedHost(string Host, bool MediaLike, IReadOnlyList<string> Errors, int Pending);
+
+    /// <summary>The object entries of <c>diagnostics.failedRequestHosts</c>; none when the body has no such list.</summary>
+    private static IReadOnlyList<FailedHost> ReadHosts(JsonElement root)
+    {
+        if (!TryGetProperty(root, "diagnostics", out var diagnostics)
+            || diagnostics.ValueKind != JsonValueKind.Object
+            || !TryGetProperty(diagnostics, "failedRequestHosts", out var hosts)
+            || hosts.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var result = new List<FailedHost>();
+        foreach (var host in hosts.EnumerateArray())
+        {
+            if (host.ValueKind != JsonValueKind.Object)
+                continue;
+
+            var errors = new List<string>();
+            if (TryGetProperty(host, "errors", out var errorList) && errorList.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in errorList.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } text)
+                        errors.Add(text);
+                }
+            }
+
+            var pending = TryGetProperty(host, "pending", out var pendingValue)
+                          && pendingValue.ValueKind == JsonValueKind.Number
+                          && pendingValue.TryGetInt32(out var count)
+                ? count
+                : 0;
+            result.Add(new FailedHost(
+                GetString(host, "host") ?? "(unknown host)",
+                TryGetProperty(host, "mediaLike", out var mediaLike) && mediaLike.ValueKind == JsonValueKind.True,
+                errors,
+                pending));
+        }
+
+        return result;
+    }
+    /// <summary>Log-safe text: URLs cut to scheme and host, then cut to 200 characters.</summary>
+    private static string Safe(string text) => LogRedaction.RedactUrls(text)!;
 
     private static string? GetString(JsonElement element, string name) =>
         TryGetProperty(element, name, out var value) && value.ValueKind == JsonValueKind.String

@@ -54,16 +54,18 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<ISessionIdProvider, SessionIdProvider>();
         services.AddSingleton<SelectionState>();
         services.AddSingleton<ILocalLanServiceAvailabilityMonitor, LocalLanServiceAvailabilityMonitor>();
-        services.AddSingleton<IStreamResolver>(sp =>
+        services.AddSingleton<IStreamResolver, StreamResolver>();
+        // What the device was doing when a stream stalled. A host that builds a media engine
+        // hands this to DelegatingMediaEngine as its observer. Off with
+        // GamesApi:PlaybackDiagnostics=false, and while Information logging is off.
+        services.AddSingleton(sp =>
         {
-            // The first resolver use at startup installs the playback diagnostics log
-            // (what the device was doing when a stream stalled). The engines have no
-            // service provider, so they report to this one shared sampler.
-            PlaybackDiagnosticsSampler.Shared ??= new PlaybackDiagnosticsSampler(
-                message => sp.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>()
-                    .CreateLogger("PlaybackDiagnostics")
-                    .LogInformation("{Message}", message));
-            return ActivatorUtilities.CreateInstance<StreamResolver>(sp);
+            var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("PlaybackDiagnostics");
+            var settings = sp.GetService<Microsoft.Extensions.Options.IOptions<GamesApiSettings>>();
+            return new PlaybackDiagnosticsSampler(
+                message => logger.LogInformation("{Message}", message),
+                isEnabled: () => logger.IsEnabled(LogLevel.Information)
+                    && (settings?.Value.PlaybackDiagnostics ?? true));
         });
         services.AddSingleton<IPlaylistReloadRecoveryStrategy>(sp =>
         {

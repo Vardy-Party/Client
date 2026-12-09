@@ -475,8 +475,35 @@ namespace VardyParty.Platforms.Windows
                 try { playerGrid.Focus(Microsoft.UI.Xaml.FocusState.Programmatic); } catch { }
             }
 
+            /// <summary>
+            /// Hides or restores the stock <c>MediaTransportControls</c>, which show their own
+            /// error panel on any <c>MediaFailed</c>. Opacity and hit-testing only: the control
+            /// stays in the tree, so no state is lost. Whether it is hidden is decided by
+            /// <see cref="PlaybackChromePresenter.IsNativeErrorPanelHidden"/>; this only applies it.
+            /// </summary>
+            private void SuppressNativeTransportControls(bool suppressed)
+            {
+                try
+                {
+                    var controls = mediaPlayerElement?.TransportControls;
+                    if (controls is null)
+                    {
+                        return;
+                    }
+
+                    controls.Opacity = suppressed ? 0 : 1;
+                    controls.IsHitTestVisible = !suppressed;
+                }
+                catch (Exception ex)
+                {
+                    _host._logger.LogDebug(ex, "Could not change native transport controls visibility");
+                }
+            }
+
             private void ApplyChromeState()
             {
+                SuppressNativeTransportControls(chrome.IsNativeErrorPanelHidden);
+
                 menuPanel.Visibility = chrome.IsMenuVisible
                     ? Microsoft.UI.Xaml.Visibility.Visible
                     : Microsoft.UI.Xaml.Visibility.Collapsed;

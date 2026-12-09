@@ -23,7 +23,7 @@ public sealed class LocalServicePlayFailureDescribeTests
 
         // Assert
         Assert.Equal(
-            "M3U8 not Found in page https://pages.example/watch/1; frames=3; clicked=1/3; "
+            "M3U8 not Found in page https://pages.example/...; frames=3; clicked=1/3; "
             + "failed hosts: tokens.example [net::ERR_FAILED] | cdn.example media [3 pending]",
             described);
     }
@@ -68,5 +68,52 @@ public sealed class LocalServicePlayFailureDescribeTests
 
         // Assert
         Assert.False(unreachable);
+    }
+
+    [Fact]
+    public void Describe_WhenTheErrorOrHostsQuoteATokenisedUrl_KeepsOnlySchemeAndHost()
+    {
+        // Arrange
+        const string body = """
+            {"error":"Could not load https://cdn.example/live/index.m3u8?token=SECRETVALUE&exp=1",
+             "diagnostics":{"failedRequestHosts":[
+               {"host":"cdn.example","mediaLike":true,"errors":["net::ERR_FAILED https://cdn.example/seg/1.ts?sig=SECRETVALUE"],"pending":0}]}}
+            """;
+
+        // Act
+        var described = LocalServicePlayFailure.Describe(body);
+
+        // Assert
+        Assert.DoesNotContain("SECRETVALUE", described);
+        Assert.Contains("https://cdn.example/...", described);
+    }
+
+    [Fact]
+    public void Describe_WhenTheBodyIsNotJsonAndQuotesATokenisedUrl_KeepsOnlySchemeAndHost()
+    {
+        // Arrange
+        const string body = "gateway said no for https://cdn.example/live/index.m3u8?token=SECRETVALUE";
+
+        // Act
+        var described = LocalServicePlayFailure.Describe(body);
+
+        // Assert
+        Assert.Equal("gateway said no for https://cdn.example/...", described);
+    }
+
+    [Fact]
+    public void Describe_AndTheVerdictReason_NameTheSameFailedHost()
+    {
+        // Arrange
+        const string body = """{"error":"M3U8 not Found","diagnostics":{"failedRequestHosts":[{"host":"cdn.example","mediaLike":true,"errors":[],"pending":3}]}}""";
+
+        // Act
+        var unreachable = LocalServicePlayFailure.TryDescribeCdnUnreachable(404, body, out var reason);
+        var described = LocalServicePlayFailure.Describe(body);
+
+        // Assert
+        Assert.True(unreachable);
+        Assert.Equal("cdn.example: 3 media request(s) never answered", reason);
+        Assert.Contains("cdn.example media [3 pending]", described);
     }
 }

@@ -138,6 +138,10 @@ namespace VardyParty.Platforms.Windows
 
                 ReleasePreviousPlaybackResources();
 
+                // The failure handler is gone, so nothing will lift a hidden error panel
+                // (terminal error, or the session ending mid-recovery). Give the controls back.
+                MainThread.BeginInvokeOnMainThread(() => SuppressNativeTransportControls(false));
+
                 try
                 {
                     mediaPlayer.Pause();

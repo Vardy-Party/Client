@@ -140,6 +140,16 @@ public sealed class PlaybackChromePresenter
     public PlaybackChromeContentState ContentState { get; private set; } = PlaybackChromeContentState.Playing;
 
     /// <summary>
+    /// True from a player failure until playback shows a picture again (or the user leaves).
+    /// While true, hosts hide the platform's own error panel (the stock Windows transport
+    /// controls draw "Error: ..." for every failure, including ones the engine is about to
+    /// recover from): the app chrome states the outcome (Recovering, Switching or Error)
+    /// instead. A terminal <see cref="PlaybackChromeContentState.Error"/> keeps it true, so
+    /// the platform panel never competes with the app's own error feedback.
+    /// </summary>
+    public bool IsNativeErrorPanelHidden { get; private set; }
+
+    /// <summary>
     /// Opening / recovering / switching / error — user is waiting on a dead or
     /// not-yet-playable stream.
     /// </summary>
@@ -252,6 +262,22 @@ public sealed class PlaybackChromePresenter
             }
         }
 
+        RaiseStateChanged();
+    }
+
+    /// <summary>The player reported a failure: hide the platform error panel until it plays again.</summary>
+    public void NoteMediaFailed()
+    {
+        if (IsNativeErrorPanelHidden) return;
+        IsNativeErrorPanelHidden = true;
+        RaiseStateChanged();
+    }
+
+    /// <summary>The player is showing a picture again: let the platform controls back.</summary>
+    public void NoteMediaPlaying()
+    {
+        if (!IsNativeErrorPanelHidden) return;
+        IsNativeErrorPanelHidden = false;
         RaiseStateChanged();
     }
 
@@ -414,6 +440,7 @@ public sealed class PlaybackChromePresenter
         IsVideoInfoVisible = false;
         IsScoresVisible = false;
         ContentState = PlaybackChromeContentState.Playing;
+        IsNativeErrorPanelHidden = false;
         DismissStreamToast();
         ClearReportStatus();
         _cleanupPool?.Invoke();

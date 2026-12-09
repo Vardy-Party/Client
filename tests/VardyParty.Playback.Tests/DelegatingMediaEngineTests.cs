@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -68,5 +69,55 @@ public class DelegatingMediaEngineTests
 
         // Assert
         Assert.Null(engine.GetCurrentMetrics());
+    }
+}
+
+public class DelegatingMediaEngineObserverTests
+{
+    private sealed class ThrowingObserver : IMediaEngineObserver
+    {
+        public int Calls { get; private set; }
+
+        public void OnEngineEvent(MediaEngineEvent engineEvent)
+        {
+            Calls++;
+            throw new InvalidOperationException("observer failed");
+        }
+    }
+
+    [Fact]
+    public void Raise_WhenTheObserverThrows_StillForwardsTheEventAndReportsTheFaultOnce()
+    {
+        // Arrange
+        var observer = new ThrowingObserver();
+        var faults = new List<Exception>();
+        var engine = new DelegatingMediaEngine(observer, faults.Add);
+        var forwarded = 0;
+        engine.EngineEvent += (_, _) => forwarded++;
+
+        // Act
+        engine.Raise(MediaEngineEvent.Ready(1));
+        engine.Raise(MediaEngineEvent.Ended(1));
+
+        // Assert
+        Assert.Equal(2, forwarded);
+        Assert.Equal(2, observer.Calls);
+        Assert.Single(faults);
+        Assert.Equal("observer failed", faults[0].Message);
+    }
+
+    [Fact]
+    public void Raise_WhenTheFaultReporterThrows_StillForwardsTheEvent()
+    {
+        // Arrange
+        var engine = new DelegatingMediaEngine(new ThrowingObserver(), _ => throw new InvalidOperationException("reporter failed"));
+        var forwarded = 0;
+        engine.EngineEvent += (_, _) => forwarded++;
+
+        // Act
+        engine.Raise(MediaEngineEvent.Ready(1));
+
+        // Assert
+        Assert.Equal(1, forwarded);
     }
 }

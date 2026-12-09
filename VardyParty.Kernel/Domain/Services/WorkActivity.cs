@@ -26,6 +26,20 @@ public static class WorkActivity
         return new Scope(counter);
     }
 
+    /// <summary>
+    /// Runs <paramref name="start"/> and counts it as <paramref name="name"/> work until the
+    /// task it returns finishes. The count is released when <paramref name="start"/> throws
+    /// before returning a task, and when the task faults or is cancelled, so a failure can
+    /// never leave the count above zero. <paramref name="start"/> runs synchronously, like a
+    /// direct call, up to its first await.
+    /// </summary>
+    public static async Task<T> TrackAsync<T>(string name, Func<Task<T>> start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        using var work = Begin(name);
+        return await start().ConfigureAwait(false);
+    }
+
     /// <summary>Current active counts, for example <c>health=1 relay=12 resolve-fb=3</c>; names at zero are left out.</summary>
     public static string Snapshot()
     {

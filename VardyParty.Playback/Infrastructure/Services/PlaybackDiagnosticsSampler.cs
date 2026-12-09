@@ -23,21 +23,31 @@ public readonly record struct ProcessSnapshot(
 /// picture stuttered": CPU, allocation and GC pauses, thread-pool backlog, how late its own
 /// timer fired (a starved pool or a stuck process fires late), and which background work
 /// (<see cref="WorkActivity"/>) was running. It measures only; it never changes playback.
+/// <para>
+/// One measured stream is one attach generation. A <see cref="MediaEngineEventKind.Ready"/>
+/// for a new generation closes the previous stream's session (with a <c>stop</c> line) and
+/// starts a clean one, so stall counts, buffering state and bitrate never carry across a
+/// switch. Facts from a generation that is no longer current are ignored.
+/// </para>
+/// <para>
+/// <c>isEnabled</c> is asked each time a stream starts. When it says no, nothing is measured
+/// or written for that stream.
+/// </para>
 /// </summary>
-public sealed class PlaybackDiagnosticsSampler : IDisposable
+public sealed class PlaybackDiagnosticsSampler : IMediaEngineObserver, IDisposable
 {
-    /// <summary>The sampler the engines report to. Null until a host installs one.</summary>
-    public static PlaybackDiagnosticsSampler? Shared { get; set; }
-
     private readonly Action<string> _log;
     private readonly TimeSpan _interval;
-    private readonly Func<ProcessSnapshot> _read;
+    private readonly Func<ProcessSnapshot>? _read;
     private readonly Func<string> _work;
     private readonly Func<long> _ticks;
     private readonly int _cores;
+    private readonly Func<bool> _isEnabled;
     private readonly object _gate = new();
 
+    private Process? _process;
     private Timer? _timer;
+    private long _generation;
     private ProcessSnapshot _previous;
     private long _previousTicks;
     private long _expectedTick;
@@ -52,30 +62,16 @@ public sealed class PlaybackDiagnosticsSampler : IDisposable
         Func<ProcessSnapshot>? read = null,
         Func<string>? work = null,
         Func<long>? ticks = null,
-        int? cores = null)
+        int? cores = null,
+        Func<bool>? isEnabled = null)
     {
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _interval = interval ?? TimeSpan.FromSeconds(5);
-        _read = read ?? ReadProcess;
+        _read = read;
         _work = work ?? WorkActivity.Snapshot;
         _ticks = ticks ?? (() => Stopwatch.GetTimestamp());
         _cores = cores ?? Environment.ProcessorCount;
-    }
-
-    public static ProcessSnapshot ReadProcess()
-    {
-        using var process = Process.GetCurrentProcess();
-        return new ProcessSnapshot(
-            process.TotalProcessorTime,
-            GC.GetTotalAllocatedBytes(),
-            GC.GetTotalPauseDuration(),
-            GC.CollectionCount(0),
-            GC.CollectionCount(1),
-            GC.CollectionCount(2),
-            GC.GetTotalMemory(false),
-            process.WorkingSet64,
-            ThreadPool.ThreadCount,
-            ThreadPool.PendingWorkItemCount);
+        _isEnabled = isEnabled ?? (() => true);
     }
 
     /// <summary>Called by <see cref="DelegatingMediaEngine"/> for every engine fact.</summary>
@@ -85,69 +81,37 @@ public sealed class PlaybackDiagnosticsSampler : IDisposable
         switch (engineEvent.Kind)
         {
             case MediaEngineEventKind.Ready:
-                Start();
+                Start(engineEvent.Generation);
                 break;
             case MediaEngineEventKind.MetricsSample:
-                if (engineEvent.BitrateKbps is > 0)
-                {
-                    _bitrateKbps = engineEvent.BitrateKbps;
-                }
-
-                if (engineEvent.IsBuffering is { } metricBuffering)
-                {
-                    NoteBuffering(metricBuffering);
-                }
-
+                NoteMetrics(engineEvent);
                 break;
             case MediaEngineEventKind.BufferingChanged:
                 if (engineEvent.IsBuffering is { } buffering)
                 {
-                    NoteBuffering(buffering);
+                    NoteBuffering(engineEvent.Generation, buffering);
                 }
 
                 break;
             case MediaEngineEventKind.Error:
-                Line("error", engineEvent.Message);
-                Stop();
+                NoteError(engineEvent);
                 break;
             case MediaEngineEventKind.Ended:
+                Stop(engineEvent.Generation);
+                break;
             case MediaEngineEventKind.UserClose:
-                Stop();
+                // The user left; there is no generation on a user fact.
+                Stop(generation: null);
                 break;
         }
     }
 
-    /// <summary>Writes one sample line now. The timer calls this; tests call it directly.</summary>
+    /// <summary>
+    /// Writes one sample line now. The timer calls this; tests call it directly. Writes
+    /// nothing outside a running session, so a tick that was already in flight when the
+    /// session stopped cannot add a line after <c>stop</c>.
+    /// </summary>
     public void Sample()
-    {
-        lock (_gate)
-        {
-            WriteSample("sample");
-        }
-    }
-
-    public void Dispose() => Stop();
-
-    private void Start()
-    {
-        lock (_gate)
-        {
-            if (_timer is not null)
-            {
-                return;
-            }
-
-            _previous = _read();
-            _previousTicks = _ticks();
-            _expectedTick = _previousTicks + ToTicks(_interval);
-            _stallsThisStream = 0;
-            _buffering = false;
-            _timer = new Timer(_ => Sample(), null, _interval, _interval);
-            _log("[PlayDiag] start " + _work());
-        }
-    }
-
-    private void Stop()
     {
         lock (_gate)
         {
@@ -156,42 +120,177 @@ public sealed class PlaybackDiagnosticsSampler : IDisposable
                 return;
             }
 
-            _timer.Dispose();
-            _timer = null;
-            _log($"[PlayDiag] stop stalls={_stallsThisStream.ToString(CultureInfo.InvariantCulture)}");
+            WriteSample("sample");
         }
     }
 
-    private void NoteBuffering(bool buffering)
+    public void Dispose()
+    {
+        Stop(generation: null);
+        lock (_gate)
+        {
+            _process?.Dispose();
+            _process = null;
+        }
+    }
+
+    private void Start(long generation)
     {
         lock (_gate)
         {
-            if (_timer is null || buffering == _buffering)
+            if (_timer is not null)
+            {
+                if (_generation == generation)
+                {
+                    // Same stream announced twice: already measuring it.
+                    return;
+                }
+
+                // A new stream without an Ended/UserClose for the old one (a switch or re-attach).
+                StopLocked();
+            }
+
+            if (!_isEnabled())
+            {
+                // Off: no timer, no process reads, no lines. Every later fact finds no session.
+                return;
+            }
+
+            _generation = generation;
+            _previous = Read();
+            _previousTicks = _ticks();
+            _expectedTick = _previousTicks + ToTicks(_interval);
+            _stallsThisStream = 0;
+            _buffering = false;
+            _bitrateKbps = null;
+            _timer = new Timer(_ => Sample(), null, _interval, _interval);
+            _log("[PlayDiag] start " + _work());
+        }
+    }
+
+    private void Stop(long? generation)
+    {
+        lock (_gate)
+        {
+            if (generation is { } stale && stale != _generation)
             {
                 return;
             }
 
-            _buffering = buffering;
-            if (buffering)
+            StopLocked();
+        }
+    }
+
+    private void StopLocked()
+    {
+        if (_timer is null)
+        {
+            return;
+        }
+
+        _timer.Dispose();
+        _timer = null;
+        _log($"[PlayDiag] stop stalls={_stallsThisStream.ToString(CultureInfo.InvariantCulture)}");
+    }
+
+    private void NoteMetrics(MediaEngineEvent engineEvent)
+    {
+        lock (_gate)
+        {
+            if (_timer is null || engineEvent.Generation != _generation)
             {
-                _stallsThisStream++;
-                _stallStartTicks = _ticks();
-                WriteSample("stall-start");
+                return;
             }
-            else
+
+            if (engineEvent.BitrateKbps is > 0)
             {
-                var heldMs = (long)((_ticks() - _stallStartTicks) * 1000.0 / Stopwatch.Frequency);
-                WriteSample("stall-end held=" + heldMs.ToString(CultureInfo.InvariantCulture) + "ms");
+                _bitrateKbps = engineEvent.BitrateKbps;
+            }
+
+            if (engineEvent.IsBuffering is { } buffering)
+            {
+                NoteBufferingLocked(buffering);
             }
         }
     }
 
-    private void Line(string kind, string? detail) =>
-        _log($"[PlayDiag] {kind} {detail} {_work()}".TrimEnd());
+    private void NoteBuffering(long generation, bool buffering)
+    {
+        lock (_gate)
+        {
+            if (_timer is null || generation != _generation)
+            {
+                return;
+            }
+
+            NoteBufferingLocked(buffering);
+        }
+    }
+
+    private void NoteBufferingLocked(bool buffering)
+    {
+        if (buffering == _buffering)
+        {
+            return;
+        }
+
+        _buffering = buffering;
+        if (buffering)
+        {
+            _stallsThisStream++;
+            _stallStartTicks = _ticks();
+            WriteSample("stall-start");
+        }
+        else
+        {
+            var heldMs = (long)((_ticks() - _stallStartTicks) * 1000.0 / Stopwatch.Frequency);
+            WriteSample("stall-end held=" + heldMs.ToString(CultureInfo.InvariantCulture) + "ms");
+        }
+    }
+
+    private void NoteError(MediaEngineEvent engineEvent)
+    {
+        lock (_gate)
+        {
+            // An error from a stream that is no longer the measured one says nothing about this one.
+            if (_timer is not null && engineEvent.Generation != _generation)
+            {
+                return;
+            }
+
+            // Engine text can quote the playlist or segment URL, which carries the stream token.
+            _log($"[PlayDiag] error {LogRedaction.RedactUrls(engineEvent.Message)} {_work()}".TrimEnd());
+            StopLocked();
+        }
+    }
+
+    private ProcessSnapshot Read()
+    {
+        if (_read is not null)
+        {
+            return _read();
+        }
+
+        // One Process object for the session: building a new one every tick costs the very
+        // CPU and allocation this log is trying to measure.
+        _process ??= Process.GetCurrentProcess();
+        _process.Refresh();
+        return new ProcessSnapshot(
+            _process.TotalProcessorTime,
+            GC.GetTotalAllocatedBytes(),
+            GC.GetTotalPauseDuration(),
+            GC.CollectionCount(0),
+            GC.CollectionCount(1),
+            GC.CollectionCount(2),
+            GC.GetTotalMemory(false),
+            _process.WorkingSet64,
+            ThreadPool.ThreadCount,
+            ThreadPool.PendingWorkItemCount);
+    }
 
     private void WriteSample(string kind)
     {
-        var now = _read();
+        var now = Read();
         var nowTicks = _ticks();
         var elapsed = Math.Max(0.001, (nowTicks - _previousTicks) / (double)Stopwatch.Frequency);
         var cpuPct = (now.CpuTime - _previous.CpuTime).TotalSeconds / elapsed * 100.0;
