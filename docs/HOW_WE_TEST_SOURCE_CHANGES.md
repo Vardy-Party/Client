@@ -65,10 +65,14 @@ about a minute; Linux and Presentation are easy to forget.
 
 Stutter, slow starts and stalls are measured, not argued.
 
-- **`[PlayDiag]` log** (Client, all heads): one line per 5 s of playback and at
+- **`[PlayDiag]` log** (Client, Windows head only today): one line per 5 s of playback and at
   each stall. `cpu`, `alloc`, `gc`, `gcpause`, `heap`, `ws`, `tp`/`tpq`, `late`,
   `bitrate`, and `work=` (background work running: `resolve-fb`, `resolve-mp`,
   `health`, `relay`). Read `stall-start` first: what else was running then.
+  Only the Windows head builds the sampler (it is the only head that creates a
+  `DelegatingMediaEngine` with the observer). Android TV, Linux and Apple write no
+  `[PlayDiag]` lines until their engines are wired to the sampler; on the TV use the
+  adb and `/proc` sampling below instead.
 - **Android TV**: `adb -s <tv> logcat -d --pid=<pid>`; per-thread CPU from
   `/proc/<pid>/task/*/stat` (the TV's `top` cannot sort by CPU); tunnel
   throughput from the wireproxy metrics port (`rx_bytes`/`tx_bytes`, two reads).
