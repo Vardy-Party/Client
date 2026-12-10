@@ -877,18 +877,21 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     /// <summary>
     /// Shown instead of <see cref="GamesServiceBanner.Unreachable"/> while VPN
-    /// is on. The catalog knows nothing about the VPN; this layer does.
+    /// is connected, the only state in which games API calls go through the exit. While
+    /// the VPN is off, reconnecting or down, those calls go direct and the exit is not
+    /// the cause, so the generic text stays. The catalog knows nothing about the VPN;
+    /// this layer does.
     /// </summary>
     public const string UnreachableWhileVpnOn =
         "Can't reach the games service while VPN is on. Check the VPN exit or turn VPN off.";
 
     /// <summary>
     /// The banner text for a service error. Only the catalog's generic
-    /// "unreachable" text is reworded, and only while VPN is on; every other
+    /// "unreachable" text is reworded, and only while VPN is connected; every other
     /// message passes through unchanged.
     /// </summary>
     private string ResolveServiceBanner(string serviceError) =>
-        serviceError == GamesServiceBanner.Unreachable && _vpn?.Enabled == true
+        serviceError == GamesServiceBanner.Unreachable && _vpn is { Enabled: true, ConnectionState: VpnConnectionState.Connected }
             ? UnreachableWhileVpnOn
             : serviceError;
 

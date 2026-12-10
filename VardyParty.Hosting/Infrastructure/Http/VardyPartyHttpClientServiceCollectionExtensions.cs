@@ -38,7 +38,10 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
             .ConfigurePrimaryHttpMessageHandler(sp => LocalServiceHttp.Guard(
                 sp.GetRequiredService<ILocalServiceTrust>(),
-                CreateHandler(sp, ignoreSslCertificateErrors, localServiceTrust: sp.GetRequiredService<ILocalServiceTrust>())));
+                FirstPartyApiRoutingHandler.Create(
+                    sp,
+                    ignoreSslCertificateErrors,
+                    localServiceTrust: sp.GetRequiredService<ILocalServiceTrust>())));
         services.AddHttpClient(VpnHttpDirectory.HttpName)
             .ConfigurePrimaryHttpMessageHandler(sp => LocalServiceHttp.CreateHandler(sp.GetRequiredService<ILocalServiceTrust>()))
             .ConfigureHttpClient(client => client.Timeout = VpnHttpDirectory.RequestTimeout);
@@ -83,18 +86,12 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
                 vpnTransport: sp.GetRequiredService<IVpnClientTransport>(),
                 localServiceTrust: localServiceTrust);
 
-        // First-party calls (the games API and the sign-in behind it) never use the VPN. They do not
-        // carry the viewing traffic the exit hides, and the board and sign-in must keep working while
-        // the VPN is on but the exit is not ready yet (a blocked route showed "Can't reach the games
-        // service while VPN is on" with nothing else wrong).
-        HttpMessageHandler CreateDirectHandler(IServiceProvider sp, bool ignoreSsl = false) =>
-            DualStackSocketsHttpHandler.CreateSwitchable(
-                ignoreSslCertificateErrors: ignoreSsl,
-                hostNameResolver: sp.GetRequiredService<IHostNameResolver>(),
-                vpnTransport: null);
-
+        // First-party API-host clients (Auth0 sign-in, games API, stream-health reports, remote
+        // compute, LocalService update catalogue) all take FirstPartyApiRoutingHandler.Create: through
+        // the VPN when it is verified up and the request has a token, direct otherwise, never the
+        // fail-closed dialer. Stream, probe and playback clients below keep CreateHandler (fail-closed).
         services.AddHttpClient(Auth0HttpClients.Name)
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateDirectHandler(sp));
+            .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, issuesTokens: true));
 
         services.AddHttpClient(PlaybackHttpClients.Probe)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
@@ -113,11 +110,11 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
 
         services.AddHttpClient<IStreamHealthService, StreamHealthService>()
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, ignoreSslCertificateErrors));
+            .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, ignoreSslCertificateErrors));
 
         services.AddHttpClient<ApiService>()
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateDirectHandler(sp, ignoreSslCertificateErrors))
+            .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, ignoreSslCertificateErrors))
             .ConfigureHttpClient(client =>
             {
                 client.DefaultRequestHeaders.TryAddWithoutValidation(
@@ -177,7 +174,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
 
         services.AddHttpClient(LocalServiceUpdateService.HttpClientName)
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, ignoreSslCertificateErrors))
+            .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, ignoreSslCertificateErrors))
             .ConfigureHttpClient((sp, client) =>
             {
                 var baseUrl = sp.GetRequiredService<IOptions<APISettings>>().Value.HeadlessBaseUrl

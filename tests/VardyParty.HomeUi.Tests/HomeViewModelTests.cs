@@ -1220,6 +1220,21 @@ public sealed class HomeViewModelTests : IDisposable
     }
 
     [Fact]
+    public void ServiceError_WhenTheGamesServiceIsUnreachable_AndVpnIsReconnecting_ShowsTheGenericWording()
+    {
+        // Arrange (games API calls go direct while the exit is down, so the exit is not the cause)
+        var vpn = new DnsVpnFake { Enabled = true, ForcedState = VpnConnectionState.Reconnecting };
+        var sut = NewShell(new SettingsRemote(), vpn);
+
+        // Act
+        sut.SetServiceError(GamesServiceBanner.Unreachable);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(GamesServiceBanner.Unreachable, sut.ErrorMessage);
+    }
+
+    [Fact]
     public void ServiceError_WhenNoVpnCoordinatorExists_ShowsTheGenericWording()
     {
         // Arrange
@@ -1504,7 +1519,10 @@ public sealed class HomeViewModelTests : IDisposable
         public string Status { get; private set; } = "";
 
 
-        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+        public VpnConnectionState? ForcedState { get; set; }
+
+        public VpnConnectionState ConnectionState =>
+            ForcedState ?? (Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off);
 
         public event Action? Changed;
 
@@ -1540,7 +1558,10 @@ public sealed class HomeViewModelTests : IDisposable
         public string Status => "";
 
 
-        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+        public VpnConnectionState? ForcedState { get; set; }
+
+        public VpnConnectionState ConnectionState =>
+            ForcedState ?? (Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off);
 
         private Action? _changed;
 
@@ -1765,7 +1786,10 @@ public sealed class HomeViewModelTests : IDisposable
 
         public string Status { get; private set; } = "";
 
-        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+        public VpnConnectionState? ForcedState { get; set; }
+
+        public VpnConnectionState ConnectionState =>
+            ForcedState ?? (Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off);
 
         public VpnPhaseStatus PhaseStatus => Enabled ? new(VpnPhase.Connected) : new(VpnPhase.Off);
 
@@ -1822,7 +1846,10 @@ public sealed class HomeViewModelTests : IDisposable
         public string Status => "";
 
 
-        public VpnConnectionState ConnectionState => Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off;
+        public VpnConnectionState? ForcedState { get; set; }
+
+        public VpnConnectionState ConnectionState =>
+            ForcedState ?? (Enabled ? VpnConnectionState.Connected : VpnConnectionState.Off);
 
         public event Action? Changed { add { } remove { } }
 
