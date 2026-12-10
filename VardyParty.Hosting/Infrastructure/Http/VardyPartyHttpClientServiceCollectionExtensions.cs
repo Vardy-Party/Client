@@ -83,8 +83,18 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
                 vpnTransport: sp.GetRequiredService<IVpnClientTransport>(),
                 localServiceTrust: localServiceTrust);
 
+        // First-party calls (the games API and the sign-in behind it) never use the VPN. They do not
+        // carry the viewing traffic the exit hides, and the board and sign-in must keep working while
+        // the VPN is on but the exit is not ready yet (a blocked route showed "Can't reach the games
+        // service while VPN is on" with nothing else wrong).
+        HttpMessageHandler CreateDirectHandler(IServiceProvider sp, bool ignoreSsl = false) =>
+            DualStackSocketsHttpHandler.CreateSwitchable(
+                ignoreSslCertificateErrors: ignoreSsl,
+                hostNameResolver: sp.GetRequiredService<IHostNameResolver>(),
+                vpnTransport: null);
+
         services.AddHttpClient(Auth0HttpClients.Name)
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));
+            .ConfigurePrimaryHttpMessageHandler(sp => CreateDirectHandler(sp));
 
         services.AddHttpClient(PlaybackHttpClients.Probe)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
@@ -107,7 +117,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
 
         services.AddHttpClient<ApiService>()
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, ignoreSslCertificateErrors))
+            .ConfigurePrimaryHttpMessageHandler(sp => CreateDirectHandler(sp, ignoreSslCertificateErrors))
             .ConfigureHttpClient(client =>
             {
                 client.DefaultRequestHeaders.TryAddWithoutValidation(
