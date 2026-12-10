@@ -44,6 +44,11 @@ namespace VardyParty.Platforms.Android
             _switching = switching;
             _logger = logger;
             _healthReporter = healthReporter ?? ResolveHealthReporter();
+            // Reads _logger when it fires, so a logger injected later (InjectServices) is the one used.
+            _engine = PlaybackDiagnostics.CreateEngine(
+                VardyParty.AppServiceProvider.ServiceProvider,
+                ex => _logger?.LogWarning(ex, "Playback diagnostics observer failed; the [PlayDiag] log may have stopped"),
+                () => _logger?.LogWarning("Playback diagnostics sampler is not available; no [PlayDiag] lines will be written"));
             _engine.EngineEvent += (_, engineEvent) => DispatchEngine(engineEvent);
             _engine.AttachHandler = (url, requestHeaders, _) =>
             {

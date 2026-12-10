@@ -823,11 +823,14 @@ public class PlayerChromeTextTests
         Assert.Equal("https://cdn.example.com/…/index.m3u8", shown);
     }
 
-    [Fact]
-    public void RedactSourceUrl_KeepsAShortSingleSegmentPath()
+    [Theory]
+    [InlineData("https://streams.example.com/live.m3u8")]
+    [InlineData("https://streams.example.com/index.m3u8")]
+    [InlineData("https://streams.example.com/master.m3u8")]
+    [InlineData("https://streams.example.com/manifest.mpd")]
+    public void RedactSourceUrl_KeepsAWellKnownPlaylistName(string url)
     {
         // Arrange
-        const string url = "https://streams.example.com/live.m3u8";
 
         // Act
         var shown = PlayerChromeText.RedactSourceUrl(url);
@@ -836,6 +839,50 @@ public class PlayerChromeTextTests
         Assert.Equal(url, shown);
     }
 
+    [Fact]
+    public void RedactSourceUrl_HidesAShortTokenAsTheOnlySegment()
+    {
+        // Arrange
+        var token = _fixture.Create<string>()[..12].Replace("-", "x", StringComparison.Ordinal);
+        var url = $"https://streams.example.com/{token}";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://streams.example.com/…", shown);
+        Assert.DoesNotContain(token, shown, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RedactSourceUrl_HidesAShortTokenThatEndsInAPlaylistExtension()
+    {
+        // Arrange
+        var token = _fixture.Create<string>()[..10].Replace("-", "x", StringComparison.Ordinal);
+        var url = $"https://streams.example.com/live/{token}.m3u8";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://streams.example.com/…/…", shown);
+        Assert.DoesNotContain(token, shown, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("not a url but has a token abc123")]
+    [InlineData("/relative/abc123secrettoken/index.m3u8")]
+    [InlineData("file:///tmp/abc123secrettoken/index.m3u8")]
+    public void RedactSourceUrl_HidesAnythingThatIsNotAnAbsoluteWebUrl(string value)
+    {
+        // Arrange
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(value);
+
+        // Assert
+        Assert.Equal("…", shown);
+    }
     [Fact]
     public void RedactSourceUrl_HidesALongFileNameThatIsItselfAToken()
     {

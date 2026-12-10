@@ -72,8 +72,11 @@ Stutter, slow starts and stalls are measured, not argued.
   A head writes these lines only when it builds its `DelegatingMediaEngine` with the
   sampler as observer; the Windows and Android heads do. Linux and Apple write no
   `[PlayDiag]` lines until their engines are wired to the sampler; there, use the
-  adb and `/proc` sampling below instead. On the TV the lines appear in
-  `adb logcat` under the app's `DOTNET` tag.
+  adb and `/proc` sampling below instead. Both heads build the engine with one shared factory,
+  `PlaybackDiagnostics.CreateEngine`, and log a warning once if the sampler cannot be resolved.
+  On the TV the lines are written through the .NET console logger, which Android routes to
+  `adb logcat`; the tag has not been confirmed on a device yet, so search the capture for
+  `[PlayDiag]` rather than filtering by tag.
 - **Android TV**: `adb -s <tv> logcat -d --pid=<pid>`; per-thread CPU from
   `/proc/<pid>/task/*/stat` (the TV's `top` cannot sort by CPU); tunnel
   throughput from the wireproxy metrics port (`rx_bytes`/`tx_bytes`, two reads).

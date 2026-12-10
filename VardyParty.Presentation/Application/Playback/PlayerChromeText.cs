@@ -74,20 +74,31 @@ public static partial class PlayerChromeText
         }
     }
 
-    /// <summary>Longest path segment the overlay will show; a longer one is treated as a token.</summary>
-    private const int MaxShownSegmentLength = 24;
+    private static readonly Regex PlaylistFileName = new(
+        @"^(index|playlist|master|main|live|stream|chunklist|manifest|video|hls|variant)([_-]?\d{1,4})?\.(m3u8|m3u|mpd)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private const string Redacted = "…";
 
     /// <summary>
     /// What the overlay shows as the stream source. Playlist URLs carry their access token in the
-    /// path as well as the query, so only the host and a short file name are kept:
-    /// <c>https://host/…/index.m3u8</c>. A path that is already a single short segment is left as is.
+    /// path as well as the query, so only the host and the file name are kept, and the file name only
+    /// when it is a well-known playlist name (<c>index.m3u8</c>, <c>master.m3u8</c>, <c>manifest.mpd</c>
+    /// and similar): <c>https://host/…/index.m3u8</c>. Any other name is treated as a possible token and
+    /// replaced by an ellipsis, and so is anything that is not an absolute http(s) URL.
     /// </summary>
     public static string RedactSourceUrl(string? url)
     {
         var withoutQuery = StripQuery(url);
-        if (withoutQuery.Length == 0 || !Uri.TryCreate(withoutQuery, UriKind.Absolute, out var uri))
+        if (withoutQuery.Length == 0)
         {
-            return withoutQuery;
+            return string.Empty;
+        }
+
+        if (!Uri.TryCreate(withoutQuery, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            return Redacted;
         }
 
         var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -98,10 +109,9 @@ public static partial class PlayerChromeText
         }
 
         var last = segments[^1];
-        var fileName = last.Length <= MaxShownSegmentLength ? last : "…";
+        var fileName = PlaylistFileName.IsMatch(last) ? last : Redacted;
         return segments.Length == 1 ? $"{origin}/{fileName}" : $"{origin}/…/{fileName}";
     }
-
     public static string? BuildAspectRatio(string? resolution)
     {
         if (string.IsNullOrWhiteSpace(resolution))

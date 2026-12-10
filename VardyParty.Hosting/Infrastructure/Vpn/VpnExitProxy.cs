@@ -246,7 +246,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
     private async Task HandleAsync(TcpClient client)
     {
-        var remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString();
+        string? remote = null;
         var unauthenticatedHeld = true;
         void ReleaseUnauthenticated()
         {
@@ -259,6 +259,8 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
         try
         {
+            // Inside the try so a socket reset between accept and here still releases both permits.
+            remote = TryGetRemoteAddress(client);
             using (client)
             {
                 client.NoDelay = true;
@@ -332,6 +334,19 @@ public sealed class VpnExitProxy : IAsyncDisposable
         {
             ReleaseUnauthenticated();
             _connections.Release();
+        }
+    }
+
+    /// <summary>The caller's address, or null when the socket cannot say (reset or disposed).</summary>
+    internal static string? TryGetRemoteAddress(TcpClient client)
+    {
+        try
+        {
+            return (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString();
+        }
+        catch (Exception)
+        {
+            return null;
         }
     }
 

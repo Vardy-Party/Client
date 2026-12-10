@@ -131,22 +131,14 @@ namespace VardyParty.Platforms.Android
             try { action(); }
             finally { _suppressIndexDrivenSwitch = previous; }
         }
-        private readonly DelegatingMediaEngine _engine = CreateEngine();
-
         /// <summary>
-        /// The engine hands every fact to the shared diagnostics sampler, so a stall on the TV
-        /// leaves a <c>[PlayDiag]</c> line (CPU, memory, bitrate, in-flight work) like Windows does.
-        /// The sampler only watches; if it ever throws, the first failure is logged once.
+        /// Handed every fact through the shared diagnostics sampler, so a stall on the TV leaves a
+        /// <c>[PlayDiag]</c> line (CPU, memory, bitrate, in-flight work) like Windows does. Built in the
+        /// constructor with <see cref="PlaybackDiagnostics.CreateEngine"/>, the same factory Windows uses.
+        /// The container is still the static <see cref="VardyParty.AppServiceProvider"/>, because the OS
+        /// creates this activity and cannot inject the sampler.
         /// </summary>
-        private static DelegatingMediaEngine CreateEngine()
-        {
-            var services = VardyParty.AppServiceProvider.ServiceProvider;
-            var sampler = services?.GetService(typeof(PlaybackDiagnosticsSampler)) as PlaybackDiagnosticsSampler;
-            var logger = ResolveLogger();
-            return new DelegatingMediaEngine(
-                sampler,
-                ex => logger?.LogWarning(ex, "Playback diagnostics observer failed; the [PlayDiag] log may have stopped"));
-        }
+        private readonly DelegatingMediaEngine _engine;
         private PlaybackPoolCommandActions? _pool;
         private bool _suppressIndexDrivenSwitch;
 

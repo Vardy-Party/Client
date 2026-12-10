@@ -33,6 +33,8 @@ public sealed class HomeViewModelTests : IDisposable
 
     public HomeViewModelTests()
     {
+        // The fixture would invent a number of other devices for the chip; a coordinator starts with none.
+        _fixture.GetMock<IVpnCoordinator>().SetupGet(v => v.ExitClientCount).Returns(0);
         _filter = _fixture.GetMock<ILeagueFilterService>();
         _filter
             .Setup(f => f.FilterGames(It.IsAny<IEnumerable<Game>?>()))
@@ -1335,8 +1337,6 @@ public sealed class HomeViewModelTests : IDisposable
         vpn.SetupGet(v => v.ConnectionState).Returns(state);
         vpn.SetupGet(v => v.Enabled).Returns(enabled);
         vpn.SetupGet(v => v.Status).Returns("");
-        // The fixture would invent a number of other devices; a coordinator starts with none.
-        vpn.SetupGet(v => v.ExitClientCount).Returns(0);
         return vpn;
     }
 
@@ -1493,6 +1493,8 @@ public sealed class HomeViewModelTests : IDisposable
 
     private sealed class ProbingVpn : IVpnCoordinator
     {
+        public int ExitClientCount => 0;
+
         public TaskCompletionSource ProbeCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public bool Enabled => false;
@@ -1529,6 +1531,8 @@ public sealed class HomeViewModelTests : IDisposable
 
     private sealed class DnsVpnFake : IVpnCoordinator
     {
+        public int ExitClientCount => 0;
+
         public bool Enabled { get; set; }
 
         public bool CanSupply => true;
@@ -1748,6 +1752,8 @@ public sealed class HomeViewModelTests : IDisposable
     /// <summary>A coordinator whose start takes a while and raises Changed with Enabled still false.</summary>
     private sealed class SlowStartVpn : IVpnCoordinator
     {
+        public int ExitClientCount => 0;
+
         private readonly TaskCompletionSource<bool> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Action? _changed;
 
@@ -1801,6 +1807,8 @@ public sealed class HomeViewModelTests : IDisposable
 
     private sealed class SettingsVpn : IVpnCoordinator
     {
+        public int ExitClientCount => 0;
+
         public int EnableCalls { get; private set; }
 
         public bool LastEnabled { get; private set; }
@@ -1849,6 +1857,8 @@ public sealed class HomeViewModelTests : IDisposable
 
     private sealed class StatusVpn : IVpnCoordinator
     {
+        public int ExitClientCount => 0;
+
         private string _status = "";
         private Action? _changed;
 

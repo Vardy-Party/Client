@@ -95,7 +95,7 @@ public interface IVpnCoordinator
     /// How many other devices are relaying through this device's VPN exit right now. Zero when
     /// this device is not the exit. Raised with <see cref="Changed"/>.
     /// </summary>
-    int ExitClientCount => 0;
+    int ExitClientCount { get; }
 
     /// <summary>False on Android TV, which cannot scan or drop a profile.</summary>
     bool CanSupply { get; }
@@ -150,6 +150,8 @@ public interface IVpnCoordinator
 public sealed class NullVpnCoordinator : IVpnCoordinator
 {
     public bool Enabled => false;
+
+    public int ExitClientCount => 0;
 
     public bool CanSupply => false;
 

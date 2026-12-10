@@ -274,10 +274,11 @@ namespace VardyParty.Platforms.Windows
                     session = new PlaybackSessionController();
                     session.EnableVideoConfirmation();
                     switchBack = CreateSwitchBackRunner();
-                    // The diagnostics sampler only watches; if it ever throws, say so once.
-                    engine = new DelegatingMediaEngine(
-                        _host._services.GetService<PlaybackDiagnosticsSampler>(),
-                        ex => _host._logger.LogWarning(ex, "Playback diagnostics observer failed; the [PlayDiag] log may have stopped"));
+                    // The diagnostics sampler only watches; if it ever throws, or is missing, say so once.
+                    engine = PlaybackDiagnostics.CreateEngine(
+                        _host._services,
+                        ex => _host._logger.LogWarning(ex, "Playback diagnostics observer failed; the [PlayDiag] log may have stopped"),
+                        () => _host._logger.LogWarning("Playback diagnostics sampler is not available; no [PlayDiag] lines will be written"));
                     pool = new PlaybackPoolCommandActions(
                         session,
                         switchingService,

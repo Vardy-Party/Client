@@ -23,66 +23,197 @@ public interface IVpnExitHost
     string? SelectHost(string serviceBaseUrl) => null;
 
     /// <summary>How many other devices are relaying through this device's exit right now.</summary>
-    int PeerCount => 0;
+    int PeerCount { get; }
 
     /// <summary>Raised when <see cref="PeerCount"/> changes.</summary>
-    event Action? PeersChanged
-    {
-        add { }
-        remove { }
-    }
+    event Action? PeersChanged;
 }
 
-public sealed class LanVpnExitHost(IVpnLanAddress lan, IVpnProxyAuthenticator authenticator) : IVpnExitHost, IDisposable
+/// <summary>
+/// Runs the LAN exit proxy for this device. Each proxy start gets its own <see cref="ExitPeerTracker"/>,
+/// so a connection still closing on a replaced proxy can only touch that proxy's (retired) tracker and
+/// never the count of the session that replaced it.
+/// </summary>
+public sealed class LanVpnExitHost : IVpnExitHost, IDisposable
 {
     private static readonly TimeSpan ExpiryCheck = TimeSpan.FromSeconds(5);
 
-    private readonly ExitPeerTracker _peers = new();
+    private readonly IVpnLanAddress _lan;
+    private readonly IVpnProxyAuthenticator _authenticator;
+    private readonly Func<ExitPeerTracker> _newTracker;
+    private readonly object _gate = new();
     private VpnExitProxy? _proxy;
+    private ExitPeerTracker? _peers;
+    private Action? _peersHandler;
     private Timer? _expiry;
+    private bool _disposed;
 
-    public int PeerCount => _peers.Count;
-
-    public event Action? PeersChanged
+    public LanVpnExitHost(
+        IVpnLanAddress lan,
+        IVpnProxyAuthenticator authenticator,
+        Func<ExitPeerTracker>? newTracker = null)
     {
-        add => _peers.Changed += value;
-        remove => _peers.Changed -= value;
+        _lan = lan;
+        _authenticator = authenticator;
+        _newTracker = newTracker ?? (() => new ExitPeerTracker());
     }
+
+    public int PeerCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _peers?.Count ?? 0;
+            }
+        }
+    }
+
+    public event Action? PeersChanged;
 
     public Task<VpnExitBinding> StartAsync(IVpnDialer dialer, string serviceBaseUrl, CancellationToken cancellationToken)
     {
         _ = cancellationToken;
-        var host = lan.Select(serviceBaseUrl);
+        var host = _lan.Select(serviceBaseUrl);
         var address = System.Net.IPAddress.Parse(host);
-        _proxy?.Stop();
-        _proxy = VpnExitProxy.Start(address, 0, authenticator, dialer, peers: _peers);
-        // A caller counts for a short while after its last connection; this lets that window lapse.
-        _expiry ??= new Timer(_ => _peers.Refresh(), null, ExpiryCheck, ExpiryCheck);
-        return Task.FromResult(new VpnExitBinding(address.ToString(), _proxy.LocalEndpoint.Port, _proxy.CertSha256));
+        VpnExitProxy? previous;
+        VpnExitProxy proxy;
+        bool cleared;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (previous, cleared) = DetachLocked();
+            var tracker = _newTracker();
+            Action handler = () => OnTrackerChanged(tracker);
+            tracker.Changed += handler;
+            proxy = VpnExitProxy.Start(address, 0, _authenticator, dialer, peers: tracker);
+            _proxy = proxy;
+            _peers = tracker;
+            _peersHandler = handler;
+        }
+
+        previous?.Stop();
+        if (cleared)
+        {
+            PeersChanged?.Invoke();
+        }
+
+        return Task.FromResult(new VpnExitBinding(address.ToString(), proxy.LocalEndpoint.Port, proxy.CertSha256));
     }
 
-    public void UseToken(string token) => _proxy?.UseToken(token);
+    public void UseToken(string token)
+    {
+        VpnExitProxy? proxy;
+        lock (_gate)
+        {
+            proxy = _proxy;
+        }
 
-    public string? SelectHost(string serviceBaseUrl) => lan.Select(serviceBaseUrl);
+        proxy?.UseToken(token);
+    }
+
+    public string? SelectHost(string serviceBaseUrl) => _lan.Select(serviceBaseUrl);
 
     public async Task StopAsync()
     {
-        var proxy = _proxy;
-        _proxy = null;
-        _expiry?.Dispose();
-        _expiry = null;
+        VpnExitProxy? proxy;
+        bool cleared;
+        lock (_gate)
+        {
+            (proxy, cleared) = DetachLocked();
+        }
+
+        if (cleared)
+        {
+            PeersChanged?.Invoke();
+        }
+
         if (proxy is not null)
         {
             await proxy.DisposeAsync().ConfigureAwait(false);
         }
-
-        _peers.Clear();
     }
 
     public void Dispose()
     {
+        VpnExitProxy? proxy;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            (proxy, _) = DetachLocked();
+        }
+
+        proxy?.Stop();
+    }
+
+    /// <summary>
+    /// Retires the running session under the lock: unhooks and clears its tracker (so listeners see the
+    /// count fall to zero, then nothing more from it), and stops the expiry timer. The caller stops the
+    /// returned proxy outside the lock.
+    /// </summary>
+    private (VpnExitProxy? Proxy, bool Cleared) DetachLocked()
+    {
+        var proxy = _proxy;
+        var tracker = _peers;
+        var handler = _peersHandler;
+        var cleared = false;
+        _proxy = null;
+        _peers = null;
+        _peersHandler = null;
         _expiry?.Dispose();
         _expiry = null;
+        if (tracker is not null && handler is not null)
+        {
+            // Clear while still subscribed so the chip hears the count drop, then detach for good.
+            cleared = !_disposed && tracker.Count > 0;
+            tracker.Changed -= handler;
+            tracker.Clear();
+        }
+
+        return (proxy, cleared);
+    }
+
+    private void OnTrackerChanged(ExitPeerTracker tracker)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !ReferenceEquals(tracker, _peers))
+            {
+                return;
+            }
+
+            if (tracker.Count > 0)
+            {
+                // A caller counts for a short while after its last connection; this lets that window
+                // lapse. The timer only exists while someone is counted.
+                _expiry ??= new Timer(_ => Expire(tracker), null, ExpiryCheck, ExpiryCheck);
+            }
+            else
+            {
+                _expiry?.Dispose();
+                _expiry = null;
+            }
+        }
+
+        PeersChanged?.Invoke();
+    }
+
+    private void Expire(ExitPeerTracker tracker)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !ReferenceEquals(tracker, _peers))
+            {
+                return;
+            }
+        }
+
+        tracker.Refresh();
     }
 }
 
