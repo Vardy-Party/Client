@@ -60,6 +60,16 @@ public sealed record VpnIndicator(VpnIndicatorKind Kind, string Glyph, string Te
     public static VpnIndicator Off { get; } =
         new(VpnIndicatorKind.Off, "○", "VPN off");
 
+    /// <summary>
+    /// The connected chip with how many other devices are using this device's exit
+    /// ("VPN connected · shared with 1 other device"). Any other look, or no other device,
+    /// is returned unchanged: only a connected exit can be shared.
+    /// </summary>
+    public VpnIndicator WithSharedClients(int otherDevices) =>
+        IsConnected && otherDevices > 0
+            ? this with { Text = Text + " · shared with " + (otherDevices == 1 ? "1 other device" : otherDevices + " other devices") }
+            : this;
+
     /// <summary>True only for <see cref="VpnIndicatorKind.Connected"/>.</summary>
     public bool IsConnected => Kind == VpnIndicatorKind.Connected;
 

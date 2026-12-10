@@ -21,11 +21,33 @@ public interface IVpnExitHost
     /// cannot tell. Used to recognise this device's own earlier claim.
     /// </summary>
     string? SelectHost(string serviceBaseUrl) => null;
+
+    /// <summary>How many other devices are relaying through this device's exit right now.</summary>
+    int PeerCount => 0;
+
+    /// <summary>Raised when <see cref="PeerCount"/> changes.</summary>
+    event Action? PeersChanged
+    {
+        add { }
+        remove { }
+    }
 }
 
-public sealed class LanVpnExitHost(IVpnLanAddress lan, IVpnProxyAuthenticator authenticator) : IVpnExitHost
+public sealed class LanVpnExitHost(IVpnLanAddress lan, IVpnProxyAuthenticator authenticator) : IVpnExitHost, IDisposable
 {
+    private static readonly TimeSpan ExpiryCheck = TimeSpan.FromSeconds(5);
+
+    private readonly ExitPeerTracker _peers = new();
     private VpnExitProxy? _proxy;
+    private Timer? _expiry;
+
+    public int PeerCount => _peers.Count;
+
+    public event Action? PeersChanged
+    {
+        add => _peers.Changed += value;
+        remove => _peers.Changed -= value;
+    }
 
     public Task<VpnExitBinding> StartAsync(IVpnDialer dialer, string serviceBaseUrl, CancellationToken cancellationToken)
     {
@@ -33,7 +55,9 @@ public sealed class LanVpnExitHost(IVpnLanAddress lan, IVpnProxyAuthenticator au
         var host = lan.Select(serviceBaseUrl);
         var address = System.Net.IPAddress.Parse(host);
         _proxy?.Stop();
-        _proxy = VpnExitProxy.Start(address, 0, authenticator, dialer);
+        _proxy = VpnExitProxy.Start(address, 0, authenticator, dialer, peers: _peers);
+        // A caller counts for a short while after its last connection; this lets that window lapse.
+        _expiry ??= new Timer(_ => _peers.Refresh(), null, ExpiryCheck, ExpiryCheck);
         return Task.FromResult(new VpnExitBinding(address.ToString(), _proxy.LocalEndpoint.Port, _proxy.CertSha256));
     }
 
@@ -45,10 +69,20 @@ public sealed class LanVpnExitHost(IVpnLanAddress lan, IVpnProxyAuthenticator au
     {
         var proxy = _proxy;
         _proxy = null;
+        _expiry?.Dispose();
+        _expiry = null;
         if (proxy is not null)
         {
             await proxy.DisposeAsync().ConfigureAwait(false);
         }
+
+        _peers.Clear();
+    }
+
+    public void Dispose()
+    {
+        _expiry?.Dispose();
+        _expiry = null;
     }
 }
 
@@ -245,6 +279,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             : TimeSpan.FromSeconds(5);
         _tunnel.ExitedUnexpectedly += OnTunnelExitedUnexpectedly;
         _tunnel.StageReached += OnTunnelStageReached;
+        _exit.PeersChanged += OnExitPeersChanged;
         if (_transport is not null)
         {
             _transport.ConnectFailed += OnTransportConnectFailed;
@@ -253,6 +288,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     }
 
     public bool Enabled { get; private set; }
+
+    /// <summary>Other devices relaying through this device's exit; zero when this device is not the exit.</summary>
+    public int ExitClientCount => _weAreExit ? _exit.PeerCount : 0;
+
+    private void OnExitPeersChanged() => Changed?.Invoke();
 
     public bool CanSupply => _supply.CanSupply;
 
@@ -1358,6 +1398,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     public void Dispose()
     {
         _watch.Cancel();
+        _exit.PeersChanged -= OnExitPeersChanged;
         _tunnel.ExitedUnexpectedly -= OnTunnelExitedUnexpectedly;
         _tunnel.StageReached -= OnTunnelStageReached;
         if (_transport is not null)

@@ -275,6 +275,8 @@ The home header shows a small chip left of the clock + menu on every head (Andro
 | `Reconnecting` | amber, `⚠ VPN not connected · reconnecting` | Traffic is blocked while the tunnel or exit comes back (exit not ready, waiting for a token, tunnel restart, exit check failed). |
 | `Off` | *no chip* | VPN is off, or this device never adopted an exit (`VPN exit is not available.`), so traffic goes direct. The header is chip-free; the muted `○ VPN off` look is no longer rendered by the header. |
 
+On the device that holds the exit, the connected chip also says when other devices are using it: `✓ VPN connected · shared with 1 other device` (or `N other devices`). The count is `IVpnCoordinator.ExitClientCount`, fed by `VpnExitProxy` through `ExitPeerTracker`: a caller (by LAN address) counts while it holds a relayed connection and for 30 s after its last one. It is zero on a device that is not the exit, and the extra wording is only added to the connected look.
+
 Only `Connected` is drawn as connected, and the chip claims no more than the coordinator measures: there is no extra network probe behind it. The route is installed before `Changed` is raised for `Connected` and the block is installed before it is raised for `Reconnecting` (`VpnCoordinator.PublishStateIfMoved`), so the chip does not show connected ahead of a working dialer. Each look differs by glyph and wording as well as colour. The chip is not focusable, so it never joins the Android TV D-pad chain. The same state also drives the "VPN reconnecting" toast over the picture (`VpnReconnectToastPolicy`).
 
 ## Self-test on VPN failure

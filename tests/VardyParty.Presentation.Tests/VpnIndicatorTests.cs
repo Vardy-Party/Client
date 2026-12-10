@@ -13,6 +13,50 @@ public class VpnIndicatorTests
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
     [Theory]
+    [InlineData(1, "VPN connected · shared with 1 other device")]
+    [InlineData(3, "VPN connected · shared with 3 other devices")]
+    public void WithSharedClients_SaysHowManyOtherDevicesUseTheConnectedExit(int others, string expected)
+    {
+        // Arrange
+        var connected = VpnIndicator.Connected;
+
+        // Act
+        var shown = connected.WithSharedClients(others);
+
+        // Assert
+        Assert.Equal(expected, shown.Text);
+        Assert.True(shown.IsConnected);
+    }
+
+    [Theory]
+    [InlineData(VpnConnectionState.Reconnecting)]
+    [InlineData(VpnConnectionState.Off)]
+    public void WithSharedClients_NeverDressesUpALookThatIsNotConnected(VpnConnectionState state)
+    {
+        // Arrange
+        var indicator = VpnIndicator.From(state);
+
+        // Act
+        var shown = indicator.WithSharedClients(2);
+
+        // Assert
+        Assert.Equal(indicator, shown);
+    }
+
+    [Fact]
+    public void WithSharedClients_LeavesTheConnectedTextAloneWhenNoOtherDeviceIsUsingIt()
+    {
+        // Arrange
+        var connected = VpnIndicator.Connected;
+
+        // Act
+        var shown = connected.WithSharedClients(0);
+
+        // Assert
+        Assert.Equal(connected, shown);
+    }
+
+    [Theory]
     [InlineData(VpnConnectionState.Connected, VpnIndicatorKind.Connected)]
     [InlineData(VpnConnectionState.Reconnecting, VpnIndicatorKind.NotConnected)]
     [InlineData(VpnConnectionState.Off, VpnIndicatorKind.Off)]

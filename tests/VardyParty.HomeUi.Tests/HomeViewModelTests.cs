@@ -1335,6 +1335,8 @@ public sealed class HomeViewModelTests : IDisposable
         vpn.SetupGet(v => v.ConnectionState).Returns(state);
         vpn.SetupGet(v => v.Enabled).Returns(enabled);
         vpn.SetupGet(v => v.Status).Returns("");
+        // The fixture would invent a number of other devices; a coordinator starts with none.
+        vpn.SetupGet(v => v.ExitClientCount).Returns(0);
         return vpn;
     }
 
@@ -1356,6 +1358,22 @@ public sealed class HomeViewModelTests : IDisposable
         // Assert
         Assert.Equal(expected, shown);
         Assert.True(sut.ShowVpn);
+    }
+
+    [Fact]
+    public void VpnIndicator_NamesTheOtherDevicesUsingThisDevicesExit()
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Connected, enabled: true);
+        vpn.SetupGet(v => v.ExitClientCount).Returns(2);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var text = sut.VpnIndicatorText;
+
+        // Assert
+        Assert.Equal("VPN connected · shared with 2 other devices", text);
+        Assert.True(sut.VpnIndicatorIsConnected);
     }
 
     [Theory]

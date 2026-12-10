@@ -126,6 +126,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
     private readonly IVpnProxyAuthenticator _authenticator;
     private readonly X509Certificate2 _certificate;
     private readonly VpnExitProxyLimits _limits;
+    private readonly ExitPeerTracker? _peers;
     private readonly SemaphoreSlim _connections;
     private readonly SemaphoreSlim _unauthenticated;
     private readonly CancellationTokenSource _stop = new();
@@ -136,13 +137,15 @@ public sealed class VpnExitProxy : IAsyncDisposable
         IVpnProxyAuthenticator authenticator,
         IVpnDialer dialer,
         X509Certificate2 certificate,
-        VpnExitProxyLimits limits)
+        VpnExitProxyLimits limits,
+        ExitPeerTracker? peers)
     {
         _listener = listener;
         _authenticator = authenticator;
         _dialer = dialer;
         _certificate = certificate;
         _limits = limits;
+        _peers = peers;
         _connections = new SemaphoreSlim(limits.MaxConnections, limits.MaxConnections);
         _unauthenticated = new SemaphoreSlim(limits.MaxUnauthenticated, limits.MaxUnauthenticated);
     }
@@ -178,14 +181,15 @@ public sealed class VpnExitProxy : IAsyncDisposable
         int port,
         IVpnProxyAuthenticator authenticator,
         IVpnDialer dialer,
-        VpnExitProxyLimits? limits = null)
+        VpnExitProxyLimits? limits = null,
+        ExitPeerTracker? peers = null)
     {
         var listener = new TcpListener(address, port);
         listener.Start();
         var certificate = VpnExitTls.CreateSessionCertificate();
         // Callback-free clients in this process (the carrier relay on Android 8.1/9) need the DER.
         LocalServiceTls.RememberCertificate(certificate.RawData);
-        var proxy = new VpnExitProxy(listener, authenticator, dialer, certificate, limits ?? VpnExitProxyLimits.Default)
+        var proxy = new VpnExitProxy(listener, authenticator, dialer, certificate, limits ?? VpnExitProxyLimits.Default, peers)
         {
             CertSha256 = VpnExitTls.Fingerprint(certificate)
         };
@@ -242,6 +246,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
     private async Task HandleAsync(TcpClient client)
     {
+        var remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString();
         var unauthenticatedHeld = true;
         void ReleaseUnauthenticated()
         {
@@ -307,11 +312,19 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 await using (upstream)
                 {
                     await WriteAsync(ssl, "HTTP/1.1 200 Connection Established\r\n\r\n").ConfigureAwait(false);
-                    using var copy = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                    var inbound = CopyAsync(ssl, upstream, copy.Token);
-                    var outbound = CopyAsync(upstream, ssl, copy.Token);
-                    await Task.WhenAny(inbound, outbound).ConfigureAwait(false);
-                    copy.Cancel();
+                    _peers?.Opened(remote);
+                    try
+                    {
+                        using var copy = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                        var inbound = CopyAsync(ssl, upstream, copy.Token);
+                        var outbound = CopyAsync(upstream, ssl, copy.Token);
+                        await Task.WhenAny(inbound, outbound).ConfigureAwait(false);
+                        copy.Cancel();
+                    }
+                    finally
+                    {
+                        _peers?.Closed(remote);
+                    }
                 }
             }
         }

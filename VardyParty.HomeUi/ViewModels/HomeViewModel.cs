@@ -505,7 +505,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 }
             }
 
-            return VpnStageDisplay.Update(state, phase);
+            return VpnStageDisplay.Update(state, phase).WithSharedClients(vpn.ExitClientCount);
         }
     }
 
