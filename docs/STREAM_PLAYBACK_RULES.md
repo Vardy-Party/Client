@@ -494,6 +494,32 @@ Tests: `M3u8TokenExpiryTests`, `PlaybackUrlReusePolicyTests`, `StreamSwitchReuse
 `MpChipSwitchBusinessRulesTests` (Kernel), `MpChipSwitchPlaybackTests` (Playback),
 `ProbeTimingLogTests.SessionTrace_FailedSwitchThatStaysOnPlayingStream_IsNotCounted` (Streaming).
 
+## Playback URL route gate (Use VPN flips)
+
+A playback URL and its segment tokens can be bound to the exit IP they were minted under (a
+direct fetch of a tunnel-minted `/mp` chip gets 471). So a row's cached URL is never reused
+across a Use VPN flip:
+
+1. **Stamp.** Every `M3U8Response` built from LocalService carries `ResolvedUnderVpn`
+   (`LocalLanPlayService`: the harvest's `WantsVpn` for `/mp`, the route the call went out under
+   for `/play`). `EnrichedStreamM3U8Apply.Apply` and the resolver copy it onto
+   `EnrichedStream.ResolvedUnderVpn`. A URL set from a bare string (orchestrator fallback, probed
+   candidate) clears the stamp to `null` (route unknown).
+2. **Gate.** `PlaybackUrlReusePolicy.PlanSwitch(current, now, currentWantsVpn)` returns
+   `ResolveFresh` when the row has a URL, both routes are known and they differ - before any
+   cached, unused-URL or probed-link branch. Unknown on either side is not gated, and a row
+   with no URL stays `None`. Hosts pass `IStreamSwitchingService.CurrentWantsVpn`
+   (`StreamSwitchingService` reads `LocalServiceConnection.WantsVpn`).
+3. **Same rules as any fresh resolve.** The stream that is playing keeps playing while the
+   fresh URL resolves (make-before-break); nothing is marked bad; no footage is replayed and no
+   stale playlist is served.
+
+Tests: `PlaybackUrlReusePolicyTests.PlanSwitch_*Route*` (Kernel),
+`RouteGateSwitchBusinessRulesTests` (Playback), `LocalLanPlayServiceMpInfrastructureTests`
+(`HarvestChip_IsStampedWith...`, `PlayResponse_IsStampedWith...`) and
+`RefererHandlingTests.Apply_CopiesTheRouteTheResponseWasMintedUnder` (Streaming). Not covered:
+the warm pre-resolve cache and `FirstPlayOpenStrategy` reuse decisions do not take the route yet.
+
 ## First play open + early Next capacity (`FirstPlayOpenStrategy`)
 
 Cross-platform policy in Kernel (`FirstPlayOpenStrategy`). Android, Windows, and desktop

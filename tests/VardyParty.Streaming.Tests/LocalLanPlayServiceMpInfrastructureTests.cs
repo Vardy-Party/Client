@@ -343,6 +343,50 @@ public class LocalLanPlayServiceV2InfrastructureTests
         Assert.Equal(1, counts.Mp);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HarvestChip_IsStampedWithTheRouteTheHarvestStartedUnder(bool wantsVpn)
+    {
+        // Arrange - the row built from this chip must know which route minted its playlist.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = wantsVpn;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/a.m3u8"}""",
+                """{"type":"done"}""")),
+            out _,
+            connection: connection);
+
+        // Act
+        var chip = await ResolveMp(service, chip: "Chip A");
+
+        // Assert
+        Assert.Equal(wantsVpn, chip?.ResolvedUnderVpn);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlayResponse_IsStampedWithTheRouteTheCallWentOutUnder(bool wantsVpn)
+    {
+        // Arrange
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = wantsVpn;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Json(HttpStatusCode.OK, """{"url":"https://cdn.example.test/play.m3u8"}""")),
+            out _,
+            connection: connection);
+
+        // Act
+        var response = await service.ResolveM3U8UrlAsync("https://streams.example.test/play-match");
+
+        // Assert
+        Assert.Equal("https://cdn.example.test/play.m3u8", response?.Url);
+        Assert.Equal(wantsVpn, response?.ResolvedUnderVpn);
+    }
+
     [Fact]
     public async Task HarvestStartedWithVpnOn_InFlightWaiterIsNotHandedChips_WhenTheRouteFlips()
     {

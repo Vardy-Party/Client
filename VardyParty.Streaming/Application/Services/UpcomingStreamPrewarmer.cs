@@ -129,7 +129,10 @@ public sealed class UpcomingStreamPrewarmer(
                         if (response.RequestHeaders is { Count: > 0 })
                             EnrichedStreamM3U8Apply.Apply(target, response);
                         else
+                        {
                             target.ResolvedM3U8Url = response.Url;
+                            target.ResolvedUnderVpn = response.ResolvedUnderVpn;
+                        }
                         logger.LogInformation(
                             "[LinkRefresh] Next token ready for {Channel}; swapping while the picture stays up",
                             stream.Channel);

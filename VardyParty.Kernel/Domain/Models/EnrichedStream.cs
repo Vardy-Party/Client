@@ -28,6 +28,15 @@ public class EnrichedStream
     /// </summary>
     public bool UnusedResolvedUrl { get; set; }
 
+    /// <summary>
+    /// The VPN route <see cref="ResolvedM3U8Url"/> was minted under (<c>true</c> through the
+    /// VPN, <c>false</c> direct). <c>null</c> when unknown (a URL set from a bare string, or
+    /// a row not resolved through LocalService): <see cref="PlaybackUrlReusePolicy.PlanSwitch"/>
+    /// does not gate those. The URL and its segment tokens can be bound to the exit IP, so a
+    /// known route that differs from the current one means the URL is not reused.
+    /// </summary>
+    public bool? ResolvedUnderVpn { get; set; }
+
     public string? Referer { get; set; }
 
     /// <summary>

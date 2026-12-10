@@ -1211,6 +1211,7 @@ public class StreamResolutionOrchestrator(
             }
 
             nextStream.ResolvedM3U8Url = resolved;
+            nextStream.ResolvedUnderVpn = null; // a bare URL carries no route
             nextStream.UnusedResolvedUrl = true;
             logger.LogInformation("[StreamResolution] Resolved fresh M3U8 for next stream {Channel}",
                 nextStream.Stream.Channel);
@@ -1315,6 +1316,7 @@ public class StreamResolutionOrchestrator(
                 if (stillUpcoming?.Stream == stream)
                 {
                     stillUpcoming.ResolvedM3U8Url = resolved;
+                    stillUpcoming.ResolvedUnderVpn = null; // a bare URL carries no route
                     logger.LogInformation(
                         "[StreamResolution] Prefetched fresh M3U8 for upcoming stream {Channel}",
                         channel);

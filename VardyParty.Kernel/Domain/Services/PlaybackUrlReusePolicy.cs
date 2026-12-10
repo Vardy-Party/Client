@@ -217,13 +217,41 @@ public static class PlaybackUrlReusePolicy
         return M3u8TokenExpiry.RemainingLife(row.ResolvedM3U8Url, now) is null;
     }
 
-    /// <summary>Decision for an index-driven switch onto <paramref name="current"/>.</summary>
-    public static PlaybackSwitchPlan PlanSwitch(EnrichedStream? current, DateTimeOffset now)
+    /// <summary>
+    /// The row's URL was minted under one VPN route and the connection is on the other. Both
+    /// routes must be known: an unstamped row (a bare URL, a probed candidate) or a host with
+    /// no route source is not gated.
+    /// </summary>
+    public static bool ResolvedUnderOtherRoute(EnrichedStream? row, bool? currentWantsVpn)
+        => row?.ResolvedUnderVpn is { } resolvedUnder
+            && currentWantsVpn is { } now
+            && resolvedUnder != now;
+
+    /// <summary>
+    /// Decision for an index-driven switch onto <paramref name="current"/>.
+    /// <para>
+    /// Route gate: a playback URL and its segment tokens can be bound to the exit IP, so a
+    /// row resolved under one VPN route (<see cref="EnrichedStream.ResolvedUnderVpn"/>) is
+    /// never attached after the connection flipped to the other
+    /// (<paramref name="currentWantsVpn"/>); it resolves fresh instead (a 471 on the
+    /// segments otherwise). Nothing is marked bad and nothing is replayed: the picture
+    /// that is playing keeps playing while the fresh URL resolves.
+    /// </para>
+    /// </summary>
+    public static PlaybackSwitchPlan PlanSwitch(EnrichedStream? current, DateTimeOffset now, bool? currentWantsVpn = null)
     {
         if (current?.Stream is null)
             return new PlaybackSwitchPlan(PlaybackSwitchKind.None, null, "no current stream");
 
         var url = current.ResolvedM3U8Url;
+        if (!string.IsNullOrWhiteSpace(url) && ResolvedUnderOtherRoute(current, currentWantsVpn))
+        {
+            return new PlaybackSwitchPlan(
+                PlaybackSwitchKind.ResolveFresh,
+                null,
+                "resolved under the other VPN route: the URL can be bound to the old exit");
+        }
+
         if (!RequiresFreshM3u8ForPlayback(current))
         {
             return string.IsNullOrWhiteSpace(url)

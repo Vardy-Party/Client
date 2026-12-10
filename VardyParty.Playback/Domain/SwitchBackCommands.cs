@@ -89,6 +89,7 @@ public static class SwitchBackCommands
                 continue;
 
             row.ResolvedM3U8Url = candidate.PlaylistUrl;
+            row.ResolvedUnderVpn = null; // a probed candidate URL carries no route
             row.UnusedResolvedUrl = true;
             return switching.SwitchToStream(i);
         }

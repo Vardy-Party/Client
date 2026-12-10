@@ -1106,6 +1106,10 @@ public class LocalLanPlayService(
                 ("cdn", ProbeTimingLog.Host(response.Url)));
         }
 
+        // The playlist and its segment tokens belong to the route the harvest started under.
+        if (response is not null)
+            response.ResolvedUnderVpn = harvest.WantsVpn;
+
         return response;
     }
 
@@ -1507,6 +1511,8 @@ public class LocalLanPlayService(
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             ApplyDohHeaders(request);
             ApplyScrapeHealthHeaders(request);
+            // The route this call goes out under (the VPN header is set from it above).
+            var routeWantsVpn = CurrentWantsVpn;
             var response = await httpClient.SendAsync(request, cts.Token);
             RecordServiceResponded();
             _slowStreams.TryRemove(resolveKey, out _);
@@ -1574,6 +1580,7 @@ public class LocalLanPlayService(
                 return null;
             }
 
+            result.ResolvedUnderVpn = routeWantsVpn;
             logger.LogInformation("[LocalLanPlay] Resolved m3u8 via local service for {StreamUrl}", streamUrl);
             return result;
         }

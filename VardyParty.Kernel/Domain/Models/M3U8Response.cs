@@ -36,6 +36,15 @@ public class M3U8Response
     [JsonIgnore]
     public bool ConfirmedEmpty { get; private init; }
 
+    /// <summary>
+    /// Set by the client (never read from the wire): the VPN route this playlist was minted
+    /// under (<c>true</c> through the VPN, <c>false</c> direct, <c>null</c> unknown). Playback
+    /// URLs and their segment tokens can be bound to the exit IP, so a row must not reuse one
+    /// after the route flips (<see cref="PlaybackUrlReusePolicy.PlanSwitch"/>).
+    /// </summary>
+    [JsonIgnore]
+    public bool? ResolvedUnderVpn { get; set; }
+
     /// <summary>An empty response for a page LocalService confirmed has no player and no chips.</summary>
     public static M3U8Response ForConfirmedEmptyPage() => new() { ConfirmedEmpty = true };
 }

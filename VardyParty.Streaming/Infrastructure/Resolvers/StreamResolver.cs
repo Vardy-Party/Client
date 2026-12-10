@@ -804,6 +804,7 @@ public class StreamResolver(
 
             V2StreamExpander.ApplySelectedChip(stream, m3u8Response?.SelectedStream);
             enriched.ResolvedM3U8Url = m3u8Url;
+            enriched.ResolvedUnderVpn = m3u8Response?.ResolvedUnderVpn;
             enriched.Status = StreamResolutionStatus.Resolved;
             enriched.RequestHeaders = m3u8Response?.RequestHeaders;
             enriched.RewrittenSegments = m3u8Response?.RewrittenSegments?
