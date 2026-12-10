@@ -74,6 +74,34 @@ public static partial class PlayerChromeText
         }
     }
 
+    /// <summary>Longest path segment the overlay will show; a longer one is treated as a token.</summary>
+    private const int MaxShownSegmentLength = 24;
+
+    /// <summary>
+    /// What the overlay shows as the stream source. Playlist URLs carry their access token in the
+    /// path as well as the query, so only the host and a short file name are kept:
+    /// <c>https://host/…/index.m3u8</c>. A path that is already a single short segment is left as is.
+    /// </summary>
+    public static string RedactSourceUrl(string? url)
+    {
+        var withoutQuery = StripQuery(url);
+        if (withoutQuery.Length == 0 || !Uri.TryCreate(withoutQuery, UriKind.Absolute, out var uri))
+        {
+            return withoutQuery;
+        }
+
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var origin = $"{uri.Scheme}://{uri.Authority}";
+        if (segments.Length == 0)
+        {
+            return origin;
+        }
+
+        var last = segments[^1];
+        var fileName = last.Length <= MaxShownSegmentLength ? last : "…";
+        return segments.Length == 1 ? $"{origin}/{fileName}" : $"{origin}/…/{fileName}";
+    }
+
     public static string? BuildAspectRatio(string? resolution)
     {
         if (string.IsNullOrWhiteSpace(resolution))
@@ -218,7 +246,7 @@ public static partial class PlayerChromeText
             VpnExit = overlay?.VpnEnabled == true ? overlay.VpnExit : null,
             // CLI-RB-03: only while VPN is on.
             VpnMadePlayable = overlay?.VpnEnabled == true && current?.VpnMadePlayable == true,
-            SourceUrl = StripQuery(sourceUrl ?? overlay?.M3u8Url ?? current?.ResolvedM3U8Url),
+            SourceUrl = RedactSourceUrl(sourceUrl ?? overlay?.M3u8Url ?? current?.ResolvedM3U8Url),
             RefererHost = RefererHost(refererUrl ?? overlay?.RefererUrl)
         };
     }

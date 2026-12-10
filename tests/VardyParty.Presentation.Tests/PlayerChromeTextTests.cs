@@ -811,6 +811,58 @@ public class PlayerChromeTextTests
     }
 
     [Fact]
+    public void RedactSourceUrl_HidesTokensInTheirPathAndQuery()
+    {
+        // Arrange
+        const string url = "https://cdn.example.com/token-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/v3b/AbCdEfGhIjKlMnOpQrStUvWxYz0123/s2001/index.m3u8?e=1&sig=secret";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://cdn.example.com/…/index.m3u8", shown);
+    }
+
+    [Fact]
+    public void RedactSourceUrl_KeepsAShortSingleSegmentPath()
+    {
+        // Arrange
+        const string url = "https://streams.example.com/live.m3u8";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal(url, shown);
+    }
+
+    [Fact]
+    public void RedactSourceUrl_HidesALongFileNameThatIsItselfAToken()
+    {
+        // Arrange
+        const string url = "https://cdn.example.com/live/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789.m3u8";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://cdn.example.com/…/…", shown);
+    }
+
+    [Fact]
+    public void RedactSourceUrl_ReturnsEmptyForMissingUrl()
+    {
+        // Arrange
+        string? url = null;
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal(string.Empty, shown);
+    }
+
+    [Fact]
     public void StripQuery_RemovesQueryString()
     {
         // Arrange
