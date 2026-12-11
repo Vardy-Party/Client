@@ -71,13 +71,21 @@ public sealed class LanVpnExitHost : IVpnExitHost, IDisposable
 
     public event Action? PeersChanged;
 
+    /// <summary>
+    /// Starts a new exit proxy and retires the previous one. A Start that is overtaken by a concurrent
+    /// <see cref="StopAsync"/> or a later Start still returns the binding of the proxy it started, which is by
+    /// then stopped; the caller finds that out the way it finds out any exit that died after starting (the
+    /// connection is refused and the exit is treated as not available). It never throws because of the race.
+    /// Only a host that has been disposed throws (<see cref="ObjectDisposedException"/>, an
+    /// <see cref="InvalidOperationException"/> the coordinator already treats as an attach failure).
+    /// </summary>
     public Task<VpnExitBinding> StartAsync(IVpnDialer dialer, string serviceBaseUrl, CancellationToken cancellationToken)
     {
         _ = cancellationToken;
         var host = _lan.Select(serviceBaseUrl);
         var address = System.Net.IPAddress.Parse(host);
         VpnExitProxy? previous;
-        VpnExitProxy proxy;
+        VpnExitBinding binding;
         bool cleared;
         lock (_gate)
         {
@@ -86,7 +94,10 @@ public sealed class LanVpnExitHost : IVpnExitHost, IDisposable
             var tracker = _newTracker();
             Action handler = () => OnTrackerChanged(tracker);
             tracker.Changed += handler;
-            proxy = VpnExitProxy.Start(address, 0, _authenticator, dialer, peers: tracker);
+            var proxy = VpnExitProxy.Start(address, 0, _authenticator, dialer, peers: tracker);
+            // Read the endpoint and fingerprint here: once the lock is released a concurrent Stop or
+            // Dispose may already have disposed this proxy, and its socket can no longer be read.
+            binding = new VpnExitBinding(address.ToString(), proxy.LocalEndpoint.Port, proxy.CertSha256);
             _proxy = proxy;
             _peers = tracker;
             _peersHandler = handler;
@@ -98,7 +109,7 @@ public sealed class LanVpnExitHost : IVpnExitHost, IDisposable
             PeersChanged?.Invoke();
         }
 
-        return Task.FromResult(new VpnExitBinding(address.ToString(), proxy.LocalEndpoint.Port, proxy.CertSha256));
+        return Task.FromResult(binding);
     }
 
     public void UseToken(string token)

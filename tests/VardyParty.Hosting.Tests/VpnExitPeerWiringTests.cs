@@ -195,20 +195,61 @@ public sealed class VpnExitPeerWiringTests
     }
 
     [Fact]
-    public async Task LanHost_WhenStartAndStopRaceEachOther_EndsStoppedWithNoPeers()
+    public async Task LanHost_WhenAStartIsOvertakenByAStop_StillReturnsTheBindingItStarted()
+    {
+        // Arrange
+        var sut = NewHost(out _);
+
+        // Act — the same outcome as losing the race, made deterministic: the proxy a Start returned
+        // is stopped before the caller looks at the binding.
+        var binding = await sut.StartAsync(new HoldOpenDialer(), "http://192.0.2.10:8756", CancellationToken.None);
+        await sut.StopAsync();
+
+        // Assert
+        Assert.True(binding.Port > 0);
+        Assert.False(string.IsNullOrEmpty(binding.CertSha256));
+        Assert.Equal(0, sut.PeerCount);
+    }
+
+    [Fact]
+    public async Task LanHost_WhenAStartIsOvertakenByALaterStart_ReturnsEachBindingAndKeepsOnlyTheLatest()
     {
         // Arrange
         var sut = NewHost(out _);
         var dialer = new HoldOpenDialer();
 
         // Act
-        var workers = Enumerable.Range(0, 6).Select(i => Task.Run(async () =>
+        var first = await sut.StartAsync(dialer, "http://192.0.2.10:8756", CancellationToken.None);
+        var second = await sut.StartAsync(dialer, "http://192.0.2.10:8756", CancellationToken.None);
+        var connect = async () =>
         {
-            for (var n = 0; n < 15; n++)
+            using var probe = new TcpClient();
+            await probe.ConnectAsync(IPAddress.Loopback, first.Port);
+        };
+
+        // Assert
+        Assert.NotEqual(first.Port, second.Port);
+        Assert.NotEqual(first.CertSha256, second.CertSha256);
+        await Assert.ThrowsAnyAsync<SocketException>(connect);
+        await sut.StopAsync();
+    }
+
+    [Fact]
+    public async Task LanHost_WhenStartAndStopRaceEachOther_NeverThrows_AndEndsStoppedWithNoPeers()
+    {
+        // Arrange
+        var sut = NewHost(out _);
+        var dialer = new HoldOpenDialer();
+
+        // Act — a stress loop over the window the lock closes; Start must never throw because of the race.
+        var workers = Enumerable.Range(0, 8).Select(i => Task.Run(async () =>
+        {
+            for (var n = 0; n < 60; n++)
             {
                 if (i % 2 == 0)
                 {
-                    await sut.StartAsync(dialer, "http://192.0.2.10:8756", CancellationToken.None);
+                    var binding = await sut.StartAsync(dialer, "http://192.0.2.10:8756", CancellationToken.None);
+                    Assert.True(binding.Port > 0);
                 }
                 else
                 {
@@ -216,14 +257,47 @@ public sealed class VpnExitPeerWiringTests
                 }
             }
         })).ToArray();
-        await Task.WhenAll(workers);
+        var failure = await Record.ExceptionAsync(() => Task.WhenAll(workers));
         await sut.StopAsync();
 
         // Assert
+        Assert.Null(failure);
         Assert.Equal(0, sut.PeerCount);
         sut.Dispose();
     }
 
+    [Fact]
+    public async Task LanHost_WhenStartRacesDispose_OnlyThrowsObjectDisposed()
+    {
+        // Arrange
+        var failures = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+
+        // Act
+        for (var round = 0; round < 40; round++)
+        {
+            var sut = NewHost(out _);
+            var start = Task.Run(async () =>
+            {
+                try
+                {
+                    await sut.StartAsync(new HoldOpenDialer(), "http://192.0.2.10:8756", CancellationToken.None);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    failures.Add(ex);
+                }
+            });
+            var dispose = Task.Run(sut.Dispose);
+            await Task.WhenAll(start, dispose);
+            Assert.Equal(0, sut.PeerCount);
+        }
+
+        // Assert
+        Assert.Empty(failures);
+    }
     [Fact]
     public async Task LanHost_LetsACallerLapseAfterItsWindow_AndTellsListeners()
     {
