@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
     <application 
         android:allowBackup="true" 
+        android:extractNativeLibs="true"
         android:label="VardyParty"
         android:supportsRtl="true"
         android:hardwareAccelerated="true"

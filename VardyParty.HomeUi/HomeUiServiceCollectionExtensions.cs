@@ -27,6 +27,7 @@ public static class HomeUiServiceCollectionExtensions
         services.TryAddSingleton<IStreamHealthDataCollectionPreferencesStore, InMemoryStreamHealthDataCollectionPreferencesStore>();
         services.TryAddSingleton<StreamHealthDataCollectionPreference>();
         services.TryAddSingleton<UiSoundService>();
+        services.TryAddSingleton<VpnReconnectToastPolicy>();
         services.TryAddSingleton<MatchEventNotificationPolicy>();
         services.TryAddSingleton<DnsOverHttpsPreference>();
         services.TryAddSingleton<IRemoteComputeController, NullRemoteComputeController>();

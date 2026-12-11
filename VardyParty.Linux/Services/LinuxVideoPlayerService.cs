@@ -413,7 +413,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
                 return;
             }
 
-            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow);
+            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching.CurrentWantsVpn);
             if (plan.Kind == PlaybackSwitchKind.ResolveFresh)
             {
                 // Make-before-break: LibVLC keeps the current stream while the one-shot

@@ -21,6 +21,28 @@ public class RefererHandlingTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)]
+    public void Apply_CopiesTheRouteTheResponseWasMintedUnder(bool? resolvedUnderVpn)
+    {
+        // Arrange
+        var row = _fixture.Build<EnrichedStream>()
+            .With(r => r.ResolvedUnderVpn, resolvedUnderVpn is null ? true : !resolvedUnderVpn)
+            .Create();
+        var response = _fixture.Build<M3U8Response>()
+            .With(r => r.Url, "https://cdn.example.test/playlist.m3u8")
+            .With(r => r.ResolvedUnderVpn, resolvedUnderVpn)
+            .Create();
+
+        // Act
+        EnrichedStreamM3U8Apply.Apply(row, response);
+
+        // Assert
+        Assert.Equal(resolvedUnderVpn, row.ResolvedUnderVpn);
+    }
+
     [Fact]
     public async Task ResolveStreams_RefererSoak_ProbesWithSoakAndKeepsPlayReferer()
     {

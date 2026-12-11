@@ -1,4 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using VardyParty.Catalog;
 using VardyParty.Kernel;
 using VardyParty.LocalService.V1;
@@ -28,7 +30,16 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<ILeagueFilterService, LeagueFilterService>();
         services.AddSingleton<IHomePagePresentationService, HomePagePresentationService>();
         services.AddSingleton<IStreamSwitchingService, StreamSwitchingService>();
+        // Find-streams memory of which pages/hosts worked on this device (known working first).
+        services.TryAddSingleton(_ => StreamOutcomeHistory.ForFile(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "VardyParty",
+            "stream-outcomes.tsv")));
         services.AddSingleton<IStreamSelectionCoordinator, StreamSelectionCoordinator>();
+        // VAR-6 / CLI-RB-01: "VPN made this stream playable", from VPN-off history only.
+        services.TryAddSingleton(sp => new StreamVpnRouteJudge(
+            sp.GetService<StreamOutcomeHistory>(),
+            sp.GetService<LocalServiceConnection>()));
         services.AddSingleton<WarmPlaybackUrlCache>();
         services.AddSingleton<ResolverRaceThrottle>();
         services.AddSingleton<IUpcomingStreamPrewarmer>(sp =>
@@ -44,6 +55,18 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<SelectionState>();
         services.AddSingleton<ILocalLanServiceAvailabilityMonitor, LocalLanServiceAvailabilityMonitor>();
         services.AddSingleton<IStreamResolver, StreamResolver>();
+        // What the device was doing when a stream stalled. A host that builds a media engine
+        // hands this to DelegatingMediaEngine as its observer. Off with
+        // GamesApi:PlaybackDiagnostics=false, and while Information logging is off.
+        services.AddSingleton(sp =>
+        {
+            var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("PlaybackDiagnostics");
+            var settings = sp.GetService<Microsoft.Extensions.Options.IOptions<GamesApiSettings>>();
+            return new PlaybackDiagnosticsSampler(
+                message => logger.LogInformation("{Message}", message),
+                isEnabled: () => logger.IsEnabled(LogLevel.Information)
+                    && (settings?.Value.PlaybackDiagnostics ?? true));
+        });
         services.AddSingleton<IPlaylistReloadRecoveryStrategy>(sp =>
         {
             string? name = null;

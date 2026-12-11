@@ -36,11 +36,16 @@ public partial class LinuxHomePage : ContentPage
     private readonly IStreamSwitchingService _switching;
     private readonly IAuthTokenProvider _authTokens;
     private readonly IAuthLoginService _authLogin;
+    private readonly IVpnCoordinator _vpn;
+    private readonly IGeoLocationProbe _geoProbe;
+    private readonly IVpnExitDescriber _vpnExit;
     private readonly ILocalLanServiceAvailabilityMonitor _lanMonitor;
     private readonly ILocalLanPlayService _localLan;
     private readonly SelectionState _selection;
     private readonly UiSoundService _sounds;
     private readonly MatchEventNotificationPolicy _notifications;
+    private readonly VpnReconnectToastPolicy _vpnReconnectToast;
+    private VpnReconnectToastBinding? _vpnReconnectBinding;
     private readonly IUiSoundPlayer _soundPlayer;
     private readonly MatchEventBus _matchEvents;
     private readonly Auth0Settings _auth0Settings;
@@ -111,7 +116,11 @@ public partial class LinuxHomePage : ContentPage
         MatchEventNotificationPolicy notifications,
         IUiSoundPlayer soundPlayer,
         MatchEventBus matchEvents,
-        IOptions<Auth0Settings> auth0Settings)
+        IOptions<Auth0Settings> auth0Settings,
+        IVpnCoordinator vpn,
+        IGeoLocationProbe geoProbe,
+        VpnReconnectToastPolicy vpnReconnectToast,
+        IVpnExitDescriber vpnExit)
     {
         _logger = logger;
         _viewModel = viewModel;
@@ -121,11 +130,15 @@ public partial class LinuxHomePage : ContentPage
         _switching = switching;
         _authTokens = authTokens;
         _authLogin = authLogin;
+        _vpn = vpn;
+        _geoProbe = geoProbe;
+        _vpnExit = vpnExit;
         _lanMonitor = lanMonitor;
         _localLan = localLan;
         _selection = selection;
         _sounds = sounds;
         _notifications = notifications;
+        _vpnReconnectToast = vpnReconnectToast;
         _soundPlayer = soundPlayer;
         _matchEvents = matchEvents;
         _auth0Settings = auth0Settings.Value;
@@ -1326,27 +1339,27 @@ public partial class LinuxHomePage : ContentPage
         // cancel the orchestrator's fresh-playlist retry.
         if (HomeFindingStreamsPolicy.PlaybackHideShouldCancelResolution(_videoPlayer.LastPlaybackResult))
         {
-        var findingActive = HomeFindingStreamsPolicy.IsFindingActive(
-            _resolveOverlayOpen,
-            _isResolvingStreams,
-            _resolutionStartClaimed,
-            _resolutionTask is { IsCompleted: false })
-            || ResolveOverlay.IsVisible;
-        if (HomeFindingStreamsPolicy.PlaybackLeaveShouldStopFinding(findingActive))
-        {
-            CancelStreamDiscoveryFromUser(playCancelSound: false);
-        }
-        else
-        {
-            try
+            var findingActive = HomeFindingStreamsPolicy.IsFindingActive(
+                _resolveOverlayOpen,
+                _isResolvingStreams,
+                _resolutionStartClaimed,
+                _resolutionTask is { IsCompleted: false })
+                || ResolveOverlay.IsVisible;
+            if (HomeFindingStreamsPolicy.PlaybackLeaveShouldStopFinding(findingActive))
             {
-                _resolutionCts?.Cancel();
+                CancelStreamDiscoveryFromUser(playCancelSound: false);
             }
-            catch (Exception ex)
+            else
             {
-                _logger.LogDebug(ex, "[LinuxHome] Cancel of resolution CTS after close failed");
+                try
+                {
+                    _resolutionCts?.Cancel();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "[LinuxHome] Cancel of resolution CTS after close failed");
+                }
             }
-        }
         }
 
         Dispatcher.Dispatch(() =>
@@ -1365,7 +1378,7 @@ public partial class LinuxHomePage : ContentPage
     /// </summary>
     private void OnMatchEventPublished(MatchEvent matchEvent)
     {
-        if (!_notifications.IsPlaybackActive)
+        if (!_notifications.IsPlaybackActive || _vpnReconnectToast.BlocksOtherToasts)
         {
             return;
         }
@@ -1433,6 +1446,7 @@ public partial class LinuxHomePage : ContentPage
             return _playbackChrome;
 
         _playbackChrome = new PlaybackChromePresenter(
+            toastBlock: _vpnReconnectToast,
             reportBadStream: async (reason, _) =>
                 await _orchestrator.ReportCurrentStreamAsBadAsync(reason),
             requestNext: () =>
@@ -1904,7 +1918,8 @@ public partial class LinuxHomePage : ContentPage
             progress.StreamsTested,
             progress.HealthyStreams,
             progress.TotalStreams,
-            indeterminate);
+            indeterminate,
+            progress.SameStreamPages);
         ResolveCountLabel.Text = count;
         ResolveCountLabel.IsVisible = count.Length > 0;
         // Keep the modal up for the whole owned session — progress.IsResolving

@@ -27,13 +27,16 @@ public partial class LinuxHomePage
         }
 
         _playerChromeWired = true;
-        EnsurePlaybackChrome();
+        var chrome = EnsurePlaybackChrome();
+        AttachVpnReconnectToast(chrome);
         _chromeSubscriptions.Add(_switching.HealthyStreamsUpdated.Subscribe(_ =>
             Dispatcher.Dispatch(RefreshPlayerChromeFromSwitching)));
         _chromeSubscriptions.Add(_switching.CurrentStreamIndexChanged.Subscribe(_ =>
             Dispatcher.Dispatch(RefreshPlayerChromeFromSwitching)));
         _chromeSubscriptions.Add(_switching.OverlayInfoChanged.Subscribe(_ =>
             Dispatcher.Dispatch(OnOverlayInfoChanged)));
+        _geoProbe.Updated += () => Dispatcher.Dispatch(RefreshVideoInfoText);
+        _vpnExit.Updated += () => Dispatcher.Dispatch(RefreshVideoInfoText);
         _chromeSubscriptions.Add(_gameService.GamesStream.Subscribe(dict =>
             RememberGamesSnapshot(dict)));
         _videoPlayer.BufferingStateChanged += OnPlayerBufferingStateChanged;
@@ -50,6 +53,31 @@ public partial class LinuxHomePage
         NextStreamButton.GestureRecognizers.Add(hover);
         PreviousStreamButton.GestureRecognizers.Add(hover);
         FullscreenMenuButton.GestureRecognizers.Add(hover);
+    }
+
+    /// <summary>
+    /// "VPN reconnecting" toast. Policy and the show/cancel/restore sequence
+    /// are shared (<see cref="VpnReconnectToastBinding"/>); this head only
+    /// renders the Border and cancels its own match-event toast. The page
+    /// lives for the process, so the binding does too; it is kept with the
+    /// other chrome subscriptions.
+    /// </summary>
+    private void AttachVpnReconnectToast(PlaybackChromePresenter chrome)
+    {
+        VpnReconnectToastLabel.Text = VpnReconnectToastPolicy.Text;
+        _vpnReconnectBinding = new VpnReconnectToastBinding(
+            _vpnReconnectToast,
+            chrome,
+            setToastVisible: visible => VpnReconnectToast.IsVisible = visible,
+            cancelMatchToast: () => _playbackToast.Cancel(),
+            runOnUi: action =>
+            {
+                if (Dispatcher.IsDispatchRequired)
+                    Dispatcher.Dispatch(action);
+                else
+                    action();
+            });
+        _chromeSubscriptions.Add(_vpnReconnectBinding);
     }
 
     private void ResetPlayerChrome()
@@ -297,6 +325,9 @@ public partial class LinuxHomePage
     {
         try
         {
+            // Refresh the cached exit location; the Updated handler re-renders when it lands.
+            _ = _geoProbe.EnsureFreshAsync();
+            _ = _vpnExit.EnsureFreshAsync();
             var linux = _videoPlayer as LinuxVideoPlayerService;
             var model = PlayerChromeText.FromPlayback(
                 BuildOverlaySnapshot(),
@@ -388,7 +419,11 @@ public partial class LinuxHomePage
             BufferPercent = linux?.BufferPercent ?? info.BufferPercent,
             M3u8Url = info.M3u8Url,
             RefererUrl = info.RefererUrl,
-            Title = info.Title
+            Title = info.Title,
+            VpnEnabled = _vpn.Enabled,
+            Location = _geoProbe.Current?.Label,
+            VpnDevice = _vpnExit.Current?.DeviceName,
+            VpnExit = _vpnExit.Current?.ExitLabel
         };
     }
 

@@ -83,8 +83,10 @@ namespace VardyParty.Platforms.Windows
             private int lastStreamTotal = -1;
             private int lastStreamIndex = -1;
             private bool isPointerNearNextButton;
+            private bool isPointerNearMenuButton;
             private bool isNextStreamRequestInProgress;
             private WinButton menuButton = null!;
+            private Microsoft.UI.Xaml.Controls.Border menuButtonHotZone = null!;
             private Microsoft.UI.Xaml.Controls.StackPanel menuPanel = null!;
             private WinButton videoInfoButton = null!;
             private WinButton alwaysOnTopButton = null!;
@@ -121,6 +123,10 @@ namespace VardyParty.Platforms.Windows
             private PlaybackPoolCommandActions pool = null!;
             private IDisposable? healthyStreamsSubscription;
             private IDisposable? currentIndexSubscription;
+            private Action? geoProbeUpdatedHandler;
+            private VardyParty.Ports.IGeoLocationProbe? geoProbe;
+            private Action? vpnExitUpdatedHandler;
+            private VardyParty.Ports.IVpnExitDescriber? vpnExitDescriber;
             private TypedEventHandler<MediaPlaybackSession, object>? playbackStateChangedHandler;
             private TypedEventHandler<MediaPlaybackSession, object>? naturalVideoSizeChangedHandler;
             private TypedEventHandler<MediaPlaybackSession, object>? positionChangedHandler;
@@ -259,6 +265,7 @@ namespace VardyParty.Platforms.Windows
                     switchingService = _host._switchingService;
                     streamResolutionOrchestrator = _host._services.GetRequiredService<IStreamResolutionOrchestrator>();
                     chrome = new PlaybackChromePresenter(
+                        toastBlock: ResolveVpnToastPolicy(),
                         reportBadStream: async (reason, _) =>
                             await streamResolutionOrchestrator.ReportCurrentStreamAsBadAsync(reason),
                         requestNext: _onNextStreamRequested,
@@ -267,7 +274,11 @@ namespace VardyParty.Platforms.Windows
                     session = new PlaybackSessionController();
                     session.EnableVideoConfirmation();
                     switchBack = CreateSwitchBackRunner();
-                    engine = new DelegatingMediaEngine();
+                    // The diagnostics sampler only watches; if it ever throws, or is missing, say so once.
+                    engine = PlaybackDiagnostics.CreateEngine(
+                        _host._services,
+                        ex => _host._logger.LogWarning(ex, "Playback diagnostics observer failed; the [PlayDiag] log may have stopped"),
+                        () => _host._logger.LogWarning("Playback diagnostics sampler is not available; no [PlayDiag] lines will be written"));
                     pool = new PlaybackPoolCommandActions(
                         session,
                         switchingService,
@@ -286,21 +297,33 @@ namespace VardyParty.Platforms.Windows
 
 
 
-                    // Top-left hamburger button — true top-left anchor, always visible in player
+                    // Top-left hamburger — fade in only when the pointer is in the hot zone (like Next).
                     menuButton = new WinButton
                     {
                         Content = "☰",
                         HorizontalAlignment = WinHorizontalAlignment.Left,
                         VerticalAlignment = WinVerticalAlignment.Top,
-                        Margin = new WinThickness(12, 12, 0, 0),
                         Width = 42,
                         Height = 42,
-                        Opacity = 1,
+                        Opacity = 0,
                         Visibility = Microsoft.UI.Xaml.Visibility.Visible,
                         Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(global::Windows.UI.Color.FromArgb(0xCC, 0x1A, 0x1A, 0x1A)),
                         Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.White),
                         CornerRadius = new Microsoft.UI.Xaml.CornerRadius(4)
                     };
+
+                    // Transparent hover target at the top-left — avoids showing the button over the whole video.
+                    menuButtonHotZone = new Microsoft.UI.Xaml.Controls.Border
+                    {
+                        HorizontalAlignment = WinHorizontalAlignment.Left,
+                        VerticalAlignment = WinVerticalAlignment.Top,
+                        Width = 120,
+                        Height = 120,
+                        Padding = new WinThickness(12, 12, 48, 48),
+                        Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                        Visibility = Microsoft.UI.Xaml.Visibility.Visible
+                    };
+                    menuButtonHotZone.Child = menuButton;
 
                     // Menu panel opens downward from the button
                     menuPanel = new Microsoft.UI.Xaml.Controls.StackPanel
@@ -632,7 +655,11 @@ namespace VardyParty.Platforms.Windows
 
                             var errMsg = e?.ErrorMessage;
                             var ext = string.Empty;
-                            try { ext = e?.ExtendedErrorCode?.Message ?? string.Empty; } catch (Exception ex) { _host._logger.LogWarning(ex, "Failed to read extended media error"); }
+                            var extHResult = 0;
+                            try { ext = e?.ExtendedErrorCode?.Message ?? string.Empty; extHResult = e?.ExtendedErrorCode?.HResult ?? 0; } catch (Exception ex) { _host._logger.LogWarning(ex, "Failed to read extended media error"); }
+                            _host._logger.LogWarning(
+                                "MediaFailed: error={Error} message={Message} extended={Extended} hresult=0x{HResult:X8} lastDownloadStatus={Status} recoverable={Recoverable} generation={Generation}",
+                                e?.Error, errMsg, ext, extHResult, lastDownloadFailureStatus, IsRecoverableMediaFailure(e), session.Snapshot.AttachGeneration);
                             var detail = PlaybackPolicy.FormatWindowsMediaFailedMessage(
                                 isSourceNotSupported: e?.Error == MediaPlayerError.SourceNotSupported,
                                 errorMessage: errMsg,
@@ -647,6 +674,12 @@ namespace VardyParty.Platforms.Windows
                                 detail = $"{PlaybackPolicy.RefusedDownloadReason(refusedStatus)}: {detail}";
                             detail = PlaybackPolicy.ResolvePlayerErrorAfterPlaylistGiveUp(detail, playlistReloadSession);
                             CancelReadyWatchdog();
+                            // The stock transport controls draw their own "Error: ..." panel for
+                            // every MediaFailed, including the first-attach 403 that the engine
+                            // answers with one fresh resolve. The chrome presenter decides when
+                            // that panel is hidden (until playback shows a picture again); this
+                            // adapter only reports the fact. Marshalled: the presenter is UI-thread state.
+                            MainThread.BeginInvokeOnMainThread(chrome.NoteMediaFailed);
                             engine.Raise(MediaEngineEvent.Error(session.Snapshot.AttachGeneration, detail));
                         }
                         catch (Exception ex)
@@ -660,7 +693,10 @@ namespace VardyParty.Platforms.Windows
                     playbackStateChangedHandler = (playbackSession, _) =>
                     {
                         if (playbackSession.PlaybackState == MediaPlaybackState.Playing)
+                        {
+                            MainThread.BeginInvokeOnMainThread(chrome.NoteMediaPlaying);
                             RaiseReadyIfPending();
+                        }
                         var isBuffering = playbackSession.PlaybackState == MediaPlaybackState.Buffering;
                         _host.BufferingStateChanged?.Invoke(_host, isBuffering);
                         engine.Raise(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, isBuffering));
@@ -858,7 +894,7 @@ namespace VardyParty.Platforms.Windows
                     playerGrid.Children.Add(infoPanel);
                     playerGrid.Children.Add(streamInfoPanel);
                     playerGrid.Children.Add(menuPanel);
-                    playerGrid.Children.Add(menuButton);
+                    playerGrid.Children.Add(menuButtonHotZone);
                     playerGrid.Children.Add(nextButtonHotZone);
                     playerGrid.Children.Add(scoresTickerBorder);
 
@@ -868,7 +904,7 @@ namespace VardyParty.Platforms.Windows
                     Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(scoresTickerBorder, 80);
                     Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(infoPanel, 100);
                     Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(menuPanel, 110);
-                    Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(menuButton, 110);
+                    Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(menuButtonHotZone, 110);
                     Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(nextButtonHotZone, 70);
 
                     playerGrid.IsTabStop = true;
@@ -915,6 +951,18 @@ namespace VardyParty.Platforms.Windows
                         }
                     };
 
+                    // Show/hide hamburger only when the cursor is near the top-left hot zone.
+                    menuButtonHotZone.PointerEntered += (_, __) =>
+                    {
+                        isPointerNearMenuButton = true;
+                        ShowMenuButtonChrome();
+                    };
+                    menuButtonHotZone.PointerExited += (_, __) =>
+                    {
+                        isPointerNearMenuButton = false;
+                        HideMenuButtonChrome();
+                    };
+
                     // Show/hide Next button only when the cursor is near the right-edge hot zone.
                     if (_onNextStreamRequested != null)
                     {
@@ -946,17 +994,6 @@ namespace VardyParty.Platforms.Windows
                         };
                     }
 
-                    playerGrid.PointerMoved += (s, e) =>
-                    {
-                        try
-                        {
-                            // Menu button remains fixed and visible at top-left.
-                            menuButton.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
-                            menuButton.Opacity = 1;
-                        }
-                        catch (Exception ex) { _host.LogIgnored("ShowMenuButtonOnPointerMoved", ex); }
-                    };
-
 
 
 
@@ -978,6 +1015,22 @@ namespace VardyParty.Platforms.Windows
                         }
                         catch (Exception ex) { _host.LogIgnored("SubscribeStreamSwitching", ex); }
                     }
+
+                    try
+                    {
+                        geoProbe = ResolveGeoProbe();
+                        geoProbeUpdatedHandler = UpdateInfo;
+                        geoProbe?.Updated += geoProbeUpdatedHandler;
+                    }
+                    catch (Exception ex) { _host.LogIgnored("SubscribeGeoProbe", ex); }
+
+                    try
+                    {
+                        vpnExitDescriber = ResolveVpnExitDescriber();
+                        vpnExitUpdatedHandler = UpdateInfo;
+                        vpnExitDescriber?.Updated += vpnExitUpdatedHandler;
+                    }
+                    catch (Exception ex) { _host.LogIgnored("SubscribeVpnExitDescriber", ex); }
 
                     try
                     {

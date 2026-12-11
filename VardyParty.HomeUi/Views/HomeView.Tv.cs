@@ -699,8 +699,15 @@ public partial class HomeView
     /// </summary>
     private static void ApplyTvFocusVisual(AView view, bool focused)
     {
-        view.ScaleX = focused ? 1.08f : 1f;
-        view.ScaleY = focused ? 1.08f : 1f;
+        // Full-width controls (e.g. menu buttons spanning the ScrollView) clip
+        // their left/right edges when scaled horizontally, slicing the focus
+        // ring into disconnected top and bottom bars. Keep those at 1x scale.
+        var fillsParentWidth =
+            (view.Parent is AView parent && parent.Width > 0 && view.Width >= (int)(parent.Width * 0.85f))
+            || view.LayoutParameters?.Width == AViewGroup.LayoutParams.MatchParent;
+        var scale = focused && !fillsParentWidth ? 1.08f : 1f;
+        view.ScaleX = scale;
+        view.ScaleY = scale;
 
         if (!OperatingSystem.IsAndroidVersionAtLeast(23))
         {
@@ -720,7 +727,15 @@ public partial class HomeView
         // as one focus system.
         ring.SetStroke((int)(3 * density), AColor.Rgb(0xE2, 0xEC, 0xFF));
         ring.SetCornerRadius(10 * density);
-        view.Foreground = ring;
+
+        // MaterialButton draws its visual pill inset vertically (default 6dp
+        // top/bottom), while Foreground fills the outer view bounds. Match the
+        // button's vertical insets so the ring hugs the pill instead of floating.
+        Drawable foreground = view is global::Google.Android.Material.Button.MaterialButton materialButton
+            && (materialButton.InsetTop > 0 || materialButton.InsetBottom > 0)
+            ? new InsetDrawable(ring, 0, materialButton.InsetTop, 0, materialButton.InsetBottom)
+            : ring;
+        view.Foreground = foreground;
     }
 
     partial void StartTvHomescreenClock()

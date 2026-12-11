@@ -20,9 +20,14 @@ namespace VardyParty.Playback;
 /// the next rows in the same order. Tiers are for LocalService scheduling only
 /// (docs/PROBE_SCHEDULING_RULES.md rule 1), not for which channel Next opens.
 /// </summary>
-public class StreamSwitchingService(ILogger<StreamSwitchingService>? logger = null)
+public class StreamSwitchingService(
+    ILogger<StreamSwitchingService>? logger = null,
+    LocalServiceConnection? connection = null)
     : IStreamSwitchingService, IDisposable
 {
+    /// <inheritdoc />
+    public bool? CurrentWantsVpn => connection?.WantsVpn;
+
     private readonly ILogger _logger = (ILogger?)logger ?? NullLogger.Instance;
 
     private readonly List<EnrichedStream> _healthyStreams = new();

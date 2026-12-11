@@ -38,6 +38,8 @@ on:
       - "Directory.Build.props"
       - "Directory.Build.targets"
       - "Directory.Packages.props"
+      - "Directory.WireProxy.targets"
+      - "Tools/wireproxy-android/**"
       - "**/AndroidManifest.xml"
       - "**/*.plist"
       - "VardyParty/appsettings.json"
@@ -144,6 +146,10 @@ jobs:
       # VardyParty.HomeUi / VardyParty.Linux are excluded: HomeUi is built
       # through the VardyParty head, and Linux needs the maui-tizen workload;
       # the build-linux job covers both.
+      # BundleWireProxy=false: the Android wireproxy .so is built from source
+      # (cgo + a patched Go toolchain for armeabi-v7a, pinned to the Windows
+      # build's SHA-256), which is packaging, not analysis; Build Android covers
+      # the arm64 bundle.
       - name: Run analyzers (warnings as errors)
         run: |
           set -euo pipefail
@@ -152,7 +158,8 @@ jobs:
             dotnet build "$proj" -c Release \
               /p:TreatWarningsAsErrors=true \
               /p:EnforceCodeStyleInBuild=true \
-              /p:AndroidKeyStore=false
+              /p:AndroidKeyStore=false \
+              /p:BundleWireProxy=false
             echo "::endgroup::"
           done < <(find . -name "*.csproj" -not -name "*Tests.csproj" \
             -not -name "VardyParty.HomeUi.csproj" -not -name "VardyParty.Linux.csproj" \
@@ -229,6 +236,35 @@ jobs:
             !VardyParty.Hosting/obj/
           retention-days: 5
 
+  wireproxy-android:
+    name: Android wireproxy pins
+    # The Android libwireproxy.so for every ABI (arm64 pure Go, armeabi-v7a
+    # with the patched Go runtime, x86_64 cgo) is built on ubuntu-latest, the
+    # host cd.yml package-android releases from, and checked against the
+    # ExpectedSha256 pins in Directory.WireProxy.targets. build-android only
+    # builds arm64 and Code Quality skips the bundle, so this is the only
+    # pre-merge check of the cgo ABIs and the Linux build path.
+    runs-on: ubuntu-latest
+    needs: resolve-flags
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          link-to-sdk: true
+      - name: Build every ABI and verify the pins
+        shell: pwsh
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: ./Tools/wireproxy-android/verify-pins.ps1
+
   build-android:
     name: Build Android
     runs-on: ubuntu-latest
@@ -253,6 +289,12 @@ jobs:
         with:
           java-version: "17"
           distribution: temurin
+      # Android wireproxy is built from source (GOOS=android). arm64 is pure Go
+      # (no NDK); see Tools/wireproxy-android/build.ps1 and Directory.WireProxy.targets.
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
       - name: Restore core dependencies
         run: |
           dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
@@ -572,6 +614,7 @@ jobs:
       - code-quality
       - build-windows
       - build-android
+      - wireproxy-android
       - build-ios
       - build-macos
       - build-linux
@@ -589,6 +632,8 @@ jobs:
                 "${{ needs.code-quality.result }}" == "failure" || \
                 "${{ needs.build-windows.result }}" == "failure" || \
                 "${{ needs.build-android.result }}" == "failure" || \
+                "${{ needs.wireproxy-android.result }}" == "failure" || \
+                "${{ needs.wireproxy-android.result }}" == "skipped" || \
                 "${{ needs.build-ios.result }}" == "failure" || \
                 "${{ needs.build-ios.result }}" == "skipped" || \
                 "${{ needs.build-macos.result }}" == "failure" || \

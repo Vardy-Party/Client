@@ -18,16 +18,26 @@ namespace VardyParty.Platforms.Windows;
 /// state and keeps asking for the restore until the window is really back. Bounds are physical
 /// pixels and are fitted into the work area of the nearest display (DPI / monitor changes).
 /// </para>
+/// <para>
+/// Apply must not re-Observe in the same frame as MoveAndResize: AppWindow still reports the
+/// full-screen rectangle until the shell settles, and each failed Observe burns an apply
+/// attempt. Spaced verifies (not a same-frame loop) are what actually land the restore.
+/// </para>
 /// </summary>
 internal sealed class WindowsFullScreenRestorer
 {
     private static readonly ConditionalWeakTable<AppWindow, WindowsFullScreenRestorer> Instances = new();
+
+    /// <summary>Backoff after each MoveAndResize while the shell still reports full-screen size.</summary>
+    private static readonly int[] VerifyDelaysMs = [50, 150, 400, 800];
 
     private readonly AppWindow _window;
     private readonly DispatcherQueue? _queue;
     private readonly Action<string, Exception> _logIgnored;
     private readonly FullScreenRestoreTracker _tracker = new();
     private bool _applying;
+    private bool _verifyArmed;
+    private int _verifyStep;
     private DispatcherQueueTimer? _verifyTimer;
 
     private WindowsFullScreenRestorer(AppWindow window, DispatcherQueue? queue, Action<string, Exception> logIgnored)
@@ -49,9 +59,17 @@ internal sealed class WindowsFullScreenRestorer
     {
         // Record the state now in case a change event has not arrived yet.
         Observe();
+        var leaving = IsFullScreen;
         // Default re-applies the window's own OverlappedPresenter (not a fresh one), so a
         // maximized window can go full screen directly - no Restore() first.
-        _window.SetPresenter(IsFullScreen ? AppWindowPresenterKind.Default : AppWindowPresenterKind.FullScreen);
+        _window.SetPresenter(leaving
+            ? AppWindowPresenterKind.Default
+            : AppWindowPresenterKind.FullScreen);
+
+        // Leaving: do not rely only on Changed (it can lag or coalesce). Spaced verifies
+        // pick up the Restored+full-screen-sized state and re-apply until bounds stick.
+        if (leaving)
+            ArmVerify();
     }
 
     private void OnChanged(AppWindow sender, AppWindowChangedEventArgs args)
@@ -66,7 +84,13 @@ internal sealed class WindowsFullScreenRestorer
         try
         {
             var plan = _tracker.Observe(CurrentMode(), CurrentBounds(), WorkAreaFor);
-            if (plan is null) return;
+            if (plan is null)
+            {
+                if (_tracker.Pending is null)
+                    _verifyArmed = false;
+                return;
+            }
+
             // Never apply inside the Changed callback / presenter switch - it gets dropped.
             if (_queue is null || !_queue.TryEnqueue(DispatcherQueuePriority.Low, ApplyPending))
                 ApplyPending();
@@ -99,23 +123,43 @@ internal sealed class WindowsFullScreenRestorer
             _applying = false;
         }
 
-        // Check the result now, and once more after the shell has settled (a late
-        // full-screen-sized WM_SIZE can still arrive without a change we observe).
-        Observe();
-        ScheduleVerify();
+        // Do not Observe() here: size has not updated yet. Same-frame Observes all see the
+        // full-screen rectangle, burn MaxApplyAttempts, and give up while the window stays
+        // Restored-but-huge (draggable "maximized" look).
+        ArmVerify();
     }
 
-    private void ScheduleVerify()
+    private void ArmVerify()
     {
-        if (_queue is null || _tracker.Pending is null && _verifyTimer is null) return;
+        if (_queue is null) return;
+        if (_verifyArmed) return;
+        _verifyArmed = true;
+        _verifyStep = 0;
+        ScheduleNextVerify();
+    }
+
+    private void ScheduleNextVerify()
+    {
+        if (_queue is null) return;
+
+        if (_verifyStep >= VerifyDelaysMs.Length)
+        {
+            // Last chance: Observe once more so the tracker can give up cleanly.
+            Observe();
+            _verifyArmed = false;
+            return;
+        }
+
         try
         {
             _verifyTimer ??= CreateVerifyTimer(_queue);
+            _verifyTimer.Interval = TimeSpan.FromMilliseconds(VerifyDelaysMs[_verifyStep++]);
             _verifyTimer.Stop();
             _verifyTimer.Start();
         }
         catch (Exception ex)
         {
+            _verifyArmed = false;
             _logIgnored("FullScreenRestore.Verify", ex);
         }
     }
@@ -123,9 +167,28 @@ internal sealed class WindowsFullScreenRestorer
     private DispatcherQueueTimer CreateVerifyTimer(DispatcherQueue queue)
     {
         var timer = queue.CreateTimer();
-        timer.Interval = TimeSpan.FromMilliseconds(250);
         timer.IsRepeating = false;
-        timer.Tick += (_, _) => Observe();
+        timer.Tick += (_, _) =>
+        {
+            try
+            {
+                Observe();
+                // Pending cleared → restore stuck or nothing to do. Still FullScreen →
+                // presenter lag; keep the backoff chain going.
+                if (_tracker.Pending is null && !IsFullScreen)
+                {
+                    _verifyArmed = false;
+                    return;
+                }
+
+                ScheduleNextVerify();
+            }
+            catch (Exception ex)
+            {
+                _verifyArmed = false;
+                _logIgnored("FullScreenRestore.VerifyTick", ex);
+            }
+        };
         return timer;
     }
 

@@ -180,7 +180,7 @@ public class StreamResolverTests
     }
 
     [Fact]
-    public async Task ResolveStreamsIncrementallyAsync_MpStreams_StaySingleFlight()
+    public async Task ResolveStreamsIncrementallyAsync_V2Streams_StaySingleFlight()
     {
         var first = _fixture.Build<Stream>()
             .With(s => s.Url, "https://mp.example.test/a")
@@ -320,6 +320,25 @@ public class StreamResolverTests
         Assert.Single(results);
         Assert.Equal(StreamResolutionStatus.Failed, results[0].Status);
         Assert.NotNull(results[0].ErrorMessage);
+        Assert.False(results[0].ConfirmedEmpty);
+    }
+
+    [Fact]
+    public async Task ResolveStreamsIncrementallyAsync_ConfirmedEmptyPage_MarksFailedAndConfirmedEmpty()
+    {
+        // Arrange
+        var stream = _fixture.Create<Stream>();
+        _localLanPlay
+            .Setup(s => s.ResolveM3U8UrlAsync(stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(M3U8Response.ForConfirmedEmptyPage());
+
+        // Act
+        var results = await CollectAsync(Sut.ResolveStreamsIncrementallyAsync([stream]));
+
+        // Assert - still a Failed verdict (not Deferred), carrying the page-level flag.
+        var row = Assert.Single(results);
+        Assert.Equal(StreamResolutionStatus.Failed, row.Status);
+        Assert.True(row.ConfirmedEmpty);
     }
 
     [Fact]
@@ -593,7 +612,7 @@ public class StreamResolverTests
     }
 
     [Fact]
-    public async Task ResolveStreamsIncrementallyAsync_MpChips_EnqueuesRemainingLabels()
+    public async Task ResolveStreamsIncrementallyAsync_V2Chips_EnqueuesRemainingLabels()
     {
         var page = "https://www.example-mp.test/football/match.html";
         var stream = _fixture.Build<Stream>()
@@ -652,7 +671,7 @@ public class StreamResolverTests
     }
 
     [Fact]
-    public async Task ResolveStreamsIncrementallyAsync_RemoteCompute_EnqueuesRemainingMpChipsLikeLan()
+    public async Task ResolveStreamsIncrementallyAsync_RemoteCompute_EnqueuesRemainingV2ChipsLikeLan()
     {
         var page = "https://www.example-mp.test/football/match.html";
         var stream = _fixture.Build<Stream>()
@@ -706,7 +725,7 @@ public class StreamResolverTests
     }
 
     [Fact]
-    public async Task ResolveStreamsIncrementallyAsync_MpChips_EnqueuesRemainingWhenFirstHasNoPlaylist()
+    public async Task ResolveStreamsIncrementallyAsync_V2Chips_EnqueuesRemainingWhenFirstHasNoPlaylist()
     {
         var page = "https://www.example-mp.test/football/match.html";
         var stream = _fixture.Build<Stream>()

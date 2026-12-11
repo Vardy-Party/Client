@@ -74,6 +74,44 @@ public static partial class PlayerChromeText
         }
     }
 
+    private static readonly Regex PlaylistFileName = new(
+        @"^(index|playlist|master|main|live|stream|chunklist|manifest|video|hls|variant)([_-]?\d{1,4})?\.(m3u8|m3u|mpd)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private const string Redacted = "…";
+
+    /// <summary>
+    /// What the overlay shows as the stream source. Playlist URLs carry their access token in the
+    /// path as well as the query, so only the host and the file name are kept, and the file name only
+    /// when it is a well-known playlist name (<c>index.m3u8</c>, <c>master.m3u8</c>, <c>manifest.mpd</c>
+    /// and similar): <c>https://host/…/index.m3u8</c>. Any other name is treated as a possible token and
+    /// replaced by an ellipsis, and so is anything that is not an absolute http(s) URL.
+    /// </summary>
+    public static string RedactSourceUrl(string? url)
+    {
+        var withoutQuery = StripQuery(url);
+        if (withoutQuery.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (!Uri.TryCreate(withoutQuery, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            return Redacted;
+        }
+
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var origin = $"{uri.Scheme}://{uri.Authority}";
+        if (segments.Length == 0)
+        {
+            return origin;
+        }
+
+        var last = segments[^1];
+        var fileName = PlaylistFileName.IsMatch(last) ? last : Redacted;
+        return segments.Length == 1 ? $"{origin}/{fileName}" : $"{origin}/…/{fileName}";
+    }
     public static string? BuildAspectRatio(string? resolution)
     {
         if (string.IsNullOrWhiteSpace(resolution))
@@ -212,9 +250,31 @@ public static partial class PlayerChromeText
             // Game title from the host; never substitute the MP chip here.
             Title = string.IsNullOrWhiteSpace(title) ? null : title.Trim(),
             Buffer = buffer.HasValue ? $"Buffer {buffer}%" : null,
-            SourceUrl = StripQuery(sourceUrl ?? overlay?.M3u8Url ?? current?.ResolvedM3U8Url),
+            VpnEnabled = overlay?.VpnEnabled,
+            Location = overlay?.VpnEnabled == true ? overlay.Location : null,
+            VpnDevice = overlay?.VpnEnabled == true ? overlay.VpnDevice : null,
+            VpnExit = overlay?.VpnEnabled == true ? overlay.VpnExit : null,
+            // CLI-RB-03: only while VPN is on.
+            VpnMadePlayable = overlay?.VpnEnabled == true && current?.VpnMadePlayable == true,
+            SourceUrl = RedactSourceUrl(sourceUrl ?? overlay?.M3u8Url ?? current?.ResolvedM3U8Url),
             RefererHost = RefererHost(refererUrl ?? overlay?.RefererUrl)
         };
+    }
+
+    /// <summary>
+    /// <c>VPN: On · Good Eel</c> (the provider device name when the profile has
+    /// one), <c>VPN: On</c>, or <c>VPN: Off</c>.
+    /// </summary>
+    /// <summary>Protocol CLI-RB-01: the VPN info line for a stream only the VPN made playable.</summary>
+    public const string VpnMadePlayableLine = "VPN made this stream playable";
+
+    public static string FormatVpnLine(VideoInfoPanelModel model)
+    {
+        if (model.VpnEnabled != true)
+            return "VPN: Off";
+        return string.IsNullOrWhiteSpace(model.VpnDevice)
+            ? "VPN: On"
+            : $"VPN: On \u00b7 {model.VpnDevice.Trim()}";
     }
 
     /// <summary>Status line shared by Android / Windows / Linux video-info panels.</summary>
@@ -267,8 +327,17 @@ public static partial class PlayerChromeText
     /// <see cref="FormatQualityLine"/>. Hosts with a visual chip render this beside the badge;
     /// Linux inlines the chip in <see cref="FormatStreamIdentityLine"/>.
     /// </summary>
-    public static string FormatStreamIdentitySuffix(VideoInfoPanelModel model, bool whileSwitching = false) =>
-        EllipsizeStreamName(model.Channel) ?? string.Empty;
+    public static string FormatStreamIdentitySuffix(VideoInfoPanelModel model, bool whileSwitching = false)
+    {
+        var name = EllipsizeStreamName(model.Channel) ?? string.Empty;
+        // CLI-RB-01/03: the route badge, only while VPN is on (never while switching).
+        if (whileSwitching || model.VpnEnabled != true || !model.VpnMadePlayable)
+            return name;
+        return name.Length == 0 ? RouteBadge : name + " \u00b7 " + RouteBadge;
+    }
+
+    /// <summary>Protocol CLI-RB-01: the route badge for a stream only the VPN made playable.</summary>
+    public const string RouteBadge = "Needs VPN";
 
     /// <summary>
     /// Full video-info identity line for text-only hosts (Linux): <c>2/9 · V2 · Fubo US</c>.
@@ -283,11 +352,14 @@ public static partial class PlayerChromeText
         if (model.StreamTotal <= 0)
             return string.Empty;
 
-        return PlayerOverlayFormatter.FormatStreamIdentityLine(
+        var line = PlayerOverlayFormatter.FormatStreamIdentityLine(
             model.StreamIndex,
             model.StreamTotal,
             sourceLabel,
             model.Channel);
+        return whileSwitching || model.VpnEnabled != true || !model.VpnMadePlayable
+            ? line
+            : line + " \u00b7 " + RouteBadge;
     }
 
     /// <summary>
@@ -333,6 +405,18 @@ public static partial class PlayerChromeText
         // does not reflow when fill drops to empty.
         if (!string.IsNullOrWhiteSpace(model.Buffer))
             lines.Add(model.Buffer);
+
+        if (model.VpnEnabled is not null)
+            lines.Add(FormatVpnLine(model));
+
+        if (model.VpnEnabled == true && !string.IsNullOrWhiteSpace(model.VpnExit))
+            lines.Add($"Exit: {model.VpnExit.Trim()}");
+
+        if (model.VpnEnabled == true && !string.IsNullOrWhiteSpace(model.Location))
+            lines.Add($"Location: {model.Location.Trim()}");
+
+        if (model.VpnEnabled == true && model.VpnMadePlayable)
+            lines.Add(VpnMadePlayableLine);
 
         var codecParts = new List<string>();
         if (!string.IsNullOrWhiteSpace(model.VideoCodec))
@@ -427,6 +511,16 @@ public sealed class VideoInfoPanelModel
     public string? AudioCodec { get; init; }
     public string? Title { get; init; }
     public string? Buffer { get; init; }
+    /// <summary>Whether client traffic runs through the WireGuard exit; null when unknown.</summary>
+    public bool? VpnEnabled { get; init; }
+    /// <summary>Exit location from the geo probe; null until a probe lands.</summary>
+    public string? Location { get; init; }
+    /// <summary>VPN provider device name, e.g. <c>Good Eel</c>; only while VPN is on.</summary>
+    public string? VpnDevice { get; init; }
+    /// <summary>Exit relay and place, e.g. <c>fr-mrs-wg-001 · Marseille, France</c>; only while VPN is on.</summary>
+    public string? VpnExit { get; init; }
+    /// <summary>CLI-RB-01: this stream played only because of the VPN (VPN-off history); only while VPN is on.</summary>
+    public bool VpnMadePlayable { get; init; }
     public string? SourceUrl { get; init; }
     public string? RefererHost { get; init; }
 }

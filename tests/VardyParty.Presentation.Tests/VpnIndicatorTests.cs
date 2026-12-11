@@ -1,0 +1,181 @@
+using System;
+using System.Linq;
+using AutoFixture;
+using VardyParty.Ports;
+using VardyParty.Presentation;
+using VardyParty.TestSupport;
+using Xunit;
+
+namespace VardyParty.Presentation.Tests;
+
+public class VpnIndicatorTests
+{
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
+    [Theory]
+    [InlineData(1, "VPN connected · shared with 1 other device")]
+    [InlineData(3, "VPN connected · shared with 3 other devices")]
+    public void WithSharedClients_SaysHowManyOtherDevicesUseTheConnectedExit(int others, string expected)
+    {
+        // Arrange
+        var connected = VpnIndicator.Connected;
+
+        // Act
+        var shown = connected.WithSharedClients(others);
+
+        // Assert
+        Assert.Equal(expected, shown.Text);
+        Assert.True(shown.IsConnected);
+    }
+
+    [Theory]
+    [InlineData(VpnConnectionState.Reconnecting)]
+    [InlineData(VpnConnectionState.Off)]
+    public void WithSharedClients_NeverDressesUpALookThatIsNotConnected(VpnConnectionState state)
+    {
+        // Arrange
+        var indicator = VpnIndicator.From(state);
+
+        // Act
+        var shown = indicator.WithSharedClients(2);
+
+        // Assert
+        Assert.Equal(indicator, shown);
+    }
+
+    [Fact]
+    public void WithSharedClients_LeavesTheConnectedTextAloneWhenNoOtherDeviceIsUsingIt()
+    {
+        // Arrange
+        var connected = VpnIndicator.Connected;
+
+        // Act
+        var shown = connected.WithSharedClients(0);
+
+        // Assert
+        Assert.Equal(connected, shown);
+    }
+
+    [Theory]
+    [InlineData(VpnConnectionState.Connected, VpnIndicatorKind.Connected)]
+    [InlineData(VpnConnectionState.Reconnecting, VpnIndicatorKind.NotConnected)]
+    [InlineData(VpnConnectionState.Off, VpnIndicatorKind.Off)]
+    public void From_MapsEachCoordinatorStateToItsOwnLook(
+        VpnConnectionState state, VpnIndicatorKind expected)
+    {
+        // Arrange
+        // (the state is the only input)
+
+        // Act
+        var indicator = VpnIndicator.From(state);
+
+        // Assert
+        Assert.Equal(expected, indicator.Kind);
+    }
+
+    [Theory]
+    [InlineData(VpnPhase.LoadingConfig, "⚠ VPN not connected · loading WireGuard config")]
+    [InlineData(VpnPhase.BringingTunnelUp, "⚠ VPN not connected · bringing the tunnel up")]
+    [InlineData(VpnPhase.HandshakeInitiated, "⚠ VPN not connected · handshake initiated")]
+    [InlineData(VpnPhase.HandshakeComplete, "⚠ VPN not connected · handshake complete")]
+    [InlineData(VpnPhase.VerifyingTraffic, "⚠ VPN not connected · verifying traffic")]
+    public void From_WhileReconnecting_ShowsTheWireGuardStage(VpnPhase phase, string expected)
+    {
+        // Act
+        var indicator = VpnIndicator.From(VpnConnectionState.Reconnecting, new VpnPhaseStatus(phase));
+
+        // Assert
+        Assert.Equal(VpnIndicatorKind.NotConnected, indicator.Kind);
+        Assert.Equal(expected, indicator.Glyph + " " + indicator.Text);
+    }
+
+    [Fact]
+    public void From_WhenAStageFailed_NamesTheStageAndAShortReasonWithoutTheProvider()
+    {
+        // Arrange
+        var phase = new VpnPhaseStatus(VpnPhase.Failed, VpnPhase.HandshakeInitiated,
+            "Mullvad relay did not answer the handshake within the time this device allows for it, after retries");
+
+        // Act
+        var indicator = VpnIndicator.From(VpnConnectionState.Reconnecting, phase);
+
+        // Assert
+        Assert.StartsWith("VPN not connected · failed at handshake initiated: VPN relay did not answer", indicator.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("mullvad", indicator.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("…", indicator.Text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(VpnPhase.VerifyingTraffic)]
+    [InlineData(VpnPhase.HandshakeComplete)]
+    public void From_ConnectedIsOnlyDrawnForAProvenRoute(VpnPhase phase)
+    {
+        // Act — a stage short of verified traffic never draws connected, whatever the phase
+        var reconnecting = VpnIndicator.From(VpnConnectionState.Reconnecting, new VpnPhaseStatus(phase));
+        var connected = VpnIndicator.From(VpnConnectionState.Connected, new VpnPhaseStatus(VpnPhase.Connected));
+
+        // Assert
+        Assert.Equal(VpnIndicatorKind.NotConnected, reconnecting.Kind);
+        Assert.Equal(VpnIndicator.Connected, connected);
+    }
+
+    [Theory]
+    [InlineData(VpnConnectionState.Connected, true)]
+    [InlineData(VpnConnectionState.Reconnecting, false)]
+    [InlineData(VpnConnectionState.Off, false)]
+    public void IsConnected_IsTrueOnlyForTheConnectedState(VpnConnectionState state, bool expected)
+    {
+        // Arrange
+        // (the state is the only input)
+
+        // Act
+        var connected = VpnIndicator.From(state).IsConnected;
+
+        // Assert
+        Assert.Equal(expected, connected);
+    }
+
+    [Fact]
+    public void From_AnUndefinedState_NeverClaimsAConnection()
+    {
+        // Arrange
+        var undefined = (VpnConnectionState)_fixture.Create<int>();
+        Assert.False(Enum.IsDefined(undefined));
+
+        // Act
+        var indicator = VpnIndicator.From(undefined);
+
+        // Assert
+        Assert.False(indicator.IsConnected);
+        Assert.True(indicator.IsNotConnected);
+    }
+
+    [Fact]
+    public void From_Reconnecting_ReadsAsNotConnected()
+    {
+        // Arrange
+        var state = VpnConnectionState.Reconnecting;
+
+        // Act
+        var indicator = VpnIndicator.From(state);
+
+        // Assert
+        Assert.True(indicator.IsNotConnected);
+        Assert.Contains("not connected", indicator.Text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Looks_DifferByGlyphAndWording_NotColourAlone()
+    {
+        // Arrange
+        var looks = Enum.GetValues<VpnConnectionState>().Select(VpnIndicator.From).ToList();
+
+        // Act
+        var glyphs = looks.Select(l => l.Glyph).Distinct().Count();
+        var texts = looks.Select(l => l.Text).Distinct().Count();
+
+        // Assert
+        Assert.Equal(looks.Count, glyphs);
+        Assert.Equal(looks.Count, texts);
+    }
+}

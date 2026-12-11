@@ -13,7 +13,9 @@ public class StreamHealthService(
     HttpClient httpClient,
     IOptions<APISettings> apiSettings,
     IStreamHealthDataCollectionPreferencesStore dataCollectionPreferences,
-    ILogger<StreamHealthService> logger) : IStreamHealthService
+    ILogger<StreamHealthService> logger,
+    StreamOutcomeHistory? outcomeHistory = null,
+    LocalServiceConnection? connection = null) : IStreamHealthService
 {
     private readonly string? _baseUrl = apiSettings.Value.HeadlessBaseUrl?.TrimEnd('/') ?? string.Empty;
     private readonly TimeSpan _recommendationsTimeout = TimeSpan.FromSeconds(10);
@@ -76,6 +78,17 @@ public class StreamHealthService(
     {
         // Explicit in-player "Report bad stream" must still POST when privacy is OFF.
         // Only anonymous/automatic working/failed/buffering telemetry is gated.
+        // This device's own find-streams memory (known working first). Local only,
+        // so it is kept whatever the data-collection opt-in says.
+        outcomeHistory?.Record(
+            StreamOutcomeHistory.MatchKey(league, homeTeam, awayTeam),
+            report.StreamUrl,
+            report.StreamName,
+            report.Status,
+            // CLI-RB-02: the route the verdict was taken on. With Use VPN on, play is via the
+            // exit or fails closed, so a verdict then is a VPN verdict.
+            connection?.WantsVpn);
+
         var isUserReport = string.Equals(report.Status, "user-report", StringComparison.Ordinal);
         if (!isUserReport && !dataCollectionPreferences.LoadStreamHealthDataCollectionEnabled())
         {

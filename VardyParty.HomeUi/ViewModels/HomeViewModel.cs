@@ -27,6 +27,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly ILogger<HomeViewModel> _logger;
     private readonly MatchEventDetector _matchEvents = new();
     private readonly object _pendingLock = new();
+    /// <summary>
+    /// What the user last asked the Use VPN switch to be, while the coordinator works on it.
+    /// The switch shows this instead of <see cref="IVpnCoordinator.Enabled"/> until the
+    /// request finishes, so it never bounces on→off→on while the tunnel starts.
+    /// </summary>
+    private bool? _vpnIntent;
+    private int _vpnIntentVersion;
+    private int _vpnStageStepScheduled;
     private readonly Queue<Action> _pendingUiAssign = new();
     private readonly Queue<Action> _pendingUpdateUi = new();
     private readonly Queue<StagedStrip> _stagedStrips = new();
@@ -35,6 +43,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private HashSet<string> _lastLiveLeagues = new(StringComparer.OrdinalIgnoreCase);
     private string? _focusedLeague;
     private bool _isMenuOpen;
+    private readonly ILocalServiceTrust? _localServiceTrust;
     private string _subtitle = LoadingSubtitle;
     private string _errorMessage = string.Empty;
     private bool _hasGames;
@@ -52,6 +61,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly IDesktopUpdateService _updates;
     private readonly ILocalServiceUpdateService _localServiceUpdates;
     private readonly IRemoteComputeController? _remote;
+    private readonly IVpnCoordinator? _vpn;
+    private string? _vpnProfileNote;
     private readonly IReadOnlySet<string> _leagueAcronyms;
     private DesktopUpdateOffer? _offer;
     private LocalServiceUpdateOffer? _localServiceOffer;
@@ -95,8 +106,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         IDesktopUpdateService updates,
         ILocalServiceUpdateService? localServiceUpdates = null,
         IRemoteComputeController? remoteCompute = null,
-        Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null)
+        Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null,
+        IVpnCoordinator? vpn = null,
+        ILocalServiceTrust? localServiceTrust = null)
     {
+        _localServiceTrust = localServiceTrust;
         _leagueFilter = leagueFilter ?? throw new ArgumentNullException(nameof(leagueFilter));
         _menu = menu ?? throw new ArgumentNullException(nameof(menu));
         _images = images ?? throw new ArgumentNullException(nameof(images));
@@ -109,11 +123,22 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _updates = updates ?? throw new ArgumentNullException(nameof(updates));
         _localServiceUpdates = localServiceUpdates ?? new NullLocalServiceUpdateService();
         _remote = remoteCompute;
+        _vpn = vpn;
         _leagueAcronyms = LeagueDisplayName.AcronymSet(gamesApi?.Value?.LeagueAcronyms);
         if (_remote is not null)
         {
             _remote.Changed += OnRemoteComputeChanged;
         }
+
+        if (_vpn is not null)
+        {
+            _vpn.Changed += OnVpnChanged;
+            _vpn.ProfileRequested += OnVpnProfileRequested;
+            // The coordinator is started once by the head at startup (MauiProgram /
+            // Linux App); a view model only consumes it.
+        }
+
+        Layout.PropertyChanged += OnLayoutPropertyChanged;
 
         Toast = new MatchEventToastViewModel(Layout);
 
@@ -312,6 +337,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         if (opening)
         {
             RefreshLeagueToggles();
+            RaiseLocalServiceTrust();
         }
 
         _sounds.Play(opening ? UiSound.MenuOpen : UiSound.Back);
@@ -357,14 +383,262 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    /// Settings: DNS over HTTPS (default ON). Prefer Cloudflare 1.1.1.1 for
-    /// internet lookups; fall back to system DNS if DoH misses.
+    /// Settings: the "Use VPN" switch. Turning it on from a device that can
+    /// supply a profile starts that device's tunnel (the coordinator asks for a
+    /// profile first if it has none). From a device that cannot supply, such as
+    /// Android TV, it probes the local-service and adopts the exit another
+    /// device runs, or shows why there is none; the switch always snaps back
+    /// when VPN stays off. Turning it off is per-Client: only the exit owner
+    /// disables the shared exit; any other device just detaches its own route
+    /// and persists "off" (which also flips the DoH row back on immediately
+    /// via <see cref="DnsOverHttpsAvailable"/>).
+    /// </summary>
+    public bool UseVpnEnabled
+    {
+        get => _vpnIntent ?? _vpn?.Enabled ?? false;
+        set
+        {
+            var vpn = _vpn;
+            if (vpn is null || UseVpnEnabled == value)
+            {
+                return;
+            }
+
+            // The switch follows the user at once and holds that until the coordinator has
+            // finished; then it shows the real Enabled (snapping back only if VPN stayed off).
+            _vpnIntent = value;
+            var version = Interlocked.Increment(ref _vpnIntentVersion);
+            Raise(nameof(UseVpnEnabled));
+            Raise(nameof(ShowVpnDiagnostics));
+            RaiseVpnIndicator();
+            _ = ObserveVpnAsync(async () =>
+            {
+                try
+                {
+                    await vpn.SetEnabledAsync(value).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_pendingLock)
+                    {
+                        _pendingUpdateUi.Enqueue(() =>
+                        {
+                            if (Volatile.Read(ref _vpnIntentVersion) == version)
+                            {
+                                _vpnIntent = null;
+                            }
+                        });
+                    }
+
+                    OnVpnChanged();
+                }
+            });
+        }
+    }
+
+    /// <summary>Paces the chip through each WireGuard stage. Replaceable so tests can drive the clock.</summary>
+    public VpnStageDisplay VpnStageDisplay { get; set; } = new();
+
+    public bool CanSupplyVpn => _vpn?.CanSupply ?? false;
+
+    /// <summary>
+    /// Whether the user may be asked for a WireGuard file. A head that cannot
+    /// take a file (Android TV) supplies from the local-service profile
+    /// instead, so this never shows a picker there even though the TV can
+    /// supply the tunnel.
+    /// </summary>
+    public bool ShowVpnProfilePicker => CanSupplyVpn && !Layout.IsTv;
+
+    public bool ShowVpn => _vpn is not null;
+
+    /// <summary>
+    /// Manual hop diagnostics only while Use VPN is on. Hidden when the
+    /// switch is off so TV D-pad does not land on a no-op (self-test already
+    /// runs automatically on CONNECT / VPN failures).
+    /// </summary>
+    public bool ShowVpnDiagnostics => ShowVpn && UseVpnEnabled;
+
+    public string VpnStatus => _vpnProfileNote ?? _vpn?.Status ?? "";
+
+    /// <summary>
+    /// The chosen file could not be read. The status line does not include the file.
+    /// </summary>
+    public void NoteVpnProfileUnreadable()
+    {
+        _vpnProfileNote = "The WireGuard profile could not be read.";
+        Raise(nameof(VpnStatus));
+        Raise(nameof(HasVpnStatus));
+    }
+
+    public bool HasVpnStatus => VpnStatus.Length > 0;
+
+    /// <summary>
+    /// The homepage VPN chip. Driven by the coordinator's
+    /// <see cref="IVpnCoordinator.ConnectionState"/>, never by the "Use VPN"
+    /// switch (<see cref="UseVpnEnabled"/>), so it reads connected only while a
+    /// real tunnel or exit carries traffic. See <see cref="VpnIndicator"/>.
+    /// </summary>
+    public VpnIndicator VpnIndicatorState
+    {
+        get
+        {
+            var vpn = _vpn;
+            if (vpn is null)
+            {
+                return VpnIndicator.From(VpnConnectionState.Off);
+            }
+
+            var state = vpn.ConnectionState;
+            var phase = vpn.PhaseStatus;
+            if (state == VpnConnectionState.Off && !UseVpnEnabled)
+            {
+                // Use VPN is off: the chip is off (and hidden), whatever a tunnel is doing.
+                phase = new VpnPhaseStatus(VpnPhase.Off);
+            }
+            else if (_vpnIntent == true && state == VpnConnectionState.Off)
+            {
+                // Switched on, coordinator still starting: not connected, at the stage it reached.
+                state = VpnConnectionState.Reconnecting;
+                if (phase.Phase is VpnPhase.Off or VpnPhase.Connected)
+                {
+                    phase = new VpnPhaseStatus(VpnPhase.LoadingConfig);
+                }
+            }
+
+            return VpnStageDisplay.Update(state, phase).WithSharedClients(vpn.ExitClientCount);
+        }
+    }
+
+    /// <summary>
+    /// The chip is drawn only while Use VPN is on (the coordinator is
+    /// committed: a tunnel is supplying or an exit is adopted). While off —
+    /// or when the probe found no exit and the switch snapped back — the
+    /// header shows no chip at all; the status row still explains why.
+    /// </summary>
+    public bool ShowVpnIndicator => _vpn is not null && UseVpnEnabled;
+
+    public string VpnIndicatorGlyph => VpnIndicatorState.Glyph;
+
+    public string VpnIndicatorText => VpnIndicatorState.Text;
+
+    public bool VpnIndicatorIsConnected => VpnIndicatorState.IsConnected;
+
+    public bool VpnIndicatorIsNotConnected => VpnIndicatorState.IsNotConnected;
+
+    /// <summary>The settings view opens a configuration picker.</summary>
+    public event Action? VpnProfileRequested;
+
+    public Task SupplyVpnProfileAsync(string conf)
+    {
+        _vpnProfileNote = null;
+        return _vpn?.SupplyProfileAsync(conf) ?? Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Menu: run hop diagnostics and paint the result onto
+    /// <see cref="VpnStatus"/> (including CONNECT failures HTTP retried past).
+    /// </summary>
+    /// <summary>
+    /// Menu: shown once this device has learned a local-service certificate, or refused one.
+    /// The pin only changes through <see cref="ResetLocalServiceTrustAsync"/>.
+    /// </summary>
+    public bool ShowLocalServiceTrust =>
+        _localServiceTrust is { } trust && (trust.IsPinned || trust.LastRefusal is not null);
+
+    /// <summary>The Reset button is shown only while a pin exists, so a stale refusal cannot invite a needless reset.</summary>
+    public bool ShowLocalServiceTrustReset => _localServiceTrust is { IsPinned: true };
+
+    public string LocalServiceTrustNote =>
+        _localServiceTrust is not { } trust
+            ? ""
+            : trust.LastRefusal
+                ?? (trust.IsPinned
+                    ? "This device only talks to the local-service it first connected to over HTTPS."
+                    : "");
+
+    public const string ResetLocalServiceTrustPrompt =
+        "The next local-service this device finds will be trusted. Only do this after reinstalling it.";
+
+    /// <summary>
+    /// Confirmation for <see cref="ResetLocalServiceTrustAsync"/>. The view plugs in a
+    /// dialog; tests plug in a function. A missing or cancelling confirmation leaves the pin.
+    /// </summary>
+    public Func<string, Task<bool>>? ConfirmLocalServiceTrustReset { get; set; }
+
+    /// <summary>
+    /// Menu: forget the trusted local-service certificate after confirmation. The next
+    /// HTTPS contact is trusted afresh, so use it after reinstalling the local-service,
+    /// not while an unknown device is on the network.
+    /// </summary>
+    public async Task ResetLocalServiceTrustAsync()
+    {
+        if (_localServiceTrust is null)
+        {
+            return;
+        }
+
+        var confirm = ConfirmLocalServiceTrustReset;
+        if (confirm is null || !await confirm(ResetLocalServiceTrustPrompt).ConfigureAwait(true))
+        {
+            return;
+        }
+
+        _localServiceTrust.Reset();
+        RaiseLocalServiceTrust();
+    }
+
+    private void RaiseLocalServiceTrust()
+    {
+        Raise(nameof(ShowLocalServiceTrust));
+        Raise(nameof(ShowLocalServiceTrustReset));
+        Raise(nameof(LocalServiceTrustNote));
+    }
+
+    public Task RunVpnDiagnosticsAsync()
+    {
+        _vpnProfileNote = null;
+        return _vpn?.RunDiagnosticsAsync() ?? Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Whether the DoH toggle applies right now. With VPN on, no hostname is
+    /// ever resolved by DoH (internet names go through the tunnel's DNS;
+    /// local names go straight to system DNS), so the control is disabled.
+    /// The stored preference is left untouched and reapplies when VPN is off.
+    /// </summary>
+    public bool DnsOverHttpsAvailable => _vpn is null || !_vpn.Enabled;
+
+    /// <summary>
+    /// Visual weight for the DoH row. While VPN is on the row is dimmed but
+    /// stays focusable: onto TV, disabling it would rip it out of the D-pad
+    /// focus chain, making it unreachable and blocking the drawer scroll.
+    /// </summary>
+    public double DnsOverHttpsOpacity => DnsOverHttpsAvailable ? 1.0 : 0.45;
+
+    public string DnsOverHttpsNote => DnsOverHttpsAvailable
+        ? "Asks a DoH resolver for internet names; falls back to system DNS."
+        : "Not used while VPN is on (tunnel DNS for internet names).";
+
+    /// <summary>
+    /// Settings: DNS over HTTPS (default ON). Prefer the DoH resolver for
+    /// internet lookups; fall back to system DNS if DoH misses. Never used
+    /// for LAN names (they go straight to system DNS) or while VPN is on
+    /// (internet names resolve in the tunnel). While VPN is on, the switch is
+    /// dimmed (<see cref="DnsOverHttpsAvailable"/>), shows OFF, and ignores
+    /// toggles; the stored preference itself is untouched and reapplies as
+    /// soon as VPN turns off.
     /// </summary>
     public bool DnsOverHttpsFallbackEnabled
     {
-        get => _menu.DnsOverHttpsFallbackEnabled;
+        get => DnsOverHttpsAvailable && _menu.DnsOverHttpsFallbackEnabled;
         set
         {
+            if (!DnsOverHttpsAvailable)
+            {
+                Raise(nameof(DnsOverHttpsFallbackEnabled));
+                return;
+            }
+
             if (_menu.DnsOverHttpsFallbackEnabled == value) return;
             _menu.ToggleDnsOverHttpsFallback();
             Raise(nameof(DnsOverHttpsFallbackEnabled));
@@ -525,6 +799,125 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public void RedeemRemoteCompute() => _ = ObserveRemoteAsync(() =>
         _remote?.RedeemAsync(_remoteGuestCode) ?? Task.CompletedTask);
+
+    private async Task ObserveVpnAsync(Func<Task> work)
+    {
+        try
+        {
+            await work().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "VPN settings failed");
+        }
+    }
+
+    private void OnLayoutPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(Layout.IsTv))
+        {
+            Raise(nameof(ShowVpnProfilePicker));
+        }
+    }
+
+    private void OnVpnChanged()
+    {
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(() =>
+            {
+                _vpnProfileNote = null;
+                Raise(nameof(UseVpnEnabled));
+                Raise(nameof(CanSupplyVpn));
+                Raise(nameof(ShowVpnProfilePicker));
+                Raise(nameof(ShowVpnDiagnostics));
+                Raise(nameof(VpnStatus));
+                Raise(nameof(HasVpnStatus));
+                RaiseVpnIndicator();
+                Raise(nameof(DnsOverHttpsAvailable));
+                Raise(nameof(DnsOverHttpsNote));
+                Raise(nameof(DnsOverHttpsFallbackEnabled));
+                Raise(nameof(DnsOverHttpsOpacity));
+                RefreshUnreachableBannerForVpn();
+            });
+        }
+
+        NotifyWorkQueued();
+    }
+
+    private void RaiseVpnIndicator()
+    {
+        _ = VpnIndicatorState; // advance the paced stage before the chip reads it
+        Raise(nameof(VpnIndicatorState));
+        Raise(nameof(ShowVpnIndicator));
+        Raise(nameof(VpnIndicatorGlyph));
+        Raise(nameof(VpnIndicatorText));
+        Raise(nameof(VpnIndicatorIsConnected));
+        Raise(nameof(VpnIndicatorIsNotConnected));
+        ScheduleVpnStageStep();
+    }
+
+    /// <summary>When the chip is still catching up through stages, redraw it when the next is due.</summary>
+    private void ScheduleVpnStageStep()
+    {
+        if (VpnStageDisplay.NextStepIn is not { } wait
+            || Interlocked.Exchange(ref _vpnStageStepScheduled, 1) == 1)
+        {
+            return;
+        }
+
+        _ = Task.Delay(wait + TimeSpan.FromMilliseconds(15)).ContinueWith(
+            _ =>
+            {
+                Volatile.Write(ref _vpnStageStepScheduled, 0);
+                OnVpnChanged();
+            },
+            TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Shown instead of <see cref="GamesServiceBanner.Unreachable"/> while VPN
+    /// is connected, the only state in which games API calls go through the exit. While
+    /// the VPN is off, reconnecting or down, those calls go direct and the exit is not
+    /// the cause, so the generic text stays. The catalog knows nothing about the VPN;
+    /// this layer does.
+    /// </summary>
+    public const string UnreachableWhileVpnOn =
+        "Can't reach the games service while VPN is on. Check the VPN exit or turn VPN off.";
+
+    /// <summary>
+    /// The banner text for a service error. Only the catalog's generic
+    /// "unreachable" text is reworded, and only while VPN is connected; every other
+    /// message passes through unchanged.
+    /// </summary>
+    private string ResolveServiceBanner(string serviceError) =>
+        serviceError == GamesServiceBanner.Unreachable && _vpn is { Enabled: true, ConnectionState: VpnConnectionState.Connected }
+            ? UnreachableWhileVpnOn
+            : serviceError;
+
+    /// <summary>
+    /// VPN was turned on or off while the unreachable banner is up: reword it
+    /// in place (no error sound; the banner did not newly appear).
+    /// </summary>
+    private void RefreshUnreachableBannerForVpn()
+    {
+        if (_serviceError != GamesServiceBanner.Unreachable)
+        {
+            return;
+        }
+
+        ErrorMessage = ResolveServiceBanner(_serviceError);
+    }
+
+    private void OnVpnProfileRequested()
+    {
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(() => VpnProfileRequested?.Invoke());
+        }
+
+        NotifyWorkQueued();
+    }
 
     private async Task ObserveRemoteAsync(Func<Task> work)
     {
@@ -880,7 +1273,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
             if (hasLan || hasService)
             {
-                var banner = !string.IsNullOrWhiteSpace(_serviceError) ? _serviceError : _lanWarning;
+                var banner = !string.IsNullOrWhiteSpace(_serviceError) ? ResolveServiceBanner(_serviceError) : _lanWarning;
                 if (banner.Length > 0 && _errorMessage.Length == 0)
                 {
                     _sounds.Play(UiSound.Error);

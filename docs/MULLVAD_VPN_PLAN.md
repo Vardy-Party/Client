@@ -1,0 +1,316 @@
+# VPN through the local-service
+
+One VPN profile is live at a time. The device that supplies it (a desktop, a phone, or Android TV) is the exit device and keeps the WireGuard tunnel up. The profile is stored on the local-service. Every Auth0-signed-in client of that local-service, including Android TV, uses that exit while **Use VPN** is on.
+
+> **Stop-gap note:** This single shared profile is a stop-gap until there is a profile per Auth0 user or profile management.
+
+The local-service reaches the exit device on the tunnel the watching client already holds. On Android TV that is the TV's tunnel. The local-service does not open a second connection to the exit device.
+
+A VPN provider account can hold several keys. Each key can be live on one device. This plan uses one key: the exit device.
+
+## Supply the profile
+
+An Android phone scans the QR code on the provider's account page. Windows and Linux drop the `.conf`. Android TV runs the tunnel itself with the profile fetched via `GET /vpn/profile` and never shows a picker. iOS and Mac Catalyst do not supply.
+
+Which head does what:
+
+| Head | Supplies the profile | Watches the exit and routes its own traffic |
+| --- | --- | --- |
+| Windows | Yes | Yes |
+| Linux | Yes | Yes |
+| Android phone | Yes | Yes |
+| Android TV | Yes. Runs the tunnel itself with the profile from `GET /vpn/profile`. Never shows a picker | Yes |
+| iOS and Mac Catalyst | No. No tunnel program is bundled and the sandbox forbids one | No. `IOSVideoPlayerService` uses `NSUrlSessionHandler`, which never sees the VPN transport, so media would bypass the exit. These heads are not shipped as a product today |
+
+The private key is stored on the local-service and on the exit device. It is not written to logs. `GET /vpn` does not return it.
+
+The local-service copy is AES-GCM ciphertext. The key is sealed for the local-service account and is not in the profile file. The account that uploaded the profile is not granted the file or the key. The save fails, and any file already written is removed, if the profile cannot be sealed that way.
+
+| Platform | At rest |
+| --- | --- |
+| Windows | Ciphertext in `ProgramData`. The key is DPAPI-sealed for Network Service or LocalSystem. The file ACL grants that service account only |
+| Linux | Ciphertext and key under `/var/lib/vardyparty-local-service`, mode `0600`, owned by root. The service runs as root |
+| macOS | Same directory and mode. The service is a system LaunchDaemon running as root |
+
+```mermaid
+sequenceDiagram
+    participant Phone
+    participant Provider
+    participant LocalService
+    Phone->>Provider: Scan the QR on the account page
+    Provider-->>Phone: WireGuard profile
+    Phone->>Phone: Start wireproxy, then listen on the LAN interface that reaches the local-service
+    Phone->>LocalService: PUT /vpn/profile with Auth0 Bearer
+    LocalService-->>Phone: Stored. The previous exit is off
+    Phone->>LocalService: POST /vpn/enable
+    LocalService-->>Phone: Tunnel token
+    Phone->>LocalService: WebSocket /vpn/tunnel with the tunnel token
+    Phone->>LocalService: POST /vpn/ready with the tunnel token
+    LocalService-->>Phone: exitReady true. This phone is the exit for every client
+```
+
+```mermaid
+sequenceDiagram
+    participant Desktop
+    participant LocalService
+    Desktop->>Desktop: Use VPN on, drop the .conf, start wireproxy
+    Desktop->>LocalService: PUT /vpn/profile with Auth0 Bearer
+    LocalService-->>Desktop: Stored. The previous exit is off
+    Desktop->>LocalService: POST /vpn/enable
+    LocalService-->>Desktop: Tunnel token
+    Desktop->>LocalService: WebSocket /vpn/tunnel with the tunnel token
+    Desktop->>LocalService: POST /vpn/ready with the tunnel token
+    LocalService-->>Desktop: exitReady true. This desktop is the exit for every client
+```
+
+While the profile is **enabled** (or a live exit is ready), LocalService refuses another Client's `PUT /vpn/profile` with `409` and `{error:"exit profile is in use", exitDevice}` unless `takeover: true`. `POST /vpn/enable` refuses only while `exitReady` (so the exit owner can rotate listen host/token after a tunnel restart). Clients probe `GET /vpn` before starting `wireproxy`: adopt a live exit, or wait fail-closed if enabled but not ready — never start a second tunnel process on a claimed profile. Caller-cancelled CONNECTs (handler rotate / request abort) must not latch the reconnecting toast.
+
+## API
+
+The local-service checks the Auth0 JWT locally, the same way it checks `/play` and `/mp` (`StreamViewerAuthorization`). It does not call Auth0 again on each VPN request.
+
+| Call | Who | Result |
+| --- | --- | --- |
+| `PUT /vpn/profile` | The device supplying the profile (desktop, phone, or Android TV) | Stores the conf and turns the exit off until enable. `409` when another Client already holds a live exit unless `takeover: true`. The private key is not logged. |
+| `GET /vpn/profile` | A signed-in client (Bearer), including Android TV, when it is about to run the tunnel | `{conf, exitDevice, serverLabel}`. `404` with `{"error":"WireGuard profile is not stored"}` when none is stored. `503` when the stored profile cannot be read. The conf is never logged. |
+| `POST /vpn/enable` | That same device | Body is the LAN address and port of its CONNECT proxy (and optional `takeover`). The address is the IPv4 interface that routes to the local-service, inside 10/8, 172.16/12, or 192.168/16. Returns a tunnel token. `409` when a live exit is already owned unless `takeover: true`. |
+| `POST /vpn/ready` | That exit device, after its `/vpn/tunnel` websocket is open | Header `X-Vardy-Tunnel-Token`. The device stays disabled unless the body says `exitReady` is true. Ready is forgotten when the local-service restarts. |
+| `GET /vpn` | Any signed-in client, including Android TV | `enabled`, exit device, server label, and, while enabled, the listen address and the exit proxy certificate fingerprint (`exitCertSha256`). The tunnel token is **not** returned on this route (it is HTTP). No private key. A never-adopted client that gets neither a fingerprint nor a token stays direct and shows `VPN exit is not available.` (see [When traffic is blocked and when it is direct](#when-traffic-is-blocked-and-when-it-is-direct)). |
+| WebSocket `/vpn/tunnel` | The exit and every watching signed-in client | Headers `Authorization` and `X-Vardy-Connection` (the tunnel token header is optional). Auth0 is sufficient: the token does not need to be published on `GET /vpn`. The local-service sends `CONNECT` here. The client carries it to the exit over TLS, pinning `exitCertSha256` and presenting its Auth0 access token only after the handshake. |
+| `POST /vpn/disable` | Any signed-in client, including one that cannot supply | Stops forcing VPN for every device of the local-service. The exit device closes the tunnel. The saved profile can stay. |
+| `POST /vpn/self-test` | Any signed-in client (same `X-Vardy-Connection` as its `/vpn/tunnel`) | Walks each hop LocalService needs to fetch through that client's VPN tunnel (same path as `/play` and `/mp`), then probes a public IP. Returns `{ok, viaVpn, failedHop, error, ip, city, region, country, hops[]}`. Stops at the first broken hop so `failedHop` is precise (`vpn.enabled`, `profile.readable`, `conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`). `conf.valid` unseals the stored WireGuard file, parses it as a single WireGuard peer (PrivateKey / Address / DNS / PublicKey / Endpoint), and checks labels match — never returns the private key. The Client calls it automatically when VPN fails (including tunnel CONNECT timeouts that HTTP retries past) and from the **Run VPN diagnostics** menu button; result goes onto `VpnStatus` only (and also validates the conf this device feeds wireproxy as `conf.local`). |
+| `DELETE /vpn/profile` | A signed-in client | Removes the stored conf. |
+
+The client bundles the SHA-256-verified userspace `wireproxy` binary inside its Windows MSIX (`wireproxy.exe`), Linux package (`wireproxy`), and Android APK (`lib/<abi>/libwireproxy.so` with `android:extractNativeLibs="true"`), so no separate install is required. When **Use VPN** is on, the Client's outbound traffic that is about what the viewer watches routes through the active VPN tunnel without creating an OS-wide VPN: stream probes and playlist or segment fetches, media playback (Windows, Android ExoPlayer, Linux LibVLC), local-service scrapes, the geo and exit-description probes and update downloads. First-party API-host calls follow the policy below. Loopback and private LAN hosts bypass the tunnel.
+
+**First-party API calls: VPN when up, ordinary gateway otherwise.** Owner decision (10 Dec 2026): non-local traffic uses the VPN when it is up, and the ordinary gateway when it is off, not connected, reconnecting, or the exit is down. One policy, `FirstPartyApiRoutingHandler` (`VardyParty.Hosting/Infrastructure/Http`), is the primary handler of the five HTTP clients listed below that call the first-party API host, and it decides **per request, at send time**:
+
+| Situation at send time | Route |
+| --- | --- |
+| VPN `Connected` (route verified, transport active) and the request carries an access token | Through the VPN transport |
+| VPN off, not connected, reconnecting, or exit down | Direct. Never blocked by the fail-closed dialer |
+| **Token exception:** the Auth0 sign-in and token-refresh client (always), and any request with no access token available (no bearer header) | Direct, even when the VPN is up |
+
+The clients on the policy are the Auth0 sign-in client (`Auth0HttpClients`), the games API (`ApiService`, which also serves `IGamesCatalogApi`), `IStreamHealthService`, `IRemoteComputeController` and the LocalService update catalogue (`LocalServiceUpdateService`). `FirstPartyHttpClientsRoutingTests` lists them, and a second test fails if any client that uses the Auth0 token handler is registered without the policy. The one exception is not an HTTP client: the guest relay socket of `RemoteComputeRelay` (a `ClientWebSocket` to the API host) is on neither route, because it opens its own socket and never passes through `FirstPartyApiRoutingHandler` or the VPN transport. It connects directly, so the API sees the real IP on that socket. Routing it is a separate change.
+
+The token exception exists because a device that uses another device's exit cannot reach it without a valid Auth0 access token (the exit asks for it inside TLS). Sending the token refresh through that exit needs the very token being refreshed, and the board then read *Can't reach the games service while VPN is on* with nothing else wrong. Once a valid token exists, calls go through the VPN again. The home-screen banner uses the VPN wording only while the state is `Connected`; with the VPN reconnecting or off the games API is direct and the exit is not the cause, so the generic text shows.
+
+> **What this means for privacy.** While the VPN is not connected, the games API, the stream-health reports, the remote-compute calls, the update catalogue and Auth0 see this device's **real IP address**, together with the signed-in Auth0 identity and which game is looked up. This is the owner's explicit choice: the games API and sign-in must keep working while the exit is down. The same is true for the token-less requests while the VPN is up (sign-in and token refresh always show the real IP). Per-request routing means a request in flight when the VPN drops is not retried; if the exit goes down between the routing decision and the dial, that one request fails. If the API ever forwards the caller IP to a resolver or signs a playback URL to the requester's IP, that URL is minted for the real IP when the VPN is down and then fetched through the exit once it is up, which the CDN can refuse (see the playback URL reuse discussion on PR 184).
+
+**Stream, candidate, playback, probe and LocalService traffic stays fail-closed.** `PlaybackHttpClients.Probe`, `Media`, `StreamApi`, the stream health checker, the race and switch-back probes keep the VPN transport with no direct fallback, and a test asserts that none of them take the first-party policy.
+
+
+- **Standalone (no local-service on LAN):** the client runs its bundled `wireproxy` locally on `127.0.0.1`, stores the profile in OS-protected storage, and routes its own viewing traffic through the VPN (first-party API calls follow the policy above).
+- **With local-service on LAN:** the exit device also opens its LAN-facing TLS CONNECT proxy (`VpnExitProxy`) and registers with `local-service`, including the per-session certificate fingerprint. Watching clients (including Android TV) route both `local-service` scrapes and their own internet HTTP/video traffic through that proxy after pinning the fingerprint and presenting their Auth0 access token inside TLS, so every device shares one VPN exit IP. Authorised callers may reach any remote host through that exit (no host allow-list).
+
+### Firewall rules for a LAN exit
+
+`VpnExitProxy` binds an ephemeral TCP port on the exit device's LAN IPv4 address (`0` lets the OS pick a free port), so LAN clients must be permitted to reach that port inbound:
+
+- **Windows (MSIX):** `VardyParty/Platforms/Windows/Package.appxmanifest` declares a `desktop2:FirewallRules` (`windows.firewallRules`) package extension allowing inbound TCP on `domainAndPrivate` profiles for the app executable.
+- **Linux (`ufw`):** Because the proxy port is ephemeral, allow inbound TCP from the private LAN subnet on a Linux exit when `ufw` is enabled (adjust the CIDR to match your LAN):
+
+  ```bash
+  sudo ufw allow from 192.168.0.0/16 to any proto tcp
+  ```
+
+  (Use `10.0.0.0/8` or `172.16.0.0/12` if your LAN uses those RFC1918 ranges.)
+
+DNS-over-HTTPS stays off for tunneled connections. Hostnames are sent directly over `CONNECT` so the exit resolves DNS inside the WireGuard tunnel using the profile's `DNS` line. If the tunnel is unavailable on a device that is committed to the exit, its internet connections fail closed rather than falling back to the ISP network (rules below).
+
+## When traffic is blocked and when it is direct
+
+Fail closed has one rule, stated once:
+
+> Fail closed applies to the **exit owner** and to any device that has **routed through the exit in this process** (an *adopted* device). A device that has never adopted an exit stays direct, does not turn Use VPN on, and shows `VPN exit is not available.`
+
+The code keeps this as one latch, `_hasAdoptedExit` in `VpnCoordinator`. It is set where the route is installed (a watcher installs the remote exit dialer, or an owner finishes supplying) and reset when VPN is turned off, an authoritative `enabled: false` snapshot arrives, or the exit is cleared. A displaced owner (another device became the exit) keeps the latch, so a device that was routing through the VPN exit never silently goes direct.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Direct: app starts (latch clear)
+    Direct --> Adopted: complete enabled snapshot, route installed
+    Direct --> Direct: incomplete snapshot or directory error (status only)
+    Adopted --> Adopted: transient directory or carrier error (keep the last route)
+    Adopted --> Blocked: enabled snapshot without a tunnel token
+    Blocked --> Adopted: next complete snapshot restores the route
+    Adopted --> Direct: Use VPN turned off, or an authoritative off snapshot
+    Blocked --> Direct: Use VPN turned off, or an authoritative off snapshot
+```
+
+| Situation | Never-adopted device | Adopted device or exit owner |
+| --- | --- | --- |
+| Enabled snapshot with no certificate fingerprint | Direct. `Enabled` stays false. `VPN exit is not available.` | Blocked. `VPN is on. Waiting for a tunnel token; traffic is blocked.` |
+| `GET /vpn` fails or times out | Direct. The error text is the status. | Watcher keeps its last route and says `(retrying)`. The owner keeps its tunnel dialer. A watcher whose route was already dropped is blocked. |
+| Tunnel process dies (owner) | Not applicable | Blocked while it restarts (`VPN is reconnecting.`), with backoff of 1s, 2s, 4s and up to 30s before every attempt. The failure streak resets only after the process stayed up for 30s. |
+| Another device becomes the exit (owner displaced) | Not applicable | A device that does not keep the key is blocked, then routed through the new exit when its snapshot is complete. A focused Android that keeps the key keeps its own tunnel (LocalService state never stops it) and takes the claim back, unless the live claim's owner also keeps the key (first holder wins; the later device stands down). |
+
+**Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
+
+## Who holds the key
+
+There is one VPN profile and therefore one session at a time. Who may run that session:
+
+- **Android in the background** releases the LocalService exit claim and stops its own tunnel process and the stream. Use VPN stays on (it is never persisted off). On resume the tunnel restarts if Use VPN is still on, and this device re-attaches only if the exit is free, with no takeover of another device's live exit.
+- **A focused Android on its own tunnel keeps the key.** No other device becomes the exit while that is true, and nothing LocalService reports may stop this device's tunnel. After a LocalService restart it retries the attach on each 5s poll (not the 1-minute back-off used by other devices) so it reclaims the exit before the 30s stale-claim grace.
+- **A device that does not keep the key** (Windows, or an Android that is not in front) stops its own tunnel and routes through a live exit (`StandDownForLiveExitAsync`) instead of keeping a second session on the same key. While the TV holds the key, Windows plays through the TV's exit. Other clients show the existing "no LocalService running" status when no exit is available; there is no new waiting state or message.
+- **Two focused Android devices:** the first holder keeps the key. The claim records `ownerKeepsKey` (set on enable, echoed by `GET /vpn`; older LocalService omits it, treated as false). A second focused Android that finds another key holder's live claim does not take it over: it stands down and plays through the winner's exit. A focused key holder still takes the claim back from a non-holder (for example Windows, briefly, after a LocalService restart). A first holder whose claim is not live for the stale grace is taken over.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant LocalService
+    participant Auth0Keys as Auth0 signing keys
+    Client->>LocalService: GET /vpn with Bearer
+    LocalService->>Auth0Keys: Validate JWT
+    Auth0Keys-->>LocalService: Signature and stream-viewer role
+    LocalService-->>Client: enabled, exit device, server label
+```
+
+
+## Exit proxy authentication
+
+The LAN exit proxy listens with TLS and a per-session self-signed certificate. LocalService publishes the certificate's SHA-256 fingerprint on the Auth0-protected `GET /vpn` and `POST /vpn/enable` responses (`exitCertSha256`). Clients pin that fingerprint (`RemoteExitProxyDialer`) and send `Proxy-Authorization: Bearer <Auth0 access token>` only after the handshake; a wrong fingerprint is refused before credentials are written. The proxy does not accept the tunnel token as a credential: it asks LocalService `GET /vpn` with the presented Bearer, which enforces the same Auth0 issuer, audience, signature, and expiry checks as the other protected routes.
+
+`GET /vpn` never includes `tunnelToken`. The token is still returned on `POST /vpn/enable` so the owner can `POST /vpn/ready` (the route is Auth0-protected, and the token cannot be used at the exit proxy). That hop, and the Auth0 access tokens on every LocalService call, now travel over pinned HTTPS (see "LocalService over HTTPS"). Wireproxy on loopback stays clear and tokenless.
+
+Hardening of the pre-authentication path:
+
+- **Fail closed without a pin.** A bearer is only ever sent inside TLS to a pinned certificate. `HttpConnectTunnel.DialAsync` throws before opening a socket if it is given a bearer and no pin, and a snapshot without `exitCertSha256` is not a live exit (no adoption, no carrier).
+- **Fresh token per connection.** The dialer and the carrier take a token *provider* and resolve the Auth0 access token on every dial or relay open, so a refreshed token flows through and nothing is frozen at connect time.
+- **Limits.** The proxy caps total connections (256) and connections not yet authorised (64); excess sockets are closed before the TLS handshake. The handshake and the request header share one 10 s budget; a header over 8 KiB gets `431` and the bearer is never passed on.
+- **Authenticator.** Each distinct bearer triggers at most one in-flight LocalService call (single flight); accepted results are cached for 30 s, denials for 5 s, the cache holds at most 1024 entries (expired entries pruned first, nothing cached if still full) and bearers over 4096 characters are refused without a call.
+- **Certificate.** ECDSA P-256 (cheap handshake). The key is generated in memory; Windows Schannel cannot use an ephemeral key set for a server key, so it round-trips through the default key set, which Windows deletes when the certificate is disposed. `Stop()` disposes the certificate (idempotent); a crash can leave an orphaned user key-store file, which is never reused because every start makes a new key.
+
+
+## LocalService over HTTPS
+
+LocalService now serves HTTPS with its own certificate, and every Client talks to it over HTTPS and pins that certificate. This closes the gap noted above (Auth0 access tokens, the enable response and the `/vpn/tunnel` upgrade used to cross the LAN in clear).
+
+**LocalService side (M3U8-resolver).** The certificate is self-generated, ECDSA P-256, valid for 20 years. Nothing trusts it by chain or by date; clients pin the SHA-256 of its DER, so validity only has to outlast the install. It is sealed with the same Data Protection keys as the saved host-share credentials (`tls-cert.dat` beside `host-share.dat`, owner-only, DPAPI-wrapped keys on Windows), never in source or in a package, so the fingerprint is stable across restarts. Deleting the file is the explicit way to rotate; a file that is confirmed corrupt or cannot be unsealed is replaced and logged (every pinned client then refuses it until its user trusts the new one). A transient read failure is retried and, if it still fails, leaves the file and serves an in-memory certificate for that run so the next start can recover the same identity. The HTTPS port is the next free one of 5020, 5138, 5274, 5418 and 5572, all inside the existing 5019-5573 firewall range (the Windows service also opens a rule for the exact port). Kestrel owns the sockets, so Windows needs no http.sys URL ACL or certificate binding. Discovery replies carry `httpsPort` and `certSha256`; `/health` carries the same.
+
+**How a Client learns the pin: trust on first use (TOFU).** The options, in the order asked for:
+
+1. *Auth0-authenticated Vardy Party API.* LocalService does not register with the API today: it has no identity there and only receives the user's API token when a Client shares it for relay hosting. A pin from the API would need a new API endpoint and a LocalService identity, so it is not available without an API change.
+2. *An existing authenticated pairing step.* There is none for LAN Client to LocalService. Discovery is an unauthenticated UDP broadcast (and mDNS), and the invite-code pairing is the user-to-user relay, not this link.
+3. *TOFU with a stored pin* (chosen). On first contact the Client does a TLS handshake that carries no credential and records the SHA-256 of the certificate presented. If the discovery reply announced a fingerprint it must equal the presented certificate, otherwise nothing is pinned. The pin is stored per device (MAUI Preferences on Android, Android TV, Windows, iOS and Mac Catalyst; a JSON file on Linux) and only changes when the user taps **Reset trusted local-service** in the menu. A different certificate afterwards is refused with no credential sent and the menu says why. An unreadable pin file refuses everything until reset.
+
+Residual risk: a machine on the LAN that answers the very first discovery and presents its own certificate before the real LocalService has been trusted gets pinned, and would receive credentials. Before this change every Client sent its bearer in clear to whoever answered discovery, so this is strictly stronger, but it is not as strong as option 1. Option 1 (LocalService registers its fingerprint with the API under the user's Auth0 identity) is the follow-up that removes it and needs a decision.
+
+**New clients are HTTPS-only.** A Client never sends an Auth0 bearer, or any other credential, to LocalService over plain HTTP, pinned or not. `LocalServiceTlsGuardHandler` throws before the request is sent, discovery ignores a LocalService that offers only HTTP (it keeps reading so a later HTTPS responder can still be chosen), a cached `http://` endpoint is dropped, and first contact is always a credential-free TLS handshake. The menu note says the local-service needs updating when an HTTP-only responder is all that answered; otherwise the existing "Local service unavailable" message stands. The VPN carrier uses `wss://` pinned to the same certificate and refuses a cleartext `ws://` once trust is wired. The deprecated plain-HTTP listener on LocalService remains for older Clients only.
+
+**Plain HTTP stays for one release** for older Clients. It is marked deprecated: every response over it carries `Deprecation: true` and a `Warning: 299` header, `/health` reports `httpDeprecated`, and the startup log says so. `Tls:HttpEnabled=false` turns LAN HTTP off now; a loopback listener stays so remote-compute self-calls to `http://127.0.0.1` keep working. Keeping it does not weaken the new Clients (they never use it once pinned); it only leaves older Clients as exposed as they were.
+
+**Platforms.** One code path serves all of them: Android and Android TV, Windows, Linux, macOS (Mac Catalyst) and iOS use `LocalServiceHttp` (a `SocketsHttpHandler` with the pin as its certificate callback) for LocalService calls and `ClientWebSocket` with the pin for the carrier. LocalService is covered on the Windows MSIX service, the Linux snap and the tarball: certificate storage follows the host-share file, the firewall range already covers the HTTPS ports. The Linux snaps are `confinement: classic`, so their interface plugs (`network-bind`, `avahi-observe`) are not enforced; inbound reachability is controlled by the host firewall (see "Firewall rules for a LAN exit").
+
+## Android TV
+
+Android TV runs the tunnel itself with the profile fetched via `GET /vpn/profile`. It never shows a picker. The TV bundles `libwireproxy.so` and supplies through the same `VpnCoordinator` path as a desktop or phone (`WireProxyHost`). iOS and Mac Catalyst stay excluded: they do not supply and they do not route.
+
+Turning **Use VPN** on is the only place a profile is supplied. The 5s poll only adopts and watches an exit that is already live.
+
+| What the TV finds | Switch and status |
+| --- | --- |
+| Another device already owns a live exit | Adopts that exit. On, `VPN is on. Exit is <device>.` The TV does not take the exit over. |
+| No live exit, and a profile on this device or from `GET /vpn/profile` | Starts the tunnel and becomes the LAN exit. |
+| No profile on this device and none from the local-service | Off. `No WireGuard profile available from the local-service.` No picker is raised. |
+
+When the TV is watching an exit another device runs, there are two tunnels:
+
+1. The TV tunnel, from the Android TV to the exit device. The local-service sends the hostname `CONNECT` along this tunnel.
+2. The VPN tunnel, from the exit device to the provider. One profile, so every client of that local-service shares this exit.
+
+When the TV itself is the exit, the VPN tunnel runs on the TV and the local-service reaches it on the LAN exit proxy. Calls between the TV and the local-service stay ordinary Auth0 HTTP on the LAN. A second client adds a tunnel of its own to that same exit and still uses that one VPN tunnel.
+
+```mermaid
+sequenceDiagram
+    participant TV
+    participant LocalService
+    participant Exit as Exit device
+    participant Provider
+    participant CDN
+    TV->>Exit: Tunnel is up
+    TV->>LocalService: GET /vpn
+    LocalService-->>TV: enabled
+    TV->>LocalService: POST /mp and the video request
+    LocalService->>TV: CONNECT hostname
+    TV->>Exit: CONNECT hostname, carried on the TV tunnel
+    Exit->>Exit: Resolve with the profile DNS
+    Exit->>Provider: WireGuard
+    Provider->>CDN: The request
+    CDN-->>Exit: Response
+    Exit-->>TV: Response on the same tunnel
+    TV-->>LocalService: Response
+    LocalService-->>TV: Playlist and video
+```
+
+If the exit device is offline, the local-service fails the stream. It does not fetch on the normal network.
+
+## DNS
+
+While **Use VPN** is on, DNS-over-HTTPS is suspended for connections that use the exit. The saved DoH switch is left as the user set it and applies again after VPN is turned off.
+
+`PlayDns.SuppressWhenPopProxy` already clears the client DoH template when a pop proxy is set. VPN uses that proxy, so Chrome on the local-service does not resolve the name itself. The exit device resolves with the `DNS` value in the VPN profile, inside the tunnel. That line is what carries provider content blocking. If the provider's profile generator offers content blocking, set it to **None** so a blocker does not drop a CDN the player needs.
+
+```mermaid
+flowchart TD
+    start[Stream connection] --> vpn{Use VPN enabled?}
+    vpn -->|no| doh[Client DNS-over-HTTPS preference]
+    vpn -->|yes| clear[Clear the DoH template]
+    clear --> connect[Send the hostname along the TV tunnel]
+    connect --> tunnel[Exit device resolves with the profile DNS inside the VPN tunnel]
+```
+
+## Turn VPN off
+
+`POST /vpn/disable` stops forcing clients through the exit. The exit device closes the VPN tunnel. The stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again.
+
+Off is **per-Client**, not household. This single shared profile is a stop-gap until there is a profile per Auth0 user or profile management. Turning **Use VPN** off on a device that is watching the exit (e.g. Android TV) only detaches its own route, stays at `VPN is off.` (or `VPN is off. A profile is available to use.` when the local-service holds a profile), flips the DoH row back on immediately, persists "off" for that device, and never calls `POST /vpn/disable` — the shared exit stays up for the other devices. Turning the same switch on again re-adopts the still-live exit (even on a device that can supply a profile, so it does not hijack a live exit). Only the exit owner stops the shared exit: `POST /vpn/disable` stops forcing clients through the exit, the exit device closes the VPN tunnel, and the stored profile can remain until `DELETE /vpn/profile`. Clients go back to their own network, and the saved DoH preference applies again. The persisted per-device opt-out also survives an app restart: a device that turned VPN off does not silently re-adopt when the next complete snapshot arrives.
+
+## Bundled wireproxy
+
+The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of the upstream project). `Directory.WireProxy.targets` obtains it at build time into `%TEMP%/vardyparty-wireproxy-v<version>` and packages it with the Windows MSIX, the Linux package and snap, and the Android APK.
+
+- **Windows / Linux:** download the windtf release archive for that OS/arch and verify its SHA-256.
+- **Android:** do **not** ship the Linux ELF renamed as `libwireproxy.so`. That binary calls Landlock at startup; Android seccomp kills it with `SIGSYS` (exit 2), so Use VPN as exit fails. Instead `Tools/wireproxy-android/build.ps1` builds windtf/wireproxy at the pinned tag with `GOOS=android` and a drop-sandbox patch (skip Landlock / pledge on Android). `armeabi-v7a` and `x86_64` need the Android NDK (cgo); `arm64-v8a` is pure Go. On 32-bit Android (API ≤ 10) the Go 1.26 runtime must also avoid `futex_time64` — app seccomp kills that with exit 159 instead of returning ENOSYS (`golang/go#83366`); the build script patches a private GOROOT for those ABIs. Output SHA-256 values are pinned in `Directory.WireProxy.targets` — bump them together when the tag, patch, Go toolchain, or NDK changes.
+- The version and per-platform SHA-256 values are pinned together in `Directory.WireProxy.targets`. Bump them in the same change and refresh every hash.
+- Extraction (Windows/Linux) needs `tar` on the build machine. Android builds need `go` on `PATH` (and an NDK under `%LOCALAPPDATA%\Android\Sdk\ndk` or `ANDROID_NDK_HOME` for cgo ABIs).
+- Pass `-p:BundleWireProxy=false` for an offline build. The app then resolves the program from `VARDY_WIREPROXY`, beside the app, or on `PATH`.
+- At runtime the config (which holds the private key) is written to a per-run folder named `vardy-vpn-<process id>-<guid>` with owner-only permissions on Unix. On Windows the Job Object (kill on close) takes the process tree down with the app, even after a crash. A start sweeps folders left behind by processes that no longer exist. On Android API 28 the binary is staged under app private storage before exec; API 29+ W^X may later require exec from `nativeLibraryDir` instead.
+
+## Location in the video overlay
+
+The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks a public IP/geo JSON host through the VPN-aware HTTP transport (a provider exit-assert URL only when the loaded WireGuard Endpoint is a known provider relay — same rule as LocalService `egress.probe`), at most once every 10 minutes and only when `IVpnCoordinator.ConnectionState` is `VpnConnectionState.Connected`. When VPN is off, `EnsureFreshAsync` returns without making a network request so the device's real ISP IP is never sent. A failure is silent. Turning VPN off clears the cached result immediately (and discards any in-flight response), switching the tunnel drops the old result so a stale exit is never shown, and `PlayerChromeText` omits the `Location:` row whenever VPN is not on.
+
+## VPN indicator on the home screen
+
+The home header shows a small chip left of the clock + menu on every head (Android and Android TV, Windows, Linux all host the same `HomeView`). It is drawn from `IVpnCoordinator.ConnectionState` through the pure mapping `VpnIndicator.From` in `VardyParty.Presentation`, never from the **Use VPN** switch's persisted preference. The chip is **drawn only while Use VPN is on** (the coordinator is committed — `_vpn.Enabled`, the same value the switch reads): while the switch is off — or the probe found no exit and the switch snapped back — the header shows no chip at all, and the status row carries the reason (`VPN exit is not available.` etc).
+
+| `ConnectionState` | Chip | Meaning |
+| --- | --- | --- |
+| `Connected` | green, `✓ VPN connected` | A real tunnel or exit is the installed route and the blocking dialer is not. This is the coordinator's existing success path (tunnel up and, for a watcher, the exit dialer installed). |
+| `Reconnecting` | amber, `⚠ VPN not connected · reconnecting` | Traffic is blocked while the tunnel or exit comes back (exit not ready, waiting for a token, tunnel restart, exit check failed). |
+| `Off` | *no chip* | VPN is off, or this device never adopted an exit (`VPN exit is not available.`), so traffic goes direct. The header is chip-free; the muted `○ VPN off` look is no longer rendered by the header. |
+
+On the device that holds the exit, the connected chip also says when other devices are using it: `✓ VPN connected · shared with 1 other device` (or `N other devices`). The count is `IVpnCoordinator.ExitClientCount`, fed by `VpnExitProxy` through `ExitPeerTracker`: a caller counts while it holds a relayed connection and for 30 s after its last one. It counts **addresses, not devices**: two devices behind one address read as one. This device's own addresses (loopback and every address on its own interfaces) are never counted, because its own carrier and a LocalService on the same machine dial the proxy that way, so a single-device setup shows plain ✓ VPN connected. The count is zero on a device that is not the exit, and the extra wording is only added to the connected look. Each time the exit proxy restarts it gets a fresh tracker, so a connection closing late on the old proxy cannot change the new count.
+
+Only `Connected` is drawn as connected, and the chip claims no more than the coordinator measures: there is no extra network probe behind it. The route is installed before `Changed` is raised for `Connected` and the block is installed before it is raised for `Reconnecting` (`VpnCoordinator.PublishStateIfMoved`), so the chip does not show connected ahead of a working dialer. Each look differs by glyph and wording as well as colour. The chip is not focusable, so it never joins the Android TV D-pad chain. The same state also drives the "VPN reconnecting" toast over the picture (`VpnReconnectToastPolicy`).
+
+## Self-test on VPN failure
+
+When the Client hits a VPN failure (startup throw, exit not ready while traffic is blocked, directory/carrier errors while VPN is wanted, or a tunnel CONNECT failure even if HTTP later retries successfully), `VpnCoordinator` calls `POST /vpn/self-test` once (one in flight) and replaces `Status` with the hop-aware diagnostic. **No UI interaction is required** — including on Android TV with a D-pad remote. A CONNECT failure also latches `ConnectionState` to `Reconnecting` until a dial succeeds (or VPN is turned off). Failed self-test hops (including a manual **Run VPN diagnostics**) do the same, and any `VPN self-test…` / `VPN CONNECT failed…` / `Running VPN diagnostics…` status is held against the 5s directory poll so it is not wiped by a healthy "Exit is …" line before it can be read. Home also has a **Run VPN diagnostics** menu button, shown only while Use VPN is on (hidden when off so TV D-pad skips it), focusable in the settings drawer for remotes, that triggers the same path on demand. Status text is shown on `VpnStatus` only.
+
+The service checks hops in order and stops at the first break:
+
+1. `vpn.enabled` — VPN requires the exit
+2. `profile.readable` — sealed WireGuard profile can be read from disk
+3. `conf.valid` — stored conf unseals and parses as a single WireGuard peer (Interface PrivateKey / Address / DNS, one Peer PublicKey / Endpoint); session `ServerLabel` / exit device must match the conf. Detail is device + Endpoint + DNS only — never the private key
+4. `connection.id` — `X-Vardy-Connection` present
+5. `tunnel.connected` — this client's `/vpn/tunnel` websocket is open
+6. `exit.ready` — exit owner marked ready and its tunnel is still up
+7. `proxy.open` — LocalService opened the loopback CONNECT proxy for that tunnel
+8. `egress.probe` — HTTP geo/IP JSON through the proxy (CONNECT over the client tunnel). Generic WireGuard profiles use a public IP/geo host; when Peer Endpoint is a known provider relay, the provider exit-assert URL is used and a non-exit public IP fails the hop. Status text never names the provider.
+
+The Client additionally validates the conf it loads into wireproxy (`conf.local`) with the same field rules before accepting a green service report, so a truncated or wrong file on the device is named even if LocalService still looks fine.
+
+A failure never collapses to a bare "failed": `failedHop` plus `error` name the break (for example `conf.valid` / "WireGuard profile is missing Peer Endpoint", or `tunnel.connected` / "this client's VPN tunnel websocket is not connected"). When the proxy opened but the probe did not, `viaVpn` is true so the Client can say the proxy was open.
