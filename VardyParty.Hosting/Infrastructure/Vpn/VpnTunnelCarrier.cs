@@ -17,7 +17,8 @@ public sealed record VpnCarrierRequest(
     string TunnelToken,
     string? ExitCertSha256 = null,
     Func<CancellationToken, Task<string?>>? AccessTokenProvider = null,
-    string? LocalServicePinSha256 = null);
+    string? LocalServicePinSha256 = null,
+    IVpnDialer? LocalExit = null);
 
 public interface IVpnCarrierHost
 {
@@ -68,6 +69,12 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
 
     /// <summary>Dial cap, failed-host backoff and warning rate limit for relays.</summary>
     internal VpnRelayGuard RelayGuard { get; } = new();
+
+    /// <summary>
+    /// Shared byte budget for relayed downloads, so a scraper browser cannot take the exit
+    /// device's CPU and Wi-Fi from the stream it is playing (TV, 12 Dec 2026).
+    /// </summary>
+    internal VpnRelayThrottle RelayThrottle { get; init; } = new();
 
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
     internal const int DialAttempts = 2;
@@ -479,6 +486,17 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
             return;
         }
 
+        // Held for the life of the relay: a page that holds dozens of ad and tracker
+        // connections open cannot keep the exit device's threads and TLS state busy.
+        using var relaySlot = RelayGuard.TryEnterRelay(host);
+        if (relaySlot is null)
+        {
+            RelayStats.Record(host, opened: false);
+            logger?.LogDebug("[VpnCarrier] relay {Host}:{Port} refused: {Max} relays already open", host, port, VpnRelayGuard.MaxActiveRelays);
+            await TrySendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         using var openCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         openCts.CancelAfter(ConnectTimeout);
         pendingOpens[id] = openCts;
@@ -494,6 +512,16 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
             {
                 try
                 {
+                    if (request.LocalExit is { } localExit)
+                    {
+                        // This device is the exit: dial the tunnel itself. Going out to our own
+                        // LAN listener would cost two TLS handshakes and a token check per
+                        // connection (TV, 12 Dec 2026). The dialer is the same Mullvad tunnel
+                        // the listener uses, so a down tunnel still refuses and never goes direct.
+                        stream = await localExit.DialAsync(host, port, openCts.Token).ConfigureAwait(false);
+                        break;
+                    }
+
                     // Resolve per open: the websocket outlives any one access token.
                     var bearer = request.AccessTokenProvider is { } provider
                         ? await provider(openCts.Token).ConfigureAwait(false)
@@ -559,7 +587,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
             return;
         }
 
-        await CopyToSocketAsync(socket, send, links, id, stream, cancellationToken).ConfigureAwait(false);
+        await CopyToSocketAsync(socket, send, links, id, stream, RelayThrottle, cancellationToken).ConfigureAwait(false);
     }
 
     private void LogCountsIfDue()
@@ -600,6 +628,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
         ConcurrentDictionary<int, Stream> links,
         int id,
         Stream stream,
+        VpnRelayThrottle throttle,
         CancellationToken cancellationToken)
     {
         var buffer = new byte[VpnRelayFrames.MaxPayload];
@@ -613,6 +642,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
                     break;
                 }
 
+                await throttle.WaitAsync(read, cancellationToken).ConfigureAwait(false);
                 var frame = VpnRelayFrames.EncodeData(id, buffer.AsSpan(0, read));
                 await send.RunAsync(
                     () => socket.SendAsync(frame, WebSocketMessageType.Binary, true, cancellationToken),

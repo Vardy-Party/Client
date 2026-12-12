@@ -279,6 +279,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private int? _exitPort;
     private string? _tunnelToken;
     private string? _exitCertSha256;
+    private IVpnDialer? _exitDialer;
     private string? _remoteExitHost;
     private int? _remoteExitPort;
     private string? _remoteTunnelToken;
@@ -1388,7 +1389,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 }
 
                 await _carrier.StopAsync().ConfigureAwait(false);
-                await StartCarrierAsync(_exitHost!, _exitPort!.Value, _tunnelToken!, cancellationToken, _exitCertSha256).ConfigureAwait(false);
+                await StartCarrierAsync(_exitHost!, _exitPort!.Value, _tunnelToken!, cancellationToken, _exitCertSha256, _exitDialer).ConfigureAwait(false);
                 var ready = await _directory.MarkReadyAsync(true, _tunnelToken!, cancellationToken).ConfigureAwait(false);
                 if (!ready)
                 {
@@ -1661,8 +1662,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         CancellationToken cancellationToken,
         bool takeover = false)
     {
+        var exitDialer = new WireProxyDialer(boundPort);
         var binding = await _exit.StartAsync(
-            new WireProxyDialer(boundPort),
+            exitDialer,
             _directory.ServiceBaseUrl!,
             cancellationToken).ConfigureAwait(false);
 
@@ -1697,7 +1699,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             _exit.UseToken(enabled.TunnelToken);
-            await StartCarrierAsync(binding.Host, binding.Port, enabled.TunnelToken, cancellationToken, binding.CertSha256).ConfigureAwait(false);
+            _exitDialer = exitDialer;
+            await StartCarrierAsync(binding.Host, binding.Port, enabled.TunnelToken, cancellationToken, binding.CertSha256, exitDialer).ConfigureAwait(false);
             var exitReady = await _directory.MarkReadyAsync(true, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
             if (!exitReady)
             {
@@ -2329,6 +2332,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _exitPort = null;
         _tunnelToken = null;
         _exitCertSha256 = null;
+        _exitDialer = null;
     }
 
     private void UseRemoteTransportIfChanged(string listenHost, int listenPort, string pinSha256)
@@ -2464,7 +2468,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         int listenPort,
         string? tunnelToken,
         CancellationToken cancellationToken,
-        string? exitCertSha256 = null)
+        string? exitCertSha256 = null,
+        IVpnDialer? localExit = null)
     {
         if (string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl))
         {
@@ -2501,7 +2506,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 tunnelToken ?? "",
                 ExitCertSha256: exitCertSha256,
                 AccessTokenProvider: _directory.AccessTokenAsync,
-                LocalServicePinSha256: _localServiceTrust?.Pin?.Sha256),
+                LocalServicePinSha256: _localServiceTrust?.Pin?.Sha256,
+                LocalExit: localExit),
             cancellationToken).ConfigureAwait(false);
     }
 

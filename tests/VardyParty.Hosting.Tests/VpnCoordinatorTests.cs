@@ -88,6 +88,50 @@ public sealed class VpnCoordinatorTests
 
     [Fact]
     [Trait("Protocol", "CLI-IND-01")]
+    public async Task SupplyProfile_AsTheExit_HandsTheCarrierTheTunnelDialer()
+    {
+        // Arrange
+        var secret = Convert.ToBase64String(new byte[32]);
+        var conf = "[Interface]\nPrivateKey = " + secret + "\n";
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+            .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
+        directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        var exit = _fixture.GetMock<IVpnExitHost>();
+        exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), "http://192.0.2.10:8756", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(conf, 25345, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        var sut = new VpnCoordinator(
+            directory.Object,
+            exit.Object,
+            carrier.Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        carrier.Verify(
+            c => c.StartAsync(
+                It.Is<VpnCarrierRequest>(r => r.LocalExit is WireProxyDialer),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task SupplyProfile_WhenExitReadyIsFalse_KeepsTheOwnTunnelOn()
     {
         // Arrange

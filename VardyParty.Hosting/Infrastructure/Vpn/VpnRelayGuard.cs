@@ -18,6 +18,12 @@ namespace VardyParty.Hosting;
 public sealed class VpnRelayGuard(TimeProvider? time = null)
 {
     public const int MaxConcurrentDials = 8;
+
+    /// <summary>
+    /// Relays open at once for hosts that have never opened through this exit. Hosts of a
+    /// family that has opened (the page's own servers, the stream) are not counted.
+    /// </summary>
+    public const int MaxActiveRelays = 24;
     public const int FailuresBeforeBackoff = 3;
     public static readonly TimeSpan Backoff = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan LogEvery = TimeSpan.FromSeconds(30);
@@ -30,6 +36,45 @@ public sealed class VpnRelayGuard(TimeProvider? time = null)
 
     /// <summary>Dials in flight right now (for tests and diagnostics).</summary>
     public int DialsInFlight => MaxConcurrentDials - _dials.CurrentCount;
+
+    private int _activeRelays;
+
+    /// <summary>Relays held open right now by hosts that are subject to <see cref="MaxActiveRelays"/>.</summary>
+    public int ActiveRelays => Volatile.Read(ref _activeRelays);
+
+    /// <summary>
+    /// A relay slot for <paramref name="host"/>, held until disposed; null when
+    /// <see cref="MaxActiveRelays"/> never-reached hosts are already open (the caller
+    /// answers open-failed). Hosts of a family that already opened are never refused.
+    /// </summary>
+    public IDisposable? TryEnterRelay(string host)
+    {
+        if (IsKnownGood(host))
+        {
+            return NoSlot.Instance;
+        }
+
+        if (Interlocked.Increment(ref _activeRelays) > MaxActiveRelays)
+        {
+            Interlocked.Decrement(ref _activeRelays);
+            return null;
+        }
+
+        return new RelaySlot(this);
+    }
+
+    private sealed class RelaySlot(VpnRelayGuard guard) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                Interlocked.Decrement(ref guard._activeRelays);
+            }
+        }
+    }
 
     /// <summary>Waits for a dial slot; dispose the result when the dial has finished.</summary>
     public async Task<IDisposable> EnterDialAsync(CancellationToken cancellationToken)
