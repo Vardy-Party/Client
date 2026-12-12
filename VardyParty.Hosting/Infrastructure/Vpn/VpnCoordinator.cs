@@ -280,6 +280,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private string? _tunnelToken;
     private string? _exitCertSha256;
     private IVpnDialer? _exitDialer;
+    private DateTimeOffset _nextAutoStartUtc = DateTimeOffset.MinValue;
+    internal static readonly TimeSpan AutoStartRetry = TimeSpan.FromSeconds(30);
     private string? _remoteExitHost;
     private int? _remoteExitPort;
     private string? _remoteTunnelToken;
@@ -1239,7 +1241,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 // is up, or this device's own tunnel is), never merely because one is stored.
                 // Never persisted, so it follows the exit until the user picks. A stored but
                 // dead profile leaves the app direct.
-                var autoOn = snapshot.HasProfile && (HasLiveExit(snapshot) || (_weAreExit && Enabled));
+                var live = HasLiveExit(snapshot);
+                var autoOn = snapshot.HasProfile && (live || (_weAreExit && Enabled));
                 if (autoOn && !_useVpn)
                 {
                     _useVpn = true;
@@ -1249,6 +1252,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 {
                     _logger.LogWarning("VPN default turned off: the exit is no longer available (no saved choice)");
                     await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+                else if (!autoOn
+                    && snapshot.HasProfile
+                    && CanSupply
+                    && !_weAreExit
+                    && !_exitRoleSuspended
+                    && !(snapshot.Enabled && !IsOwnClaim(snapshot))
+                    && _time.GetUtcNow() >= _nextAutoStartUtc)
+                {
+                    // Nothing is live and this device can supply it: try to start it, exactly as
+                    // an explicit On would. Known to work = the start succeeded; otherwise back to
+                    // direct, retried after a pause, and nothing is saved.
+                    await TryAutoStartExitAsync(cancellationToken).ConfigureAwait(false);
                     return;
                 }
             }
@@ -1995,6 +2012,36 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// Turns this device's VPN off (caller holds the gate). <paramref name="persist"/> is false for
     /// the automatic default going back to direct: the choice stays unmade.
     /// </summary>
+    /// <summary>
+    /// The unsaved default for a device that can supply: start the tunnel and take the exit
+    /// (caller holds the gate). On any failure the device returns to direct and the next try is
+    /// <see cref="AutoStartRetry"/> away.
+    /// </summary>
+    private async Task TryAutoStartExitAsync(CancellationToken cancellationToken)
+    {
+        _useVpn = true;
+        _directory.SetUseVpn(true);
+        Exception? failure = null;
+        try
+        {
+            await BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is VpnExitInUseException or InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            failure = ex;
+        }
+
+        if (failure is null && Enabled && _weAreExit)
+        {
+            _nextAutoStartUtc = DateTimeOffset.MinValue;
+            return;
+        }
+
+        _nextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
+        _logger.LogWarning(failure, "VPN default could not start this device's exit; staying direct and retrying later (no saved choice)");
+        await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
+    }
+
     private async Task TurnOffLockedAsync(bool persist, CancellationToken cancellationToken)
     {
         {
