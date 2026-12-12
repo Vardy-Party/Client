@@ -23,7 +23,7 @@ step must produce.
 
 | Question | Tool |
 |---|---|
-| Does a page resolve to a stream? (V1/FB) | `M3U8-resolver/VardyParty.LocalService.V1StreamProbe`: runs `V1ScrapePlugin.ResolveAsync`, then the Client's `StreamHealthChecker`. `--proxy` or `--vpn-conf` routes it through a proxy or a real WireGuard tunnel (`WireProxyHost`, conf never printed). |
+| Does a page resolve to a stream? | `M3U8-resolver/VardyParty.LocalService.StreamProbe`, one app: `--v1` (page URL, V1 scrape, then the Client's `StreamHealthChecker`) or `--v2` (match page, system Chrome over CDP, every chip or `--stream <label>`). `--proxy` or `--vpn-conf <wg.conf> [--wireproxy <exe>]` routes it through a proxy or a real WireGuard tunnel (`WireProxyHost`); `--play <ffmpeg.exe>` decodes and counts frames. Secrets are redacted from its output. Usage: M3U8-resolver `DEVELOPMENT.md`. |
 | Does a stream pass health checks? | `Tools/StreamHealthCheckerTool` |
 | Does the VPN protocol hold (claims, takeover, tokens, TLS pinning)? | `tests/VardyParty.Protocol.Conformance.Tests`: real LocalService process, scripted Client parties, rule IDs as `[Trait("Protocol", "...")]`. `dotnet test --filter Protocol=SRV-KEY-03`. |
 | Does a LocalService endpoint behave? | `M3U8-resolver/VardyParty.LocalService.Tests` with `WebApplicationFactory<Program>`; replace services (for example a sealed `VpnProfileStore`) to force the case. |
@@ -60,6 +60,27 @@ Get-ChildItem tests -Recurse -Filter *Tests.csproj | ForEach-Object {
 
 If you ran only some suites, name the ones you did not run. Streaming takes
 about a minute; Linux and Presentation are easy to forget.
+
+## 3a. Run from source on a machine
+
+**LocalService.** Stop the installed service first (only one runs at a time). Run it from source in **Release** and the **Production** environment:
+
+```powershell
+$env:ASPNETCORE_ENVIRONMENT = 'Production'
+$env:Vpn__DevUserProfile = 'true'      # dev VPN profile mode, see below
+$env:Chrome__Headless = 'true'         # override a local appsettings.Local.json that shows Chrome
+$env:Playwright__Headless = 'true'
+$env:PLAYWRIGHT_BROWSERS_PATH = '<M3U8-resolver>/VardyParty.LocalService/browsers'
+dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj -c Release --no-build --no-launch-profile
+```
+
+`--no-launch-profile` matters: `launchSettings.json` sets the Development environment, which behaves differently from the installed service. Build Release first (`dotnet build -c Release`) because of `--no-build`. `Vpn__DevUserProfile=true` lets a source run hold a VPN profile: it is sealed with a per-user key at `%LOCALAPPDATA%\VardyParty.LocalService.Dev\vpn-profile.dat` and is ignored by an installed service. Details and limits: M3U8-resolver `DEVELOPMENT.md` ("VPN when running from source"). Never paste the profile or key into logs or notes.
+
+**Windows client.** Use `pwsh ./package-windows.ps1`: it patches Auth0 and API settings from user-secrets, builds, then you restore the secrets files (`git restore VardyParty/appsettings.json` and the splash SVG). Do not use a bare `dotnet publish`: its output has blank Auth0 and the app shows "Missing configuration". Run `VardyParty\bin\Release\net11.0-windows10.0.19041.0\win-x64\VardyParty.exe`.
+
+**Android / TV.** `pwsh ./package-android.ps1 -Api production`, then `adb install -r` (keeps app data). Run `adb install` in the foreground and wait for `Success`: an install left running in the background and finishing late force-stops the app.
+
+**Test the no-profile case** (Use VPN must stay direct): stop LocalService, rename `vpn-profile.dat` to `vpn-profile.dat.bak`, restart LocalService, relaunch the client, check Use VPN is off and traffic direct, then stop LocalService, rename the file back and restart. The default rules are in [MULLVAD_VPN_PLAN.md](MULLVAD_VPN_PLAN.md#use-vpn-default).
 
 ## 4. Measure it (when the cause is not known)
 

@@ -147,6 +147,29 @@ stateDiagram-v2
 
 **Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
 
+## Use VPN default
+
+Same rule on every head (Windows, Android and Android TV, Linux, and `Tools/VardyParty.ProtocolAgent`). `IVpnUsePreferencesStore.LoadUseVpn()` returns `bool?`: **no saved choice until the user picks**. Nothing in the app ever writes the automatic value.
+
+- **No choice, profile known to work: on.** While the coordinator has no saved choice it turns **Use VPN** on by itself only when LocalService reports a stored profile **and** the profile is known to work: a live, ready exit exists (adopt it), or this device's own tunnel is already up. A device that `CanSupply` and finds no live exit tries to start the tunnel from the profile, as an explicit On would, and stays on only if traffic verifies. A stored but dead profile leaves the app direct.
+- **Otherwise direct.** No profile, no live exit, or a failed start: Use VPN stays off. A failed supplier start goes back to direct and retries after 30s (`AutoStartRetry`).
+- **An explicit choice always wins.** Once the user picks On or Off it is saved and the default is never consulted again.
+- **Auto-on that loses its exit goes back to direct.** The device tears its route down, logs `VPN default turned off`, and does not retry in a loop beyond the 30s supplier retry. An explicit On keeps retrying and fails closed (rules above).
+- **`LocalServiceConnection.WantsVpn` starts `true`.** It is fail-closed until settings load: traffic is not sent direct while the choice is still being read. The coordinator then sets it from the choice or the default.
+- **One Mullvad key = one live tunnel.** A second device adopts the live exit instead of starting its own (see "Who holds the key"). The Android app releases the exit and stops its tunnel while backgrounded and re-establishes it on return.
+
+## Exit-device load protection
+
+The device that is the exit (the TV, in the 12 Dec 2026 report) also relays the local-service scraper's connections. Each relay used to open a pinned TLS session to the device's own LAN listener (two handshakes and a token check in one process), which with hundreds of relays drove JNI pressure and explicit GCs: playback stuttered and the TV hit two ANRs. Three limits keep the relay from starving playback:
+
+| Limit | Where | Rule |
+| --- | --- | --- |
+| Direct tunnel dial | `VpnCarrierRequest.LocalExit` | When this device is the exit, the carrier dials the same Mullvad (wireproxy) dialer as the listener directly, with no LAN hop. A down tunnel still fails closed. |
+| Relay cap | `VpnRelayGuard.TryEnterRelay` | At most 24 relays (`MaxActiveRelays`) open at once for hosts that have never opened. Hosts of a family that already opened (the page, the stream) are never refused. |
+| Download budget | `VpnRelayThrottle` | One shared 1.5 MB/s budget for relayed downloads across all relays. |
+
+The stream the device itself plays does not go through the carrier, so none of these limits apply to playback.
+
 ## Who holds the key
 
 There is one VPN profile and therefore one session at a time. Who may run that session:
