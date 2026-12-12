@@ -192,8 +192,96 @@ public sealed class VpnRelayGuardTests
         Assert.Equal(0, sut.DialsInFlight);
     }
 
+    [Fact]
+    [Trait("Protocol", "CLI-RLY-01")]
+    public void FailingHosts_AreRememberedOnlyUpToTheCap_OldestFirst()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-12T20:00:00Z"));
+        var sut = new VpnRelayGuard(time);
+
+        // Act
+        for (var i = 0; i < VpnRelayGuard.MaxTrackedHosts * 3; i++)
+        {
+            sut.RecordFailure("tracker" + i + ".example");
+            time.Advance(TimeSpan.FromMilliseconds(1));
+        }
+
+        // Assert
+        Assert.True(sut.TrackedHosts <= VpnRelayGuard.MaxTrackedHosts);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-RLY-01")]
+    public void HostsThatFailedLongAgoAndAreNotBackedOff_AreForgottenFirst()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-12T20:00:00Z"));
+        var sut = new VpnRelayGuard(time);
+        for (var i = 0; i < VpnRelayGuard.MaxTrackedHosts - 1; i++)
+        {
+            sut.RecordFailure("old" + i + ".example");
+        }
+
+        time.Advance(TimeSpan.FromSeconds(20));
+        for (var i = 0; i < VpnRelayGuard.FailuresBeforeBackoff; i++)
+        {
+            sut.RecordFailure("busy.example");
+        }
+
+        time.Advance(TimeSpan.FromSeconds(15));
+
+        // Act
+        sut.RecordFailure("fresh.example");
+
+        // Assert — the stale hosts went, the one still backed off stayed.
+        Assert.Equal(2, sut.TrackedHosts);
+        Assert.True(sut.IsBackedOff("busy.example"));
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-RLY-01")]
+    public void OpenedFamilies_AreRememberedOnlyUpToTheCap_OldestFirst()
+    {
+        // Arrange
+        var sut = new VpnRelayGuard(new FakeTimeProvider());
+
+        // Act
+        for (var i = 0; i < VpnRelayGuard.MaxKnownFamilies + 10; i++)
+        {
+            sut.RecordSuccess("www.site" + i + ".example");
+        }
+
+        // Assert
+        Assert.Equal(VpnRelayGuard.MaxKnownFamilies, sut.KnownFamilies);
+        Assert.False(sut.IsKnownGood("www.site0.example"));
+        Assert.True(sut.IsKnownGood("www.site" + (VpnRelayGuard.MaxKnownFamilies + 9) + ".example"));
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-RLY-01")]
+    public void OneSiteOnASharedHostingSuffix_DoesNotVouchForItsNeighbours()
+    {
+        // Arrange
+        var sut = new VpnRelayGuard(new FakeTimeProvider(DateTimeOffset.Parse("2026-12-12T20:00:00Z")));
+        sut.RecordSuccess("assets.alpha-fiction.pages.dev");
+
+        // Act
+        for (var i = 0; i < VpnRelayGuard.FailuresBeforeBackoff; i++)
+        {
+            sut.RecordFailure("beacon.beta-fiction.pages.dev");
+        }
+
+        // Assert
+        Assert.True(sut.IsKnownGood("cdn.alpha-fiction.pages.dev"));
+        Assert.False(sut.IsKnownGood("beacon.beta-fiction.pages.dev"));
+        Assert.True(sut.IsBackedOff("beacon.beta-fiction.pages.dev"));
+    }
+
     [Theory]
     [Trait("Protocol", "CLI-RLY-01")]
+    [InlineData("assets.alpha-fiction.pages.dev", "alpha-fiction.pages.dev")]
+    [InlineData("alpha-fiction.pages.dev", "alpha-fiction.pages.dev")]
     [InlineData("statics2.tcpwe138stya.ru", "tcpwe138stya.ru")]
     [InlineData("www.bbc.co.uk", "bbc.co.uk")]
     [InlineData("hls.lshls.st", "lshls.st")]

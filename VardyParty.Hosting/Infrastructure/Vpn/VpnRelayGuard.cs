@@ -14,9 +14,33 @@ namespace VardyParty.Hosting;
 ///   servers, stream and player hosts: e.g. statics2.tcpwe138stya.ru once logos1 or
 ///   apis-data on tcpwe138stya.ru opened) are never backed off and never queue behind the
 ///   dial cap: the cap and backoff are for never-reached hosts (ads, trackers), 6 Dec 2026 21:08.
+/// - Memory stays bounded on the low-memory exit device: at most <see cref="MaxTrackedHosts"/>
+///   failing hosts and <see cref="MaxKnownFamilies"/> opened families are remembered, the
+///   oldest dropped first (a dropped host simply starts counting again).
+/// Limit: <see cref="FamilyOf"/> is a heuristic, not the public suffix list. It keeps one more
+/// label for country-code second levels and for the small <see cref="SharedHostingSuffixes"/>
+/// list, so one customer site on those hosts does not vouch for its neighbours; an unlisted
+/// shared-hosting suffix still groups all of its customers into one family.
 /// </summary>
 public sealed class VpnRelayGuard(TimeProvider? time = null)
 {
+    /// <summary>Failing hosts remembered at once; beyond this the oldest failure is forgotten.</summary>
+    public const int MaxTrackedHosts = 512;
+
+    /// <summary>Opened site families remembered at once; beyond this the oldest is forgotten.</summary>
+    public const int MaxKnownFamilies = 256;
+
+    /// <summary>
+    /// Suffixes under which unrelated customers each get a sub-domain, so the registrable family
+    /// is one label more ("a.pages.dev" and "b.pages.dev" are different sites).
+    /// </summary>
+    private static readonly string[] SharedHostingSuffixes =
+    [
+        "pages.dev", "workers.dev", "r2.dev", "github.io", "gitlab.io", "netlify.app", "vercel.app",
+        "web.app", "firebaseapp.com", "herokuapp.com", "appspot.com", "blogspot.com",
+        "cloudfront.net", "azurewebsites.net", "amazonaws.com", "fastly.net", "ts.net",
+    ];
+
     public const int MaxConcurrentDials = 8;
 
     /// <summary>
@@ -32,7 +56,32 @@ public sealed class VpnRelayGuard(TimeProvider? time = null)
     private readonly SemaphoreSlim _dials = new(MaxConcurrentDials, MaxConcurrentDials);
     private readonly Dictionary<string, HostState> _hosts = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _openedFamilies = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> _openedOrder = new();
     private readonly object _gate = new();
+
+    /// <summary>Failing hosts remembered right now (for tests and diagnostics).</summary>
+    public int TrackedHosts
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _hosts.Count;
+            }
+        }
+    }
+
+    /// <summary>Opened site families remembered right now (for tests and diagnostics).</summary>
+    public int KnownFamilies
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _openedFamilies.Count;
+            }
+        }
+    }
 
     /// <summary>Dials in flight right now (for tests and diagnostics).</summary>
     public int DialsInFlight => MaxConcurrentDials - _dials.CurrentCount;
@@ -128,16 +177,35 @@ public sealed class VpnRelayGuard(TimeProvider? time = null)
             return h;
         }
 
-        // Country-code second levels such as co.uk, com.br, net.au keep one more label.
+        // Country-code second levels such as co.uk, com.br, net.au keep one more label, and so
+        // do shared-hosting suffixes (the customer label is the site).
         var take = labels[^1].Length == 2 && labels[^2].Length <= 3 ? 3 : 2;
-        return string.Join('.', labels[^take..]);
+        foreach (var suffix in SharedHostingSuffixes)
+        {
+            if (h.EndsWith("." + suffix, StringComparison.Ordinal))
+            {
+                take = suffix.Count(c => c == '.') + 2;
+                break;
+            }
+        }
+
+        return string.Join('.', labels[^Math.Min(take, labels.Length)..]);
     }
 
     public void RecordSuccess(string host)
     {
         lock (_gate)
         {
-            _openedFamilies.Add(FamilyOf(host));
+            var family = FamilyOf(host);
+            if (_openedFamilies.Add(family))
+            {
+                _openedOrder.Enqueue(family);
+                while (_openedFamilies.Count > MaxKnownFamilies && _openedOrder.TryDequeue(out var oldest))
+                {
+                    _openedFamilies.Remove(oldest);
+                }
+            }
+
             if (_hosts.TryGetValue(host, out var state))
             {
                 state.Consecutive = 0;
@@ -154,10 +222,16 @@ public sealed class VpnRelayGuard(TimeProvider? time = null)
         {
             if (!_hosts.TryGetValue(host, out var state))
             {
+                if (_hosts.Count >= MaxTrackedHosts)
+                {
+                    PruneHosts(now);
+                }
+
                 state = new HostState();
                 _hosts[host] = state;
             }
 
+            state.LastFailure = now;
             state.Consecutive++;
             if (state.Consecutive >= FailuresBeforeBackoff)
             {
@@ -175,8 +249,40 @@ public sealed class VpnRelayGuard(TimeProvider? time = null)
         }
     }
 
+    /// <summary>
+    /// Drops hosts that are not backed off and have not failed for a backoff period; when that
+    /// frees nothing, the oldest tenth of the failures. Caller holds the gate.
+    /// </summary>
+    private void PruneHosts(DateTimeOffset now)
+    {
+        var stale = _hosts
+            .Where(p => p.Value.BackedOffUntil <= now && now - p.Value.LastFailure >= Backoff)
+            .Select(p => p.Key)
+            .ToList();
+        foreach (var key in stale)
+        {
+            _hosts.Remove(key);
+        }
+
+        if (_hosts.Count < MaxTrackedHosts)
+        {
+            return;
+        }
+
+        var oldest = _hosts
+            .OrderBy(p => p.Value.LastFailure)
+            .Take(Math.Max(1, MaxTrackedHosts / 10))
+            .Select(p => p.Key)
+            .ToList();
+        foreach (var key in oldest)
+        {
+            _hosts.Remove(key);
+        }
+    }
+
     private sealed class HostState
     {
+        public DateTimeOffset LastFailure = DateTimeOffset.MinValue;
         public int Consecutive;
         public DateTimeOffset BackedOffUntil = DateTimeOffset.MinValue;
         public DateTimeOffset LastLogged = DateTimeOffset.MinValue;
