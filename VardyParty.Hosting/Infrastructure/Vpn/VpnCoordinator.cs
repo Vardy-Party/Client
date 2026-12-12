@@ -263,6 +263,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private readonly IVpnUsePreferencesStore? _usePreferences;
     private readonly ILocalServiceTrust? _localServiceTrust;
     private bool _useVpn;
+
+    // The user's own choice; null until they make one. While null, "Use VPN" follows whether
+    // the account has a VPN profile (a device without one is never routed through a VPN).
+    private bool? _useVpnChoice;
     private readonly ILogger<VpnCoordinator> _logger;
     private const int WireProxyHttpPort = 25345;
     private readonly CancellationTokenSource _watch = new();
@@ -412,7 +416,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _transport = transport;
         _profileStore = profileStore ?? new InMemoryVpnProfileStore();
         _usePreferences = usePreferences;
-        _useVpn = usePreferences?.LoadUseVpn() ?? true;
+        _useVpnChoice = usePreferences?.LoadUseVpn();
+        _useVpn = _useVpnChoice ?? false;
         _directory.SetUseVpn(_useVpn);
         _logger = logger ?? NullLogger<VpnCoordinator>.Instance;
         _time = time ?? TimeProvider.System;
@@ -1227,6 +1232,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             var snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
             _lastSnapshot = snapshot;
 
+            if (_useVpnChoice is null && snapshot is not null && snapshot.HasProfile != _useVpn)
+            {
+                // No choice made yet: on only while a VPN profile exists, never persisted
+                // (so it follows the profile until the user picks).
+                _useVpn = snapshot.HasProfile;
+                _directory.SetUseVpn(_useVpn);
+            }
+
             if (!_useVpn)
             {
                 // This device opted out (persisted). Do not adopt the exit and
@@ -2014,6 +2027,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void SetUseVpn(bool enabled)
     {
         _useVpn = enabled;
+        _useVpnChoice = enabled;
         _directory.SetUseVpn(enabled);
         try
         {

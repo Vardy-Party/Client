@@ -18,16 +18,16 @@ public sealed class FileVpnUsePreferencesStoreTests : IDisposable
     }
 
     [Fact]
-    public void LoadUseVpn_WhenFileIsMissing_ReturnsTrue()
+    public void LoadUseVpn_WhenFileIsMissing_ReturnsNoChoice()
     {
         // Arrange
         var sut = new FileVpnUsePreferencesStore(Path.Combine(_root, "vpn-use-preferences.json"));
 
         // Act
-        var enabled = sut.LoadUseVpn();
+        var choice = sut.LoadUseVpn();
 
-        // Assert
-        Assert.True(enabled);
+        // Assert — never default to on: with no choice the coordinator follows the profile.
+        Assert.Null(choice);
     }
 
     [Fact]

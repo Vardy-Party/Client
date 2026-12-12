@@ -9,18 +9,22 @@ namespace VardyParty.Ports;
 /// </summary>
 public interface IVpnUsePreferencesStore
 {
-    /// <summary>Saved value, or TRUE when nothing was ever saved (adopt by default).</summary>
-    bool LoadUseVpn();
+    /// <summary>
+    /// The user's saved choice, or <see langword="null"/> when none was ever made. Never
+    /// default to on here: with no choice the coordinator turns "Use VPN" on only while a
+    /// working VPN profile exists, so a device without one is never routed through a VPN.
+    /// </summary>
+    bool? LoadUseVpn();
 
     void SaveUseVpn(bool enabled);
 }
 
-/// <summary>Non-persistent store (tests / heads without storage). Default ON.</summary>
+/// <summary>Non-persistent store (tests / heads without storage). No choice until one is saved.</summary>
 public sealed class InMemoryVpnUsePreferencesStore : IVpnUsePreferencesStore
 {
     private bool? _enabled;
 
-    public bool LoadUseVpn() => _enabled ?? true;
+    public bool? LoadUseVpn() => _enabled;
 
     public void SaveUseVpn(bool enabled) => _enabled = enabled;
 }
@@ -38,7 +42,7 @@ public sealed class FileVpnUsePreferencesStore : IVpnUsePreferencesStore
         _onError = onError;
     }
 
-    public bool LoadUseVpn()
+    public bool? LoadUseVpn()
     {
         lock (_gate)
         {
@@ -58,7 +62,7 @@ public sealed class FileVpnUsePreferencesStore : IVpnUsePreferencesStore
     {
         try
         {
-            if (!File.Exists(_path)) return new Model { UseVpn = true };
+            if (!File.Exists(_path)) return new Model { UseVpn = null };
             return System.Text.Json.JsonSerializer.Deserialize<Model>(File.ReadAllText(_path))
                 ?? new Model { UseVpn = false };
         }
@@ -120,6 +124,6 @@ public sealed class FileVpnUsePreferencesStore : IVpnUsePreferencesStore
 
     private sealed class Model
     {
-        public bool UseVpn { get; set; } = true;
+        public bool? UseVpn { get; set; }
     }
 }

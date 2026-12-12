@@ -829,10 +829,92 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.RefreshAsync();
 
-        // Assert — a never-adopted device is neither blocked nor marked on.
+        // Assert — a never-adopted device is neither blocked nor marked on. With no saved
+        // choice and no profile known, "Use VPN" is off, so the status is the plain off line.
         Assert.False(transport.IsActive);
         Assert.False(sut.Enabled);
-        Assert.Equal("network unreachable", sut.Status);
+        Assert.Equal("VPN is off.", sut.Status);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenNoChoiceWasMadeAndThereIsNoProfile_KeepsUseVpnOff()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport(),
+            usePreferences: prefs);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — a device on an account with no VPN profile is never routed through a VPN.
+        Assert.False(sut.Enabled);
+        Assert.Null(prefs.LoadUseVpn());
+        directory.Verify(d => d.SetUseVpn(true), Times.Never);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenNoChoiceWasMadeAndAProfileExists_TurnsUseVpnOnWithoutSavingIt()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport(),
+            usePreferences: prefs);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — on by default only while a profile exists; the default is not a saved choice.
+        directory.Verify(d => d.SetUseVpn(true), Times.AtLeastOnce);
+        Assert.Null(prefs.LoadUseVpn());
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheUserChoseOff_StaysOffEvenThoughAProfileExists()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        prefs.SaveUseVpn(false);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport(),
+            usePreferences: prefs);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.False(sut.Enabled);
+        directory.Verify(d => d.SetUseVpn(true), Times.Never);
+        Assert.False(prefs.LoadUseVpn());
     }
 
     [Fact]
