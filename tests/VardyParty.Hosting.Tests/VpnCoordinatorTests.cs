@@ -1079,6 +1079,76 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task Refresh_WhenNoChoiceOnAWindowsStyleHeadWithAProfileAndNoExit_StartsTheTunnelWithoutSavingIt()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-12T20:00:00Z"));
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n");
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(canSupply: true, canPromptForProfile: true, keepsKeyWhileFocused: false),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport(),
+            usePreferences: prefs,
+            time: time);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — a head that can supply starts the tunnel itself; nothing is saved.
+        Assert.True(sut.Enabled);
+        Assert.Null(prefs.LoadUseVpn());
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SetForeground_True_AfterTheDefaultStartedTheExit_ReestablishesItWithoutATap()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-12T20:00:00Z"));
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("");
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n");
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new FixedVpnSupplyGate(canSupply: true, canPromptForProfile: false, keepsKeyWhileFocused: true),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport(),
+            usePreferences: prefs,
+            time: time);
+
+        // Act
+        await sut.RefreshAsync();
+        await sut.SetForegroundAsync(false);
+        await sut.SetForegroundAsync(true);
+
+        // Assert — Use VPN stayed on through the pause and the tunnel is back, still with no saved choice.
+        Assert.True(sut.Enabled);
+        Assert.Null(prefs.LoadUseVpn());
+        tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Fact]
     public async Task Refresh_WhenNoChoiceAndADeviceCannotSupply_StaysOffWithAProfileButNoLiveExit()
     {
         // Arrange
