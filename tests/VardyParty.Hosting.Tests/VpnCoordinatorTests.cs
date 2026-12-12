@@ -554,7 +554,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             transport,
             profileStore,
-            time: new ManualTimeProvider());
+            time: new ManualTimeProvider(),
+            usePreferences: OnPrefs());
         await sut.RefreshAsync();
         Assert.True(sut.Enabled);
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
@@ -797,7 +798,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            usePreferences: OnPrefs());
 
         // Act
         await sut.RefreshAsync();
@@ -908,12 +910,13 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public async Task Refresh_WhenNoChoiceWasMadeAndAProfileExists_TurnsUseVpnOnWithoutSavingIt()
+    public async Task Refresh_WhenNoChoiceWasMadeAndTheProfileHasNoReadyExit_KeepsUseVpnOff()
     {
         // Arrange
         var directory = _fixture.GetMock<IVpnDirectory>();
-        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
         var prefs = new InMemoryVpnUsePreferencesStore();
         using var sut = new VpnCoordinator(
             directory.Object,
@@ -925,12 +928,80 @@ public sealed class VpnCoordinatorTests
             new VpnClientTransport(),
             usePreferences: prefs);
 
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
+
         // Act
         await sut.RefreshAsync();
 
-        // Assert — on by default only while a profile exists; the default is not a saved choice.
+        // Assert — a profile that is stored but not known to work leaves the app direct.
+        Assert.False(sut.Enabled);
+        Assert.Null(prefs.LoadUseVpn());
+        directory.Verify(d => d.SetUseVpn(true), Times.Never);
+    }
+
+    [Fact]
+    public async Task Refresh_WhenNoChoiceWasMadeAndTheProfileHasAReadyExit_TurnsUseVpnOnWithoutSavingIt()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport(),
+            usePreferences: prefs);
+
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — on by default only while the exit is known to work; the default is not a saved choice.
         directory.Verify(d => d.SetUseVpn(true), Times.AtLeastOnce);
         Assert.Null(prefs.LoadUseVpn());
+    }
+
+    [Fact]
+    public async Task Refresh_WhenTheExitIsLostAfterTheDefaultTurnedOn_GoesDirectWithoutSavingAChoice()
+    {
+        // Arrange
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            new VpnClientTransport(),
+            usePreferences: prefs);
+
+        var snapshot = new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => snapshot);
+        await sut.RefreshAsync();
+        snapshot = new VpnSnapshot(false, true, false, null, null, null, null, null);
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — back to direct, and still no saved choice, so a returning exit turns it on again.
+        Assert.False(sut.Enabled);
+        Assert.Null(prefs.LoadUseVpn());
+        directory.Verify(d => d.SetUseVpn(false), Times.AtLeastOnce);
     }
 
     [Fact]
@@ -988,7 +1059,8 @@ public sealed class VpnCoordinatorTests
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            usePreferences: OnPrefs());
 
         // Act
         await sut.RefreshAsync();
@@ -2515,7 +2587,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             // TV-style: no picker, so self-test is allowed without a local conf.
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            usePreferences: OnPrefs());
 
         // Act
         await sut.RefreshAsync();
@@ -4630,7 +4703,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            usePreferences: OnPrefs());
 
         // Act
         await sut.RefreshAsync();
@@ -4824,7 +4898,7 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            usePreferences: usePreferences);
+            usePreferences: usePreferences ?? OnPrefs());
         return (sut, transport, directory, carrier);
     }
 
@@ -4840,6 +4914,14 @@ public sealed class VpnCoordinatorTests
         var buffer = new byte[128];
         var read = await ssl.ReadAsync(buffer);
         return new ConnectResult(client, Encoding.ASCII.GetString(buffer, 0, read), ssl);
+    }
+
+    /// <summary>An explicit "Use VPN on" choice, as when the user turned the switch on.</summary>
+    private static InMemoryVpnUsePreferencesStore OnPrefs()
+    {
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        prefs.SaveUseVpn(true);
+        return prefs;
     }
 
     private static VpnSnapshot Snapshot(bool enabled, string? token) =>

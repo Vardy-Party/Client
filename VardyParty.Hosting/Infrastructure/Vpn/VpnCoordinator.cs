@@ -1233,12 +1233,24 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             var snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
             _lastSnapshot = snapshot;
 
-            if (_useVpnChoice is null && snapshot is not null && snapshot.HasProfile != _useVpn)
+            if (_useVpnChoice is null && snapshot is not null)
             {
-                // No choice made yet: on only while a VPN profile exists, never persisted
-                // (so it follows the profile until the user picks).
-                _useVpn = snapshot.HasProfile;
-                _directory.SetUseVpn(_useVpn);
+                // No choice made yet: on only while the profile is known to work (a live exit
+                // is up, or this device's own tunnel is), never merely because one is stored.
+                // Never persisted, so it follows the exit until the user picks. A stored but
+                // dead profile leaves the app direct.
+                var autoOn = snapshot.HasProfile && (HasLiveExit(snapshot) || (_weAreExit && Enabled));
+                if (autoOn && !_useVpn)
+                {
+                    _useVpn = true;
+                    _directory.SetUseVpn(true);
+                }
+                else if (!autoOn && _useVpn)
+                {
+                    _logger.LogWarning("VPN default turned off: the exit is no longer available (no saved choice)");
+                    await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (!_useVpn)
@@ -1971,6 +1983,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await TurnOffLockedAsync(persist: true, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Turns this device's VPN off (caller holds the gate). <paramref name="persist"/> is false for
+    /// the automatic default going back to direct: the choice stays unmade.
+    /// </summary>
+    private async Task TurnOffLockedAsync(bool persist, CancellationToken cancellationToken)
+    {
+        {
             // ONLY the supplier that is the exit of the local-service stops the
             // shared exit. Any other device (e.g. Android TV watching the exit)
             // only turns itself off: it detaches its own route, persists the
@@ -1983,7 +2010,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // while the LAN attach is between retries: release it with that token, or
             // LocalService keeps failing every play call closed for a VPN nobody wants.
             var ownClaimToken = _weAreExit ? _tunnelToken : null;
-            SetUseVpn(false);
+            if (persist)
+            {
+                SetUseVpn(false);
+            }
+            else
+            {
+                _useVpn = false;
+                _directory.SetUseVpn(false);
+            }
+
             ClearStaleClaimClock();
 
             // Publish the local off state FIRST. The DoH row, the Use-VPN
@@ -2020,10 +2056,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
             // Idempotent: only re-publishes if something above moved it.
             SetEnabledState(false, "VPN is off.");
-        }
-        finally
-        {
-            _gate.Release();
         }
     }
 
