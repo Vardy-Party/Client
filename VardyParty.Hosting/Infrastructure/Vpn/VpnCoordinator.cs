@@ -282,6 +282,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private IVpnDialer? _exitDialer;
     private DateTimeOffset _nextAutoStartUtc = DateTimeOffset.MinValue;
     internal static readonly TimeSpan AutoStartRetry = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// When this device's own tunnel was first seen without verified traffic under the unsaved
+    /// default. The default stays on for <see cref="StageMonitorBudget"/> from here, then goes
+    /// back to direct; null while verified or when this device is not the exit.
+    /// </summary>
+    private DateTimeOffset? _autoUnverifiedSinceUtc;
     private string? _remoteExitHost;
     private int? _remoteExitPort;
     private string? _remoteTunnelToken;
@@ -1132,6 +1139,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // keep local VPN active, and attach to local-service if it appears on the LAN.
             if (_weAreExit && !_attachedToLocalService)
             {
+                if (_useVpnChoice is null && !OwnTunnelHoldsTheDefault())
+                {
+                    // The unsaved default started this tunnel and it never carried traffic.
+                    _logger.LogWarning("VPN default turned off: this device's tunnel did not verify traffic (no saved choice)");
+                    await TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
                 if (_time.GetUtcNow() < _nextDeferredAttachUtc
                     || string.IsNullOrWhiteSpace(_conf)
                     || _activeLocalTunnelPort <= 0)
@@ -1241,8 +1256,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 // is up, or this device's own tunnel is), never merely because one is stored.
                 // Never persisted, so it follows the exit until the user picks. A stored but
                 // dead profile leaves the app direct.
-                var live = HasLiveExit(snapshot);
-                var autoOn = snapshot.HasProfile && (live || (_weAreExit && Enabled));
+                // This device's own tunnel is judged by its own verified traffic (the snapshot
+                // shows it as a ready exit the moment it attaches); another device's exit by
+                // the snapshot.
+                var autoOn = snapshot.HasProfile
+                    && (_weAreExit
+                        ? Enabled && OwnTunnelHoldsTheDefault()
+                        : HasLiveExit(snapshot));
                 if (autoOn && !_useVpn)
                 {
                     _useVpn = true;
@@ -1250,8 +1270,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 }
                 else if (!autoOn && _useVpn)
                 {
-                    _logger.LogWarning("VPN default turned off: the exit is no longer available (no saved choice)");
-                    await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
+                    _logger.LogWarning("VPN default turned off: the exit is no longer available or its traffic is not verified (no saved choice)");
+                    await TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
                     return;
                 }
                 else if (!autoOn
@@ -1268,6 +1288,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     await TryAutoStartExitAsync(cancellationToken).ConfigureAwait(false);
                     return;
                 }
+            }
+            else if (_useVpnChoice is null && _weAreExit && Enabled && !OwnTunnelHoldsTheDefault())
+            {
+                // No local-service snapshot to judge by, and the own tunnel never verified.
+                _logger.LogWarning("VPN default turned off: this device's tunnel did not verify traffic (no saved choice)");
+                await TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
+                return;
             }
 
             if (!_useVpn)
@@ -2009,12 +2036,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     }
 
     /// <summary>
-    /// Turns this device's VPN off (caller holds the gate). <paramref name="persist"/> is false for
-    /// the automatic default going back to direct: the choice stays unmade.
-    /// </summary>
-    /// <summary>
     /// The unsaved default for a device that can supply: start the tunnel and take the exit
-    /// (caller holds the gate). On any failure the device returns to direct and the next try is
+    /// (caller holds the gate). The default stays on only while the tunnel verifies traffic: a
+    /// successful start begins a <see cref="StageMonitorBudget"/> grace window (see
+    /// <see cref="OwnTunnelHoldsTheDefault"/>), after which an unverified tunnel goes back to
+    /// direct. On any start failure the device returns to direct at once and the next try is
     /// <see cref="AutoStartRetry"/> away.
     /// </summary>
     private async Task TryAutoStartExitAsync(CancellationToken cancellationToken)
@@ -2034,6 +2060,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         if (failure is null && Enabled && _weAreExit)
         {
             _nextAutoStartUtc = DateTimeOffset.MinValue;
+            _autoUnverifiedSinceUtc = Volatile.Read(ref _routeVerified) == 1 ? null : _time.GetUtcNow();
             return;
         }
 
@@ -2042,68 +2069,106 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Whether this device's own tunnel may keep the unsaved default on: its traffic is verified,
+    /// or it is still inside the <see cref="StageMonitorBudget"/> grace window since it was first
+    /// seen unverified. An explicit choice never asks this: an explicit On stays on and fails
+    /// closed.
+    /// </summary>
+    private bool OwnTunnelHoldsTheDefault()
+    {
+        if (Volatile.Read(ref _routeVerified) == 1)
+        {
+            _autoUnverifiedSinceUtc = null;
+            return true;
+        }
+
+        var now = _time.GetUtcNow();
+        _autoUnverifiedSinceUtc ??= now;
+        return now - _autoUnverifiedSinceUtc.Value < StageMonitorBudget;
+    }
+
+    /// <summary>
+    /// The unsaved default goes back to direct (caller holds the gate). When this device was the
+    /// exit, the next automatic start waits <see cref="AutoStartRetry"/> so a dead profile is not
+    /// restarted on every poll.
+    /// </summary>
+    private async Task TurnOffUnsavedDefaultAsync(CancellationToken cancellationToken)
+    {
+        if (_weAreExit)
+        {
+            _nextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
+        }
+
+        await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Turns this device's VPN off (caller holds the gate). <paramref name="persist"/> is false for
+    /// the automatic default going back to direct: the choice stays unmade.
+    /// </summary>
     private async Task TurnOffLockedAsync(bool persist, CancellationToken cancellationToken)
     {
+        // ONLY the supplier that is the exit of the local-service stops the
+        // shared exit. Any other device (e.g. Android TV watching the exit)
+        // only turns itself off: it detaches its own route and never asks the
+        // local-service to disable the exit the other devices are still using.
+        // An explicit off (persist) saves "do not use VPN on this device",
+        // including for the owner, so a later exit supplied by another device
+        // does not silently switch this device back on. The automatic default
+        // going back to direct (persist false) saves nothing: the choice stays
+        // unmade and the default can turn on again.
+        // The claim is ours whenever this device is the exit and holds its token, even
+        // while the LAN attach is between retries: release it with that token, or
+        // LocalService keeps failing every play call closed for a VPN nobody wants.
+        var ownClaimToken = _weAreExit ? _tunnelToken : null;
+        _autoUnverifiedSinceUtc = null;
+        if (persist)
         {
-            // ONLY the supplier that is the exit of the local-service stops the
-            // shared exit. Any other device (e.g. Android TV watching the exit)
-            // only turns itself off: it detaches its own route, persists the
-            // opt-out, and never asks the local-service to disable the exit
-            // the other devices are still using.
-            // Per-Client: every off persists "do not use VPN on this device",
-            // including the owner. A later exit supplied by another device must
-            // not silently switch this device back on.
-            // The claim is ours whenever this device is the exit and holds its token, even
-            // while the LAN attach is between retries: release it with that token, or
-            // LocalService keeps failing every play call closed for a VPN nobody wants.
-            var ownClaimToken = _weAreExit ? _tunnelToken : null;
-            if (persist)
-            {
-                SetUseVpn(false);
-            }
-            else
-            {
-                _useVpn = false;
-                _directory.SetUseVpn(false);
-            }
-
-            ClearStaleClaimClock();
-
-            // Publish the local off state FIRST. The DoH row, the Use-VPN
-            // switch and the status line all read from Enabled/Status via
-            // Changed, so they update immediately instead of after the slow
-            // server disable and the WebSocket carrier stop below.
-            _lastError = null;
-            SetEnabledFlag(false, "turned off on this device");
-            ClearRoute();
-            SetStatus("VPN is off.");
-
-            try
-            {
-                if (!string.IsNullOrWhiteSpace(ownClaimToken))
-                {
-                    try
-                    {
-                        await _directory.DisableOwnClaimAsync(ownClaimToken, cancellationToken).ConfigureAwait(false);
-                        _logger.LogWarning("VPN claim released on local-service: turned off on this device");
-                    }
-                    catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
-                    {
-                        _logger.LogWarning(ex, "VPN claim release did not reach the local-service; play calls go direct with the VPN-off flag");
-                    }
-                }
-
-                await StopLocalTunnelAsync().ConfigureAwait(false);
-            }
-            finally
-            {
-                ClearExit();
-                ClearRemoteTransport();
-            }
-
-            // Idempotent: only re-publishes if something above moved it.
-            SetEnabledState(false, "VPN is off.");
+            SetUseVpn(false);
         }
+        else
+        {
+            _useVpn = false;
+            _directory.SetUseVpn(false);
+        }
+
+        ClearStaleClaimClock();
+
+        // Publish the local off state FIRST. The DoH row, the Use-VPN
+        // switch and the status line all read from Enabled/Status via
+        // Changed, so they update immediately instead of after the slow
+        // server disable and the WebSocket carrier stop below.
+        _lastError = null;
+        SetEnabledFlag(false, "turned off on this device");
+        ClearRoute();
+        SetStatus("VPN is off.");
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(ownClaimToken))
+            {
+                try
+                {
+                    await _directory.DisableOwnClaimAsync(ownClaimToken, cancellationToken).ConfigureAwait(false);
+                    _logger.LogWarning("VPN claim released on local-service: turned off on this device");
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+                {
+                    _logger.LogWarning(ex, "VPN claim release did not reach the local-service; play calls go direct with the VPN-off flag");
+                }
+            }
+
+            await StopLocalTunnelAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            ClearExit();
+            ClearRemoteTransport();
+        }
+
+        // Idempotent: only re-publishes if something above moved it.
+        SetEnabledState(false, "VPN is off.");
     }
 
     private void SetUseVpn(bool enabled)
