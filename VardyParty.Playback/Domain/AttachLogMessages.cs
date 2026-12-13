@@ -81,6 +81,19 @@ public static class AttachLogMessages
     public static string PoolSnapshot(long switchId, int playingChannel, IEnumerable<string> entries)
         => $"Pool at switch #{switchId} (playing channel={playingChannel}): {string.Join(" | ", entries)}";
 
+    public static string Route(AttachLogContext c, AdaptiveSourceRouteDecision decision)
+        => $"AdaptiveSource route: {Who(c)} path={(decision.IsManaged ? "managed" : "engine")} reason={decision.Reason}"
+           + (decision.IsManaged ? " (playlists via the managed client and VPN; no cookie seeding)" : " (engine stack; cookies seeded from the shared jar)");
+
+    public static string ManagedFetch(AttachLogContext c, Uri uri, int status, long elapsedMs)
+        => $"AdaptiveSource managed fetch: switch=#{c.SwitchId} source={Source(uri)} status={status.ToString(CultureInfo.InvariantCulture)} elapsed={elapsedMs.ToString(CultureInfo.InvariantCulture)}ms";
+
+    public static string ManagedFetchFailed(AttachLogContext c, Uri uri, string errorType, long elapsedMs)
+        => $"AdaptiveSource managed fetch failed: switch=#{c.SwitchId} source={Source(uri)} error={errorType} elapsed={elapsedMs.ToString(CultureInfo.InvariantCulture)}ms";
+
+    public static string ManagedRouteSummary(AttachLogContext c, int served, int failed)
+        => $"AdaptiveSource managed route: switch=#{c.SwitchId} playlist request(s) served={served.ToString(CultureInfo.InvariantCulture)} failed={failed.ToString(CultureInfo.InvariantCulture)}";
+
     public static string QueuedBehind(AttachLogContext c, long holderSwitchId, string? holderRow, long heldMs)
         => $"Switch queued behind switch #{holderSwitchId} (row={Clean(holderRow)}, held {heldMs.ToString(CultureInfo.InvariantCulture)}ms): "
            + $"waiting switch=#{c.SwitchId} row={Clean(c.Row)}";

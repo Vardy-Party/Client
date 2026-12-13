@@ -36,7 +36,12 @@ public class AttachLogMessagesTests
         AttachLogMessages.Seeded(Source, 2, 0, 2, 0),
         AttachLogMessages.QueuedBehind(Context, 11, "streamhd247", 4100),
         AttachLogMessages.QueuedLong(Context, 11, "streamhd247", 4100),
-        AttachLogMessages.LockReleased(Context, 15003)
+        AttachLogMessages.LockReleased(Context, 15003),
+        AttachLogMessages.Route(Context, AdaptiveSourceRoutePolicy.Choose(true)),
+        AttachLogMessages.Route(Context, AdaptiveSourceRoutePolicy.Choose(false)),
+        AttachLogMessages.ManagedFetch(Context, Source, 200, 41),
+        AttachLogMessages.ManagedFetchFailed(Context, Source, "HttpRequestException", 41),
+        AttachLogMessages.ManagedRouteSummary(Context, 2, 0)
     ];
 
     [Fact]

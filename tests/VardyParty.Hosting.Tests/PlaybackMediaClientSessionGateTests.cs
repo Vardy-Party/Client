@@ -33,15 +33,31 @@ public class PlaybackMediaClientSessionGateTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
-    private (IHttpClientFactory Factory, PlaybackCookieJar Jar, ServiceProvider Provider) Build(TimeSpan? handlerLifetime = null)
+    private (IHttpClientFactory Factory, PlaybackCookieJar Jar, ServiceProvider Provider) Build(TimeSpan? handlerLifetime = null, RequestCounter? counter = null)
     {
         var services = new ServiceCollection();
         services.AddVardyPartyHttpClients();
         services.AddSingleton(_fixture.GetMock<IAuthTokenProvider>().Object);
         if (handlerLifetime is { } lifetime)
             services.AddHttpClient(PlaybackHttpClients.Media).SetHandlerLifetime(lifetime);
+        if (counter is not null)
+            services.AddHttpClient(PlaybackHttpClients.Media).AddHttpMessageHandler(() => new CountingHandler(counter));
         var provider = services.BuildServiceProvider();
         return (provider.GetRequiredService<IHttpClientFactory>(), provider.GetRequiredService<PlaybackCookieJar>(), provider);
+    }
+
+    private sealed class RequestCounter
+    {
+        public int Count;
+    }
+
+    private sealed class CountingHandler(RequestCounter counter) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref counter.Count);
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 
     /// <summary>What the engine would send: only the cookies it was seeded with.</summary>
@@ -268,6 +284,142 @@ public class PlaybackMediaClientSessionGateTests
         Assert.Same(jar.Container, again.Container);
     }
 
+    // ---------- the managed route: the engine's own fetches answered by the managed client ----------
+
+    [Fact]
+    public async Task ManagedRoute_VariantAndAudioFetchesSucceedWithoutAnyCookieSeeding()
+    {
+        // Arrange
+        await using var server = new SessionGateServer();
+        var (factory, _, provider) = Build();
+        using var _ = provider;
+        var http = factory.CreateClient(PlaybackHttpClients.Media);
+        await http.GetByteArrayAsync(Master(server));
+        var fetcher = new ManagedPlaylistFetcher(http);
+
+        // Act
+        var variant = await fetcher.SendAsync(new ManagedFetchRequest("GET", server.Variant, []), CancellationToken.None);
+        var audio = await fetcher.SendAsync(new ManagedFetchRequest("GET", server.Audio, []), CancellationToken.None);
+
+        // Assert
+        Assert.Equal(200, variant.Status);
+        Assert.Equal(200, audio.Status);
+        Assert.Equal(2, fetcher.Served);
+    }
+
+    [Fact]
+    public async Task ManagedRoute_EveryRequestTheServerSawWentThroughTheMediaClientPipeline_NoOtherRoad()
+    {
+        // Arrange
+        await using var server = new SessionGateServer();
+        var counter = new RequestCounter();
+        var (factory, _, provider) = Build(counter: counter);
+        using var _ = provider;
+        var http = factory.CreateClient(PlaybackHttpClients.Media);
+        var fetcher = new ManagedPlaylistFetcher(http);
+        var pipeline = new PlaylistAttachPipeline<string>(null, null, TimeSpan.FromSeconds(10));
+
+        // Act
+        var outcome = await pipeline.CreateAsync(
+            Master(server),
+            null,
+            async token => await http.GetByteArrayAsync(Master(server), token),
+            async (_, token) =>
+            {
+                var variant = await fetcher.SendAsync(new ManagedFetchRequest("GET", server.Variant, []), token);
+                var audio = await fetcher.SendAsync(new ManagedFetchRequest("GET", server.Audio, []), token);
+                return variant.Status == 200 && audio.Status == 200 ? "source" : throw new InvalidOperationException("Adaptive source failed: ManifestParseFailure");
+            },
+            CancellationToken.None);
+
+        // Assert — the 302 hop adds one request inside the client; the pipeline counts the sends it made.
+        Assert.Equal(AdaptiveSourceCreateStatus.Created, outcome.Status);
+        Assert.True(counter.Count >= 3);
+        Assert.Equal(server.TotalRequests, counter.Count + 1 /* the redirect the client followed inside one send */);
+    }
+
+    [Fact]
+    public async Task ManagedRoute_WithoutAMasterFetchFirst_ThePlaylistsAnswer401_ThePassThroughNotAnException()
+    {
+        // Arrange
+        await using var server = new SessionGateServer();
+        var (factory, _, provider) = Build();
+        using var _ = provider;
+        var fetcher = new ManagedPlaylistFetcher(factory.CreateClient(PlaybackHttpClients.Media));
+
+        // Act
+        var answer = await fetcher.SendAsync(new ManagedFetchRequest("GET", server.Variant, []), CancellationToken.None);
+
+        // Assert
+        Assert.Equal(401, answer.Status);
+    }
+
+    [Fact]
+    public async Task ManagedRoute_AfterHandlerRotation_TheJarStillAuthenticatesTheEnginesFetches()
+    {
+        // Arrange
+        await using var server = new SessionGateServer();
+        var (factory, _, provider) = Build(TimeSpan.FromSeconds(1));
+        using var _ = provider;
+        await factory.CreateClient(PlaybackHttpClients.Media).GetByteArrayAsync(Master(server));
+        await Task.Delay(1500);
+        var fetcher = new ManagedPlaylistFetcher(factory.CreateClient(PlaybackHttpClients.Media));
+
+        // Act
+        var answer = await fetcher.SendAsync(new ManagedFetchRequest("GET", server.Variant, []), CancellationToken.None);
+
+        // Assert
+        Assert.Equal(200, answer.Status);
+    }
+
+    [Fact]
+    public async Task ManagedRoute_WhenTheHostNeverAnswersTheVariants_TheAttachTimesOutInsideItsBudget()
+    {
+        // Arrange
+        await using var server = new SessionGateServer { HangVariants = true };
+        var (factory, _, provider) = Build();
+        using var _ = provider;
+        var http = factory.CreateClient(PlaybackHttpClients.Media);
+        var fetcher = new ManagedPlaylistFetcher(http);
+        var pipeline = new PlaylistAttachPipeline<string>(null, null, TimeSpan.FromMilliseconds(600), pollInterval: TimeSpan.FromMilliseconds(10));
+
+        // Act
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var outcome = await pipeline.CreateAsync(
+            Master(server),
+            null,
+            async token => await http.GetByteArrayAsync(Master(server), token),
+            async (_, token) =>
+            {
+                await fetcher.SendAsync(new ManagedFetchRequest("GET", server.Variant, []), token);
+                return "source";
+            },
+            CancellationToken.None);
+
+        // Assert
+        Assert.Equal(AdaptiveSourceCreateStatus.TimedOut, outcome.Status);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task ManagedRoute_ConcurrentEngineFetches_AllAuthenticatedFromTheOneJar()
+    {
+        // Arrange
+        await using var server = new SessionGateServer();
+        var (factory, _, provider) = Build();
+        using var _ = provider;
+        var http = factory.CreateClient(PlaybackHttpClients.Media);
+        await http.GetByteArrayAsync(Master(server));
+        var fetcher = new ManagedPlaylistFetcher(http);
+
+        // Act
+        var answers = await Task.WhenAll(Enumerable.Range(0, 30).Select(i =>
+            fetcher.SendAsync(new ManagedFetchRequest("GET", i % 2 == 0 ? server.Variant : server.Audio, []), CancellationToken.None)));
+
+        // Assert
+        Assert.All(answers, a => Assert.Equal(200, a.Status));
+    }
+
     /// <summary>A tiny mediamtx-like host: cookie check, session cookie, gated variant and audio playlists.</summary>
     private sealed class SessionGateServer : IAsyncDisposable
     {
@@ -275,6 +427,7 @@ public class PlaybackMediaClientSessionGateTests
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
         private int _masterRequests;
+        private int _totalRequests;
 
         public SessionGateServer()
         {
@@ -285,6 +438,8 @@ public class PlaybackMediaClientSessionGateTests
 
         public int Port { get; }
         public bool HangMaster { get; set; }
+        public bool HangVariants { get; set; }
+        public int TotalRequests => Volatile.Read(ref _totalRequests);
         public int MasterRequests => Volatile.Read(ref _masterRequests);
         public string BaseUri => $"http://127.0.0.1:{Port}/";
         public Uri Variant => new($"{BaseUri}live/oak/video1_stream.m3u8");
@@ -324,6 +479,7 @@ public class PlaybackMediaClientSessionGateTests
                 }
 
                 var path = requestLine?.Split(' ').ElementAtOrDefault(1) ?? "/";
+                Interlocked.Increment(ref _totalRequests);
                 var hasSession = cookie.Contains("hlsSession=", StringComparison.Ordinal);
                 var hasCheck = cookie.Contains("cookieCheck=", StringComparison.Ordinal);
                 string response;
@@ -359,6 +515,12 @@ public class PlaybackMediaClientSessionGateTests
                 }
                 else if (path.EndsWith("video1_stream.m3u8", StringComparison.Ordinal) || path.EndsWith("audio2_stream.m3u8", StringComparison.Ordinal))
                 {
+                    if (HangVariants)
+                    {
+                        await Task.Delay(Timeout.Infinite, _stop.Token);
+                        return;
+                    }
+
                     response = hasSession
                         ? Http(200, "OK", "application/vnd.apple.mpegurl", "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-ENDLIST\n")
                         : Http(401, "Unauthorized", "application/json", "{\"status\":\"error\",\"error\":\"session not found\"}");

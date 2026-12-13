@@ -251,9 +251,25 @@ namespace VardyParty.Platforms.Windows
             // timeout (a host this machine cannot reach directly, while the managed client reaches
             // it through the VPN exit, never answered and held the switch lock, so every later Next
             // queued behind it). The pipeline seeds the cookies first and bounds the whole create.
+            //
+            // While the VPN carries playback traffic nothing for a stream may leave through another
+            // stack, so the engine is given an HTTP client whose filter answers every request with
+            // the managed client (VPN, shared jar). Cookie seeding is then unnecessary. With the VPN
+            // off the engine keeps its own stack and the seeded cookies.
             var contentType = string.Empty;
+            var vpnTransport = _services.GetService(typeof(VardyParty.Hosting.IVpnClientTransport)) as VardyParty.Hosting.IVpnClientTransport;
+            var route = AdaptiveSourceRoutePolicy.Choose(vpnTransport?.IsActive);
+            var logContextOrUnknown = logContext ?? AttachLogContext.Unknown(0);
+            _logger.LogInformation("{Message}", AttachLogMessages.Route(logContextOrUnknown, route));
+            var fetcher = route.IsManaged
+                ? new ManagedPlaylistFetcher(
+                    http,
+                    request => ApplyManagedPlaybackHeaders(request, refererUrl, requestHeaders),
+                    message => _logger.LogInformation("{Message}", message),
+                    logContextOrUnknown)
+                : null;
             var pipeline = new PlaylistAttachPipeline<(AdaptiveMediaSourceCreationResult Result, InMemoryRandomAccessStream? ManifestStream)>(
-                new WinRtPlaylistCookieStore(),
+                route.IsManaged ? null : new WinRtPlaylistCookieStore(),
                 uri => (_services.GetService(typeof(VardyParty.Hosting.PlaybackCookieJar)) as VardyParty.Hosting.PlaybackCookieJar)
                     ?.Container.GetCookies(uri).Cast<Cookie>().ToList(),
                 createTimeout ?? PlaybackPolicy.AdaptiveSourceCreateTimeout,
@@ -297,10 +313,16 @@ namespace VardyParty.Platforms.Windows
                     InMemoryRandomAccessStream? manifestStream = await CopyToRandomAccessStreamAsync(manifestBytes);
                     try
                     {
-                        var streamResult = await AdaptiveMediaSource.CreateFromStreamAsync(
-                            manifestStream,
-                            manifestUri,
-                            contentType).AsTask(token);
+                        var streamResult = fetcher is null
+                            ? await AdaptiveMediaSource.CreateFromStreamAsync(
+                                manifestStream,
+                                manifestUri,
+                                contentType).AsTask(token)
+                            : await AdaptiveMediaSource.CreateFromStreamAsync(
+                                manifestStream,
+                                manifestUri,
+                                contentType,
+                                new global::Windows.Web.Http.HttpClient(new ManagedAdaptiveHttpFilter(fetcher))).AsTask(token);
                         if (streamResult.Status == AdaptiveMediaSourceCreationStatus.Success && streamResult.MediaSource != null)
                         {
                             ConfigureAdaptiveLiveTolerance(streamResult.MediaSource);
@@ -325,6 +347,9 @@ namespace VardyParty.Platforms.Windows
                 },
                 cancellationToken,
                 isStale);
+
+            if (fetcher is not null)
+                _logger.LogInformation("{Message}", AttachLogMessages.ManagedRouteSummary(logContextOrUnknown, fetcher.Served, fetcher.Failed));
 
             switch (outcome.Status)
             {
