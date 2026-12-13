@@ -33,7 +33,7 @@ internal sealed class VpnProfileSupply
 
         if (!_c.CanSupply)
         {
-            await _c.ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
+            await _c._carrierLifecycle.ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -52,7 +52,7 @@ internal sealed class VpnProfileSupply
 
         if (VpnCoordinator.HasLiveExit(snapshot))
         {
-            await _c.ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
+            await _c._carrierLifecycle.ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -117,7 +117,7 @@ internal sealed class VpnProfileSupply
             // the profile (enabled) or holds a live exit, never start a second
             // Mullvad WireGuard process — adopt or wait fail-closed (unless the
             // claim is stale past grace and this device can supply).
-            var hasLocalService = await _c.TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
+            var hasLocalService = await _c._carrierLifecycle.TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
             VpnSnapshot? existing = null;
             var takeoverStale = false;
             if (hasLocalService)
@@ -136,7 +136,7 @@ internal sealed class VpnProfileSupply
                     _c.ClearStaleClaimClock();
                     _c._conf = conf;
                     await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
-                    await _c.AdoptLiveExitAsync(existing!, cancellationToken).ConfigureAwait(false);
+                    await _c._carrierLifecycle.AdoptLiveExitAsync(existing!, cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
@@ -162,7 +162,7 @@ internal sealed class VpnProfileSupply
                         {
                             // Claimed but ExitReady briefly false (owner WS blip): wait
                             // as a watcher instead of stealing the Mullvad key.
-                            await _c.WaitForClaimedExitAsync(existing, cancellationToken).ConfigureAwait(false);
+                            await _c._carrierLifecycle.WaitForClaimedExitAsync(existing, cancellationToken).ConfigureAwait(false);
                             return;
                         }
 
@@ -207,7 +207,7 @@ internal sealed class VpnProfileSupply
             (VpnExitBinding Binding, VpnSnapshot Stored, VpnSnapshot Enabled) attached;
             try
             {
-                attached = await _c.AttachExitToLocalServiceAsync(
+                attached = await _c._carrierLifecycle.AttachExitToLocalServiceAsync(
                         conf,
                         boundPort,
                         cancellationToken,
@@ -219,7 +219,7 @@ internal sealed class VpnProfileSupply
                 // This device's own tunnel is up and already routes its
                 // traffic; only the LAN exit attach failed. Playback does not
                 // need local-service, so stay on and let the poll re-attach.
-                await _c.StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
+                await _c._carrierLifecycle.StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
                 return;
             }
 
@@ -253,7 +253,7 @@ internal sealed class VpnProfileSupply
                 var snapshot = await _c._directory.GetAsync(CancellationToken.None).ConfigureAwait(false);
                 if (VpnCoordinator.HasLiveExit(snapshot))
                 {
-                    await _c.AdoptLiveExitAsync(snapshot!, CancellationToken.None).ConfigureAwait(false);
+                    await _c._carrierLifecycle.AdoptLiveExitAsync(snapshot!, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
 
@@ -264,13 +264,13 @@ internal sealed class VpnProfileSupply
                     {
                         // Stale past grace: caller already started a local tunnel;
                         // fall through is not available here — wait one poll tick.
-                        await _c.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
+                        await _c._carrierLifecycle.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
                         return;
                     }
 
                     // Same claim window as the pre-start GET branch: enabled but
                     // ExitReady briefly false — wait fail-closed, do not turn VPN off.
-                    await _c.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
+                    await _c._carrierLifecycle.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
             }
