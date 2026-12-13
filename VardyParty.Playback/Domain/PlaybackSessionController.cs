@@ -729,7 +729,9 @@ public sealed class PlaybackSessionController
         if (_hasEstablishedPlayback)
             return FailEstablishedOrAdvance(reason);
 
-        if (PlaybackPolicy.ShouldRetryFreshOnStartError(Snapshot, kind))
+        // A build timeout names an unreachable host: a fresh /play would return the same
+        // host, so go straight to FailStartOrAdvance (CdnUnreachable: kept, unreported).
+        if (!_manifestCreationTimedOut && PlaybackPolicy.ShouldRetryFreshOnStartError(Snapshot, kind))
         {
             // Retry first, report later: ReportFailed is sent only if this retry
             // also fails (FailStartOrAdvance). A token rejected once is not a dead stream.

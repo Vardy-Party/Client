@@ -22,6 +22,7 @@ public class ManifestCreationFailureBusinessRulesTests
     private const string PlayingUrl = "https://edge.fictional-lane.test/live/oak/index.m3u8";
     private const string TargetUrl = "https://cdn.fictional-gate.test/room7/index.m3u8";
     private const string StartFailure = "Failed to start playback: Adaptive source failed: ManifestParseFailure";
+    private const string TimeoutFailure = "Failed to start playback: Adaptive source failed: ManifestCreationTimedOut";
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
@@ -54,6 +55,84 @@ public class ManifestCreationFailureBusinessRulesTests
 
         // Assert
         Assert.Equal(PlaybackErrorKind.TokenOrPlaylistInvalid, kind);
+    }
+
+    [Fact]
+    public void ClassifyPlaybackError_ManifestCreationTimeout_IsCdnUnreachableNeverDead()
+    {
+        // Arrange
+
+        // Act
+        var kind = PlaybackPolicy.ClassifyPlaybackError(TimeoutFailure);
+
+        // Assert
+        Assert.Equal(PlaybackErrorKind.CdnUnreachable, kind);
+    }
+
+    [Theory]
+    [InlineData(TimeoutFailure, false)]
+    [InlineData(StartFailure, true)]
+    public void IsMalformedPlaylistBody_OnlyAParseFailureIsAMalformedBody_NotATimeout(string message, bool expected)
+    {
+        // Arrange
+
+        // Act
+        var result = PlaybackPolicy.IsMalformedPlaylistBody(message);
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    // ---------- session: first attach that times out ----------
+
+    [Fact]
+    public void ManifestCreationTimeout_OnAFirstAttach_KeepsTheRowUnreportedAndMovesOn()
+    {
+        // Arrange — nothing is playing yet (the first row after opening a game).
+        var session = new PlaybackSessionController();
+        session.SetHealthyStreamCount(3);
+        session.BeginAttach(TargetUrl);
+
+        // Act
+        var effects = session.Handle(MediaEngineEvent.Error(session.Snapshot.AttachGeneration, TimeoutFailure));
+
+        // Assert
+        Assert.DoesNotContain(effects, e => e.Kind is PlaybackEffectKind.ReportFailed or PlaybackEffectKind.RemoveCurrentFromPool);
+        Assert.DoesNotContain(effects, e => e.Kind is PlaybackEffectKind.RetryFreshResolve or PlaybackEffectKind.Attach);
+        Assert.Contains(effects, e => e.Kind == PlaybackEffectKind.ClearResolvedUrl);
+        Assert.Contains(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext
+                                      && e.Reason!.StartsWith(PlaybackCloseReasons.CdnUnreachable, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ManifestCreationTimeout_OnAFirstAttachOfTheOnlyRow_ClosesUnreported()
+    {
+        // Arrange
+        var session = new PlaybackSessionController();
+        session.SetHealthyStreamCount(1);
+        session.BeginAttach(TargetUrl);
+
+        // Act
+        var effects = session.Handle(MediaEngineEvent.Error(session.Snapshot.AttachGeneration, TimeoutFailure));
+
+        // Assert
+        var close = Assert.Single(effects, e => e.Kind == PlaybackEffectKind.CloseSession);
+        Assert.StartsWith(PlaybackCloseReasons.CdnUnreachable, close.Reason);
+        Assert.DoesNotContain(effects, e => e.Kind is PlaybackEffectKind.ReportFailed or PlaybackEffectKind.RemoveCurrentFromPool or PlaybackEffectKind.RetryFreshResolve);
+    }
+
+    [Fact]
+    public void ManifestCreationTimeout_OnASwitch_RevertsKeepingTheTargetUnreported()
+    {
+        // Arrange
+        var session = PlayingThenSwitching();
+
+        // Act
+        var effects = session.Handle(MediaEngineEvent.Error(session.Snapshot.AttachGeneration, TimeoutFailure));
+
+        // Assert
+        Assert.Contains(effects, e => e.Kind == PlaybackEffectKind.RevertToLastGood);
+        Assert.DoesNotContain(effects, e => e.Kind is PlaybackEffectKind.ReportFailed or PlaybackEffectKind.RemoveCurrentFromPool or PlaybackEffectKind.RetryFreshResolve);
     }
 
     [Theory]

@@ -171,6 +171,12 @@ public static partial class PlaybackPolicy
         if (message.StartsWith(VardyParty.Kernel.PlaybackCloseReasons.CdnUnreachable, StringComparison.Ordinal))
             return PlaybackErrorKind.CdnUnreachable;
 
+        // The adaptive source never built inside its budget: the host could not be reached
+        // in time. Never dead, never reported (docs/STREAM_PLAYBACK_RULES.md), whatever
+        // else the message happens to mention.
+        if (IsManifestCreationTimeout(message))
+            return PlaybackErrorKind.CdnUnreachable;
+
         var text = message.ToLowerInvariant();
 
         // A playlist that is 404/410 is gone. A segment 404 is often a transient
@@ -237,7 +243,7 @@ public static partial class PlaybackPolicy
         return text.Contains("#extm3u", StringComparison.Ordinal)
                || text.Contains("parsing manifest malformed", StringComparison.Ordinal)
                || text.Contains("contentismalformed", StringComparison.Ordinal)
-               || IsManifestCreationFailure(message);
+               || IsManifestParseFailure(message);
     }
 
     /// <summary>
@@ -248,10 +254,18 @@ public static partial class PlaybackPolicy
     /// one fresh <c>/play</c>, never a reload, and a fresh URL identical to the one
     /// that just failed is not attached (<see cref="ShouldAcceptFreshAfterStartFailure"/>).
     /// </summary>
-    public static bool IsManifestCreationFailure(string? message)
+    public static bool IsManifestParseFailure(string? message)
         => !string.IsNullOrWhiteSpace(message)
-           && (message.Contains("ManifestParseFailure", StringComparison.OrdinalIgnoreCase)
-               || IsManifestCreationTimeout(message));
+           && message.Contains("ManifestParseFailure", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The adaptive source did not build, either because a playlist was not a playlist
+    /// (<see cref="IsManifestParseFailure"/>, malformed body) or because it did not build in
+    /// time (<see cref="IsManifestCreationTimeout"/>, CDN unreachable, never dead). The
+    /// two are classified differently: only the parse failure is a malformed playlist body.
+    /// </summary>
+    public static bool IsManifestCreationFailure(string? message)
+        => IsManifestParseFailure(message) || IsManifestCreationTimeout(message);
 
     /// <summary>Marker the Windows adapter puts in the start error when the source did not build in time.</summary>
     public const string ManifestCreationTimedOutMarker = "ManifestCreationTimedOut";
@@ -275,9 +289,11 @@ public static partial class PlaybackPolicy
         => anotherStreamIsPlaying ? AdaptiveSourceSwitchCreateTimeout : AdaptiveSourceCreateTimeout;
 
     /// <summary>
-    /// The source did not build inside <see cref="AdaptiveSourceCreateTimeout"/>. A fresh
-    /// <c>/play</c> names the same unreachable host, so there is no same-stream retry: the
-    /// switch goes back to the playing stream at once and keeps the target, unreported.
+    /// The source did not build inside its budget (<see cref="AdaptiveSourceBudget"/>). It is
+    /// classified <see cref="PlaybackErrorKind.CdnUnreachable"/>: never dead, never reported. A
+    /// fresh <c>/play</c> names the same unreachable host, so there is no same-stream retry
+    /// and no fresh <c>/play</c> on a first attach either. A switch goes back to the playing
+    /// stream at once and keeps the target; a first attach keeps the row and moves on.
     /// </summary>
     public static bool IsManifestCreationTimeout(string? message)
         => !string.IsNullOrWhiteSpace(message)
