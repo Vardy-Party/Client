@@ -28,7 +28,7 @@ public sealed record FullScreenRestorePlan(WindowRect? Bounds, bool Maximize);
 /// is dropped. So this tracker watches every window change: it remembers the last restored
 /// (normal) bounds and whether the window was maximized when it went full screen, and once the
 /// window is out of full screen it hands out a plan until the window really is back (restored
-/// at those bounds, or maximized), at most <see cref="MaxApplyAttempts"/> times. Works for every
+/// at those bounds, or maximized), re-issued by spaced <see cref="Verify"/> calls at most <see cref="MaxApplyAttempts"/> times. Works for every
 /// way out of full screen (double-click, Esc, transport controls) and across repeated toggles.
 /// Bounds are fitted into the work area of the display nearest to them, so a window whose
 /// monitor was unplugged or changed resolution comes back on screen. Units are physical
@@ -38,19 +38,21 @@ public sealed record FullScreenRestorePlan(WindowRect? Bounds, bool Maximize);
 public sealed class FullScreenRestoreTracker
 {
     /// <summary>
-    /// Caps how many times we hand out the plan. Windows spaces verifies at
-    /// <c>VerifyDelaysMs</c> (length 4) plus a leave-path <c>OnChanged</c> Observe and a
-    /// final post-chain Observe — that is already ~6 hand-outs before any extra size/position
-    /// Changed while the shell still reports the full-screen rectangle. Budget =
-    /// verify-chain length + Changed slack so those extras cannot recreate Restored-but-huge
-    /// give-up (same-frame burns are already avoided by not Observing after Apply).
+    /// Caps how many <see cref="Verify"/> retries we hand out. Only the adapter's spaced timer
+    /// calls <see cref="Verify"/>; <see cref="Observe"/> (every AppWindow.Changed) hands the plan out
+    /// once and never burns the budget. Before this split the Changed events from the presenter
+    /// switch and from our own MoveAndResize used all the attempts while the shell still
+    /// reported the full-screen rectangle, the tracker gave up, and the window stayed
+    /// Restored at full-screen size.
     /// </summary>
-    public const int MaxApplyAttempts = 12;
+    public const int MaxApplyAttempts = 8;
 
     private WindowRect? _restoredBounds;
+    private WindowRect? _fullScreenBounds;
     private bool _maximizedBeforeFullScreen;
     private WindowPlacementMode _mode = WindowPlacementMode.Restored;
     private FullScreenRestorePlan? _pending;
+    private bool _planHandedOut;
     private int _attempts;
 
     /// <summary>Last bounds seen while the window was restored (not maximized or full screen).</summary>
@@ -60,14 +62,32 @@ public sealed class FullScreenRestoreTracker
     public FullScreenRestorePlan? Pending => _pending;
 
     /// <summary>
-    /// Feed the window's current state (on start and on every presenter/size/position change).
-    /// Returns a plan to apply now, or null when nothing needs doing.
+    /// Feed the window's state on start and on every presenter/size/position change. Returns the
+    /// plan the first time it is needed after leaving full screen, otherwise null (a pending plan
+    /// is only re-issued by <see cref="Verify"/>).
     /// </summary>
     /// <param name="workAreaFor">Work area of the display nearest a rectangle; null skips fitting.</param>
     public FullScreenRestorePlan? Observe(
         WindowPlacementMode mode,
         WindowRect bounds,
         Func<WindowRect, WindowRect?>? workAreaFor = null)
+        => Step(mode, bounds, workAreaFor, retry: false);
+
+    /// <summary>
+    /// Like <see cref="Observe"/> but from the adapter's spaced timer: while the window is still
+    /// not back, returns the plan again, at most <see cref="MaxApplyAttempts"/> times.
+    /// </summary>
+    public FullScreenRestorePlan? Verify(
+        WindowPlacementMode mode,
+        WindowRect bounds,
+        Func<WindowRect, WindowRect?>? workAreaFor = null)
+        => Step(mode, bounds, workAreaFor, retry: true);
+
+    private FullScreenRestorePlan? Step(
+        WindowPlacementMode mode,
+        WindowRect bounds,
+        Func<WindowRect, WindowRect?>? workAreaFor,
+        bool retry)
     {
         var previous = _mode;
         _mode = mode;
@@ -75,18 +95,27 @@ public sealed class FullScreenRestoreTracker
         if (mode == WindowPlacementMode.FullScreen)
         {
             if (previous != WindowPlacementMode.FullScreen)
-                _maximizedBeforeFullScreen = previous == WindowPlacementMode.Maximized;
+            {
+                // Toggled back in before the last restore landed: the window is Restored only
+                // because the restore is unfinished, so keep what that restore was going to do.
+                _maximizedBeforeFullScreen = _pending?.Maximize ?? previous == WindowPlacementMode.Maximized;
+            }
+            if (!bounds.IsEmpty)
+                _fullScreenBounds = bounds;
             _pending = null;
             return null;
         }
 
         if (previous == WindowPlacementMode.FullScreen && mode != WindowPlacementMode.Minimized)
         {
-            var target = _restoredBounds is { } saved ? Fit(saved, workAreaFor?.Invoke(saved)) : (WindowRect?)null;
+            var target = _restoredBounds is { } saved
+                ? Fit(saved, workAreaFor?.Invoke(saved))
+                : Centered(workAreaFor?.Invoke(bounds));
             _pending = target is null && !_maximizedBeforeFullScreen
                 ? null
                 : new FullScreenRestorePlan(target, _maximizedBeforeFullScreen);
             _attempts = 0;
+            _planHandedOut = false;
         }
 
         if (_pending is { } plan)
@@ -94,28 +123,67 @@ public sealed class FullScreenRestoreTracker
             if (IsSatisfied(plan, mode, bounds))
             {
                 _pending = null;
-                if (mode == WindowPlacementMode.Restored && !bounds.IsEmpty)
-                    _restoredBounds = bounds;
+                Remember(mode, bounds, workAreaFor);
                 return null;
             }
 
             if (mode == WindowPlacementMode.Minimized)
                 return null;
+
+            if (!retry)
+            {
+                if (_planHandedOut)
+                    return null;
+                _planHandedOut = true;
+                return plan;
+            }
+
             if (_attempts >= MaxApplyAttempts)
             {
-                // Give up rather than fight the user or the shell; remember nothing from
-                // the full-screen-sized rectangle.
+                // Give up rather than fight the user or the shell. Nothing is remembered from
+                // the full-screen-sized rectangle (see Remember).
                 _pending = null;
                 return null;
             }
 
+            _planHandedOut = true;
             _attempts++;
             return plan;
         }
 
-        if (mode == WindowPlacementMode.Restored && !bounds.IsEmpty)
-            _restoredBounds = bounds;
+        Remember(mode, bounds, workAreaFor);
         return null;
+    }
+
+    private void Remember(WindowPlacementMode mode, WindowRect bounds, Func<WindowRect, WindowRect?>? workAreaFor)
+    {
+        if (mode == WindowPlacementMode.Restored && !bounds.IsEmpty && !IsFullScreenSized(bounds, workAreaFor))
+            _restoredBounds = bounds;
+    }
+
+    /// <summary>
+    /// True for a rectangle that is the full-screen rectangle (as last seen in full screen) or
+    /// covers its display's whole work area: a window that is Restored at that size is the
+    /// leftover of a failed restore, not a size to go back to. Without a work area only the first
+    /// test applies.
+    /// </summary>
+    private bool IsFullScreenSized(WindowRect bounds, Func<WindowRect, WindowRect?>? workAreaFor)
+    {
+        if (_fullScreenBounds is { } fullScreen && Near(bounds, fullScreen))
+            return true;
+        return workAreaFor?.Invoke(bounds) is { IsEmpty: false } area
+            && bounds.Width >= area.Width
+            && bounds.Height >= area.Height;
+    }
+
+    /// <summary>Fallback when nothing usable was remembered: three quarters of the work area, centred.</summary>
+    public static WindowRect? Centered(WindowRect? workArea)
+    {
+        if (workArea is not { IsEmpty: false } area)
+            return null;
+        var width = area.Width * 3 / 4;
+        var height = area.Height * 3 / 4;
+        return new WindowRect(area.X + (area.Width - width) / 2, area.Y + (area.Height - height) / 2, width, height);
     }
 
     /// <summary>

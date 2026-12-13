@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using System.Diagnostics;
 using System.Threading;
 using VardyParty.Hosting;
 using VardyParty.Kernel;
@@ -471,8 +472,8 @@ namespace VardyParty.Platforms.Windows
                 _host._logger.LogInformation(
                     "Segment headers for {Host}: Referer={Referer} Origin={Origin} names=[{Names}]",
                     segmentUri.Host,
-                    Value("Referer") ?? "(none)",
-                    Value("Origin") ?? "(none)",
+                    LogRedaction.RedactUrls(Value("Referer")) ?? "(none)",
+                    LogRedaction.RedactUrls(Value("Origin")) ?? "(none)",
                     string.Join(",", headers.Select(h => h.Key)));
             }
 
@@ -547,7 +548,7 @@ namespace VardyParty.Platforms.Windows
                 public void Attach(string url, bool isRevert)
                 {
                     if (isRevert)
-                        session._host._logger.LogWarning("Reverting to last good stream: {Url}", url);
+                        session._host._logger.LogWarning("Reverting to last good stream: source={Source}", AttachLogMessages.SourceOrUnknown(url));
                     // Each row's CDN checks its own Referer: send the attached row's, never the
                     // opening stream's (403 on Next, Windows log 13 Nov 2026 19:41:33).
                     session.ApplyRequestContextForUrl(url);
@@ -637,7 +638,7 @@ namespace VardyParty.Platforms.Windows
                     _host._logger.LogInformation(
                         "Playback Referer for {Host}: {Referer}",
                         Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "(relative)",
-                        context.Referer);
+                        LogRedaction.RedactUrls(context.Referer));
                 }
 
                 _refererUrl = context.Referer;
@@ -647,13 +648,119 @@ namespace VardyParty.Platforms.Windows
             private bool IsStaleAttach(int generation) =>
                 cleanupInvoked || generation != (int)session.Snapshot.AttachGeneration;
 
+            private long attachSequence;
+            private long lockHolderId;
+            private string? lockHolderRow;
+            private long lockHeldSince;
+
+            private static long ElapsedMs(long startedAtTimestamp)
+                => startedAtTimestamp == 0 ? 0 : (long)Stopwatch.GetElapsedTime(startedAtTimestamp).TotalMilliseconds;
+
+            private AttachLogContext BuildAttachLogContext(long switchId, string url)
+            {
+                try
+                {
+                    EnrichedStream? row = null;
+                    var channel = 0;
+                    var healthy = switchingService?.GetHealthyStreams();
+                    if (healthy is not null)
+                    {
+                        for (var i = 0; i < healthy.Count; i++)
+                        {
+                            if (string.Equals(healthy[i].ResolvedM3U8Url, url, StringComparison.OrdinalIgnoreCase))
+                            {
+                                row = healthy[i];
+                                channel = i + 1;
+                                break;
+                            }
+                        }
+                    }
+
+                    row ??= switchingService?.GetCurrentStream();
+                    var label = PlaylistReloadRowName.ForRow(row) ?? "(unknown)";
+                    var chip = string.Equals(label, row?.Stream?.Channel, StringComparison.Ordinal) ? string.Empty : label;
+                    return new AttachLogContext(switchId, label, chip, channel);
+                }
+                catch
+                {
+                    return AttachLogContext.Unknown(switchId);
+                }
+            }
+
+            /// <summary>Which row is which channel at this moment (host + short hash only), so a skipped or deduped row is readable from the log.</summary>
+            private void LogPoolSnapshot(AttachLogContext context)
+            {
+                try
+                {
+                    var healthy = switchingService?.GetHealthyStreams();
+                    if (healthy is null)
+                        return;
+                    var entries = healthy.Select((row, i) => AttachLogMessages.PoolEntry(
+                        i + 1,
+                        PlaylistReloadRowName.ForRow(row),
+                        Uri.TryCreate(row.ResolvedM3U8Url, UriKind.Absolute, out var u) ? u : null));
+                    _host._logger.LogInformation("{Message}", AttachLogMessages.PoolSnapshot(context.SwitchId, context.Channel, entries));
+                }
+                catch
+                {
+                    // Diagnostics only.
+                }
+            }
+
+            /// <summary>
+            /// Takes the one-switch-at-a-time lock. A switch that has to wait says who holds it and for
+            /// how long (a warning past 2s), so a stuck attach shows in the log instead of as silence.
+            /// </summary>
+            private async Task AcquireSwitchLockAsync(AttachLogContext context)
+            {
+                if (!await playbackSwitchLock.WaitAsync(0))
+                {
+                    _host._logger.LogInformation(
+                        "{Message}",
+                        AttachLogMessages.QueuedBehind(
+                            context,
+                            Volatile.Read(ref lockHolderId),
+                            lockHolderRow,
+                            ElapsedMs(Volatile.Read(ref lockHeldSince))));
+
+                    var wait = playbackSwitchLock.WaitAsync();
+                    if (await Task.WhenAny(wait, Task.Delay(TimeSpan.FromSeconds(2))) != wait)
+                    {
+                        _host._logger.LogWarning(
+                            "{Message}",
+                            AttachLogMessages.QueuedLong(
+                                context,
+                                Volatile.Read(ref lockHolderId),
+                                lockHolderRow,
+                                ElapsedMs(Volatile.Read(ref lockHeldSince))));
+                    }
+
+                    await wait;
+                }
+
+                lockHolderRow = context.Row;
+                Volatile.Write(ref lockHolderId, context.SwitchId);
+                Volatile.Write(ref lockHeldSince, Stopwatch.GetTimestamp());
+            }
+
             private async Task StartPlaybackAsync(string url)
             {
                 if (cleanupInvoked) return;
 
+                var switchId = Interlocked.Increment(ref attachSequence);
+                var logContext = BuildAttachLogContext(switchId, url);
+                var logUri = Uri.TryCreate(url, UriKind.Absolute, out var parsedUri) ? parsedUri : null;
+                // Row identity per attach, host and short hashes only: duplicate rows are checkable from the log.
+                if (logUri is not null)
+                    _host._logger.LogInformation("{Message}", AttachLogMessages.Attach(logContext, logUri));
+                LogPoolSnapshot(logContext);
+                var anotherPlaying = session.Snapshot.LastGoodUrl is { } lastGood
+                    && !string.Equals(lastGood, url, StringComparison.OrdinalIgnoreCase);
+                var createBudget = PlaybackPolicy.AdaptiveSourceBudget(anotherPlaying);
+
                 try
                 {
-                    await playbackSwitchLock.WaitAsync();
+                    await AcquireSwitchLockAsync(logContext);
                 }
                 catch (ObjectDisposedException)
                 {
@@ -698,9 +805,16 @@ namespace VardyParty.Platforms.Windows
                             if (dropped > 0)
                                 _host._logger.LogInformation("[no-replay] row=\"{Row}\" dropped {Dropped} played segments", PlaylistReloadLogging.RowLabel(playlistReload.Row), dropped);
                             return unplayed;
-                        });
+                        },
+                        () => IsStaleAttach(generation),
+                        logContext,
+                        createBudget);
                     var adaptiveResult = created.Result;
                     var manifestStream = created.ManifestStream;
+                    // False until the source is given to the player: every earlier exit (stale, a failed
+                    // create status, an exception) releases it, so a create that finishes just as the
+                    // attach goes stale does not leak the source or its WinRT HttpClient and filter.
+                    var sourceHandedOff = false;
 
                     try
                     {
@@ -849,9 +963,9 @@ namespace VardyParty.Platforms.Windows
                                     {
                                         contentType = SegmentPayload.MpegTsContentType;
                                         _host._logger.LogInformation(
-                                            "Unwrapped image-wrapped TS segment ({Bytes} bytes) {Uri}",
+                                            "Unwrapped image-wrapped TS segment ({Bytes} bytes) source={Source}",
                                             body.Length,
-                                            args.ResourceUri);
+                                            AttachLogMessages.Source(args.ResourceUri));
                                     }
                                 }
 
@@ -888,10 +1002,10 @@ namespace VardyParty.Platforms.Windows
 
                                 _host._logger.LogWarning(
                                     ex,
-                                    "Segment download failed ({ResourceType}, status={StatusCode}, uri={Uri})",
+                                    "Segment download failed ({ResourceType}, status={StatusCode}, source={Source})",
                                     args.ResourceType,
                                     statusCode,
-                                    args.ResourceUri);
+                                    AttachLogMessages.Source(args.ResourceUri));
 
                                 lastDownloadFailureStatus = statusCode;
                                 var failureMessage =
@@ -934,6 +1048,7 @@ namespace VardyParty.Platforms.Windows
                             }
                         };
 
+                        sourceHandedOff = true;
                         activeAdaptiveMediaSource = adaptiveResult.MediaSource;
                         activeDownloadHandler = downloadHandler;
                         adaptiveResult.MediaSource.DownloadRequested += downloadHandler;
@@ -1002,12 +1117,16 @@ namespace VardyParty.Platforms.Windows
                     finally
                     {
                         try { manifestStream?.Dispose(); } catch { }
+                        if (!sourceHandedOff)
+                            ReleaseAdaptiveSource(adaptiveResult.MediaSource, null);
                     }
                 }
                 catch (Exception ex)
                 {
                     if (!IsStaleAttach(generation))
                     {
+                        if (logUri is not null)
+                            _host._logger.LogWarning("{Message}", AttachLogMessages.Attach(logContext, logUri, failed: true));
                         _host._logger.LogError(ex, "Failed to start playback");
                         engine.Raise(MediaEngineEvent.Error(session.Snapshot.AttachGeneration,
                             $"Failed to start playback: {ex.Message}"));
@@ -1019,6 +1138,9 @@ namespace VardyParty.Platforms.Windows
                     {
                         if (!cleanupInvoked)
                         {
+                            _host._logger.LogInformation(
+                                "{Message}",
+                                AttachLogMessages.LockReleased(logContext, ElapsedMs(Volatile.Read(ref lockHeldSince))));
                             playbackSwitchLock.Release();
                         }
                     }

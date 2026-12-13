@@ -598,7 +598,7 @@ Found in the 31 Oct 2026 Android TV and local-service logs (UK time): a 16:35:57
 | Class | Examples | First step |
 |---|---|---|
 | `ConfirmedDead` | DNS failure (`UnknownHostException`), playlist 404/410, decoy or image segment, decoder init failure, "No m3u8 URL returned" | Report and switch now |
-| `CdnUnreachable` | Connection refused, connect timeout (`SocketTimeoutException`), reset, TLS/SSL handshake, "network connection failed/timeout", HTTP 500/502/503/504 | Reload the same URL; when the budget is spent keep the row (see "CDN unreachable is never dead") |
+| `CdnUnreachable` | Connection refused, connect timeout (`SocketTimeoutException`), reset, TLS/SSL handshake, "network connection failed/timeout", HTTP 500/502/503/504, a Windows adapter source that did not build in time (`ManifestCreationTimedOut`; no same-stream retry, see "Windows attach") | Reload the same URL; when the budget is spent keep the row (see "CDN unreachable is never dead") |
 | `TokenOrPlaylistInvalid` | 401/403/442, or a playlist body that is not HLS (`#EXTM3U` missing, manifest parse error). Windows often stamps `SourceNotSupported` for HTTP 403 (`0x80190193 Forbidden`) — classify as token reject, not format death. Soft live-HLS recover must **not** run when the cause chain carries these statuses (Bravia burned 5/5 BLW seeks on dying 442 segments). | **Malformed body + other healthy rows:** advance immediately (no fresh `/play` wait — Bravia 8 Nov 2026 Hadcrack closed to home after a black-screen scrape). **Sole row / 401/403/442:** one fresh `/play` (no same-URL reload). If that scrape is empty after a malformed body, advance immediately — do not burn multi-minute EmptyFreshPlay loops on a black screen |
 | `Transient` | A bare "Source error", timeouts, segment 404 | Reload the same URL once, then a fresh `/play` |
 
@@ -668,6 +668,46 @@ At 20:26:04 and 20:26:20 UK on 31 Oct 2026, techydeals and 4Kstream were reporte
 5. `LocalServiceUnavailable` during a retry: revert to last-good, no report, no removal, no Stop/Close.
 6. Every revert also puts the pool index back on the last-good row (`IPlaybackCommandHost.RevertPoolIndexTo`, under index-switch suppression), so the channel shown matches what plays on every platform.
 7. A first start (no last-good) is unchanged: fresh `/play` once, then drop and advance.
+
+### Windows attach: bounded source create, failure classes and route (13 Dec 2026)
+
+On Windows the engine does not take a playlist URL. `AdaptiveMediaSource` is built from the master playlist the managed client fetched, and the engine then downloads the variant and audio playlists itself. On 13 Dec 2026 a row whose variant playlists never answered (the machine could not reach that host directly, while the VPN exit could) held the switch lock for good, and every later Next queued behind it. Rules (`PlaylistAttachPipeline`, `BoundedAdaptiveSourceCreate`, `AdaptiveSourceRoutePolicy`, `ManagedPlaylistFetcher` in `VardyParty.Playback`; the Windows adapter only feeds them facts):
+
+1. **One bounded create.** The master fetch, the cookie seeding and the source build run under one budget, and the attach always gets an answer inside it. `PlaybackPolicy.AdaptiveSourceBudget(anotherStreamIsPlaying)`: **15 s** (`AdaptiveSourceCreateTimeout`) for a first attach, **8 s** (`AdaptiveSourceSwitchCreateTimeout`) when another stream is already playing (a Next, Previous or chip pick), because the old picture stays up and a button that seems dead is worse than a quick give-up. Both stay under the 20 s Windows start failsafe. A create that blocks its thread, never completes, or finishes after the budget cannot hold the caller; a source that finishes late is released, not leaked. A newer switch (`IsStaleAttach`) abandons the create within one 200 ms poll.
+2. **The switch lock is always released.** The Windows switch lock is held across the create, and the create always ends inside its budget, so a hung row costs at most its budget and the next switch runs.
+3. **A timeout is CDN unreachable, never dead.** A create that does not finish in time raises `Adaptive source failed: ManifestCreationTimedOut`. `PlaybackPolicy.ClassifyPlaybackError` returns `PlaybackErrorKind.CdnUnreachable` for it (see "CDN unreachable is never dead"). It is not a malformed body (`IsMalformedPlaylistBody` is false), so it never arms the malformed-playlist recovery. A fresh `/play` names the same host, so there is **no same-stream retry and no fresh `/play`**:
+   - **Switch** (another stream is playing): `RevertSwitchKeepingTarget`. The session returns to the playing stream at once; the target stays in the pool, keeps its channel number, and nothing is reported or removed. The pool index goes back to the playing row.
+   - **First attach** (nothing established yet): `KeepCdnUnreachableAndMoveOn`. The row is kept and unreported (option 2 switch-back may return to it), its resolved URL is cleared, and the session advances to the next row. With no other row, or after a full lap with nothing playing, it closes with `PlaybackCloseReasons.CdnUnreachable`, which the orchestrator never reports.
+4. **A parse failure is a malformed body.** `Adaptive source failed: ManifestParseFailure` means a playlist came back as something that is not a playlist (a 401 JSON, an HTML page). It classifies as `TokenOrPlaylistInvalid` and keeps the malformed-body rules: one fresh `/play`, never a same-URL reload, and a fresh URL identical to the one that just failed is not attached (`ShouldAcceptFreshAfterStartFailure`).
+5. **Route rule: while the VPN carries playback, nothing for a stream leaves through another stack.** `AdaptiveSourceRoutePolicy.Choose(IVpnClientTransport.IsActive)` picks the route once, when a create starts. `IsActive` is also true for the fail-closed dialer, so a VPN that is down but still owed traffic counts as on.
+   - **VPN on (`ManagedClient`):** the engine's own playlist requests are answered by `ManagedPlaylistFetcher` through `ManagedAdaptiveHttpFilter` and the Media client: the VPN, the shared cookie jar and the DoH-aware handler, like Android and Linux. **Fail closed:** an error is raised to the engine and is never retried through the engine stack. Only GET and HEAD are routed. `Accept-Encoding` is not forwarded (the managed handler negotiates and decodes gzip/deflate), and a body over 4 MiB (`ManagedPlaylistFetcher.DefaultMaxBodyBytes`) is refused. No cookie seeding is needed.
+   - **VPN off (`EngineStack`):** the engine keeps WinRT networking, and `PlaylistCookieSeeder` copies the playlist host's session cookies from the shared jar (and the row's `Cookie` header) into the WinRT cookie store first. Seeded cookies expire after 10 minutes.
+   - **Accepted window:** the route is not re-checked during a create. If the VPN comes up inside the 15 s or 8 s budget, that one source finishes on the engine stack. Every create after it, and every segment and mid-play playlist (`DownloadRequested`, always managed), is on the managed route. Re-checking and discarding a playable source for a window of seconds was weighed and not built.
+   - **Cookies across routes:** `PlaybackCookieJar` is emptied whenever `IVpnClientTransport.Changed` fires (the VPN turned on or off, or its exit changed), so a session cookie minted through one egress address is not replayed through another. A handler built with cookies off ignores the shared jar.
+6. **Logs name a host and a short hash, never a URL.** Every attach, create, route and managed-fetch line is built by `AttachLogMessages`: `source=host/hash8` and `feed=hash8`, plus the switch id, channel, row and chip. No query, token, cookie name or cookie value; free text that may hold a URL goes through `LogRedaction.RedactUrls`. Tests: `AttachLogMessagesTests`.
+
+```mermaid
+flowchart TD
+  attach[Attach: BeginAttach] --> lock[Switch lock]
+  lock --> route{VPN transport IsActive?}
+  route -->|yes| managed[ManagedClient: engine playlists via ManagedPlaylistFetcher, fail closed]
+  route -->|no| engine[EngineStack: cookies seeded, WinRT networking]
+  managed --> create[Bounded create: 15 s first, 8 s switch]
+  engine --> create
+  create -->|source built| ready[Hand source to the player, Ready on first picture]
+  create -->|ManifestParseFailure| parse[Malformed body: one fresh play, never the same URL]
+  create -->|ManifestCreationTimedOut| timeout{Another stream playing?}
+  timeout -->|yes: switch| revert[Revert to playing stream, target kept, unreported]
+  timeout -->|no: first attach| move[Keep row, unreported; advance or close CdnUnreachable]
+  create -->|newer switch| abandon[Abandoned, source released]
+  ready --> release[Release switch lock]
+  parse --> release
+  revert --> release
+  move --> release
+  abandon --> release
+```
+
+Tests: `BoundedAdaptiveSourceCreateTests`, `PlaylistAttachPipelineTests`, `AttachSwitchSequenceScenarioTests` (the 13 Dec log replayed over the real session controller), `ManagedRouteSwitchScenarioTests`, `ManifestCreationFailureBusinessRulesTests` (timeout classification, first attach vs switch, parse failure), `ManagedPlaylistFetcherTests` (fail closed, header and size rules), `AdaptiveSourceRoutePolicyTests`, `PlaylistCookieSeederTests`, and in Hosting `PlaybackMediaClientSessionGateTests` / `DualStackSocketsHttpHandlerTests` (shared jar, cleared on a route change).
 
 ### Audio-only streams (31 Oct 2026, v224)
 
@@ -831,6 +871,7 @@ The client `/play` timeout must outlast LocalService's own final wait, or the cl
 | Android player | `VardyParty/Platforms/Android/NativeVideoActivity.cs` |
 | Android bridge | `VardyParty/Platforms/Android/AndroidVideoPlayerService.cs` |
 | Windows player | `VardyParty/Platforms/Windows/WindowsVideoPlayerService.cs` |
+| Windows attach (bounded create, route) | `VardyParty.Playback/Domain/PlaylistAttachPipeline.cs`, `BoundedAdaptiveSourceCreate.cs`, `AdaptiveSourceRoute.cs`, `ManagedPlaylistFetcher.cs`, `AttachLogMessages.cs`; adapters `VardyParty/Platforms/Windows/ManagedAdaptiveHttpFilter.cs`, `WinRtPlaylistCookieStore.cs` |
 | Crowd protocol | `docs/STREAM_HEALTH_PROTOCOL.md` |
 
 ## Finding: "Totalsportek row played the wrong stream" (27 Oct 2026)

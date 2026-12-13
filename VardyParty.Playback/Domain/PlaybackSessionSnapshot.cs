@@ -29,6 +29,9 @@ public sealed class PlaybackSessionSnapshot
     /// </summary>
     public bool IsAwaitingFreshResolve { get; init; }
 
+    /// <summary>The start that is being recovered failed to build its adaptive source (<see cref="PlaybackPolicy.IsManifestCreationFailure"/>).</summary>
+    public bool IsManifestCreationFailure { get; init; }
+
     /// <summary>Same-stream retries used in the current retry window.</summary>
     public int SameStreamRetries { get; init; }
 

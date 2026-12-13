@@ -20,16 +20,23 @@ namespace VardyParty.Platforms.Windows;
 /// </para>
 /// <para>
 /// Apply must not re-Observe in the same frame as MoveAndResize: AppWindow still reports the
-/// full-screen rectangle until the shell settles, and each failed Observe burns an apply
-/// attempt. Spaced verifies (not a same-frame loop) are what actually land the restore.
+/// full-screen rectangle until the shell settles. Changed events only report facts; the tracker
+/// hands the plan out once for them. Spaced timer ticks call <c>Verify</c>, which re-issues the
+/// plan within the tracker's retry budget until the window is really back.
 /// </para>
 /// </summary>
 internal sealed class WindowsFullScreenRestorer
 {
     private static readonly ConditionalWeakTable<AppWindow, WindowsFullScreenRestorer> Instances = new();
 
-    /// <summary>Backoff after each MoveAndResize while the shell still reports full-screen size.</summary>
-    private static readonly int[] VerifyDelaysMs = [50, 150, 400, 800];
+    /// <summary>
+    /// Backoff after each MoveAndResize while the shell still reports full-screen size; the last
+    /// delay repeats. Only these ticks count against the tracker's retry budget.
+    /// </summary>
+    private static readonly int[] VerifyDelaysMs = [50, 150, 400, 800, 1500];
+
+    /// <summary>Hard stop for the verify chain (covers a presenter that stays FullScreen).</summary>
+    private const int MaxVerifyTicks = FullScreenRestoreTracker.MaxApplyAttempts + 8;
 
     private readonly AppWindow _window;
     private readonly DispatcherQueue? _queue;
@@ -79,11 +86,15 @@ internal sealed class WindowsFullScreenRestorer
             Observe();
     }
 
-    private void Observe()
+    private void Observe(bool verify = false)
     {
         try
         {
-            var plan = _tracker.Observe(CurrentMode(), CurrentBounds(), WorkAreaFor);
+            var mode = CurrentMode();
+            var bounds = CurrentBounds();
+            var plan = verify
+                ? _tracker.Verify(mode, bounds, WorkAreaFor)
+                : _tracker.Observe(mode, bounds, WorkAreaFor);
             if (plan is null)
             {
                 if (_tracker.Pending is null)
@@ -142,10 +153,8 @@ internal sealed class WindowsFullScreenRestorer
     {
         if (_queue is null) return;
 
-        if (_verifyStep >= VerifyDelaysMs.Length)
+        if (_verifyStep >= MaxVerifyTicks)
         {
-            // Last chance: Observe once more so the tracker can give up cleanly.
-            Observe();
             _verifyArmed = false;
             return;
         }
@@ -153,7 +162,7 @@ internal sealed class WindowsFullScreenRestorer
         try
         {
             _verifyTimer ??= CreateVerifyTimer(_queue);
-            _verifyTimer.Interval = TimeSpan.FromMilliseconds(VerifyDelaysMs[_verifyStep++]);
+            _verifyTimer.Interval = TimeSpan.FromMilliseconds(VerifyDelaysMs[Math.Min(_verifyStep++, VerifyDelaysMs.Length - 1)]);
             _verifyTimer.Stop();
             _verifyTimer.Start();
         }
@@ -172,8 +181,8 @@ internal sealed class WindowsFullScreenRestorer
         {
             try
             {
-                Observe();
-                // Pending cleared → restore stuck or nothing to do. Still FullScreen →
+                Observe(verify: true);
+                // Pending cleared → restored, or the tracker gave up. Still FullScreen →
                 // presenter lag; keep the backoff chain going.
                 if (_tracker.Pending is null && !IsFullScreen)
                 {

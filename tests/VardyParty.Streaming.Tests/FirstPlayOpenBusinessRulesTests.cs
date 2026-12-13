@@ -277,7 +277,9 @@ public class FirstPlayOpenBusinessRulesTests
             url.Contains("north", StringComparison.Ordinal)
                 ? PlaylistVideoVerdict.AudioOnly
                 : PlaylistVideoVerdict.Video));
-        ResolverYields(_ => _resolver.Yield(first, partner));
+        // One scripted pass: a later ask (priority v2 ask, sweep) must not hand the
+        // audio-only row out again and re-pool it after the orchestrator removed it.
+        ResolverYields(_ => _resolver.YieldOnFirstAsk(first, partner));
         var played = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var player = Player((url, _) =>
         {

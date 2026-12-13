@@ -240,57 +240,138 @@ namespace VardyParty.Platforms.Windows
             string refererUrl,
             IReadOnlyDictionary<string, string>? requestHeaders,
             CancellationToken cancellationToken,
-            Func<byte[], byte[]>? transformManifest = null)
+            Func<byte[], byte[]>? transformManifest = null,
+            Func<bool>? isStale = null,
+            AttachLogContext? logContext = null,
+            TimeSpan? createTimeout = null)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
-            ApplyManagedPlaybackHeaders(request, refererUrl, requestHeaders);
-            using var response = await http.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-            response.EnsureSuccessStatusCode();
-
-            var contentType = ResolvePlaybackMediaType(
-                response.Content.Headers.ContentType,
-                manifestUri.AbsolutePath,
-                AdaptiveMediaSourceResourceType.Manifest);
-            InMemoryRandomAccessStream? manifestStream;
-            if (transformManifest is null)
-            {
-                manifestStream = await CopyToRandomAccessStreamAsync(response, cancellationToken);
-            }
-            else
-            {
-                var manifestBytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-                manifestStream = await CopyToRandomAccessStreamAsync(transformManifest(manifestBytes));
-            }
-            try
-            {
-                var streamResult = await AdaptiveMediaSource.CreateFromStreamAsync(
-                    manifestStream,
-                    manifestUri,
-                    contentType);
-                if (streamResult.Status == AdaptiveMediaSourceCreationStatus.Success && streamResult.MediaSource != null)
+            // AdaptiveMediaSource downloads the variant and audio playlists of a master playlist
+            // itself, with WinRT networking: no managed client, so none of its cookies (a host that
+            // gates them behind a session cookie answered 401 -> ManifestParseFailure), and no
+            // timeout (a host this machine cannot reach directly, while the managed client reaches
+            // it through the VPN exit, never answered and held the switch lock, so every later Next
+            // queued behind it). The pipeline seeds the cookies first and bounds the whole create.
+            //
+            // While the VPN carries playback traffic nothing for a stream may leave through another
+            // stack, so the engine is given an HTTP client whose filter answers every request with
+            // the managed client (VPN, shared jar). Cookie seeding is then unnecessary. With the VPN
+            // off the engine keeps its own stack and the seeded cookies.
+            var contentType = string.Empty;
+            var vpnTransport = _services.GetService(typeof(VardyParty.Hosting.IVpnClientTransport)) as VardyParty.Hosting.IVpnClientTransport;
+            var route = AdaptiveSourceRoutePolicy.Choose(vpnTransport?.IsActive);
+            var logContextOrUnknown = logContext ?? AttachLogContext.Unknown(0);
+            _logger.LogInformation("{Message}", AttachLogMessages.Route(logContextOrUnknown, route));
+            var fetcher = route.IsManaged
+                ? new ManagedPlaylistFetcher(
+                    http,
+                    request => ApplyManagedPlaybackHeaders(request, refererUrl, requestHeaders),
+                    message => _logger.LogInformation("{Message}", message),
+                    logContextOrUnknown)
+                : null;
+            var pipeline = new PlaylistAttachPipeline<(AdaptiveMediaSourceCreationResult Result, InMemoryRandomAccessStream? ManifestStream)>(
+                route.IsManaged ? null : new WinRtPlaylistCookieStore(),
+                uri => (_services.GetService(typeof(VardyParty.Hosting.PlaybackCookieJar)) as VardyParty.Hosting.PlaybackCookieJar)
+                    ?.Container.GetCookies(uri).Cast<Cookie>().ToList(),
+                createTimeout ?? PlaybackPolicy.AdaptiveSourceCreateTimeout,
+                // Finished after the attach gave up: nothing will use it.
+                late => ReleaseAdaptiveSource(late.Result.MediaSource, late.ManifestStream),
+                (level, message) =>
                 {
-                    ConfigureAdaptiveLiveTolerance(streamResult.MediaSource);
-                    var rooted = manifestStream;
-                    manifestStream = null;
-                    return (streamResult, rooted);
-                }
+                    if (level == AttachLogLevel.Warning)
+                        _logger.LogWarning("{Message}", message);
+                    else
+                        _logger.LogInformation("{Message}", message);
+                },
+                context: logContext);
 
-                _logger.LogWarning(
-                    "CreateFromStreamAsync returned {Status} for {Uri}",
-                    streamResult.Status,
-                    manifestUri);
-                return (streamResult, null);
-            }
-            finally
-            {
-                if (manifestStream != null)
+            var outcome = await pipeline.CreateAsync(
+                manifestUri,
+                requestHeaders,
+                async token =>
                 {
-                    try { manifestStream.Dispose(); } catch { }
-                }
+                    using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
+                    ApplyManagedPlaybackHeaders(request, refererUrl, requestHeaders);
+                    using var response = await http.SendAsync(
+                        request,
+                        HttpCompletionOption.ResponseHeadersRead,
+                        token);
+                    response.EnsureSuccessStatusCode();
+
+                    contentType = ResolvePlaybackMediaType(
+                        response.Content.Headers.ContentType,
+                        manifestUri.AbsolutePath,
+                        AdaptiveMediaSourceResourceType.Manifest);
+                    var manifestBytes = await response.Content.ReadAsByteArrayAsync(token);
+                    return transformManifest is null ? manifestBytes : transformManifest(manifestBytes);
+                },
+                async (manifestBytes, token) =>
+                {
+                    InMemoryRandomAccessStream? manifestStream = await CopyToRandomAccessStreamAsync(manifestBytes);
+                    try
+                    {
+                        var streamResult = fetcher is null
+                            ? await AdaptiveMediaSource.CreateFromStreamAsync(
+                                manifestStream,
+                                manifestUri,
+                                contentType).AsTask(token)
+                            : await AdaptiveMediaSource.CreateFromStreamAsync(
+                                manifestStream,
+                                manifestUri,
+                                contentType,
+                                new global::Windows.Web.Http.HttpClient(new ManagedAdaptiveHttpFilter(fetcher))).AsTask(token);
+                        if (streamResult.Status == AdaptiveMediaSourceCreationStatus.Success && streamResult.MediaSource != null)
+                        {
+                            ConfigureAdaptiveLiveTolerance(streamResult.MediaSource);
+                            var rooted = manifestStream;
+                            manifestStream = null;
+                            return (streamResult, rooted);
+                        }
+
+                        // Host and short hash only: the manifest URL carries the stream's token.
+                        _logger.LogWarning(
+                            "{Message}",
+                            AttachLogMessages.CreateStatus(logContextOrUnknown, manifestUri, streamResult.Status.ToString()));
+                        return (streamResult, (InMemoryRandomAccessStream?)null);
+                    }
+                    finally
+                    {
+                        if (manifestStream != null)
+                        {
+                            try { manifestStream.Dispose(); } catch { }
+                        }
+                    }
+                },
+                cancellationToken,
+                isStale);
+
+            if (fetcher is not null)
+                _logger.LogInformation("{Message}", AttachLogMessages.ManagedRouteSummary(logContextOrUnknown, fetcher.Served, fetcher.Failed));
+
+            switch (outcome.Status)
+            {
+                case AdaptiveSourceCreateStatus.Created:
+                    return outcome.Value;
+                case AdaptiveSourceCreateStatus.Cancelled:
+                    throw new OperationCanceledException(cancellationToken);
+                case AdaptiveSourceCreateStatus.TimedOut:
+                    throw new InvalidOperationException($"Adaptive source failed: {PlaybackPolicy.ManifestCreationTimedOutMarker}");
+                default:
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(outcome.Error!).Throw();
+                    throw new InvalidOperationException("unreachable");
             }
+        }
+
+        /// <summary>
+        /// Releases a source nothing will use (a late create, or an attach that went stale after the
+        /// create finished): the manifest stream, and the <see cref="AdaptiveMediaSource"/>. The
+        /// source is a WinRT <c>IClosable</c> (projected as <see cref="IDisposable"/>); closing it
+        /// drops its WinRT <c>HttpClient</c> and the managed filter. Never call it for a source
+        /// that has been handed to the player.
+        /// </summary>
+        private static void ReleaseAdaptiveSource(AdaptiveMediaSource? source, InMemoryRandomAccessStream? manifestStream)
+        {
+            try { manifestStream?.Dispose(); } catch { }
+            try { (source as IDisposable)?.Dispose(); } catch { }
         }
 
         /// <summary>Row headers win; User-Agent, Referer and Origin fill the gaps (shared rule).</summary>

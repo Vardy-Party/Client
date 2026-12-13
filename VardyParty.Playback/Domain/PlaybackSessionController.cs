@@ -39,6 +39,8 @@ public sealed class PlaybackSessionController
     /// scrape advances immediately (no multi-minute EmptyFreshPlay loop).
     /// </summary>
     private bool _malformedPlaylistRecovery;
+    private bool _manifestCreationFailure;
+    private bool _manifestCreationTimedOut;
     public SwitchBackSession SwitchBack { get; } = new();
     public bool SwitchBackEnabled { get; set; } = true;
 
@@ -165,6 +167,7 @@ public sealed class PlaybackSessionController
         IsRecovering = _recovering,
         IsRecoveringSwitch = _recoveringSwitch,
         IsAwaitingFreshResolve = _awaitingFreshResolve,
+        IsManifestCreationFailure = _manifestCreationFailure,
         SameStreamRetries = _sameStreamRetries,
         IsVideoConfirmed = _videoConfirmed
     };
@@ -659,6 +662,8 @@ public sealed class PlaybackSessionController
         var kind = PlaybackPolicy.ClassifyPlaybackError(reason);
         if (PlaybackPolicy.IsMalformedPlaylistBody(reason))
             _malformedPlaylistRecovery = true;
+        _manifestCreationFailure = PlaybackPolicy.IsManifestCreationFailure(reason);
+        _manifestCreationTimedOut = PlaybackPolicy.IsManifestCreationTimeout(reason);
 
         // A switch target that is already being retried errored again: keep
         // retrying it within the budget; dead reports and removes it; an empty
@@ -724,7 +729,9 @@ public sealed class PlaybackSessionController
         if (_hasEstablishedPlayback)
             return FailEstablishedOrAdvance(reason);
 
-        if (PlaybackPolicy.ShouldRetryFreshOnStartError(Snapshot, kind))
+        // A build timeout names an unreachable host: a fresh /play would return the same
+        // host, so go straight to FailStartOrAdvance (CdnUnreachable: kept, unreported).
+        if (!_manifestCreationTimedOut && PlaybackPolicy.ShouldRetryFreshOnStartError(Snapshot, kind))
         {
             // Retry first, report later: ReportFailed is sent only if this retry
             // also fails (FailStartOrAdvance). A token rejected once is not a dead stream.
@@ -843,6 +850,11 @@ public sealed class PlaybackSessionController
         if (_malformedPlaylistRecovery)
             maxAttempts = Math.Min(maxAttempts, 1);
 
+        // The source never built in time: the same host is still unreachable, so neither a
+        // reload nor a fresh /play can help. Switch (or revert) now.
+        if (_manifestCreationTimedOut)
+            maxAttempts = 0;
+
         if (kind == PlaybackErrorKind.ConfirmedDead || _sameStreamRetries >= maxAttempts)
             return null;
 
@@ -905,6 +917,8 @@ public sealed class PlaybackSessionController
         _awaitingFreshResolve = false;
         _recoveringSwitch = false;
         _malformedPlaylistRecovery = false;
+        _manifestCreationFailure = false;
+        _manifestCreationTimedOut = false;
         if (clearBudget)
         {
             _sameStreamRetries = 0;

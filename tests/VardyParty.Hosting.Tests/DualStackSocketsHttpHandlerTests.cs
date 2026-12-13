@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -152,6 +153,107 @@ public class DualStackSocketsHttpHandlerTests
             null,
             null,
             SslPolicyErrors.RemoteCertificateNameMismatch));
+    }
+
+    [Fact]
+    public void Create_WithSharedCookieContainer_UsesIt()
+    {
+        // Arrange
+        var jar = new PlaybackCookieJar();
+
+        // Act
+        using var handler = DualStackSocketsHttpHandler.Create(useCookies: true, cookieContainer: jar.Container);
+
+        // Assert
+        Assert.True(handler.UseCookies);
+        Assert.Same(jar.Container, handler.CookieContainer);
+    }
+
+    [Fact]
+    public void Create_WithSharedCookieContainerButCookiesOff_StaysCookieless()
+    {
+        // Arrange
+        var jar = new PlaybackCookieJar();
+
+        // Act
+        using var handler = DualStackSocketsHttpHandler.Create(useCookies: false, cookieContainer: jar.Container);
+
+        // Assert
+        Assert.False(handler.UseCookies);
+        Assert.NotSame(jar.Container, handler.CookieContainer);
+    }
+
+    [Fact]
+    public void PlaybackCookieJar_WhenTheVpnRouteChanges_ForgetsTheSessionCookiesButKeepsTheContainer()
+    {
+        // Arrange
+        var transport = new VpnClientTransport();
+        using var jar = new PlaybackCookieJar(transport);
+        var container = jar.Container;
+        var host = new Uri("https://playlists.fictional-lane.test/room7/index.m3u8");
+        container.Add(host, new Cookie("hlsSession", "minted-on-the-old-exit"));
+
+        // Act
+        transport.Use(FailClosedDialer.Instance);
+
+        // Assert
+        Assert.Empty(container.GetCookies(host));
+        Assert.Same(container, jar.Container);
+    }
+
+    [Fact]
+    public void PlaybackCookieJar_AfterTheRouteChange_AcceptsCookiesFromTheNewRoute()
+    {
+        // Arrange
+        var transport = new VpnClientTransport();
+        using var jar = new PlaybackCookieJar(transport);
+        var host = new Uri("https://playlists.fictional-lane.test/room7/index.m3u8");
+        jar.Container.Add(host, new Cookie("hlsSession", "old"));
+        transport.Use(FailClosedDialer.Instance);
+
+        // Act
+        jar.Container.Add(host, new Cookie("hlsSession", "new"));
+
+        // Assert
+        Assert.Equal("new", Assert.Single(jar.Container.GetCookies(host).Cast<Cookie>()).Value);
+    }
+
+    [Fact]
+    public void PlaybackCookieJar_AfterDispose_NoLongerReactsToTheTransport()
+    {
+        // Arrange
+        var transport = new VpnClientTransport();
+        var jar = new PlaybackCookieJar(transport);
+        var host = new Uri("https://playlists.fictional-lane.test/room7/index.m3u8");
+        jar.Container.Add(host, new Cookie("hlsSession", "kept"));
+        jar.Dispose();
+
+        // Act
+        transport.Use(FailClosedDialer.Instance);
+
+        // Assert
+        Assert.Single(jar.Container.GetCookies(host));
+    }
+
+    [Fact]
+    public void CreateSwitchable_AfterTheTransportChanges_TheReplacementHandlerKeepsTheSharedJar()
+    {
+        // Arrange
+        var jar = new PlaybackCookieJar();
+        var transport = new VpnClientTransport();
+        var sut = Assert.IsType<VpnSwitchableHttpMessageHandler>(
+            DualStackSocketsHttpHandler.CreateSwitchable(vpnTransport: transport, cookieContainer: jar.Container));
+        using var _ = sut;
+        var before = sut.CurrentInner;
+
+        // Act
+        transport.Use(FailClosedDialer.Instance);
+        var after = sut.CurrentInner;
+
+        // Assert
+        Assert.NotSame(before, after);
+        Assert.Same(jar.Container, before.CookieContainer);
+        Assert.Same(jar.Container, after.CookieContainer);
     }
 
     [Fact]

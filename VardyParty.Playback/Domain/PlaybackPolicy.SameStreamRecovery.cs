@@ -171,6 +171,12 @@ public static partial class PlaybackPolicy
         if (message.StartsWith(VardyParty.Kernel.PlaybackCloseReasons.CdnUnreachable, StringComparison.Ordinal))
             return PlaybackErrorKind.CdnUnreachable;
 
+        // The adaptive source never built inside its budget: the host could not be reached
+        // in time. Never dead, never reported (docs/STREAM_PLAYBACK_RULES.md), whatever
+        // else the message happens to mention.
+        if (IsManifestCreationTimeout(message))
+            return PlaybackErrorKind.CdnUnreachable;
+
         var text = message.ToLowerInvariant();
 
         // A playlist that is 404/410 is gone. A segment 404 is often a transient
@@ -236,8 +242,71 @@ public static partial class PlaybackPolicy
         var text = message.ToLowerInvariant();
         return text.Contains("#extm3u", StringComparison.Ordinal)
                || text.Contains("parsing manifest malformed", StringComparison.Ordinal)
-               || text.Contains("contentismalformed", StringComparison.Ordinal);
+               || text.Contains("contentismalformed", StringComparison.Ordinal)
+               || IsManifestParseFailure(message);
     }
+
+    /// <summary>
+    /// Windows <c>AdaptiveMediaSource</c> could not build a source from the manifest
+    /// ("Adaptive source failed: ManifestParseFailure"): a variant or audio playlist
+    /// came back as a non-playlist body (a 401 JSON, an HTML page). Attaching the same
+    /// URL again cannot change that, so it is treated like a malformed playlist body:
+    /// one fresh <c>/play</c>, never a reload, and a fresh URL identical to the one
+    /// that just failed is not attached (<see cref="ShouldAcceptFreshAfterStartFailure"/>).
+    /// </summary>
+    public static bool IsManifestParseFailure(string? message)
+        => !string.IsNullOrWhiteSpace(message)
+           && message.Contains("ManifestParseFailure", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The adaptive source did not build, either because a playlist was not a playlist
+    /// (<see cref="IsManifestParseFailure"/>, malformed body) or because it did not build in
+    /// time (<see cref="IsManifestCreationTimeout"/>, CDN unreachable, never dead). The
+    /// two are classified differently: only the parse failure is a malformed playlist body.
+    /// </summary>
+    public static bool IsManifestCreationFailure(string? message)
+        => IsManifestParseFailure(message) || IsManifestCreationTimeout(message);
+
+    /// <summary>Marker the Windows adapter puts in the start error when the source did not build in time.</summary>
+    public const string ManifestCreationTimedOutMarker = "ManifestCreationTimedOut";
+
+    /// <summary>
+    /// How long building the engine's source (master fetch, cookie seeding, variant and audio
+    /// playlists) may take before the attach fails. Shorter than the 20s Windows start failsafe
+    /// so a host the machine cannot reach directly never holds the switch pipeline.
+    /// </summary>
+    public static readonly TimeSpan AdaptiveSourceCreateTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Budget when another stream is already playing (a Next, Previous or chip pick): the old
+    /// picture stays up while the create runs, so a host that cannot be built should fail fast
+    /// instead of leaving the viewer pressing a button that seems dead. The first attach keeps
+    /// the longer <see cref="AdaptiveSourceCreateTimeout"/>.
+    /// </summary>
+    public static readonly TimeSpan AdaptiveSourceSwitchCreateTimeout = TimeSpan.FromSeconds(8);
+
+    public static TimeSpan AdaptiveSourceBudget(bool anotherStreamIsPlaying)
+        => anotherStreamIsPlaying ? AdaptiveSourceSwitchCreateTimeout : AdaptiveSourceCreateTimeout;
+
+    /// <summary>
+    /// The source did not build inside its budget (<see cref="AdaptiveSourceBudget"/>). It is
+    /// classified <see cref="PlaybackErrorKind.CdnUnreachable"/>: never dead, never reported. A
+    /// fresh <c>/play</c> names the same unreachable host, so there is no same-stream retry
+    /// and no fresh <c>/play</c> on a first attach either. A switch goes back to the playing
+    /// stream at once and keeps the target; a first attach keeps the row and moves on.
+    /// </summary>
+    public static bool IsManifestCreationTimeout(string? message)
+        => !string.IsNullOrWhiteSpace(message)
+           && message.Contains(ManifestCreationTimedOutMarker, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A fresh <c>/play</c> after a manifest-creation failure is only worth attaching
+    /// when it names a different URL; the same URL fails the same way (and costs the
+    /// player another start, plus the switch target's turn).
+    /// </summary>
+    public static bool ShouldAcceptFreshAfterStartFailure(string? failedUrl, string? freshUrl)
+        => !string.IsNullOrWhiteSpace(freshUrl)
+           && !string.Equals(failedUrl?.Trim(), freshUrl.Trim(), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Whether an established stream gets another same-stream attempt.

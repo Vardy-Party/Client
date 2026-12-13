@@ -440,8 +440,14 @@ public sealed class PlaybackPoolCommandActions(
 
             // During a same-stream retry, the same URL counts too. Reattaching
             // reloads the playlist, and some CDNs re-sign a stable URL server-side.
+            // Exception: the start failed building its adaptive source (a manifest the
+            // player cannot parse). The same URL fails the same way, so only a different
+            // URL is attached; otherwise the session reverts at once instead of waiting
+            // out another start.
             var accept = recovering
-                ? !string.IsNullOrWhiteSpace(fresh)
+                ? (session.Snapshot.IsManifestCreationFailure
+                    ? PlaybackPolicy.ShouldAcceptFreshAfterStartFailure(session.Snapshot.CurrentUrl, fresh)
+                    : !string.IsNullOrWhiteSpace(fresh))
                 : !string.IsNullOrWhiteSpace(fresh)
                   && PlaybackPolicy.ShouldAcceptFreshM3U8(session.Snapshot.CurrentUrl, fresh);
             if (!accept)
