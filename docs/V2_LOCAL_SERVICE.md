@@ -4,7 +4,14 @@ The VardyParty client does **not** open Chrome. Phone, TV, and desktop call a
 LocalService instance on the LAN.
 
 **Strategy is catalog-driven** — use each stream’s `resolutionStrategy` / `source`
-(`v2`/`mp` → `POST /mp`, `v1`/`fb` → `GET /play`). Do not sniff page hosts.
+(`v2`/`mp` → `POST /v2` or the legacy `POST /mp`, `v1`/`fb` → `GET /play`). Do not sniff page hosts.
+
+**Route by `/health`.** LocalService 1.2+ advertises capability `v2.chrome` and serves
+`POST /v2` only (it has no `/mp`). Older services advertise `mp.chrome` and serve
+`POST /mp`. The Client reads `/health` and picks the route from the advertised
+capability (`V2PageUrl.SupportsV2Chrome` / `V2PageUrl.EndpointPath`); the literals live
+as constants on `V2PageUrl`. Elsewhere in the docs and code, "`POST /mp`" is the
+protocol name for whichever of the two routes the service serves.
 
 Shared portable packages (from **Strategies**, GitHub Packages):
 
@@ -24,9 +31,13 @@ Desktop bring-up docs in m3u8-resolver: `docs/MP_CHROME.md`, `docs/MP_PROTOCOL.m
 
 1. `AddVardyParty` registers `AddV1TransportPlugin` / `AddV2TransportPlugin`.
 2. `LocalLanPlayService` selects a transport plugin via `Matches`, then uses
-   `LocalServiceEndpoint` (`mp` vs `play`). `mp` still requires LocalService
-   capability `mp.chrome`.
-3. Client calls `POST /mp` with page URL (+ optional chip) when strategy is v2 and `mp.chrome` is advertised.
+   `LocalServiceEndpoint` (`mp` vs `play`). `mp` requires LocalService capability
+   `v2.chrome` (1.2+) or the legacy `mp.chrome`.
+3. Client calls `POST /v2` (service advertises `v2.chrome`) or the legacy `POST /mp`
+   (service advertises `mp.chrome`) with page URL (+ optional chip) when strategy is v2.
+   The route is chosen once per call from the same `/health` capability snapshot that
+   chose V2, never re-read later. The paired-phone relay (`RemoteComputeRelay`) still
+   posts `/mp`: the paired host's capabilities are not known to the guest.
 4. LocalService returns playlist `url` + `requestHeaders` (+ optional `rewrittenSegments` from live capture).
 5. Client playback applies `PostProcessPlaylist` when a playlist body is fetched
    (Linux loopback HLS proxy). Resolve still has no playlist body; health-check
@@ -34,7 +45,7 @@ Desktop bring-up docs in m3u8-resolver: `docs/MP_CHROME.md`, `docs/MP_PROTOCOL.m
 6. Linux also substitutes captured `rewrittenSegments` into decoy URI lines before
    wrapping them through the loopback proxy.
 
-`/mp` timeout is 90s; `/play` keeps the existing M3U8 timeout. Same-match `/mp` calls stay sequential.
+The V2 route (`/v2` or `/mp`) timeout is 90s; `/play` keeps the existing M3U8 timeout. Same-match V2 calls stay sequential.
 
 ## Packages
 
