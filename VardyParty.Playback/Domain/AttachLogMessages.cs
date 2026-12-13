@@ -74,6 +74,13 @@ public static class AttachLogMessages
         => $"Seeded {seeded} playlist cookie(s) for {uri.Host} into the adaptive source cookie store "
            + $"(shared jar={fromJar}, row Cookie header={fromRowHeader}, refused={refused})";
 
+    /// <summary>One entry of a pool snapshot: <c>channel:row@host/hash8</c>.</summary>
+    public static string PoolEntry(int channel, string? row, Uri? uri)
+        => $"{channel}:{Clean(row)}@{(uri is null ? "?" : Source(uri))}";
+
+    public static string PoolSnapshot(long switchId, int playingChannel, IEnumerable<string> entries)
+        => $"Pool at switch #{switchId} (playing channel={playingChannel}): {string.Join(" | ", entries)}";
+
     public static string QueuedBehind(AttachLogContext c, long holderSwitchId, string? holderRow, long heldMs)
         => $"Switch queued behind switch #{holderSwitchId} (row={Clean(holderRow)}, held {heldMs.ToString(CultureInfo.InvariantCulture)}ms): "
            + $"waiting switch=#{c.SwitchId} row={Clean(c.Row)}";

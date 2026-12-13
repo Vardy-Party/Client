@@ -316,4 +316,22 @@ public class BoundedAdaptiveSourceCreateTests
         // Assert
         Assert.InRange(budget, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdaptiveSourceBudget_SwitchIsShorterThanTheFirstAttach_AndBothFitUnderTheStartFailsafe(bool anotherStreamIsPlaying)
+    {
+        // Arrange
+
+        // Act
+        var budget = PlaybackPolicy.AdaptiveSourceBudget(anotherStreamIsPlaying);
+
+        // Assert
+        Assert.Equal(
+            anotherStreamIsPlaying ? PlaybackPolicy.AdaptiveSourceSwitchCreateTimeout : PlaybackPolicy.AdaptiveSourceCreateTimeout,
+            budget);
+        Assert.InRange(budget, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20));
+        Assert.True(PlaybackPolicy.AdaptiveSourceSwitchCreateTimeout < PlaybackPolicy.AdaptiveSourceCreateTimeout);
+    }
 }

@@ -242,7 +242,8 @@ namespace VardyParty.Platforms.Windows
             CancellationToken cancellationToken,
             Func<byte[], byte[]>? transformManifest = null,
             Func<bool>? isStale = null,
-            AttachLogContext? logContext = null)
+            AttachLogContext? logContext = null,
+            TimeSpan? createTimeout = null)
         {
             // AdaptiveMediaSource downloads the variant and audio playlists of a master playlist
             // itself, with WinRT networking: no managed client, so none of its cookies (a host that
@@ -255,7 +256,7 @@ namespace VardyParty.Platforms.Windows
                 new WinRtPlaylistCookieStore(),
                 uri => (_services.GetService(typeof(VardyParty.Hosting.PlaybackCookieJar)) as VardyParty.Hosting.PlaybackCookieJar)
                     ?.Container.GetCookies(uri).Cast<Cookie>().ToList(),
-                PlaybackPolicy.AdaptiveSourceCreateTimeout,
+                createTimeout ?? PlaybackPolicy.AdaptiveSourceCreateTimeout,
                 late =>
                 {
                     // Finished after the attach gave up: nothing will use it.

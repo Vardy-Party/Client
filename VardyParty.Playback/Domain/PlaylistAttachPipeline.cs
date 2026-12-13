@@ -97,8 +97,18 @@ public sealed class PlaylistAttachPipeline<TSource>
             AdaptiveSourceCreateStatus.Cancelled => "cancelled",
             _ => PlaybackPolicy.IsManifestCreationFailure(outcome.Error?.Message)
                 ? "ManifestParseFailure"
-                : outcome.Error?.GetType().Name ?? "error"
+                : DescribeError(outcome.Error)
         };
+
+    /// <summary>Exception type, plus the HTTP status for an HTTP failure (never the message, which can carry a URL).</summary>
+    private static string DescribeError(Exception? error)
+    {
+        if (error is null)
+            return "error";
+        if (error is HttpRequestException { StatusCode: { } status })
+            return $"{nameof(HttpRequestException)}({(int)status})";
+        return error.GetType().Name;
+    }
 
     private void SeedCookies(Uri manifestUri, IReadOnlyDictionary<string, string>? rowHeaders)
     {

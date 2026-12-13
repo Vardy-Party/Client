@@ -264,6 +264,17 @@ public static partial class PlaybackPolicy
     public static readonly TimeSpan AdaptiveSourceCreateTimeout = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    /// Budget when another stream is already playing (a Next, Previous or chip pick): the old
+    /// picture stays up while the create runs, so a host that cannot be built should fail fast
+    /// instead of leaving the viewer pressing a button that seems dead. The first attach keeps
+    /// the longer <see cref="AdaptiveSourceCreateTimeout"/>.
+    /// </summary>
+    public static readonly TimeSpan AdaptiveSourceSwitchCreateTimeout = TimeSpan.FromSeconds(8);
+
+    public static TimeSpan AdaptiveSourceBudget(bool anotherStreamIsPlaying)
+        => anotherStreamIsPlaying ? AdaptiveSourceSwitchCreateTimeout : AdaptiveSourceCreateTimeout;
+
+    /// <summary>
     /// The source did not build inside <see cref="AdaptiveSourceCreateTimeout"/>. A fresh
     /// <c>/play</c> names the same unreachable host, so there is no same-stream retry: the
     /// switch goes back to the playing stream at once and keeps the target, unreported.

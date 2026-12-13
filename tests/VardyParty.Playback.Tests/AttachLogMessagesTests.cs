@@ -131,6 +131,59 @@ public class AttachLogMessagesTests
         Assert.Matches("^[0-9a-f]{8}$", AttachLogMessages.Hash8(null));
     }
 
+    [Fact]
+    public void PoolSnapshot_ListsChannelRowHostAndHash_WithoutAnyUrlPartOrToken()
+    {
+        // Arrange
+        var other = new Uri("https://edge9.fictional-lane.test/token-ZzZzZzZz0123456789ZzZzZzZz0123456789/live/elm/index.m3u8?sig=other");
+        var entries = new[]
+        {
+            AttachLogMessages.PoolEntry(1, "1X EN", Source),
+            AttachLogMessages.PoolEntry(2, "Fubo US", other),
+            AttachLogMessages.PoolEntry(3, "No Url", null)
+        };
+
+        // Act
+        var line = AttachLogMessages.PoolSnapshot(12, 2, entries);
+
+        // Assert
+        Assert.StartsWith("Pool at switch #12 (playing channel=2): 1:1X EN@edge7.fictional-lane.test/", line, StringComparison.Ordinal);
+        Assert.Contains("| 3:No Url@? ", line + " ", StringComparison.Ordinal);
+        foreach (var secret in new[] { TokenSegment, QuerySecret, "token-ZzZz", "sig=", "://", "index.m3u8" })
+            Assert.DoesNotContain(secret, line, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, "HttpRequestException(403)")]
+    [InlineData(HttpStatusCode.Unauthorized, "HttpRequestException(401)")]
+    [InlineData(HttpStatusCode.BadGateway, "HttpRequestException(502)")]
+    public async Task Pipeline_OnAnHttpStatusFailure_NamesTheStatusButNotTheMessage(HttpStatusCode status, string expected)
+    {
+        // Arrange
+        var (lines, pipeline) = Pipeline(TimeSpan.FromSeconds(5));
+        var failure = new HttpRequestException($"Response status code does not indicate success for {Source}", null, status);
+
+        // Act
+        await pipeline.CreateAsync(Source, null, _ => Task.FromException<byte[]>(failure), (_, _) => Task.FromResult("x"), CancellationToken.None);
+
+        // Assert
+        Assert.Contains(lines, l => l.Message.Contains($"outcome={expected} ", StringComparison.Ordinal));
+        Assert.All(lines, l => Assert.DoesNotContain(QuerySecret, l.Message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Pipeline_OnAnHttpFailureWithoutAStatus_NamesOnlyTheType()
+    {
+        // Arrange
+        var (lines, pipeline) = Pipeline(TimeSpan.FromSeconds(5));
+
+        // Act
+        await pipeline.CreateAsync(Source, null, _ => Task.FromException<byte[]>(new HttpRequestException("connect failed")), (_, _) => Task.FromResult("x"), CancellationToken.None);
+
+        // Assert
+        Assert.Contains(lines, l => l.Message.Contains("outcome=HttpRequestException elapsed=", StringComparison.Ordinal));
+    }
+
     // ---------- the pipeline's own lines, captured ----------
 
     private static (List<(AttachLogLevel Level, string Message)> Lines, PlaylistAttachPipeline<string> Pipeline) Pipeline(

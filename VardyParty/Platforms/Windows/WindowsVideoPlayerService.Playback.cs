@@ -687,6 +687,26 @@ namespace VardyParty.Platforms.Windows
                 }
             }
 
+            /// <summary>Which row is which channel at this moment (host + short hash only), so a skipped or deduped row is readable from the log.</summary>
+            private void LogPoolSnapshot(AttachLogContext context)
+            {
+                try
+                {
+                    var healthy = switchingService?.GetHealthyStreams();
+                    if (healthy is null)
+                        return;
+                    var entries = healthy.Select((row, i) => AttachLogMessages.PoolEntry(
+                        i + 1,
+                        PlaylistReloadRowName.ForRow(row),
+                        Uri.TryCreate(row.ResolvedM3U8Url, UriKind.Absolute, out var u) ? u : null));
+                    _host._logger.LogInformation("{Message}", AttachLogMessages.PoolSnapshot(context.SwitchId, context.Channel, entries));
+                }
+                catch
+                {
+                    // Diagnostics only.
+                }
+            }
+
             /// <summary>
             /// Takes the one-switch-at-a-time lock. A switch that has to wait says who holds it and for
             /// how long (a warning past 2s), so a stuck attach shows in the log instead of as silence.
@@ -733,6 +753,10 @@ namespace VardyParty.Platforms.Windows
                 // Row identity per attach, host and short hashes only: duplicate rows are checkable from the log.
                 if (logUri is not null)
                     _host._logger.LogInformation("{Message}", AttachLogMessages.Attach(logContext, logUri));
+                LogPoolSnapshot(logContext);
+                var anotherPlaying = session.Snapshot.LastGoodUrl is { } lastGood
+                    && !string.Equals(lastGood, url, StringComparison.OrdinalIgnoreCase);
+                var createBudget = PlaybackPolicy.AdaptiveSourceBudget(anotherPlaying);
 
                 try
                 {
@@ -783,7 +807,8 @@ namespace VardyParty.Platforms.Windows
                             return unplayed;
                         },
                         () => IsStaleAttach(generation),
-                        logContext);
+                        logContext,
+                        createBudget);
                     var adaptiveResult = created.Result;
                     var manifestStream = created.ManifestStream;
 
