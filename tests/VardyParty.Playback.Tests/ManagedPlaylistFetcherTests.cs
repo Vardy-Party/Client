@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -17,7 +18,7 @@ namespace VardyParty.Playback.Tests;
 public class ManagedPlaylistFetcherTests
 {
     private static readonly Uri Variant = new("https://edge7.fictional-lane.test:8443/token-AbCdEf0123456789AbCdEf0123456789XyZ/live/oak/video1_stream.m3u8?sig=SECRETSIGNATURE99");
-    private static readonly AttachLogContext Context = new(12, "Fubo US", string.Empty, 3);
+    private static readonly AttachLogContext Context = new(12, "Oak Lane US", string.Empty, 3);
 
     private sealed class RecordingHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
     {
@@ -101,6 +102,7 @@ public class ManagedPlaylistFetcherTests
     [InlineData("Cookie")]
     [InlineData("Content-Length")]
     [InlineData("Connection")]
+    [InlineData("Accept-Encoding")]
     public async Task SendAsync_DoesNotForwardHeadersTheManagedClientOwns(string name)
     {
         // Arrange
@@ -182,6 +184,67 @@ public class ManagedPlaylistFetcherTests
         Assert.All(answers, a => Assert.Equal(200, a.Status));
         Assert.Equal(40, handler.Count);
         Assert.Equal(40, fetcher.Served);
+    }
+
+    [Fact]
+    public async Task SendAsync_ABodyOverTheLimit_IsRefusedAndNothingIsServed()
+    {
+        // Arrange — an endless-looking body: the limit is hit while reading, not after buffering it all.
+        var handler = new RecordingHandler((_, _) => Task.FromResult(Ok(new string('a', 5_000))));
+        var fetcher = new ManagedPlaylistFetcher(new HttpClient(handler), maxBodyBytes: 1_000);
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => fetcher.SendAsync(Get(), CancellationToken.None));
+
+        // Assert
+        Assert.IsType<InvalidDataException>(failure);
+        Assert.Equal(1, fetcher.Failed);
+        Assert.Equal(0, fetcher.Served);
+    }
+
+    [Fact]
+    public async Task SendAsync_ABodyOfUnknownLengthOverTheLimit_IsRefusedWhileReading()
+    {
+        // Arrange
+        var handler = new RecordingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new EndlessStream())
+        }));
+        var fetcher = new ManagedPlaylistFetcher(new HttpClient(handler), maxBodyBytes: 100_000);
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => fetcher.SendAsync(Get(), CancellationToken.None));
+
+        // Assert
+        Assert.IsType<InvalidDataException>(failure);
+    }
+
+    [Fact]
+    public async Task SendAsync_ABodyExactlyAtTheLimit_IsServed()
+    {
+        // Arrange
+        var handler = new RecordingHandler((_, _) => Task.FromResult(Ok(new string('a', 1_000))));
+        var fetcher = new ManagedPlaylistFetcher(new HttpClient(handler), maxBodyBytes: 1_000);
+
+        // Act
+        var response = await fetcher.SendAsync(Get(), CancellationToken.None);
+
+        // Assert
+        Assert.Equal(1_000, response.Body.Length);
+    }
+
+    private sealed class EndlessStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) { Array.Fill(buffer, (byte)'a', offset, count); return count; }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Fact]

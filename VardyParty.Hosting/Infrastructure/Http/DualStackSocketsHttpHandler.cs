@@ -85,10 +85,10 @@ public static class DualStackSocketsHttpHandler
                 ConnectViaDnsAsync(context, resolver, vpnTransport, cancellationToken)
         };
 
-        if (cookieContainer is not null)
+        if (useCookies && cookieContainer is not null)
         {
             // A caller-owned jar (shared across handler rotations) replaces the handler's own.
-            handler.UseCookies = true;
+            // With cookies off the jar is ignored: a caller that asked for none gets none.
             handler.CookieContainer = cookieContainer;
         }
 
