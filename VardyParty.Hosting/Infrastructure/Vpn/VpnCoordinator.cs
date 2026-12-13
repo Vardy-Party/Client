@@ -326,8 +326,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private int _tunnelStage = (int)VpnPhase.Off;
     /// <summary>Short reason for the last failure, shown with the failed stage.</summary>
     private volatile string? _failureReason;
-    /// <summary>The <see cref="ConnectionState"/> subscribers were last told about.</summary>
-    private int _publishedState = (int)VpnConnectionState.Off;
+    /// <summary>Holds the <see cref="Changed"/> event, the change count and the <see cref="ConnectionState"/> key subscribers were last told about.</summary>
+    private readonly VpnStatusPublisher _publisher = new((int)VpnConnectionState.Off);
     private int _reportedExitStageKey = -1;
     /// <summary>The last stage written to the log (one info line per transition).</summary>
     private string _loggedPhaseKey = "";
@@ -335,7 +335,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private int _tunnelStarting;
     /// <summary>Polls the tunnel's WireGuard stats (handshake, rx/tx) while it comes up.</summary>
     private CancellationTokenSource? _stageMonitor;
-    private long _changeCount;
     private int _restartInProgress;
     private int _selfTestInFlight;
     /// <summary>
@@ -449,7 +448,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>Other devices relaying through this device's exit; zero when this device is not the exit.</summary>
     public int ExitClientCount => _weAreExit ? _exit.PeerCount : 0;
 
-    private void OnExitPeersChanged() => Changed?.Invoke();
+    private void OnExitPeersChanged() => _publisher.Raise();
 
     public bool CanSupply => _supply.CanSupply;
 
@@ -770,7 +769,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
     }
 
-    public event Action? Changed;
+    public event Action? Changed
+    {
+        add => _publisher.Changed += value;
+        remove => _publisher.Changed -= value;
+    }
 
     public event Action? ProfileRequested;
 
@@ -1105,7 +1108,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     private async Task ProbeForExitAsync(CancellationToken cancellationToken)
     {
-        var before = Interlocked.Read(ref _changeCount);
+        var before = _publisher.ChangeCount;
         try
         {
             await RefreshCoreAsync(userRequestedOn: true, cancellationToken).ConfigureAwait(false);
@@ -1117,9 +1120,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             ScheduleSelfTestDiagnostics();
         }
 
-        if (Interlocked.Read(ref _changeCount) == before)
+        if (_publisher.ChangeCount == before)
         {
-            Changed?.Invoke();
+            _publisher.Raise();
         }
     }
 
@@ -2539,15 +2542,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void PublishStateIfMoved(bool force = false)
     {
         var state = PublishKey();
-        if (Interlocked.Exchange(ref _publishedState, state) == state && !force)
+        if (!_publisher.TryMove(state, force))
         {
             return;
         }
 
-        Interlocked.Increment(ref _changeCount);
         LogPhaseIfChanged();
         ReportExitStageIfOwner();
-        Changed?.Invoke();
+        _publisher.Raise();
     }
 
     /// <summary>
@@ -2668,8 +2670,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             if (enabledMoved)
             {
                 PublishStateIfMoved();
-                Interlocked.Increment(ref _changeCount);
-                Changed?.Invoke();
+                _publisher.Announce();
             }
 
             return;
@@ -2888,11 +2889,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private void SetStatus(string status)
     {
         Status = status;
-        Interlocked.Exchange(ref _publishedState, PublishKey());
-        Interlocked.Increment(ref _changeCount);
+        _publisher.Record(PublishKey());
         LogPhaseIfChanged();
         ReportExitStageIfOwner();
-        Changed?.Invoke();
+        _publisher.Raise();
     }
 
     /// <summary>
