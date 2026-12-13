@@ -20,7 +20,10 @@ namespace VardyParty.Playback.Tests;
 public class PlaylistAttachPipelineTests
 {
     private static readonly Uri Manifest = new("https://stream.fictional-gate.test/live/oak/index.m3u8");
+    // Budget is for tests that expect a timeout. Generous is for the ones that expect an answer:
+    // no real budget can expire under them, so a loaded CI machine cannot turn them into timeouts.
     private static readonly TimeSpan Budget = TimeSpan.FromMilliseconds(300);
+    private static readonly TimeSpan Generous = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(10);
     private const string SecretValue = "top-secret-session-value";
 
@@ -40,8 +43,9 @@ public class PlaylistAttachPipelineTests
     private PlaylistAttachPipeline<string> Pipeline(
         IPlaylistCookieStore? store,
         Func<Uri, IEnumerable<Cookie>?>? jar = null,
-        Action<string>? disposeLate = null)
-        => new(store, jar, Budget, disposeLate, (_, message) => _log.Add(message), Poll);
+        Action<string>? disposeLate = null,
+        TimeSpan? budget = null)
+        => new(store, jar, budget ?? Budget, disposeLate, (_, message) => _log.Add(message), Poll);
 
     private Task<AdaptiveSourceCreateOutcome<string>> Create(
         PlaylistAttachPipeline<string> pipeline,
@@ -63,7 +67,7 @@ public class PlaylistAttachPipelineTests
         var store = RecordingStore();
 
         // Act
-        var outcome = await Create(Pipeline(store.Object, OneCookie));
+        var outcome = await Create(Pipeline(store.Object, OneCookie, budget: Generous));
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Created, outcome.Status);
@@ -82,7 +86,7 @@ public class PlaylistAttachPipelineTests
 
         // Act
         await Create(
-            Pipeline(store.Object, uri => { asked = uri; askedAfterFetch = fetched; return []; }),
+            Pipeline(store.Object, uri => { asked = uri; askedAfterFetch = fetched; return []; }, budget: Generous),
             fetch: _ => { fetched = true; return Task.FromResult(new byte[1]); });
 
         // Assert
@@ -98,7 +102,7 @@ public class PlaylistAttachPipelineTests
         var headers = new Dictionary<string, string> { ["Cookie"] = $"rowcookie={SecretValue}" };
 
         // Act
-        await Create(Pipeline(store.Object, OneCookie), headers: headers);
+        await Create(Pipeline(store.Object, OneCookie, budget: Generous), headers: headers);
 
         // Assert
         Assert.NotEmpty(_log);
@@ -114,7 +118,7 @@ public class PlaylistAttachPipelineTests
         store.Setup(s => s.Set(It.IsAny<PlaybackCookieSeed>())).Throws(new InvalidOperationException("refused"));
 
         // Act
-        var outcome = await Create(Pipeline(store.Object, OneCookie));
+        var outcome = await Create(Pipeline(store.Object, OneCookie, budget: Generous));
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Created, outcome.Status);
@@ -128,7 +132,7 @@ public class PlaylistAttachPipelineTests
         var store = RecordingStore();
 
         // Act
-        var outcome = await Create(Pipeline(store.Object, _ => throw new InvalidOperationException("jar disposed")));
+        var outcome = await Create(Pipeline(store.Object, _ => throw new InvalidOperationException("jar disposed"), budget: Generous));
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Created, outcome.Status);
@@ -140,7 +144,7 @@ public class PlaylistAttachPipelineTests
         // Arrange
 
         // Act
-        var outcome = await Create(Pipeline(null, OneCookie));
+        var outcome = await Create(Pipeline(null, OneCookie, budget: Generous));
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Created, outcome.Status);
@@ -155,7 +159,7 @@ public class PlaylistAttachPipelineTests
         var failure = new HttpRequestException("503");
 
         // Act
-        var outcome = await Create(Pipeline(store.Object, OneCookie), fetch: _ => Task.FromException<byte[]>(failure));
+        var outcome = await Create(Pipeline(store.Object, OneCookie, budget: Generous), fetch: _ => Task.FromException<byte[]>(failure));
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Faulted, outcome.Status);
@@ -171,7 +175,7 @@ public class PlaylistAttachPipelineTests
         var failure = new InvalidOperationException("Adaptive source failed: ManifestParseFailure");
 
         // Act
-        var outcome = await Create(Pipeline(store.Object, OneCookie), create: (_, _) => Task.FromException<string>(failure));
+        var outcome = await Create(Pipeline(store.Object, OneCookie, budget: Generous), create: (_, _) => Task.FromException<string>(failure));
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Faulted, outcome.Status);
@@ -282,7 +286,7 @@ public class PlaylistAttachPipelineTests
     {
         // Arrange
         var store = RecordingStore();
-        var pipeline = Pipeline(store.Object, OneCookie);
+        var pipeline = Pipeline(store.Object, OneCookie, budget: Generous);
 
         // Act
         var outcomes = await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => Create(pipeline)));

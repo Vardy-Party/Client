@@ -80,6 +80,7 @@ public class BoundedAdaptiveSourceCreateTests
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.TimedOut, outcome.Status);
+        // The budget cannot end early; late is bounded by Slack so a loaded runner does not fail it.
         Assert.InRange(clock.Elapsed, Budget - TimeSpan.FromMilliseconds(50), Budget + Slack);
     }
 
@@ -180,14 +181,14 @@ public class BoundedAdaptiveSourceCreateTests
         var never = new TaskCompletionSource<string>();
         var clock = Stopwatch.StartNew();
 
-        // Act
-        var pending = Run(_ => never.Task, cts.Token);
+        // Act — a 30 s budget: only the cancel can end this inside a few seconds.
+        var pending = Run(_ => never.Task, cts.Token, budget: Generous);
         cts.CancelAfter(50);
         var outcome = await pending;
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Cancelled, outcome.Status);
-        Assert.True(clock.Elapsed < Budget, $"cancel took {clock.Elapsed}");
+        Assert.True(clock.Elapsed < Generous / 3, $"cancel took {clock.Elapsed}");
     }
 
     [Fact]
@@ -219,14 +220,14 @@ public class BoundedAdaptiveSourceCreateTests
         var clock = Stopwatch.StartNew();
 
         // Act
-        var pending = Run(_ => never.Task, isStale: () => stale);
+        var pending = Run(_ => never.Task, isStale: () => stale, budget: Generous);
         await Task.Delay(40);
         stale = true;
         var outcome = await pending;
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Cancelled, outcome.Status);
-        Assert.True(clock.Elapsed < Budget);
+        Assert.True(clock.Elapsed < Generous / 3, $"going stale took {clock.Elapsed}");
     }
 
     [Fact]
@@ -255,7 +256,7 @@ public class BoundedAdaptiveSourceCreateTests
 
         // Act
         var hung = await Run(_ => never.Task);
-        var next = await Run(_ => Task.FromResult("next"));
+        var next = await Run(_ => Task.FromResult("next"), budget: Generous);
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.TimedOut, hung.Status);
@@ -270,10 +271,10 @@ public class BoundedAdaptiveSourceCreateTests
 
         // Act
         var outcomes = await Task.WhenAll(
-            Run(_ => Task.FromResult(1)),
+            Run(_ => Task.FromResult(1), budget: Generous),
             Run(_ => never.Task),
-            Run<int>(_ => Task.FromException<int>(new InvalidOperationException())),
-            Run(async _ => { await Task.Delay(20); return 4; }));
+            Run<int>(_ => Task.FromException<int>(new InvalidOperationException()), budget: Generous),
+            Run(async _ => { await Task.Delay(20); return 4; }, budget: Generous));
 
         // Assert
         Assert.Equal(

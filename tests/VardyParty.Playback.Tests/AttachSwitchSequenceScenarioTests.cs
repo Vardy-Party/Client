@@ -19,7 +19,11 @@ namespace VardyParty.Playback.Tests;
 /// </summary>
 public class AttachSwitchSequenceScenarioTests
 {
+    // Short, so a hung row costs a test a third of a second. Tests that need a row to be slow-but-fine,
+    // or that assert a press is NOT held up by a budget, use Generous: no real budget can expire
+    // under them, so a loaded CI machine cannot turn them into timeouts or false passes.
     private static readonly TimeSpan Budget = TimeSpan.FromMilliseconds(300);
+    private static readonly TimeSpan Generous = TimeSpan.FromSeconds(30);
 
     private enum Row { Ok, Hang, ParseFailure, Slow }
 
@@ -29,11 +33,12 @@ public class AttachSwitchSequenceScenarioTests
     {
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly Dictionary<int, Row> _rows;
-        private readonly PlaylistAttachPipeline<string> _pipeline = new(null, null, Budget, pollInterval: TimeSpan.FromMilliseconds(10));
+        private readonly PlaylistAttachPipeline<string> _pipeline;
         private readonly HashSet<int> _failedThisCycle = [];
 
-        public Driver(int count, Dictionary<int, Row>? rows = null)
+        public Driver(int count, Dictionary<int, Row>? rows = null, TimeSpan? budget = null)
         {
+            _pipeline = new(null, null, budget ?? Budget, pollInterval: TimeSpan.FromMilliseconds(10));
             Count = count;
             _rows = rows ?? [];
             Session = new PlaybackSessionController();
@@ -249,7 +254,7 @@ public class AttachSwitchSequenceScenarioTests
     public async Task Next_PressedAgainDuringAHang_AbandonsTheHungAttachAndAttachesTheNextRowAtOnce()
     {
         // Arrange — rapid presses: the second one must not wait out the first one's budget.
-        var driver = new Driver(6, new Dictionary<int, Row> { [2] = Row.Hang });
+        var driver = new Driver(6, new Dictionary<int, Row> { [2] = Row.Hang }, Generous);
         await driver.StartAsync();
         var clock = Stopwatch.StartNew();
 
@@ -262,14 +267,15 @@ public class AttachSwitchSequenceScenarioTests
         // Assert
         Assert.Equal(3, driver.Playing);
         Assert.Equal(new[] { 1, 3 }, driver.Attached);
-        Assert.True(clock.Elapsed < Budget, $"the second press waited {clock.Elapsed}");
+        // The hung row's budget is 30 s: finishing well inside it proves the press abandoned the hang.
+        Assert.True(clock.Elapsed < Generous / 3, $"the second press waited {clock.Elapsed}");
     }
 
     [Fact]
     public async Task Next_RapidPressesAcrossHealthyRows_EndOnTheLastRowPressed()
     {
         // Arrange
-        var driver = new Driver(8, Enumerable.Range(2, 6).ToDictionary(r => r, _ => Row.Slow));
+        var driver = new Driver(8, Enumerable.Range(2, 6).ToDictionary(r => r, _ => Row.Slow), Generous);
         await driver.StartAsync();
 
         // Act

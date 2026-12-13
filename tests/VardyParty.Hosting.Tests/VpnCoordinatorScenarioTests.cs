@@ -189,11 +189,15 @@ public sealed class VpnCoordinatorScenarioTests
         public Task<string?> FetchProfileAsync(CancellationToken cancellationToken) =>
             Task.FromResult(ServedProfile);
 
+        /// <summary>
+        /// The self-test never answers and ignores its token. The coordinator starts one in the
+        /// background after most scenario steps and writes <c>Status</c> when it ends; ending it
+        /// (an answer, or a cancellation once these tests advance the fake clock past the 25 s
+        /// budget) would race the scenario's own assertions. A run that never ends cannot write.
+        /// Diagnostics wording is covered in <c>VpnCoordinatorTests</c>, not here.
+        /// </summary>
         public Task<VpnSelfTestReport> RunSelfTestAsync(CancellationToken cancellationToken) =>
-            Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken)
-                .ContinueWith(
-                    _ => new VpnSelfTestReport(true, true, null, null, "203.0.113.50", null, null, null, []),
-                    CancellationToken.None);
+            new TaskCompletionSource<VpnSelfTestReport>(TaskCreationOptions.RunContinuationsAsynchronously).Task;
 
         public Task<string?> AccessTokenAsync(CancellationToken cancellationToken) =>
             Task.FromResult(AccessToken);
