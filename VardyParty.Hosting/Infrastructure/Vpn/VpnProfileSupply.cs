@@ -1,0 +1,354 @@
+using System.Net.WebSockets;
+using Microsoft.Extensions.Logging;
+using VardyParty.Ports;
+
+namespace VardyParty.Hosting;
+
+/// <summary>
+/// Profile supply for <see cref="VpnCoordinator"/>: storing a WireGuard profile, turning Use VPN on
+/// (<c>SetEnabledAsync(true)</c>, <c>SupplyProfileAsync</c>) and off (<c>DisableAsync</c>). Moved verbatim
+/// out of the coordinator, which keeps the shared state and the <see cref="IVpnCoordinator"/> surface and
+/// is reached through <c>_c</c>.
+/// </summary>
+internal sealed class VpnProfileSupply
+{
+    private readonly VpnCoordinator _c;
+
+    public VpnProfileSupply(VpnCoordinator coordinator)
+    {
+        _c = coordinator;
+    }
+
+    internal async Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        if (!enabled)
+        {
+            await DisableAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Explicit ON clears a persisted opt-out before probing/supplying, so
+        // the poll below is allowed to adopt.
+        _c.SetUseVpn(true);
+
+        if (!_c.CanSupply)
+        {
+            await _c.ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Check whether another device is already supplying a live exit before
+        // loading or supplying our own profile so turning a capable client back
+        // on re-adopts the shared exit instead of taking it over.
+        VpnSnapshot? snapshot = null;
+        try
+        {
+            snapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            // No local-service reachable; fall back to local profile / standalone mode.
+        }
+
+        if (VpnCoordinator.HasLiveExit(snapshot))
+        {
+            await _c.ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_c._conf))
+        {
+            _c._conf = await _c._profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(_c._conf))
+        {
+            _c._conf = await FetchProfileFromServiceAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(_c._conf))
+        {
+            if (_c._supply.CanPromptForProfile)
+            {
+                _c.SetStatus("Choose a WireGuard profile.");
+                _c.RaiseProfileRequested();
+            }
+            else
+            {
+                _c.SetStatus(VpnCoordinator.NoExitAvailableStatus(snapshot));
+            }
+
+            return;
+        }
+
+        await SupplyProfileAsync(_c._conf, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default)
+    {
+        if (!_c.CanSupply)
+        {
+            _c.SetStatus("This device cannot supply a WireGuard profile.");
+            return;
+        }
+
+        _c.SetUseVpn(true);
+
+        await _c._gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var stored = false;
+        try
+        {
+            _c._lastError = null;
+
+            if (_c._exitRoleSuspended)
+            {
+                // The app went to the background while this call was waiting
+                // for the gate (Use VPN on, then Home). Never start a tunnel
+                // or claim the exit from the background: keep Use VPN on,
+                // keep the conf, block traffic; resume starts the tunnel.
+                _c._conf = conf;
+                await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+                _c.UseRoute(FailClosedDialer.Instance);
+                _c.SetEnabledState(true, "VPN is on. Paused while the app is in the background.");
+                return;
+            }
+
+            // LocalService is the authority: if another Client already claimed
+            // the profile (enabled) or holds a live exit, never start a second
+            // Mullvad WireGuard process — adopt or wait fail-closed (unless the
+            // claim is stale past grace and this device can supply).
+            var hasLocalService = await _c.TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
+            VpnSnapshot? existing = null;
+            var takeoverStale = false;
+            if (hasLocalService)
+            {
+                try
+                {
+                    existing = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+                {
+                    // Directory hiccup: fall through and try to become exit.
+                }
+
+                if (VpnCoordinator.HasLiveExit(existing))
+                {
+                    _c.ClearStaleClaimClock();
+                    _c._conf = conf;
+                    await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+                    await _c.AdoptLiveExitAsync(existing!, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
+                if (existing is { Enabled: true })
+                {
+                    _c._conf = conf;
+                    await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+                    if (_c.IsOwnClaim(existing))
+                    {
+                        // This device's own earlier claim (app restart or crash
+                        // while attached): nobody else runs the exit, so do not
+                        // sit fail-closed for the grace. Re-claim it now.
+                        _c.ClearStaleClaimClock();
+                        takeoverStale = true;
+                        _c._logger.LogInformation(
+                            "VPN claim at {ListenHost} is this device's own earlier claim; re-claiming without the grace",
+                            existing.ListenHost);
+                    }
+                    else
+                    {
+                        _c.NoteStaleClaim();
+                        if (!_c.ShouldTakeOverStaleClaim())
+                        {
+                            // Claimed but ExitReady briefly false (owner WS blip): wait
+                            // as a watcher instead of stealing the Mullvad key.
+                            await _c.WaitForClaimedExitAsync(existing, cancellationToken).ConfigureAwait(false);
+                            return;
+                        }
+
+                        takeoverStale = true;
+                        _c._logger.LogInformation(
+                            "VPN stale claim by {ExitDevice} past grace; taking over as exit",
+                            existing.ExitDevice);
+                    }
+                }
+            }
+
+            await _c.StopLocalTunnelAsync().ConfigureAwait(false);
+            _c.ClearExit();
+            _c.ClearRemoteTransport();
+            _c.SetEnabledFlag(false, "starting this device's WireGuard tunnel");
+
+            _c.SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
+            _c.SetTunnelStage(VpnPhase.BringingTunnelUp);
+            await _c._tunnel.StartAsync(conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+            var boundPort = _c._tunnel.HttpPort > 0 ? _c._tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
+            _c._activeLocalTunnelPort = boundPort;
+            _c.StartTunnelStageMonitor(boundPort);
+            _c._conf = conf;
+            await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+
+            // Route this device's own internet traffic through the local Mullvad tunnel immediately.
+            _c.UseRoute(new WireProxyDialer(boundPort));
+
+            if (!hasLocalService)
+            {
+                _c.ClearStaleClaimClock();
+                _c._weAreExit = true;
+                _c._reportedExitStageKey = -1;
+                _c._hasAdoptedExit = true;
+                _c._attachedToLocalService = false;
+                _c.SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
+                _c._logger.LogInformation("VPN is on in standalone mode on this device (no local-service found)");
+                _c.SetStatus("VPN is on (this device).");
+                return;
+            }
+
+            (VpnExitBinding Binding, VpnSnapshot Stored, VpnSnapshot Enabled) attached;
+            try
+            {
+                attached = await _c.AttachExitToLocalServiceAsync(
+                        conf,
+                        boundPort,
+                        cancellationToken,
+                        takeoverStale)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (VpnCoordinator.IsLocalServiceAttachFailure(ex))
+            {
+                // This device's own tunnel is up and already routes its
+                // traffic; only the LAN exit attach failed. Playback does not
+                // need local-service, so stay on and let the poll re-attach.
+                await _c.StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
+                return;
+            }
+
+            var (binding, storedSnapshot, enabled) = attached;
+            stored = true;
+            _c.ClearStaleClaimClock();
+
+            _c._weAreExit = true;
+            _c._reportedExitStageKey = -1;
+            _c._hasAdoptedExit = true;
+            _c._attachedToLocalService = true;
+            _c._exitHost = binding.Host;
+            _c._exitPort = binding.Port;
+            _c._tunnelToken = enabled.TunnelToken;
+            _c._exitCertSha256 = binding.CertSha256;
+            _c.SetEnabledFlag(true, "this device's tunnel is up and is the local-service exit");
+            _c._logger.LogInformation(
+                "VPN exit is {ExitDevice} via {ServerLabel}",
+                enabled.ExitDevice ?? storedSnapshot.ExitDevice,
+                enabled.ServerLabel ?? storedSnapshot.ServerLabel);
+            _c.SetStatus(VpnCoordinator.ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
+        }
+        catch (VpnExitInUseException ex)
+        {
+            // Race: another Client claimed the exit after our GET. Stop any
+            // WireGuard we started and adopt theirs — never Disable the live exit.
+            await _c.StopLocalTunnelAsync().ConfigureAwait(false);
+            _c.ClearExit();
+            try
+            {
+                var snapshot = await _c._directory.GetAsync(CancellationToken.None).ConfigureAwait(false);
+                if (VpnCoordinator.HasLiveExit(snapshot))
+                {
+                    await _c.AdoptLiveExitAsync(snapshot!, CancellationToken.None).ConfigureAwait(false);
+                    return;
+                }
+
+                if (snapshot is { Enabled: true })
+                {
+                    _c.NoteStaleClaim();
+                    if (_c.ShouldTakeOverStaleClaim())
+                    {
+                        // Stale past grace: caller already started a local tunnel;
+                        // fall through is not available here — wait one poll tick.
+                        await _c.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
+                        return;
+                    }
+
+                    // Same claim window as the pre-start GET branch: enabled but
+                    // ExitReady briefly false — wait fail-closed, do not turn VPN off.
+                    await _c.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
+                    return;
+                }
+            }
+            catch (Exception adoptEx) when (adoptEx is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+            {
+                _c._logger.LogInformation(adoptEx, "VPN exit in use but adopt failed");
+            }
+
+            _c.ClearRemoteTransport();
+            _c.SetEnabledFlag(false, "the exit profile is in use on another device: " + ex.Message);
+            _c._lastError = ex.Message;
+            _c._logger.LogInformation(ex, "VPN exit profile is in use on another device");
+            _c.SetStatus(ex.Message);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            if (stored)
+            {
+                try
+                {
+                    await _c._directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException)
+                {
+                    // The profile was not enabled.
+                }
+            }
+
+            await _c.StopLocalTunnelAsync().ConfigureAwait(false);
+            _c.ClearExit();
+            _c.ClearRemoteTransport();
+            _c.SetEnabledFlag(false, "WireGuard VPN startup failed: " + ex.Message);
+            _c._lastError = ex.Message;
+            _c._logger.LogWarning(ex, "WireGuard VPN startup failed");
+            _c.SetStatus(ex.Message);
+            _c.ScheduleSelfTestDiagnostics();
+        }
+        finally
+        {
+            _c._gate.Release();
+        }
+    }
+
+    internal async Task DisableAsync(CancellationToken cancellationToken)
+    {
+        await _c._gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _c.TurnOffLockedAsync(persist: true, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _c._gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// The device store is empty. Take the conf the local-service already
+    /// holds and keep a copy on this device. The conf is never logged.
+    /// A null result means there is nothing to supply.
+    /// </summary>
+    internal async Task<string?> FetchProfileFromServiceAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var conf = await _c._directory.FetchProfileAsync(cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(conf))
+            {
+                return null;
+            }
+
+            await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+            return conf;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException)
+        {
+            _c._logger.LogDebug(ex, "VPN profile could not be read from the local-service");
+            return null;
+        }
+    }
+}
