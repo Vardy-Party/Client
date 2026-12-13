@@ -301,6 +301,31 @@ The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of th
 - Pass `-p:BundleWireProxy=false` for an offline build. The app then resolves the program from `VARDY_WIREPROXY`, beside the app, or on `PATH`.
 - At runtime the config (which holds the private key) is written to a per-run folder named `vardy-vpn-<process id>-<guid>` with owner-only permissions on Unix. On Windows the Job Object (kill on close) takes the process tree down with the app, even after a crash. A start sweeps folders left behind by processes that no longer exist. On Android API 28 the binary is staged under app private storage before exec; API 29+ W^X may later require exec from `nativeLibraryDir` instead.
 
+## Code layout: `VpnCoordinator` and its collaborators (13 Dec 2026)
+
+`IVpnCoordinator` is one facade, and `VpnCoordinator` still owns the shared state (the `_hasAdoptedExit` latch, `_weAreExit`, the tunnel token, `_conf`, the `_gate` lock) and the rules that derive `ConnectionState` and `Status`. Three internal collaborators in `VardyParty.Hosting/Infrastructure/Vpn` hold the behaviour that used to be inline. The code was moved, not changed: `VpnProfileSupply` and `VpnCarrierLifecycle` reach the coordinator's state through the `_c` reference, so the rules in this document still read as one machine.
+
+| Type | Owns |
+| --- | --- |
+| `VpnStatusPublisher` | The `Changed` event, the count of changes announced (`ChangeCount`) and the last published state key that suppresses repeats. No I/O and no VPN rules. `VpnCoordinator.PublishStateIfMoved` still derives the state, computes the key and does the logging and exit-stage reporting around it; `VpnStatusPublisher.TryMove` stores the key and `Announce` / `Raise` notify subscribers. |
+| `VpnProfileSupply` | Storing a WireGuard profile and turning Use VPN on and off: `SetEnabledAsync`, `SupplyProfileAsync`, `DisableAsync`. |
+| `VpnCarrierLifecycle` | The directory refresh and probe, attaching this device's exit to LocalService, adopting or watching another device's live exit, becoming the exit, and starting the carrier or detaching on reconnect. |
+
+```mermaid
+flowchart LR
+  ui[UI, home chip, toast] -->|IVpnCoordinator| facade[VpnCoordinator]
+  facade --> supply[VpnProfileSupply]
+  facade --> carrier[VpnCarrierLifecycle]
+  facade --> pub[VpnStatusPublisher]
+  supply -->|state through _c| facade
+  carrier -->|state through _c| facade
+  facade -->|PublishStateIfMoved: key moved| pub
+  pub -->|Changed| ui
+  pub -->|Changed| transport[IVpnClientTransport and PlaybackCookieJar]
+```
+
+The playback side relies on this: the route (`IVpnClientTransport.IsActive`) is installed before `Changed` is raised for `Connected`, and the block before it is raised for `Reconnecting`, which is what `PlaybackCookieJar` and the Windows attach route rule read (see `STREAM_PLAYBACK_RULES.md`, "Windows attach"). A known cost of the split is that the collaborators write coordinator fields directly; a `VpnState` object that owns those fields is tracked as a follow-up.
+
 ## Location in the video overlay
 
 The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks a public IP/geo JSON host through the VPN-aware HTTP transport (a provider exit-assert URL only when the loaded WireGuard Endpoint is a known provider relay — same rule as LocalService `egress.probe`), at most once every 10 minutes and only when `IVpnCoordinator.ConnectionState` is `VpnConnectionState.Connected`. When VPN is off, `EnsureFreshAsync` returns without making a network request so the device's real ISP IP is never sent. A failure is silent. Turning VPN off clears the cached result immediately (and discards any in-flight response), switching the tunnel drops the old result so a stale exit is never shown, and `PlayerChromeText` omits the `Location:` row whenever VPN is not on.
@@ -317,7 +342,7 @@ The home header shows a small chip left of the clock + menu on every head (Andro
 
 On the device that holds the exit, the connected chip also says when other devices are using it: `✓ VPN connected · shared with 1 other device` (or `N other devices`). The count is `IVpnCoordinator.ExitClientCount`, fed by `VpnExitProxy` through `ExitPeerTracker`: a caller counts while it holds a relayed connection and for 30 s after its last one. It counts **addresses, not devices**: two devices behind one address read as one. This device's own addresses (loopback and every address on its own interfaces) are never counted, because its own carrier and a LocalService on the same machine dial the proxy that way, so a single-device setup shows plain ✓ VPN connected. The count is zero on a device that is not the exit, and the extra wording is only added to the connected look. Each time the exit proxy restarts it gets a fresh tracker, so a connection closing late on the old proxy cannot change the new count.
 
-Only `Connected` is drawn as connected, and the chip claims no more than the coordinator measures: there is no extra network probe behind it. The route is installed before `Changed` is raised for `Connected` and the block is installed before it is raised for `Reconnecting` (`VpnCoordinator.PublishStateIfMoved`), so the chip does not show connected ahead of a working dialer. Each look differs by glyph and wording as well as colour. The chip is not focusable, so it never joins the Android TV D-pad chain. The same state also drives the "VPN reconnecting" toast over the picture (`VpnReconnectToastPolicy`).
+Only `Connected` is drawn as connected, and the chip claims no more than the coordinator measures: there is no extra network probe behind it. The route is installed before `Changed` is raised for `Connected` and the block is installed before it is raised for `Reconnecting` (`VpnCoordinator.PublishStateIfMoved`, announcing through `VpnStatusPublisher`), so the chip does not show connected ahead of a working dialer. Each look differs by glyph and wording as well as colour. The chip is not focusable, so it never joins the Android TV D-pad chain. The same state also drives the "VPN reconnecting" toast over the picture (`VpnReconnectToastPolicy`).
 
 ## Self-test on VPN failure
 
