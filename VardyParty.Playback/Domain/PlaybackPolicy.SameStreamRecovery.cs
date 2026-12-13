@@ -236,8 +236,30 @@ public static partial class PlaybackPolicy
         var text = message.ToLowerInvariant();
         return text.Contains("#extm3u", StringComparison.Ordinal)
                || text.Contains("parsing manifest malformed", StringComparison.Ordinal)
-               || text.Contains("contentismalformed", StringComparison.Ordinal);
+               || text.Contains("contentismalformed", StringComparison.Ordinal)
+               || IsManifestCreationFailure(message);
     }
+
+    /// <summary>
+    /// Windows <c>AdaptiveMediaSource</c> could not build a source from the manifest
+    /// ("Adaptive source failed: ManifestParseFailure"): a variant or audio playlist
+    /// came back as a non-playlist body (a 401 JSON, an HTML page). Attaching the same
+    /// URL again cannot change that, so it is treated like a malformed playlist body:
+    /// one fresh <c>/play</c>, never a reload, and a fresh URL identical to the one
+    /// that just failed is not attached (<see cref="ShouldAcceptFreshAfterStartFailure"/>).
+    /// </summary>
+    public static bool IsManifestCreationFailure(string? message)
+        => !string.IsNullOrWhiteSpace(message)
+           && message.Contains("ManifestParseFailure", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A fresh <c>/play</c> after a manifest-creation failure is only worth attaching
+    /// when it names a different URL; the same URL fails the same way (and costs the
+    /// player another start, plus the switch target's turn).
+    /// </summary>
+    public static bool ShouldAcceptFreshAfterStartFailure(string? failedUrl, string? freshUrl)
+        => !string.IsNullOrWhiteSpace(freshUrl)
+           && !string.Equals(failedUrl?.Trim(), freshUrl.Trim(), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Whether an established stream gets another same-stream attempt.

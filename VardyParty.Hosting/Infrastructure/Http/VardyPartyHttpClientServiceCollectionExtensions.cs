@@ -78,13 +78,15 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             IServiceProvider sp,
             bool ignoreSsl = false,
             bool useCookies = true,
-            ILocalServiceTrust? localServiceTrust = null) =>
+            ILocalServiceTrust? localServiceTrust = null,
+            System.Net.CookieContainer? cookieContainer = null) =>
             DualStackSocketsHttpHandler.CreateSwitchable(
                 ignoreSslCertificateErrors: ignoreSsl,
                 useCookies: useCookies,
                 hostNameResolver: sp.GetRequiredService<IHostNameResolver>(),
                 vpnTransport: sp.GetRequiredService<IVpnClientTransport>(),
-                localServiceTrust: localServiceTrust);
+                localServiceTrust: localServiceTrust,
+                cookieContainer: cookieContainer);
 
         // First-party API-host clients (Auth0 sign-in, games API, stream-health reports, remote
         // compute, LocalService update catalogue) all take FirstPartyApiRoutingHandler.Create: through
@@ -144,8 +146,13 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
 
         // Named client for Android ExoPlayer / managed media fetches (DoH-aware).
         // Timeout is infinite so Media3 Open/Close own stall detection.
+        // Its cookies are shared (one jar, every handler rotation): Windows copies a playlist
+        // host's session cookie into AdaptiveMediaSource, which fetches variants itself.
+        services.TryAddSingleton<PlaybackCookieJar>();
         services.AddHttpClient(PlaybackHttpClients.Media)
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
+            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(
+                sp,
+                cookieContainer: sp.GetRequiredService<PlaybackCookieJar>().Container))
             .ConfigureHttpClient(client => client.Timeout = PlaybackHttpClients.MediaTimeout);
 
         services.AddHttpClient("StreamApi")

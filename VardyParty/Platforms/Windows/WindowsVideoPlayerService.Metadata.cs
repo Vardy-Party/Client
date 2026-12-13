@@ -266,6 +266,7 @@ namespace VardyParty.Platforms.Windows
             }
             try
             {
+                SeedPlaylistCookies(manifestUri, requestHeaders);
                 var streamResult = await AdaptiveMediaSource.CreateFromStreamAsync(
                     manifestStream,
                     manifestUri,
@@ -290,6 +291,47 @@ namespace VardyParty.Platforms.Windows
                 {
                     try { manifestStream.Dispose(); } catch { }
                 }
+            }
+        }
+
+        /// <summary>
+        /// AdaptiveMediaSource downloads the variant and audio playlists of a master playlist
+        /// itself, with WinRT networking: no managed client, so none of its cookies. A host that
+        /// gates those playlists behind a session cookie (cookieCheck redirect, then hlsSession)
+        /// answered with a 401 body and AMS reported ManifestParseFailure. Copy the cookies the
+        /// manifest fetch just collected, and any row Cookie header, into the WinRT cookie store.
+        /// Values are never logged.
+        /// </summary>
+        private void SeedPlaylistCookies(Uri manifestUri, IReadOnlyDictionary<string, string>? requestHeaders)
+        {
+            try
+            {
+                var jar = _services.GetService(typeof(VardyParty.Hosting.PlaybackCookieJar)) as VardyParty.Hosting.PlaybackCookieJar;
+                var jarCookies = jar?.Container.GetCookies(manifestUri).Cast<Cookie>().ToList();
+                var seeds = PlaybackCookieSeeds.Collect(manifestUri, requestHeaders, jarCookies);
+                if (seeds.Count == 0)
+                    return;
+
+                var manager = new global::Windows.Web.Http.Filters.HttpBaseProtocolFilter().CookieManager;
+                foreach (var seed in seeds)
+                {
+                    manager.SetCookie(new global::Windows.Web.Http.HttpCookie(seed.Name, seed.Domain, seed.Path)
+                    {
+                        Value = seed.Value,
+                        Secure = seed.Secure,
+                        HttpOnly = seed.HttpOnly
+                    });
+                }
+
+                _logger.LogInformation(
+                    "Seeded {Count} playlist cookie(s) for {Host} into the adaptive source cookie store",
+                    seeds.Count,
+                    manifestUri.Host);
+            }
+            catch (Exception ex)
+            {
+                // Best effort: a host without cookie gating never needed this.
+                _logger.LogDebug(ex, "Seeding playlist cookies failed for {Host}", manifestUri.Host);
             }
         }
 

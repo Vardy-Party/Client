@@ -71,7 +71,8 @@ public static class DualStackSocketsHttpHandler
         bool useCookies = true,
         IHostNameResolver? hostNameResolver = null,
         IVpnClientTransport? vpnTransport = null,
-        ILocalServiceTrust? localServiceTrust = null)
+        ILocalServiceTrust? localServiceTrust = null,
+        CookieContainer? cookieContainer = null)
     {
         var resolver = hostNameResolver ?? SystemDnsHostNameResolver.Instance;
         var handler = new SocketsHttpHandler
@@ -83,6 +84,13 @@ public static class DualStackSocketsHttpHandler
             ConnectCallback = (context, cancellationToken) =>
                 ConnectViaDnsAsync(context, resolver, vpnTransport, cancellationToken)
         };
+
+        if (cookieContainer is not null)
+        {
+            // A caller-owned jar (shared across handler rotations) replaces the handler's own.
+            handler.UseCookies = true;
+            handler.CookieContainer = cookieContainer;
+        }
 
         if (localServiceTrust is not null)
         {
@@ -105,15 +113,16 @@ public static class DualStackSocketsHttpHandler
         bool useCookies = true,
         IHostNameResolver? hostNameResolver = null,
         IVpnClientTransport? vpnTransport = null,
-        ILocalServiceTrust? localServiceTrust = null)
+        ILocalServiceTrust? localServiceTrust = null,
+        CookieContainer? cookieContainer = null)
     {
         if (vpnTransport is null)
         {
-            return Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, null, localServiceTrust);
+            return Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, null, localServiceTrust, cookieContainer);
         }
 
         return new VpnSwitchableHttpMessageHandler(
-            () => Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, vpnTransport, localServiceTrust),
+            () => Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, vpnTransport, localServiceTrust, cookieContainer),
             vpnTransport);
     }
 

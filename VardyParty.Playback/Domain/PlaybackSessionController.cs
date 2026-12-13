@@ -39,6 +39,7 @@ public sealed class PlaybackSessionController
     /// scrape advances immediately (no multi-minute EmptyFreshPlay loop).
     /// </summary>
     private bool _malformedPlaylistRecovery;
+    private bool _manifestCreationFailure;
     public SwitchBackSession SwitchBack { get; } = new();
     public bool SwitchBackEnabled { get; set; } = true;
 
@@ -165,6 +166,7 @@ public sealed class PlaybackSessionController
         IsRecovering = _recovering,
         IsRecoveringSwitch = _recoveringSwitch,
         IsAwaitingFreshResolve = _awaitingFreshResolve,
+        IsManifestCreationFailure = _manifestCreationFailure,
         SameStreamRetries = _sameStreamRetries,
         IsVideoConfirmed = _videoConfirmed
     };
@@ -659,6 +661,7 @@ public sealed class PlaybackSessionController
         var kind = PlaybackPolicy.ClassifyPlaybackError(reason);
         if (PlaybackPolicy.IsMalformedPlaylistBody(reason))
             _malformedPlaylistRecovery = true;
+        _manifestCreationFailure = PlaybackPolicy.IsManifestCreationFailure(reason);
 
         // A switch target that is already being retried errored again: keep
         // retrying it within the budget; dead reports and removes it; an empty
@@ -905,6 +908,7 @@ public sealed class PlaybackSessionController
         _awaitingFreshResolve = false;
         _recoveringSwitch = false;
         _malformedPlaylistRecovery = false;
+        _manifestCreationFailure = false;
         if (clearBudget)
         {
             _sameStreamRetries = 0;

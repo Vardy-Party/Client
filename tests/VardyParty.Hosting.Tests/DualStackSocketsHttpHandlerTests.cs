@@ -155,6 +155,41 @@ public class DualStackSocketsHttpHandlerTests
     }
 
     [Fact]
+    public void Create_WithSharedCookieContainer_UsesItEvenWhenCookiesWereOff()
+    {
+        // Arrange
+        var jar = new PlaybackCookieJar();
+
+        // Act
+        using var handler = DualStackSocketsHttpHandler.Create(useCookies: false, cookieContainer: jar.Container);
+
+        // Assert
+        Assert.True(handler.UseCookies);
+        Assert.Same(jar.Container, handler.CookieContainer);
+    }
+
+    [Fact]
+    public void CreateSwitchable_AfterTheTransportChanges_TheReplacementHandlerKeepsTheSharedJar()
+    {
+        // Arrange
+        var jar = new PlaybackCookieJar();
+        var transport = new VpnClientTransport();
+        var sut = Assert.IsType<VpnSwitchableHttpMessageHandler>(
+            DualStackSocketsHttpHandler.CreateSwitchable(vpnTransport: transport, cookieContainer: jar.Container));
+        using var _ = sut;
+        var before = sut.CurrentInner;
+
+        // Act
+        transport.Use(FailClosedDialer.Instance);
+        var after = sut.CurrentInner;
+
+        // Assert
+        Assert.NotSame(before, after);
+        Assert.Same(jar.Container, before.CookieContainer);
+        Assert.Same(jar.Container, after.CookieContainer);
+    }
+
+    [Fact]
     public void Create_WhenUseCookiesDisabled_DoesNotUseCookieContainer()
     {
         // Arrange
