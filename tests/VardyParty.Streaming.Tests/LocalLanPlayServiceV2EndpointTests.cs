@@ -75,20 +75,88 @@ public class LocalLanPlayServiceV2EndpointTests
         Assert.StartsWith("/play", requested, StringComparison.Ordinal);
     }
 
-    private static LocalLanPlayService CreateService(string health, List<string> paths)
+    [Fact]
+    public async Task RouteChosenBeforeCapabilityCacheIsCleared_StillPostsToV2()
+    {
+        // Arrange - the first harvest holds the V2 lane; the second call has already chosen /v2
+        // from its capability snapshot and waits for the lane when the cache is cleared.
+        var paths = new List<string>();
+        var firstPostSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = CreateService(
+            """{"capabilities":["play.stream","v2","v2.chrome"],"version":"1.2.0"}""",
+            paths,
+            onPost: async (count) =>
+            {
+                if (count != 1)
+                    return;
+                firstPostSeen.TrySetResult();
+                await releaseFirstPost.Task;
+            });
+        var first = service.ResolveM3U8UrlAsync(
+            $"https://streams.example.test/{_fixture.Create<Guid>():N}", null, "v2", "mp", CancellationToken.None);
+        await firstPostSeen.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var second = service.ResolveM3U8UrlAsync(
+            $"https://streams.example.test/{_fixture.Create<Guid>():N}", null, "v2", "mp", CancellationToken.None);
+        await Task.Delay(200);
+
+        // Act
+        service.SetCapabilitiesForTests();
+        releaseFirstPost.SetResult();
+        await first;
+        await second;
+
+        // Assert
+        Assert.Equal(["/v2", "/v2"], paths);
+    }
+
+    [Fact]
+    public async Task V2ServiceError_NamesTheRouteThatWasCalled()
+    {
+        // Arrange
+        var paths = new List<string>();
+        var service = CreateService(
+            """{"capabilities":["play.stream","v2.chrome"],"version":"1.2.0"}""",
+            paths,
+            postStatus: HttpStatusCode.InternalServerError);
+        var page = $"https://streams.example.test/{_fixture.Create<Guid>():N}";
+
+        // Act
+        var failure = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() =>
+            service.ResolveM3U8UrlAsync(page, playerStreamName: null, resolutionStrategy: "v2", source: "mp", CancellationToken.None));
+
+        // Assert
+        Assert.Contains("POST /v2 returned 500", failure.Message, StringComparison.Ordinal);
+    }
+
+    private static LocalLanPlayService CreateService(
+        string health,
+        List<string> paths,
+        Func<int, Task>? onPost = null,
+        HttpStatusCode postStatus = HttpStatusCode.OK)
     {
         var service = new LocalLanPlayService(
-            new HttpClient(new ScriptHandler(request =>
+            new HttpClient(new ScriptHandler(async request =>
             {
                 var path = request.RequestUri?.AbsolutePath ?? "";
                 if (path.EndsWith("/health", StringComparison.Ordinal))
                     return Json(HttpStatusCode.OK, health);
 
+
+                int count;
                 lock (paths)
+                {
                     paths.Add(path);
-                return path.StartsWith("/play", StringComparison.Ordinal)
-                    ? Json(HttpStatusCode.NotFound, "{}")
-                    : Ndjson(HttpStatusCode.OK, NotCaptured);
+                    count = paths.Count;
+                }
+
+                if (onPost is not null)
+                    await onPost(count);
+                if (path.StartsWith("/play", StringComparison.Ordinal))
+                    return Json(HttpStatusCode.NotFound, "{}");
+                return postStatus == HttpStatusCode.OK
+                    ? Ndjson(HttpStatusCode.OK, NotCaptured)
+                    : Json(postStatus, "{}");
             })),
             Options.Create(new GamesApiSettings
             {
@@ -111,9 +179,9 @@ public class LocalLanPlayServiceV2EndpointTests
     private static HttpResponseMessage Ndjson(HttpStatusCode status, params string[] lines) =>
         new(status) { Content = new StringContent(string.Join("\n", lines) + "\n", Encoding.UTF8, V2Ndjson.ContentType) };
 
-    private sealed class ScriptHandler(Func<HttpRequestMessage, HttpResponseMessage> next) : HttpMessageHandler
+    private sealed class ScriptHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> next) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(next(request));
+            next(request);
     }
 }

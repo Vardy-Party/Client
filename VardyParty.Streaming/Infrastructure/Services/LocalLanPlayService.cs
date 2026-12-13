@@ -457,10 +457,13 @@ public class LocalLanPlayService(
         }
 
         await RefreshCapabilitiesIfNeededAsync(cancellationToken);
-        // Catalog resolutionStrategy/source + transport plugins choose /mp vs /play — never URL host sniffing.
-        // Playlist CTU rewrite stays on LocalService (/mp); client has no playlist body on this path.
-        var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, _cachedCapabilities);
-        var effectiveStreamName = SupportsPlayStreamQuery(_cachedCapabilities)
+        // Catalog resolutionStrategy/source + transport plugins choose V2 (/v2 or legacy /mp) vs /play — never URL host sniffing.
+        // Playlist CTU rewrite stays on LocalService (/v2 or legacy /mp); client has no playlist body on this path.
+        // One snapshot for the whole call: the route decision and the V2 path both come from it,
+        // because a refresh can reset the cached field while the background harvest runs.
+        var capabilities = _cachedCapabilities;
+        var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, capabilities);
+        var effectiveStreamName = SupportsPlayStreamQuery(capabilities)
             ? playerStreamName
             : null;
         if (!string.IsNullOrWhiteSpace(playerStreamName) && effectiveStreamName is null && !useMp)
@@ -481,7 +484,8 @@ public class LocalLanPlayService(
         // /v2 single-flight for the whole harvest.
         if (useMp)
         {
-            return await CallV2EndpointAsync(baseUrl, streamUrl, playerStreamName, cancellationToken);
+            return await CallV2EndpointAsync(
+                baseUrl, V2PageUrl.EndpointPath(capabilities), streamUrl, playerStreamName, cancellationToken);
         }
 
         // One slot per browser /play. A startup race holds both slots; other
@@ -735,6 +739,16 @@ public class LocalLanPlayService(
         public int Waiters { get; set; } = 1;
     }
 
+    /// <summary>
+    /// Not a <c>/health</c> answer: the relay RPC carries no capability exchange with the paired
+    /// host, so V2 is assumed available there and the relay posts the legacy
+    /// <see cref="V2PageUrl.EndpointLegacyMp"/> route. A paired host on LocalService 1.2+ has no
+    /// <c>/mp</c>; choosing the route needs a host-side capability report (tracked in the
+    /// Vardy-Party/Client issue 194).
+    /// </summary>
+    private static readonly string[] PairedHostAssumedCapabilities =
+        ["play.stream", V2PageUrl.CapabilityMpChrome];
+
     private Task<M3U8Response?> ResolveViaRemoteAsync(
         string streamUrl,
         string? playerStreamName,
@@ -749,7 +763,7 @@ public class LocalLanPlayService(
 
         _usedRemote = true;
         logger.LogInformation("[LocalLanPlay] No LAN service; resolving {Url} via paired compute host", streamUrl);
-        var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, ["play.stream", "mp", "mp.chrome"]);
+        var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, PairedHostAssumedCapabilities);
         return remoteCompute.ResolveAsync(useMp, streamUrl, playerStreamName, cancellationToken);
     }
 
@@ -958,6 +972,7 @@ public class LocalLanPlayService(
 
     private async Task<M3U8Response?> CallV2EndpointAsync(
         string baseUrl,
+        string path,
         string streamUrl,
         string? playerStreamName,
         CancellationToken cancellationToken)
@@ -972,7 +987,7 @@ public class LocalLanPlayService(
         AddV2Want(streamUrl);
         try
         {
-            return await CallV2EndpointCoreAsync(baseUrl, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+            return await CallV2EndpointCoreAsync(baseUrl, path, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -982,13 +997,14 @@ public class LocalLanPlayService(
 
     private async Task<M3U8Response?> CallV2EndpointCoreAsync(
         string baseUrl,
+        string path,
         string streamUrl,
         string? playerStreamName,
         CancellationToken cancellationToken)
     {
         if (TryReuseV2Harvest(streamUrl) is { } running)
         {
-            return await HandOverAsync(baseUrl, running, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+            return await HandOverAsync(baseUrl, path, running, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
 
         // One POST /mp at LocalService at a time; the gate is released when that
@@ -1025,6 +1041,7 @@ public class LocalLanPlayService(
                 var throttle = raceThrottle;
                 harvest = new V2HarvestSession(Time, handOverPlaylistOnlyNow: () => throttle?.BackupWanted == true)
                 {
+                    EndpointPath = path,
                     WantsVpn = CurrentWantsVpn,
                 };
                 harvestCts = new CancellationTokenSource();
@@ -1044,12 +1061,12 @@ public class LocalLanPlayService(
             _mpPostGate.Release();
             if (reused is null)
                 throw V2DisabledException();
-            return await HandOverAsync(baseUrl, reused, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+            return await HandOverAsync(baseUrl, path, reused, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
 
         started!.TrySetResult();
-        _ = ReadV2HarvestAsync(baseUrl, streamUrl, playerStreamName, harvest, harvestCts!, slot);
-        return await HandOverAsync(baseUrl, harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+        _ = ReadV2HarvestAsync(baseUrl, path, streamUrl, playerStreamName, harvest, harvestCts!, slot);
+        return await HandOverAsync(baseUrl, path, harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1060,6 +1077,7 @@ public class LocalLanPlayService(
     /// </summary>
     private async Task<M3U8Response?> HandOverAsync(
         string baseUrl,
+        string path,
         V2HarvestSession harvest,
         string streamUrl,
         string? label,
@@ -1071,20 +1089,20 @@ public class LocalLanPlayService(
         try
         {
             if (IsStaleRoute(harvest))
-                return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+                return await ReissueAfterRouteChangeAsync(baseUrl, path, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
 
             var routeChanged = RouteChangeOrNever();
             var waiting = harvest.WaitForAsync(label, cancellationToken);
             await Task.WhenAny(waiting, routeChanged).ConfigureAwait(false);
             if (IsStaleRoute(harvest))
-                return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+                return await ReissueAfterRouteChangeAsync(baseUrl, path, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
 
             response = await waiting.ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && IsStaleRoute(harvest))
         {
             // The harvest was cancelled by the route retirement, not by the caller.
-            return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+            return await ReissueAfterRouteChangeAsync(baseUrl, path, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
         }
 
         if (response is null && harvest.IsConfirmedEmpty)
@@ -1200,6 +1218,7 @@ public class LocalLanPlayService(
     /// </summary>
     private async Task<M3U8Response?> ReissueAfterRouteChangeAsync(
         string baseUrl,
+        string path,
         V2HarvestSession harvest,
         string streamUrl,
         string? label,
@@ -1211,7 +1230,7 @@ public class LocalLanPlayService(
         logger.LogInformation(
             "[LocalLanPlay] VPN route changed while waiting on {StreamUrl}; asking again under the current route",
             ProbeTimingLog.Host(streamUrl));
-        return await CallV2EndpointCoreAsync(baseUrl, streamUrl, label, cancellationToken).ConfigureAwait(false);
+        return await CallV2EndpointCoreAsync(baseUrl, path, streamUrl, label, cancellationToken).ConfigureAwait(false);
     }
 
     private V2HarvestSession? TryReuseV2Harvest(string streamUrl)
@@ -1223,15 +1242,20 @@ public class LocalLanPlayService(
         }
     }
 
+    /// <param name="path">
+    /// The V2 route chosen with the capability snapshot that selected V2 at the call site
+    /// (<see cref="V2PageUrl.EndpointPath"/>); never re-read from the mutable capability
+    /// cache, which a refresh can reset while this background task runs.
+    /// </param>
     private async Task ReadV2HarvestAsync(
         string baseUrl,
+        string path,
         string streamUrl,
         string? playerStreamName,
         V2HarvestSession harvest,
         CancellationTokenSource harvestCts,
         IDisposable? slot)
     {
-        var path = V2PageUrl.EndpointPath(_cachedCapabilities);
         var url = $"{baseUrl.TrimEnd('/')}{path}";
         // The harvest's own lifetime: cancelled only when nobody wants the page any
         // more (ReleaseV2Want), never by one caller among several.
@@ -1268,20 +1292,20 @@ public class LocalLanPlayService(
             if (response.StatusCode == HttpStatusCode.Unauthorized)
             {
                 logger.LogWarning(
-                    "[LocalLanPlay] POST /mp rejected with 401 Unauthorized for {StreamUrl}. Local service requires a valid Auth0 access token.",
-                    streamUrl);
+                    "[LocalLanPlay] POST {Path} rejected with 401 Unauthorized for {StreamUrl}. Local service requires a valid Auth0 access token.",
+                    path, streamUrl);
                 harvest.Fail(new LocalServiceUnavailableException(
-                    LocalServiceUnavailableReason.Unauthorized, "POST /mp rejected with 401 Unauthorized"));
+                    LocalServiceUnavailableReason.Unauthorized, $"POST {path} rejected with 401 Unauthorized"));
                 return;
             }
 
             if (response.StatusCode == HttpStatusCode.Forbidden)
             {
                 logger.LogWarning(
-                    "[LocalLanPlay] POST /mp rejected with 403 Forbidden for {StreamUrl}. User lacks required stream-viewer role.",
-                    streamUrl);
+                    "[LocalLanPlay] POST {Path} rejected with 403 Forbidden for {StreamUrl}. User lacks required stream-viewer role.",
+                    path, streamUrl);
                 harvest.Fail(new LocalServiceUnavailableException(
-                    LocalServiceUnavailableReason.Unauthorized, "POST /mp rejected with 403 Forbidden"));
+                    LocalServiceUnavailableReason.Unauthorized, $"POST {path} rejected with 403 Forbidden"));
                 return;
             }
 
@@ -1292,18 +1316,18 @@ public class LocalLanPlayService(
                 {
                     RememberV2Disabled(baseUrl);
                     logger.LogInformation(
-                        "[LocalLanPlay] POST /mp rejected by {BaseUrl}: V2/MP scrape disabled. {StreamUrl} is unavailable here, not dead (deferred, not reported)",
-                        baseUrl, streamUrl);
+                        "[LocalLanPlay] POST {Path} rejected by {BaseUrl}: V2/MP scrape disabled. {StreamUrl} is unavailable here, not dead (deferred, not reported)",
+                        path, baseUrl, streamUrl);
                     harvest.Fail(V2DisabledException());
                 }
                 else
                 {
                     logger.LogWarning(
-                        "[LocalLanPlay] POST /mp returned {StatusCode} for {StreamUrl}: {Body}. Local service error, not a stream verdict",
-                        (int)response.StatusCode, streamUrl, body);
+                        "[LocalLanPlay] POST {Path} returned {StatusCode} for {StreamUrl}: {Body}. Local service error, not a stream verdict",
+                        path, (int)response.StatusCode, streamUrl, body);
                     harvest.Fail(new LocalServiceUnavailableException(
                         LocalServiceUnavailableReason.ServiceError,
-                        $"POST /mp returned {(int)response.StatusCode}"));
+                        $"POST {path} returned {(int)response.StatusCode}"));
                 }
 
                 return;
@@ -1328,7 +1352,7 @@ public class LocalLanPlayService(
                     }
                     catch (JsonException ex)
                     {
-                        logger.LogDebug(ex, "[LocalLanPlay] Failed to deserialize POST /mp response body as JSON");
+                        logger.LogDebug(ex, "[LocalLanPlay] Failed to deserialize POST {Path} response body as JSON", path);
                     }
                 }
 
@@ -1370,7 +1394,7 @@ public class LocalLanPlayService(
             // Android aborts a cancelled socket as SocketException 125 wrapped
             // in HttpRequestException, not OperationCanceledException. Completing
             // the harvest as a failure makes the caller invalidate discovery.
-            logger.LogDebug(ex, "[LocalLanPlay] POST /mp cancelled for {StreamUrl}", streamUrl);
+            logger.LogDebug(ex, "[LocalLanPlay] POST {Path} cancelled for {StreamUrl}", path, streamUrl);
             harvest.Cancel();
         }
         catch (Exception ex) when (ex is OperationCanceledException)
@@ -1389,34 +1413,34 @@ public class LocalLanPlayService(
             }
             catch (Exception healthEx)
             {
-                logger.LogDebug(healthEx, "[LocalLanPlay] Health check after POST /mp timeout failed");
+                logger.LogDebug(healthEx, "[LocalLanPlay] Health check after POST {Path} timeout failed", path);
             }
 
             logger.LogInformation(
-                "[LocalLanPlay] POST /mp for {StreamUrl} exceeded our {Timeout}s timeout (service alive: {Alive}); deferring, not failing",
-                streamUrl, V2HarvestTimeout.TotalSeconds, alive);
+                "[LocalLanPlay] POST {Path} for {StreamUrl} exceeded our {Timeout}s timeout (service alive: {Alive}); deferring, not failing",
+                path, streamUrl, V2HarvestTimeout.TotalSeconds, alive);
             harvest.Fail(new LocalServiceUnavailableException(
                 alive || LastHealthStatus is not null
                     ? LocalServiceUnavailableReason.CallTimeout
                     : LocalServiceUnavailableReason.ConnectionFailed,
-                $"POST /mp exceeded {V2HarvestTimeout.TotalSeconds:F0}s", ex));
+                $"POST {path} exceeded {V2HarvestTimeout.TotalSeconds:F0}s", ex));
         }
         catch (Exception ex) when (IsConnectionFailure(ex))
         {
-            logger.LogInformation(ex, "[LocalLanPlay] Could not connect to local service {BaseUrl} for POST /mp {StreamUrl}",
-                baseUrl, streamUrl);
+            logger.LogInformation(ex, "[LocalLanPlay] Could not connect to local service {BaseUrl} for POST {Path} {StreamUrl}",
+                baseUrl, path, streamUrl);
             RecordConnectionFailure(baseUrl, ex);
             harvest.Fail(new LocalServiceUnavailableException(
                 LocalServiceUnavailableReason.ConnectionFailed,
-                "Connection to local service failed during POST /mp", ex));
+                $"Connection to local service failed during POST {path}", ex));
         }
         catch (Exception ex)
         {
-            logger.LogInformation(ex, "[LocalLanPlay] Failed POST /mp via {BaseUrl} for {StreamUrl}",
-                baseUrl, streamUrl);
+            logger.LogInformation(ex, "[LocalLanPlay] Failed POST {Path} via {BaseUrl} for {StreamUrl}",
+                path, baseUrl, streamUrl);
             harvest.Fail(new LocalServiceUnavailableException(
                 LocalServiceUnavailableReason.ConnectionFailed,
-                "POST /mp failed", ex));
+                $"POST {path} failed", ex));
         }
         finally
         {
