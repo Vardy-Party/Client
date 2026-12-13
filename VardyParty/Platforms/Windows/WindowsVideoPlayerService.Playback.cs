@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using System.Diagnostics;
 using System.Threading;
 using VardyParty.Hosting;
 using VardyParty.Kernel;
@@ -647,13 +648,95 @@ namespace VardyParty.Platforms.Windows
             private bool IsStaleAttach(int generation) =>
                 cleanupInvoked || generation != (int)session.Snapshot.AttachGeneration;
 
+            private long attachSequence;
+            private long lockHolderId;
+            private string? lockHolderRow;
+            private long lockHeldSince;
+
+            private static long ElapsedMs(long startedAtTimestamp)
+                => startedAtTimestamp == 0 ? 0 : (long)Stopwatch.GetElapsedTime(startedAtTimestamp).TotalMilliseconds;
+
+            private AttachLogContext BuildAttachLogContext(long switchId, string url)
+            {
+                try
+                {
+                    EnrichedStream? row = null;
+                    var channel = 0;
+                    var healthy = switchingService?.GetHealthyStreams();
+                    if (healthy is not null)
+                    {
+                        for (var i = 0; i < healthy.Count; i++)
+                        {
+                            if (string.Equals(healthy[i].ResolvedM3U8Url, url, StringComparison.OrdinalIgnoreCase))
+                            {
+                                row = healthy[i];
+                                channel = i + 1;
+                                break;
+                            }
+                        }
+                    }
+
+                    row ??= switchingService?.GetCurrentStream();
+                    var label = PlaylistReloadRowName.ForRow(row) ?? "(unknown)";
+                    var chip = string.Equals(label, row?.Stream?.Channel, StringComparison.Ordinal) ? string.Empty : label;
+                    return new AttachLogContext(switchId, label, chip, channel);
+                }
+                catch
+                {
+                    return AttachLogContext.Unknown(switchId);
+                }
+            }
+
+            /// <summary>
+            /// Takes the one-switch-at-a-time lock. A switch that has to wait says who holds it and for
+            /// how long (a warning past 2s), so a stuck attach shows in the log instead of as silence.
+            /// </summary>
+            private async Task AcquireSwitchLockAsync(AttachLogContext context)
+            {
+                if (!await playbackSwitchLock.WaitAsync(0))
+                {
+                    _host._logger.LogInformation(
+                        "{Message}",
+                        AttachLogMessages.QueuedBehind(
+                            context,
+                            Volatile.Read(ref lockHolderId),
+                            lockHolderRow,
+                            ElapsedMs(Volatile.Read(ref lockHeldSince))));
+
+                    var wait = playbackSwitchLock.WaitAsync();
+                    if (await Task.WhenAny(wait, Task.Delay(TimeSpan.FromSeconds(2))) != wait)
+                    {
+                        _host._logger.LogWarning(
+                            "{Message}",
+                            AttachLogMessages.QueuedLong(
+                                context,
+                                Volatile.Read(ref lockHolderId),
+                                lockHolderRow,
+                                ElapsedMs(Volatile.Read(ref lockHeldSince))));
+                    }
+
+                    await wait;
+                }
+
+                lockHolderRow = context.Row;
+                Volatile.Write(ref lockHolderId, context.SwitchId);
+                Volatile.Write(ref lockHeldSince, Stopwatch.GetTimestamp());
+            }
+
             private async Task StartPlaybackAsync(string url)
             {
                 if (cleanupInvoked) return;
 
+                var switchId = Interlocked.Increment(ref attachSequence);
+                var logContext = BuildAttachLogContext(switchId, url);
+                var logUri = Uri.TryCreate(url, UriKind.Absolute, out var parsedUri) ? parsedUri : null;
+                // Row identity per attach, host and short hashes only: duplicate rows are checkable from the log.
+                if (logUri is not null)
+                    _host._logger.LogInformation("{Message}", AttachLogMessages.Attach(logContext, logUri));
+
                 try
                 {
-                    await playbackSwitchLock.WaitAsync();
+                    await AcquireSwitchLockAsync(logContext);
                 }
                 catch (ObjectDisposedException)
                 {
@@ -698,7 +781,9 @@ namespace VardyParty.Platforms.Windows
                             if (dropped > 0)
                                 _host._logger.LogInformation("[no-replay] row=\"{Row}\" dropped {Dropped} played segments", PlaylistReloadLogging.RowLabel(playlistReload.Row), dropped);
                             return unplayed;
-                        });
+                        },
+                        () => IsStaleAttach(generation),
+                        logContext);
                     var adaptiveResult = created.Result;
                     var manifestStream = created.ManifestStream;
 
@@ -1008,6 +1093,8 @@ namespace VardyParty.Platforms.Windows
                 {
                     if (!IsStaleAttach(generation))
                     {
+                        if (logUri is not null)
+                            _host._logger.LogWarning("{Message}", AttachLogMessages.Attach(logContext, logUri, failed: true));
                         _host._logger.LogError(ex, "Failed to start playback");
                         engine.Raise(MediaEngineEvent.Error(session.Snapshot.AttachGeneration,
                             $"Failed to start playback: {ex.Message}"));
@@ -1019,6 +1106,9 @@ namespace VardyParty.Platforms.Windows
                     {
                         if (!cleanupInvoked)
                         {
+                            _host._logger.LogInformation(
+                                "{Message}",
+                                AttachLogMessages.LockReleased(logContext, ElapsedMs(Volatile.Read(ref lockHeldSince))));
                             playbackSwitchLock.Release();
                         }
                     }

@@ -250,7 +250,27 @@ public static partial class PlaybackPolicy
     /// </summary>
     public static bool IsManifestCreationFailure(string? message)
         => !string.IsNullOrWhiteSpace(message)
-           && message.Contains("ManifestParseFailure", StringComparison.OrdinalIgnoreCase);
+           && (message.Contains("ManifestParseFailure", StringComparison.OrdinalIgnoreCase)
+               || IsManifestCreationTimeout(message));
+
+    /// <summary>Marker the Windows adapter puts in the start error when the source did not build in time.</summary>
+    public const string ManifestCreationTimedOutMarker = "ManifestCreationTimedOut";
+
+    /// <summary>
+    /// How long building the engine's source (master fetch, cookie seeding, variant and audio
+    /// playlists) may take before the attach fails. Shorter than the 20s Windows start failsafe
+    /// so a host the machine cannot reach directly never holds the switch pipeline.
+    /// </summary>
+    public static readonly TimeSpan AdaptiveSourceCreateTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// The source did not build inside <see cref="AdaptiveSourceCreateTimeout"/>. A fresh
+    /// <c>/play</c> names the same unreachable host, so there is no same-stream retry: the
+    /// switch goes back to the playing stream at once and keeps the target, unreported.
+    /// </summary>
+    public static bool IsManifestCreationTimeout(string? message)
+        => !string.IsNullOrWhiteSpace(message)
+           && message.Contains(ManifestCreationTimedOutMarker, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// A fresh <c>/play</c> after a manifest-creation failure is only worth attaching

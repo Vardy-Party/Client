@@ -240,98 +240,102 @@ namespace VardyParty.Platforms.Windows
             string refererUrl,
             IReadOnlyDictionary<string, string>? requestHeaders,
             CancellationToken cancellationToken,
-            Func<byte[], byte[]>? transformManifest = null)
+            Func<byte[], byte[]>? transformManifest = null,
+            Func<bool>? isStale = null,
+            AttachLogContext? logContext = null)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
-            ApplyManagedPlaybackHeaders(request, refererUrl, requestHeaders);
-            using var response = await http.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-            response.EnsureSuccessStatusCode();
-
-            var contentType = ResolvePlaybackMediaType(
-                response.Content.Headers.ContentType,
-                manifestUri.AbsolutePath,
-                AdaptiveMediaSourceResourceType.Manifest);
-            InMemoryRandomAccessStream? manifestStream;
-            if (transformManifest is null)
-            {
-                manifestStream = await CopyToRandomAccessStreamAsync(response, cancellationToken);
-            }
-            else
-            {
-                var manifestBytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-                manifestStream = await CopyToRandomAccessStreamAsync(transformManifest(manifestBytes));
-            }
-            try
-            {
-                SeedPlaylistCookies(manifestUri, requestHeaders);
-                var streamResult = await AdaptiveMediaSource.CreateFromStreamAsync(
-                    manifestStream,
-                    manifestUri,
-                    contentType);
-                if (streamResult.Status == AdaptiveMediaSourceCreationStatus.Success && streamResult.MediaSource != null)
+            // AdaptiveMediaSource downloads the variant and audio playlists of a master playlist
+            // itself, with WinRT networking: no managed client, so none of its cookies (a host that
+            // gates them behind a session cookie answered 401 -> ManifestParseFailure), and no
+            // timeout (a host this machine cannot reach directly, while the managed client reaches
+            // it through the VPN exit, never answered and held the switch lock, so every later Next
+            // queued behind it). The pipeline seeds the cookies first and bounds the whole create.
+            var contentType = string.Empty;
+            var pipeline = new PlaylistAttachPipeline<(AdaptiveMediaSourceCreationResult Result, InMemoryRandomAccessStream? ManifestStream)>(
+                new WinRtPlaylistCookieStore(),
+                uri => (_services.GetService(typeof(VardyParty.Hosting.PlaybackCookieJar)) as VardyParty.Hosting.PlaybackCookieJar)
+                    ?.Container.GetCookies(uri).Cast<Cookie>().ToList(),
+                PlaybackPolicy.AdaptiveSourceCreateTimeout,
+                late =>
                 {
-                    ConfigureAdaptiveLiveTolerance(streamResult.MediaSource);
-                    var rooted = manifestStream;
-                    manifestStream = null;
-                    return (streamResult, rooted);
-                }
-
-                _logger.LogWarning(
-                    "CreateFromStreamAsync returned {Status} for {Uri}",
-                    streamResult.Status,
-                    manifestUri);
-                return (streamResult, null);
-            }
-            finally
-            {
-                if (manifestStream != null)
+                    // Finished after the attach gave up: nothing will use it.
+                    try { late.ManifestStream?.Dispose(); } catch { }
+                    try { (late.Result.MediaSource as IDisposable)?.Dispose(); } catch { }
+                },
+                (level, message) =>
                 {
-                    try { manifestStream.Dispose(); } catch { }
-                }
-            }
-        }
+                    if (level == AttachLogLevel.Warning)
+                        _logger.LogWarning("{Message}", message);
+                    else
+                        _logger.LogInformation("{Message}", message);
+                },
+                context: logContext);
 
-        /// <summary>
-        /// AdaptiveMediaSource downloads the variant and audio playlists of a master playlist
-        /// itself, with WinRT networking: no managed client, so none of its cookies. A host that
-        /// gates those playlists behind a session cookie (cookieCheck redirect, then hlsSession)
-        /// answered with a 401 body and AMS reported ManifestParseFailure. Copy the cookies the
-        /// manifest fetch just collected, and any row Cookie header, into the WinRT cookie store.
-        /// Values are never logged.
-        /// </summary>
-        private void SeedPlaylistCookies(Uri manifestUri, IReadOnlyDictionary<string, string>? requestHeaders)
-        {
-            try
-            {
-                var jar = _services.GetService(typeof(VardyParty.Hosting.PlaybackCookieJar)) as VardyParty.Hosting.PlaybackCookieJar;
-                var jarCookies = jar?.Container.GetCookies(manifestUri).Cast<Cookie>().ToList();
-                var seeds = PlaybackCookieSeeds.Collect(manifestUri, requestHeaders, jarCookies);
-                if (seeds.Count == 0)
-                    return;
-
-                var manager = new global::Windows.Web.Http.Filters.HttpBaseProtocolFilter().CookieManager;
-                foreach (var seed in seeds)
+            var outcome = await pipeline.CreateAsync(
+                manifestUri,
+                requestHeaders,
+                async token =>
                 {
-                    manager.SetCookie(new global::Windows.Web.Http.HttpCookie(seed.Name, seed.Domain, seed.Path)
+                    using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
+                    ApplyManagedPlaybackHeaders(request, refererUrl, requestHeaders);
+                    using var response = await http.SendAsync(
+                        request,
+                        HttpCompletionOption.ResponseHeadersRead,
+                        token);
+                    response.EnsureSuccessStatusCode();
+
+                    contentType = ResolvePlaybackMediaType(
+                        response.Content.Headers.ContentType,
+                        manifestUri.AbsolutePath,
+                        AdaptiveMediaSourceResourceType.Manifest);
+                    var manifestBytes = await response.Content.ReadAsByteArrayAsync(token);
+                    return transformManifest is null ? manifestBytes : transformManifest(manifestBytes);
+                },
+                async (manifestBytes, token) =>
+                {
+                    InMemoryRandomAccessStream? manifestStream = await CopyToRandomAccessStreamAsync(manifestBytes);
+                    try
                     {
-                        Value = seed.Value,
-                        Secure = seed.Secure,
-                        HttpOnly = seed.HttpOnly
-                    });
-                }
+                        var streamResult = await AdaptiveMediaSource.CreateFromStreamAsync(
+                            manifestStream,
+                            manifestUri,
+                            contentType).AsTask(token);
+                        if (streamResult.Status == AdaptiveMediaSourceCreationStatus.Success && streamResult.MediaSource != null)
+                        {
+                            ConfigureAdaptiveLiveTolerance(streamResult.MediaSource);
+                            var rooted = manifestStream;
+                            manifestStream = null;
+                            return (streamResult, rooted);
+                        }
 
-                _logger.LogInformation(
-                    "Seeded {Count} playlist cookie(s) for {Host} into the adaptive source cookie store",
-                    seeds.Count,
-                    manifestUri.Host);
-            }
-            catch (Exception ex)
+                        _logger.LogWarning(
+                            "CreateFromStreamAsync returned {Status} for {Uri}",
+                            streamResult.Status,
+                            manifestUri);
+                        return (streamResult, (InMemoryRandomAccessStream?)null);
+                    }
+                    finally
+                    {
+                        if (manifestStream != null)
+                        {
+                            try { manifestStream.Dispose(); } catch { }
+                        }
+                    }
+                },
+                cancellationToken,
+                isStale);
+
+            switch (outcome.Status)
             {
-                // Best effort: a host without cookie gating never needed this.
-                _logger.LogDebug(ex, "Seeding playlist cookies failed for {Host}", manifestUri.Host);
+                case AdaptiveSourceCreateStatus.Created:
+                    return outcome.Value;
+                case AdaptiveSourceCreateStatus.Cancelled:
+                    throw new OperationCanceledException(cancellationToken);
+                case AdaptiveSourceCreateStatus.TimedOut:
+                    throw new InvalidOperationException($"Adaptive source failed: {PlaybackPolicy.ManifestCreationTimedOutMarker}");
+                default:
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(outcome.Error!).Throw();
+                    throw new InvalidOperationException("unreachable");
             }
         }
 

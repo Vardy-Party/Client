@@ -1,0 +1,87 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using VardyParty.Kernel;
+
+namespace VardyParty.Playback;
+
+public enum AttachLogLevel
+{
+    Information,
+    Warning
+}
+
+/// <summary>Who an attach belongs to, for logs only. Never carries a URL, a query or a cookie.</summary>
+public sealed record AttachLogContext(long SwitchId, string Row, string Chip, int Channel)
+{
+    public static AttachLogContext Unknown(long switchId) => new(switchId, "(unknown)", string.Empty, 0);
+}
+
+/// <summary>
+/// The wording of the attach / source-creation / switch-lock log lines, in one place so every
+/// platform reads the same and a test can prove none of them leaks a URL, a query string, a cookie
+/// name or value, or a token. A playlist is identified by its host plus a short hash:
+/// <c>source=host/hash8</c> hashes path and query (changes with every token), <c>feed=hash8</c>
+/// hashes the token-free identity (<see cref="StreamUrlNormalizer.M3u8IdentityKey"/>), so two rows
+/// on the same feed show the same <c>feed</c> and duplicates are visible without a URL.
+/// </summary>
+public static class AttachLogMessages
+{
+    public static string Hash8(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "00000000";
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value));
+        return Convert.ToHexString(bytes, 0, 4).ToLowerInvariant();
+    }
+
+    public static string Source(Uri uri) => $"{uri.Host}/{Hash8(uri.PathAndQuery)}";
+
+    public static string Feed(Uri uri) => Hash8(StreamUrlNormalizer.M3u8IdentityKey(uri.GetLeftPart(UriPartial.Path)));
+
+    private static string Who(AttachLogContext c)
+        => $"switch=#{c.SwitchId} channel={c.Channel} row={Clean(c.Row)} chip={Clean(c.Chip)}";
+
+    /// <summary>Row and chip names come from the catalogue; keep them to one short token-free line.</summary>
+    private static string Clean(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+        var trimmed = text.Trim().Replace('\r', ' ').Replace('\n', ' ');
+        if (trimmed.Contains("://", StringComparison.Ordinal))
+            return "(redacted)";
+        return trimmed.Length > 48 ? trimmed[..48] : trimmed;
+    }
+
+    public static string Attach(AttachLogContext c, Uri uri, bool failed = false)
+        => $"Playback attach{(failed ? " failed" : string.Empty)}: channel={c.Channel} row={Clean(c.Row)} chip={Clean(c.Chip)} "
+           + $"source={Source(uri)} feed={Feed(uri)} switch=#{c.SwitchId}";
+
+    public static string CreateStart(AttachLogContext c, Uri uri)
+        => $"AdaptiveSource create start: {Who(c)} source={Source(uri)} feed={Feed(uri)}";
+
+    public static string CreateEnd(AttachLogContext c, Uri uri, string outcome, long elapsedMs)
+        => $"AdaptiveSource create end: {Who(c)} source={Source(uri)} outcome={outcome} elapsed={elapsedMs.ToString(CultureInfo.InvariantCulture)}ms";
+
+    public static string CreateTimedOut(AttachLogContext c, Uri uri, long elapsedMs)
+        => $"AdaptiveSource create timed out after {elapsedMs.ToString(CultureInfo.InvariantCulture)}ms (host={uri.Host}, row={Clean(c.Row)}, switch=#{c.SwitchId})";
+
+    public static string CreateAbandoned(AttachLogContext c, Uri uri, long elapsedMs)
+        => $"AdaptiveSource create abandoned after {elapsedMs.ToString(CultureInfo.InvariantCulture)}ms: a newer switch took over "
+           + $"(host={uri.Host}, row={Clean(c.Row)}, switch=#{c.SwitchId})";
+
+    public static string Seeded(Uri uri, int seeded, int refused, int fromJar, int fromRowHeader)
+        => $"Seeded {seeded} playlist cookie(s) for {uri.Host} into the adaptive source cookie store "
+           + $"(shared jar={fromJar}, row Cookie header={fromRowHeader}, refused={refused})";
+
+    public static string QueuedBehind(AttachLogContext c, long holderSwitchId, string? holderRow, long heldMs)
+        => $"Switch queued behind switch #{holderSwitchId} (row={Clean(holderRow)}, held {heldMs.ToString(CultureInfo.InvariantCulture)}ms): "
+           + $"waiting switch=#{c.SwitchId} row={Clean(c.Row)}";
+
+    public static string QueuedLong(AttachLogContext c, long holderSwitchId, string? holderRow, long heldMs)
+        => $"Switch still queued behind switch #{holderSwitchId} (row={Clean(holderRow)}, held {heldMs.ToString(CultureInfo.InvariantCulture)}ms): "
+           + $"waiting switch=#{c.SwitchId} row={Clean(c.Row)}";
+
+    public static string LockReleased(AttachLogContext c, long heldMs)
+        => $"Switch lock released by switch #{c.SwitchId} (row={Clean(c.Row)}, held {heldMs.ToString(CultureInfo.InvariantCulture)}ms)";
+}
