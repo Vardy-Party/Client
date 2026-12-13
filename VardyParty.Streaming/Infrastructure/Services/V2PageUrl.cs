@@ -21,5 +21,20 @@ public static class V2PageUrl
         string? source,
         IEnumerable<string>? capabilities) =>
         IsV2(resolutionStrategy, source)
-        && capabilities?.Any(c => string.Equals(c, "mp.chrome", StringComparison.OrdinalIgnoreCase)) == true;
+        && SupportsV2Chrome(capabilities);
+
+    /// <summary>LocalService 1.2+ advertises <c>v2.chrome</c>; older services advertise <c>mp.chrome</c>.</summary>
+    public static bool SupportsV2Chrome(IEnumerable<string>? capabilities) =>
+        capabilities?.Any(c =>
+            string.Equals(c, "v2.chrome", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(c, "mp.chrome", StringComparison.OrdinalIgnoreCase)) == true;
+
+    /// <summary>
+    /// Route of the V2 harvest: <c>/v2</c> when the service advertises <c>v2.chrome</c>
+    /// (LocalService 1.2+ has no <c>/mp</c>), else the legacy <c>/mp</c>.
+    /// </summary>
+    public static string EndpointPath(IEnumerable<string>? capabilities) =>
+        capabilities?.Any(c => string.Equals(c, "v2.chrome", StringComparison.OrdinalIgnoreCase)) == true
+            ? "/v2"
+            : "/mp";
 }

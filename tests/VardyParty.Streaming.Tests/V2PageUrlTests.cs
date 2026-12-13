@@ -25,4 +25,35 @@ public sealed class V2PageUrlTests
         Assert.False(V2PageUrl.UseV2Endpoint("v2", "mp", ["play.stream"]));
         Assert.False(V2PageUrl.UseV2Endpoint("v1", "fb", ["mp.chrome"]));
     }
+
+    [Theory]
+    [InlineData("v2.chrome")]
+    [InlineData("V2.CHROME")]
+    [InlineData("mp.chrome")]
+    public void UseV2Endpoint_AcceptsCurrentAndLegacyChromeCapability(string capability)
+    {
+        // Arrange
+        string[] capabilities = ["play.stream", capability];
+
+        // Act
+        var useV2 = V2PageUrl.UseV2Endpoint("v2", "mp", capabilities);
+
+        // Assert
+        Assert.True(useV2);
+    }
+
+    [Theory]
+    [InlineData(new[] { "play.stream", "v2.chrome" }, "/v2")]
+    [InlineData(new[] { "play.stream", "mp.chrome" }, "/mp")]
+    [InlineData(new[] { "v2.chrome", "mp.chrome" }, "/v2")]
+    public void EndpointPath_FollowsAdvertisedCapability(string[] capabilities, string expected)
+    {
+        // Arrange - capabilities as read from /health
+
+        // Act
+        var path = V2PageUrl.EndpointPath(capabilities);
+
+        // Assert
+        Assert.Equal(expected, path);
+    }
 }

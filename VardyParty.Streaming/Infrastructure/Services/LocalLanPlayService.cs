@@ -754,7 +754,7 @@ public class LocalLanPlayService(
     }
 
     /// <summary>
-    /// Prefer matching <see cref="IPlaybackTransportPlugin"/> endpoint; require <c>mp.chrome</c>
+    /// Prefer matching <see cref="IPlaybackTransportPlugin"/> endpoint; require <c>v2.chrome</c> (or legacy <c>mp.chrome</c>)
     /// when the plugin selects <c>mp</c>.
     /// </summary>
     private bool ShouldUseV2Endpoint(
@@ -769,12 +769,11 @@ public class LocalLanPlayService(
             if (!wantsV2)
                 return false;
 
-            return capabilities.Any(c =>
-                string.Equals(c, "mp.chrome", StringComparison.OrdinalIgnoreCase));
+            return V2PageUrl.SupportsV2Chrome(capabilities);
         }
 
         return V2PageUrl.IsV2(resolutionStrategy, source)
-            && capabilities.Any(c => string.Equals(c, "mp.chrome", StringComparison.OrdinalIgnoreCase));
+            && V2PageUrl.SupportsV2Chrome(capabilities);
     }
 
     private async Task RefreshCapabilitiesIfNeededAsync(CancellationToken cancellationToken)
@@ -1232,7 +1231,8 @@ public class LocalLanPlayService(
         CancellationTokenSource harvestCts,
         IDisposable? slot)
     {
-        var url = $"{baseUrl.TrimEnd('/')}/mp";
+        var path = V2PageUrl.EndpointPath(_cachedCapabilities);
+        var url = $"{baseUrl.TrimEnd('/')}{path}";
         // The harvest's own lifetime: cancelled only when nobody wants the page any
         // more (ReleaseV2Want), never by one caller among several.
         var cancellationToken = harvestCts.Token;
