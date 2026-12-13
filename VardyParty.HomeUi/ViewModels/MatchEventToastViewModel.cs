@@ -88,6 +88,25 @@ public sealed class MatchEventToastViewModel : INotifyPropertyChanged
     }
 
     /// <summary>
+    /// Drops the showing toast and everything queued behind it at once, with
+    /// no exit animation and no catch-up. Used while the "VPN reconnecting"
+    /// toast blocks every other toast. Bumps <see cref="PresentationToken"/>
+    /// so a delayed dismiss callback for the cancelled toast is inert.
+    /// </summary>
+    public void Cancel()
+    {
+        _queue.Clear();
+        if (Current == null)
+        {
+            return;
+        }
+
+        PresentationToken++;
+        _dismissBegun = false;
+        Current = null;
+    }
+
+    /// <summary>
     /// The view's delayed dismiss callback: true when this token's toast is
     /// still showing and its time is up — the view then runs the exit
     /// animation and calls <see cref="CompleteDismiss"/>. False for stale

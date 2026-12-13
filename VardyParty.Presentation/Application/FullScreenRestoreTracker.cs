@@ -37,7 +37,15 @@ public sealed record FullScreenRestorePlan(WindowRect? Bounds, bool Maximize);
 /// </summary>
 public sealed class FullScreenRestoreTracker
 {
-    public const int MaxApplyAttempts = 3;
+    /// <summary>
+    /// Caps how many times we hand out the plan. Windows spaces verifies at
+    /// <c>VerifyDelaysMs</c> (length 4) plus a leave-path <c>OnChanged</c> Observe and a
+    /// final post-chain Observe — that is already ~6 hand-outs before any extra size/position
+    /// Changed while the shell still reports the full-screen rectangle. Budget =
+    /// verify-chain length + Changed slack so those extras cannot recreate Restored-but-huge
+    /// give-up (same-frame burns are already avoided by not Observing after Apply).
+    /// </summary>
+    public const int MaxApplyAttempts = 12;
 
     private WindowRect? _restoredBounds;
     private bool _maximizedBeforeFullScreen;

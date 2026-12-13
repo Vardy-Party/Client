@@ -18,6 +18,7 @@ public class LocalServiceUpdateServiceWaitForVersionTests
     [Fact]
     public async Task WaitForVersionAsync_BustsStaleHealthCache_SoSuccessfulApplyIsNotFalseFailure()
     {
+        // Arrange
         var lan = new StaleUntilInvalidateLan(stale: "1.0.0", fresh: "1.1.0");
         var sut = CreateSut(lan);
         sut.HealthProbeTimeout = TimeSpan.FromSeconds(2);
@@ -26,8 +27,10 @@ public class LocalServiceUpdateServiceWaitForVersionTests
         string? applyFailed = null;
         sut.ApplyFailed += msg => applyFailed = msg;
 
+        // Act
         var ok = await sut.WaitForVersionAsync("1.1.0", CancellationToken.None);
 
+        // Assert
         Assert.True(ok);
         Assert.Null(applyFailed);
         Assert.True(lan.InvalidateCount >= 1);
@@ -36,6 +39,7 @@ public class LocalServiceUpdateServiceWaitForVersionTests
     [Fact]
     public async Task WaitForVersionAsync_WithoutFreshVersion_RaisesApplyFailedAndReturnsFalse()
     {
+        // Arrange
         var lan = new StaleUntilInvalidateLan(stale: "1.0.0", fresh: "1.0.0");
         var sut = CreateSut(lan);
         sut.HealthProbeTimeout = TimeSpan.FromMilliseconds(200);
@@ -44,8 +48,10 @@ public class LocalServiceUpdateServiceWaitForVersionTests
         string? applyFailed = null;
         sut.ApplyFailed += msg => applyFailed = msg;
 
+        // Act
         var ok = await sut.WaitForVersionAsync("1.1.0", CancellationToken.None);
 
+        // Assert
         Assert.False(ok);
         Assert.Contains("1.1.0", applyFailed, StringComparison.Ordinal);
     }

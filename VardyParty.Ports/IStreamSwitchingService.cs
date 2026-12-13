@@ -149,6 +149,14 @@ public interface IStreamSwitchingService
     /// <summary>True when Next has somewhere untried to go (another unskipped row, or untried fallbacks for the current one).</summary>
     bool HasUntriedOther() => true;
 
+    /// <summary>
+    /// The VPN route LocalService calls go out under right now (<c>true</c> through the VPN,
+    /// <c>false</c> direct), or <c>null</c> when this host has no route source. Hosts pass it to
+    /// <see cref="PlaybackUrlReusePolicy.PlanSwitch"/> so a URL minted under the other route is
+    /// not reused (it can be bound to the exit IP).
+    /// </summary>
+    bool? CurrentWantsVpn => null;
+
     // Next, Previous, auto-advance and GetUpcoming walk channel numbers in order
     // (docs/PROBE_SCHEDULING_RULES.md rule 11). Tiers do not change that order.
 

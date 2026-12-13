@@ -45,6 +45,7 @@
 		<PackageReference Include="Microsoft.Maui.Controls" Version="11.0.*" />
 		<!-- Renders the BBC SVG badges to bitmaps that MAUI Image can display everywhere. -->
 		<PackageReference Include="Svg.Skia" Version="5.2.2" />
+		<PackageReference Include="ZXing.Net" Version="0.16.10" />
 	</ItemGroup>
 
 	<ItemGroup>

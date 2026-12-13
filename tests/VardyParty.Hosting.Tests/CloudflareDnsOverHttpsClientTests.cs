@@ -23,7 +23,7 @@ public class CloudflareDnsOverHttpsClientTests
         var ipv4 = new IPAddress([192, 0, 2, 10]);
         using var http = new HttpClient(new SplitRecordHandler(ipv4))
         {
-            BaseAddress = new Uri($"https://{CloudflareDnsOverHttpsClient.ResolverHostName}/")
+            BaseAddress = new Uri($"https://{DnsOverHttpsDefaults.ResolverHost}/")
         };
         using var sut = new CloudflareDnsOverHttpsClient(http);
 
@@ -42,7 +42,7 @@ public class CloudflareDnsOverHttpsClientTests
         var ipv4 = new IPAddress([192, 0, 2, 11]);
         using var http = new HttpClient(new SplitTimeoutHandler(ipv4))
         {
-            BaseAddress = new Uri($"https://{CloudflareDnsOverHttpsClient.ResolverHostName}/")
+            BaseAddress = new Uri($"https://{DnsOverHttpsDefaults.ResolverHost}/")
         };
         using var sut = new CloudflareDnsOverHttpsClient(http);
 
@@ -60,7 +60,7 @@ public class CloudflareDnsOverHttpsClientTests
         var host = _fixture.Create<string>();
         using var http = new HttpClient(new ThrowingHandler())
         {
-            BaseAddress = new Uri($"https://{CloudflareDnsOverHttpsClient.ResolverHostName}/")
+            BaseAddress = new Uri($"https://{DnsOverHttpsDefaults.ResolverHost}/")
         };
         using var sut = new CloudflareDnsOverHttpsClient(http);
 

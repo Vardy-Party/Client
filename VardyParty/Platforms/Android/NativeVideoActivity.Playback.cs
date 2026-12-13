@@ -131,7 +131,14 @@ namespace VardyParty.Platforms.Android
             try { action(); }
             finally { _suppressIndexDrivenSwitch = previous; }
         }
-        private readonly DelegatingMediaEngine _engine = new();
+        /// <summary>
+        /// Handed every fact through the shared diagnostics sampler, so a stall on the TV leaves a
+        /// <c>[PlayDiag]</c> line (CPU, memory, bitrate, in-flight work) like Windows does. Built in the
+        /// constructor with <see cref="PlaybackDiagnostics.CreateEngine"/>, the same factory Windows uses.
+        /// The container is still the static <see cref="VardyParty.AppServiceProvider"/>, because the OS
+        /// creates this activity and cannot inject the sampler.
+        /// </summary>
+        private readonly DelegatingMediaEngine _engine;
         private PlaybackPoolCommandActions? _pool;
         private bool _suppressIndexDrivenSwitch;
 
@@ -636,6 +643,7 @@ namespace VardyParty.Platforms.Android
                             catch (Exception ex) { LogIgnored("LogPlaybackHeaders", ex); }
 
                             var dohEnabled = true;
+                            var vpnEnabled = false;
                             try
                             {
                                 var dnsPrefs = VardyParty.AppServiceProvider.ServiceProvider
@@ -643,11 +651,15 @@ namespace VardyParty.Platforms.Android
                                     as VardyParty.Ports.IDnsPreferencesStore;
                                 if (dnsPrefs is not null)
                                     dohEnabled = dnsPrefs.LoadDnsOverHttpsFallbackEnabled();
+                                var vpn = VardyParty.AppServiceProvider.ServiceProvider
+                                    ?.GetService(typeof(VardyParty.Ports.IVpnCoordinator))
+                                    as VardyParty.Ports.IVpnCoordinator;
+                                vpnEnabled = vpn?.Enabled == true;
                             }
                             catch (Exception ex) { LogIgnored("LoadDnsOverHttpsPreference", ex); }
 
                             var customFactory = new UnwrappingDataSourceFactory(
-                                ManagedHttpDataSourceFactory.CreateForPlayback(headers, dohEnabled),
+                                ManagedHttpDataSourceFactory.CreateForPlayback(headers, dohEnabled, vpnEnabled),
                                 _transferMeter,
                                 DownloadOutcomeReporter(CurrentAttachGeneration),
                                 CreatePlaylistReloadSession(m3u8Url));
@@ -679,6 +691,12 @@ namespace VardyParty.Platforms.Android
                         }
                         catch (Exception ex)
                         {
+                            var vpn = VardyParty.AppServiceProvider.ServiceProvider
+                                ?.GetService(typeof(VardyParty.Ports.IVpnCoordinator))
+                                as VardyParty.Ports.IVpnCoordinator;
+                            if (vpn?.Enabled == true)
+                                throw;
+
                             LogIgnored("HeaderInjectingFactory", ex);
                             try { dataSourceFactory.SetUserAgent("VardyParty/1.0"); } catch (Exception uaEx) { LogIgnored("SetUserAgent", uaEx); }
                         }

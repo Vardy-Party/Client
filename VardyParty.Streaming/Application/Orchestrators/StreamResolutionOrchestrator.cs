@@ -25,7 +25,8 @@ public class StreamResolutionOrchestrator(
     WarmPlaybackUrlCache? warmUrls,
     IUpcomingStreamPrewarmer? prewarmer,
     ResolverRaceThrottle? raceThrottle,
-    IRacePlaylistProbe? playlistProbe) : IStreamResolutionOrchestrator
+    IRacePlaylistProbe? playlistProbe,
+    StreamVpnRouteJudge? vpnRouteJudge) : IStreamResolutionOrchestrator
 {
     private static readonly TimeSpan PlaybackHealthInterval = TimeSpan.FromSeconds(30);
 
@@ -120,6 +121,7 @@ public class StreamResolutionOrchestrator(
 
     private bool _hasBufferingOccurred;
     private int _healthyStreamCount;
+    private int _sameStreamPages;
     private bool _isResolving;
     private string _status = string.Empty;
     private int _streamsTested;
@@ -289,7 +291,14 @@ public class StreamResolutionOrchestrator(
             EnrichedStream? startOn = null;
             lock (playbackLock)
             {
+                var poolBefore = streamSwitchingService.GetHealthyStreams();
+                var poolCountBefore = poolBefore?.Count ?? 0;
+                var alreadyPooled = poolBefore?.Any(existing => ReferenceEquals(existing, readyStream)) == true;
                 streamSwitchingService.AddHealthyStream(readyStream);
+                // Same stream as a page already in the pool (dedup merged it): count it
+                // so the overlay can say "+N same stream" instead of hiding the page.
+                if (!alreadyPooled && StreamPoolDedupCount.WasMerged(poolCountBefore, streamSwitchingService.GetHealthyStreams()?.Count ?? 0))
+                    Interlocked.Increment(ref _sameStreamPages);
                 if (!hasPlayedFirstStream)
                 {
                     hasPlayedFirstStream = true;
@@ -345,6 +354,10 @@ public class StreamResolutionOrchestrator(
         var deferred = new List<StreamModel>();
         var cdnDeferred = new List<StreamModel>();
         var cdnInFlight = new List<StreamModel>();
+        // Pages LocalService confirmed empty (/mp reason no-player: page loaded, no player,
+        // no chips). A verdict on the page, not a transient miss: neither live ask re-asks
+        // them this session (docs/STREAM_PLAYBACK_RULES.md, "Confirmed-empty /mp pages").
+        var confirmedEmpty = new List<StreamModel>();
 
         try
         {
@@ -375,12 +388,15 @@ public class StreamResolutionOrchestrator(
                 switch (enrichedStream.Status)
                 {
                     case StreamResolutionStatus.Failed:
+                        NoteConfirmedEmpty(confirmedEmpty, enrichedStream);
                         _ = ReportHealthAsync(game, enrichedStream.Stream, "failed", enrichedStream.ErrorMessage,
                             enrichedStream.Health, cancellationToken);
                         break;
                     case StreamResolutionStatus.Healthy:
                         // The client's own probe passed: report "working". It used to
                         // send "unknown", which looked like no verdict.
+                        // Judge the route before this verdict joins the history (CLI-RB-01).
+                        JudgeRoute(enrichedStream);
                         _ = ReportHealthAsync(game, enrichedStream.Stream, "working", null, enrichedStream.Health,
                             cancellationToken);
                         JoinPool(enrichedStream);
@@ -405,6 +421,7 @@ public class StreamResolutionOrchestrator(
             {
                 if (enriched.Stream == null)
                     return;
+                JudgeRoute(enriched);
                 _ = ReportHealthAsync(game, enriched.Stream, "working", null, enriched.Health, enumerationCts.Token);
                 JoinPool(enriched);
             }
@@ -418,6 +435,7 @@ public class StreamResolutionOrchestrator(
                 orderedStreams,
                 cdnDeferred,
                 cdnInFlight,
+                confirmedEmpty,
                 () =>
                 {
                     lock (playbackLock)
@@ -509,6 +527,7 @@ public class StreamResolutionOrchestrator(
                 orderedStreams,
                 cdnDeferred,
                 cdnInFlight,
+                confirmedEmpty,
                 () =>
                 {
                     lock (playbackLock)
@@ -808,6 +827,7 @@ public class StreamResolutionOrchestrator(
         _totalStreams = 0;
         _streamsTested = 0;
         _healthyStreamCount = 0;
+        _sameStreamPages = 0;
         _isResolving = false;
         _status = string.Empty;
         _progressSubject.OnNext(new StreamResolutionProgress());
@@ -828,6 +848,10 @@ public class StreamResolutionOrchestrator(
             reason,
             cancellationToken);
     }
+
+    /// <summary>CLI-RB-01: mark a stream just found healthy that only the VPN made playable.</summary>
+    private void JudgeRoute(EnrichedStream healthy) =>
+        healthy.VpnMadePlayable = vpnRouteJudge?.VpnMadePlayable(healthy.Stream?.Url) == true;
 
     private Task ReportHealthAsync(
         Game game,
@@ -1187,6 +1211,7 @@ public class StreamResolutionOrchestrator(
             }
 
             nextStream.ResolvedM3U8Url = resolved;
+            nextStream.ResolvedUnderVpn = null; // a bare URL carries no route
             nextStream.UnusedResolvedUrl = true;
             logger.LogInformation("[StreamResolution] Resolved fresh M3U8 for next stream {Channel}",
                 nextStream.Stream.Channel);
@@ -1291,6 +1316,7 @@ public class StreamResolutionOrchestrator(
                 if (stillUpcoming?.Stream == stream)
                 {
                     stillUpcoming.ResolvedM3U8Url = resolved;
+                    stillUpcoming.ResolvedUnderVpn = null; // a bare URL carries no route
                     logger.LogInformation(
                         "[StreamResolution] Prefetched fresh M3U8 for upcoming stream {Channel}",
                         channel);
@@ -1991,6 +2017,7 @@ public class StreamResolutionOrchestrator(
         IReadOnlyList<StreamModel> catalogRows,
         List<StreamModel> cdnWaiting,
         List<StreamModel> cdnInFlight,
+        List<StreamModel> confirmedEmpty,
         Func<int> workingCount,
         object playbackLock,
         Action<EnrichedStream> onHealthy,
@@ -1999,7 +2026,8 @@ public class StreamResolutionOrchestrator(
         Task firstPassDone,
         CancellationToken cancellationToken)
     {
-        var mpPages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting, cdnInFlight))
+        var mpPages = LivePageRefreshPolicy.PagesToAskAgain(
+                catalogRows, Snapshot(cdnWaiting, cdnInFlight), Snapshot(confirmedEmpty, []))
             .Where(p => p.RequiresV2StreamSelection)
             .ToList();
         if (mpPages.Count == 0)
@@ -2038,14 +2066,28 @@ public class StreamResolutionOrchestrator(
                     || !LivePageRefreshPolicy.KeepScanning(workingCount()))
                     return;
 
-                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, Snapshot(cdnWaiting, cdnInFlight))
+                var cdnOwned = Snapshot(cdnWaiting, cdnInFlight);
+                var pages = LivePageRefreshPolicy.PagesToAskAgain(
+                        catalogRows, cdnOwned, Snapshot(confirmedEmpty, []))
                     .Where(p => p.RequiresV2StreamSelection)
                     .ToList();
-                // Do not exit the loop when every v2 page is temporarily with the CDN
-                // recheck (or otherwise unaskable): keep waiting until firstPassDone so a
-                // page that leaves cdnWaiting mid-pass can still be asked.
                 if (pages.Count == 0)
+                {
+                    // Every v2 page is confirmed empty and none is with the CDN recheck:
+                    // nothing can become askable, so stop instead of idling to the end of
+                    // the first pass.
+                    if (cdnOwned.Count == 0)
+                    {
+                        logger.LogInformation(
+                            "[StreamResolution] Priority v2/MP ask stopped: every v2/MP page is confirmed empty");
+                        return;
+                    }
+
+                    // Do not exit the loop when every v2 page is temporarily with the CDN
+                    // recheck (or otherwise unaskable): keep waiting until firstPassDone so a
+                    // page that leaves cdnWaiting mid-pass can still be asked.
                     continue;
+                }
 
                 foreach (var page in pages)
                 {
@@ -2071,6 +2113,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            NoteConfirmedEmpty(confirmedEmpty, enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
                             if (PoolAlreadyHas(playbackLock, enriched.Stream))
@@ -2111,6 +2154,7 @@ public class StreamResolutionOrchestrator(
         IReadOnlyList<StreamModel> catalogRows,
         List<StreamModel> cdnWaiting,
         List<StreamModel> cdnInFlight,
+        List<StreamModel> confirmedEmpty,
         Func<int> workingCount,
         object playbackLock,
         Action<EnrichedStream> onHealthy,
@@ -2170,11 +2214,13 @@ public class StreamResolutionOrchestrator(
                     return;
 
                 var waiting = Snapshot(cdnWaiting, cdnInFlight);
-                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, waiting);
+                var pages = LivePageRefreshPolicy.PagesToAskAgain(catalogRows, waiting, Snapshot(confirmedEmpty, []));
                 if (pages.Count == 0)
                 {
                     // Nothing to ask, and no CDN back-off to wait out: stop scanning.
                     // Pages the CDN loop already owns stay out until that loop yields a verdict.
+                    // Confirmed-empty pages are never asked again, so a catalog of only those
+                    // ends here and StartAsync reports "No working streams found".
                     logger.LogInformation(
                         "[StreamResolution] Sweep has no page to ask ({Waiting} left with the CDN recheck)",
                         waiting.Count);
@@ -2241,6 +2287,7 @@ public class StreamResolutionOrchestrator(
                                            .ConfigureAwait(false))
                         {
                             verdicts.Add(enriched);
+                            NoteConfirmedEmpty(confirmedEmpty, enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
                             if (PoolAlreadyHas(playbackLock, enriched.Stream))
@@ -2374,6 +2421,32 @@ public class StreamResolutionOrchestrator(
         }
     }
 
+    /// <summary>
+    /// Remembers a page LocalService confirmed empty (<see cref="EnrichedStream.ConfirmedEmpty"/>
+    /// on a Failed row) so neither live ask re-asks it this session. Transient and
+    /// infrastructure outcomes never carry the flag and are not recorded.
+    /// </summary>
+    private void NoteConfirmedEmpty(List<StreamModel> confirmedEmpty, EnrichedStream enriched)
+    {
+        if (enriched is not { ConfirmedEmpty: true, Status: StreamResolutionStatus.Failed, Stream: { } page })
+            return;
+
+        var key = StreamHealthIdentity.NormalizeStreamUrl(page.Url);
+        if (key.Length == 0)
+            return;
+
+        lock (confirmedEmpty)
+        {
+            if (ContainsUrl(confirmedEmpty, key))
+                return;
+            confirmedEmpty.Add(page);
+        }
+
+        logger.LogInformation(
+            "[StreamResolution] {Page} is confirmed empty (no player, no chips); it will not be asked again this session",
+            SweepPageLabel(page));
+    }
+
     private static List<StreamModel> Snapshot(List<StreamModel> rows, List<StreamModel> inFlight)
     {
         lock (rows)
@@ -2458,14 +2531,7 @@ public class StreamResolutionOrchestrator(
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var waiting = LiveRefreshDelayAsync(slice, linked.Token);
             var playing = playback();
-            Task[] race = playing is { IsCompleted: false } && wakeEarly is { IsCompleted: false }
-                ? [waiting, playing, wakeEarly]
-                : playing is { IsCompleted: false }
-                    ? [waiting, playing]
-                    : wakeEarly is { IsCompleted: false }
-                        ? [waiting, wakeEarly]
-                        : [waiting];
-            var done = await Task.WhenAny(race).ConfigureAwait(false);
+            var done = await Task.WhenAny(SweepWaitRace(waiting, playing, wakeEarly)).ConfigureAwait(false);
             if (!ReferenceEquals(done, waiting))
             {
                 linked.Cancel();
@@ -2505,6 +2571,23 @@ public class StreamResolutionOrchestrator(
     /// </summary>
     private bool GameStillOpen(Game game) =>
         CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow());
+
+    /// <summary>
+    /// What one <see cref="WaitSweepDelayAsync"/> slice waits on. <paramref name="playing"/>
+    /// and <paramref name="wakeEarly"/> always race when present, even when they completed
+    /// after the slice's checks: either can complete while the delay is starting, and
+    /// leaving it out would sleep through it (a slice, or forever with an injected delay).
+    /// A completed <paramref name="playing"/> then ends the wait via <see cref="PlaybackSessionEnded"/>.
+    /// </summary>
+    internal static Task[] SweepWaitRace(Task waiting, Task? playing, Task? wakeEarly)
+    {
+        var race = new List<Task>(3) { waiting };
+        if (playing is not null)
+            race.Add(playing);
+        if (wakeEarly is not null)
+            race.Add(wakeEarly);
+        return [.. race];
+    }
 
     /// <summary>
     /// The playback chain has finished, so the extra sweep stops and the outcome can
@@ -2548,7 +2631,8 @@ public class StreamResolutionOrchestrator(
             Status = _status,
             TotalStreams = _totalStreams,
             StreamsTested = _streamsTested,
-            HealthyStreams = _healthyStreamCount
+            HealthyStreams = _healthyStreamCount,
+            SameStreamPages = _sameStreamPages
         });
     }
 

@@ -1,15 +1,20 @@
 using System;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AutoFixture;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using VardyParty.Kernel;
 using VardyParty.LocalService.Abstractions;
+using VardyParty.Ports;
 using VardyParty.Streaming;
+using VardyParty.TestSupport;
 using Xunit;
 
 namespace VardyParty.Streaming.Tests;
@@ -21,27 +26,29 @@ namespace VardyParty.Streaming.Tests;
 /// disabled" are infrastructure: <see cref="LocalServiceUnavailableException"/>,
 /// so the resolver defers the row (never Failed, never reported).
 /// </summary>
-public class LocalLanPlayServiceMpInfrastructureTests
+public class LocalLanPlayServiceV2InfrastructureTests
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     private const string Endpoint = "http://10.0.0.4:5070";
     private const string Page = "https://streams.example.test/mp-match";
     private const string Health = """{"capabilities":["play.stream","mp.chrome"],"version":"9.9.9"}""";
     private const string Disabled = """{"error":"V2/MP scrape disabled on this local service"}""";
 
     [Fact]
-    public async Task Mp503ScrapeDisabled_IsMpDisabled_NotRetryable_AndNotADeadStream()
+    public async Task Mp503ScrapeDisabled_IsV2Disabled_NotRetryable_AndNotADeadStream()
     {
         var service = CreateService((_, _) => Task.FromResult(Json((HttpStatusCode)503, Disabled)), out _);
 
         var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
 
-        Assert.Equal(LocalServiceUnavailableReason.MpDisabled, ex.Reason);
+        Assert.Equal(LocalServiceUnavailableReason.V2Disabled, ex.Reason);
         Assert.False(ex.IsRetryable);
         Assert.IsAssignableFrom<InfrastructureUnavailableException>(ex);
     }
 
     [Fact]
-    public async Task MpDisabled_IsRemembered_NoSecondPostWithinWindow_ThenAsksAgainAfterExpiry()
+    public async Task V2Disabled_IsRemembered_NoSecondPostWithinWindow_ThenAsksAgainAfterExpiry()
     {
         var now = new DateTimeOffset(2026, 10, 31, 15, 0, 0, TimeSpan.Zero);
         var service = CreateService((_, _) => Task.FromResult(Json((HttpStatusCode)503, Disabled)), out var counts);
@@ -53,11 +60,11 @@ public class LocalLanPlayServiceMpInfrastructureTests
         // Every other MP row in the sweep: no POST, same "unavailable" answer.
         now += TimeSpan.FromSeconds(30);
         var again = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service, "https://streams.example.test/other"));
-        Assert.Equal(LocalServiceUnavailableReason.MpDisabled, again.Reason);
+        Assert.Equal(LocalServiceUnavailableReason.V2Disabled, again.Reason);
         Assert.Equal(1, counts.Mp);
 
         // The operator may turn MP back on: ask again once the memory lapses.
-        now += LocalLanPlayService.MpDisabledMemory;
+        now += LocalLanPlayService.V2DisabledMemory;
         await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
         Assert.Equal(2, counts.Mp);
     }
@@ -76,7 +83,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
     }
 
     [Fact]
-    public async Task MpNdjsonErrorEvent500_IsServiceError()
+    public async Task V2NdjsonErrorEvent500_IsServiceError()
     {
         var service = CreateService(
             (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
@@ -92,7 +99,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
     }
 
     [Fact]
-    public async Task MpNdjson404NotCaptured_IsAGenuineMiss_Null()
+    public async Task V2Ndjson404NotCaptured_IsAGenuineMiss_Null()
     {
         var service = CreateService(
             (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
@@ -102,6 +109,55 @@ public class LocalLanPlayServiceMpInfrastructureTests
         var result = await ResolveMp(service);
 
         Assert.True(result is null || string.IsNullOrWhiteSpace(result.Url));
+    }
+
+    [Fact]
+    public async Task V2NdjsonNoPlayer_IsAConfirmedEmptyPage_FlaggedOnTheResponse()
+    {
+        // Arrange - LocalService loaded the page and found no player and no chips.
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""")),
+            out _);
+
+        // Act
+        var result = await ResolveMp(service);
+
+        // Assert - an empty answer the resolver can tell from a transient miss.
+        Assert.NotNull(result);
+        Assert.True(result.ConfirmedEmpty);
+        Assert.True(string.IsNullOrWhiteSpace(result.Url));
+    }
+
+    [Theory]
+    [InlineData("""{"type":"error","statusCode":503,"error":"MP blocked by captcha: still challenged","reason":"captcha-unsolved"}""")]
+    [InlineData("""{"type":"error","statusCode":404,"error":"M3U8 not captured from MP page."}""")]
+    public async Task V2NdjsonOtherMisses_AreNotConfirmedEmpty(string errorLine)
+    {
+        // Arrange - a captcha or a plain not-captured miss can clear on a later ask.
+        var service = CreateService((_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK, errorLine)), out _);
+
+        // Act
+        var result = await ResolveMp(service);
+
+        // Assert
+        Assert.True(result is null || !result.ConfirmedEmpty);
+    }
+
+    [Fact]
+    public async Task V2Ndjson500_IsStillInfrastructure_NotConfirmedEmpty()
+    {
+        // Arrange
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"error","statusCode":500,"error":"mp play execution failed"}""")),
+            out _);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
+
+        // Assert - transient failures keep their Deferred / retry path.
+        Assert.Equal(LocalServiceUnavailableReason.ServiceError, ex.Reason);
     }
 
     [Fact]
@@ -119,7 +175,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
     [Theory]
     [InlineData(HttpStatusCode.Unauthorized)]
     [InlineData(HttpStatusCode.Forbidden)]
-    public async Task MpAuthRejected_IsUnauthorized_NotRetryable(HttpStatusCode status)
+    public async Task V2AuthRejected_IsUnauthorized_NotRetryable(HttpStatusCode status)
     {
         var service = CreateService((_, _) => Task.FromResult(Json(status, "{}")), out _);
 
@@ -130,7 +186,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
     }
 
     [Fact]
-    public async Task MpConnectionRefused_IsConnectionFailed()
+    public async Task V2ConnectionRefused_IsConnectionFailed()
     {
         var service = CreateService(
             (_, _) => throw new HttpRequestException("refused", new SocketException(10061)),
@@ -144,7 +200,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
     }
 
     [Fact]
-    public async Task MpOurTimeout_ServiceAlive_IsCallTimeout()
+    public async Task V2OurTimeout_ServiceAlive_IsCallTimeout()
     {
         var service = CreateService(
             async (_, ct) =>
@@ -153,7 +209,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
                 return Json(HttpStatusCode.OK, "{}");
             },
             out _);
-        service.MpHarvestTimeout = TimeSpan.FromMilliseconds(100);
+        service.V2HarvestTimeout = TimeSpan.FromMilliseconds(100);
 
         var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
 
@@ -161,7 +217,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
     }
 
     [Fact]
-    public async Task MpSuccess_StillResolves()
+    public async Task V2Success_StillResolves()
     {
         var service = CreateService(
             (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
@@ -186,8 +242,8 @@ public class LocalLanPlayServiceMpInfrastructureTests
         // the resolver and the prewarmer separate LocalLanPlayService instances, each with
         // its own harvest. [Prewarm] POSTed /mp for Fubo US while the resolver's harvest of
         // the same page was running; LocalService (one /mp at a time) sent it nothing and
-        // it failed "sent nothing for 30s". With one MpHarvestHub the second caller joins.
-        var hub = new MpHarvestHub();
+        // it failed "sent nothing for 30s". With one V2HarvestHub the second caller joins.
+        var hub = new V2HarvestHub();
         var counts = new Counts();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var posted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -220,8 +276,8 @@ public class LocalLanPlayServiceMpInfrastructureTests
     [InlineData("""{"error":"v2 scrape plugin not registered"}""", false)]
     [InlineData("", false)]
     [InlineData(null, false)]
-    public void IsMpScrapeDisabled_MatchesOnlyTheGateMessage(string? body, bool expected)
-        => Assert.Equal(expected, LocalLanPlayService.IsMpScrapeDisabled(body));
+    public void IsV2ScrapeDisabled_MatchesOnlyTheGateMessage(string? body, bool expected)
+        => Assert.Equal(expected, LocalLanPlayService.IsV2ScrapeDisabled(body));
 
     [Theory]
     [InlineData(HttpStatusCode.Unauthorized)]
@@ -236,6 +292,166 @@ public class LocalLanPlayServiceMpInfrastructureTests
         Assert.Equal(LocalServiceUnavailableReason.Unauthorized, ex.Reason);
     }
 
+    [Fact]
+    public async Task HarvestStartedWithVpnOn_IsNotReused_WhenVpnIsThenOff_AndANewPostHappens()
+    {
+        // Arrange - the chips' segment tokens are bound to the tunnel IP, so a direct fetch would 471.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/a.m3u8"}""",
+                """{"type":"done"}""")),
+            out var counts,
+            connection: connection);
+        await ResolveMp(service);
+        Assert.Equal(1, counts.Mp);
+
+        // Act
+        connection.WantsVpn = false;
+        var listedAfterRouteChange = service.ListedV2Chips(Page);
+        await ResolveMp(service, chip: "Chip A");
+
+        // Assert
+        Assert.Empty(listedAfterRouteChange);
+        Assert.Equal(2, counts.Mp);
+    }
+
+    [Fact]
+    public async Task HarvestStartedWithVpnOn_IsReused_WhenTheRouteIsUnchanged()
+    {
+        // Arrange
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/a.m3u8"}""",
+                """{"type":"done"}""")),
+            out var counts,
+            connection: connection);
+        await ResolveMp(service);
+
+        // Act
+        var listed = service.ListedV2Chips(Page);
+        var chip = await ResolveMp(service, chip: "Chip A");
+
+        // Assert
+        Assert.Equal(["Chip A"], listed);
+        Assert.Equal("https://cdn.example.test/a.m3u8", chip?.Url);
+        Assert.Equal(1, counts.Mp);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HarvestChip_IsStampedWithTheRouteTheHarvestStartedUnder(bool wantsVpn)
+    {
+        // Arrange - the row built from this chip must know which route minted its playlist.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = wantsVpn;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/a.m3u8"}""",
+                """{"type":"done"}""")),
+            out _,
+            connection: connection);
+
+        // Act
+        var chip = await ResolveMp(service, chip: "Chip A");
+
+        // Assert
+        Assert.Equal(wantsVpn, chip?.ResolvedUnderVpn);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlayResponse_IsStampedWithTheRouteTheCallWentOutUnder(bool wantsVpn)
+    {
+        // Arrange
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = wantsVpn;
+        var service = CreateService(
+            (_, _) => Task.FromResult(Json(HttpStatusCode.OK, """{"url":"https://cdn.example.test/play.m3u8"}""")),
+            out _,
+            connection: connection);
+
+        // Act
+        var response = await service.ResolveM3U8UrlAsync("https://streams.example.test/play-match");
+
+        // Assert
+        Assert.Equal("https://cdn.example.test/play.m3u8", response?.Url);
+        Assert.Equal(wantsVpn, response?.ResolvedUnderVpn);
+    }
+
+    [Fact]
+    public async Task HarvestStartedWithVpnOn_InFlightWaiterIsNotHandedChips_WhenTheRouteFlips()
+    {
+        // Arrange - the first POST /mp lists its chip and then stalls on the wire. The route flips
+        // while a waiter is parked on that harvest; the second POST answers under the new route.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var stalled = new Pipe();
+        var posted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var service = CreateService(
+            async (_, _) =>
+            {
+                if (Interlocked.Increment(ref calls) > 1)
+                    return Ndjson(HttpStatusCode.OK,
+                        """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""",
+                        """{"type":"chip","label":"Chip A","url":"https://cdn.example.test/direct.m3u8"}""",
+                        """{"type":"done"}""");
+
+                await WriteLineAsync(stalled.Writer,
+                    """{"type":"chips","streams":["Chip A"],"selectedStream":"Chip A"}""");
+                posted.TrySetResult();
+                return StreamedNdjson(stalled.Reader);
+            },
+            out var counts,
+            connection: connection);
+        var waiter = ResolveMp(service, chip: "Chip A");
+        await posted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Act
+        connection.WantsVpn = false;
+        var answer = await waiter.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert - the VPN-route chip is never handed over; the call POSTed again under direct.
+        Assert.Equal("https://cdn.example.test/direct.m3u8", answer?.Url);
+        Assert.Equal(2, counts.Mp);
+    }
+
+    [Fact]
+    public async Task WaitForV2HarvestChangeAsync_WakesWhenTheVpnRouteFlips()
+    {
+        // Arrange - a running harvest that has said nothing yet.
+        var connection = _fixture.Create<LocalServiceConnection>();
+        connection.WantsVpn = true;
+        var stalled = new Pipe();
+        var posted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = CreateService(
+            (_, _) =>
+            {
+                posted.TrySetResult();
+                return Task.FromResult(StreamedNdjson(stalled.Reader));
+            },
+            out _,
+            connection: connection);
+        _ = ResolveMp(service);
+        await posted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var changed = service.WaitForV2HarvestChangeAsync(CancellationToken.None);
+
+        // Act
+        connection.WantsVpn = false;
+
+        // Assert - the change wait wakes on the flip alone; no chip has arrived.
+        await changed.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private static Task<M3U8Response?> ResolveMp(LocalLanPlayService service, string page = Page, string? chip = null)
         => service.ResolveM3U8UrlAsync(page, playerStreamName: chip, resolutionStrategy: "v2", source: "mp", CancellationToken.None);
 
@@ -247,17 +463,19 @@ public class LocalLanPlayServiceMpInfrastructureTests
     private static LocalLanPlayService CreateService(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> work,
         out Counts counts,
-        bool healthAnswers = true)
+        bool healthAnswers = true,
+        LocalServiceConnection? connection = null)
     {
         counts = new Counts();
-        return CreateService(work, counts, healthAnswers);
+        return CreateService(work, counts, healthAnswers, connection: connection);
     }
 
     private static LocalLanPlayService CreateService(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> work,
         Counts c,
         bool healthAnswers = true,
-        MpHarvestHub? hub = null)
+        V2HarvestHub? hub = null,
+        LocalServiceConnection? connection = null)
     {
         var service = new LocalLanPlayService(
             new HttpClient(new ScriptHandler((request, ct) =>
@@ -283,6 +501,7 @@ public class LocalLanPlayServiceMpInfrastructureTests
             }),
             Array.Empty<IPlaybackTransportPlugin>(),
             NullLogger<LocalLanPlayService>.Instance,
+            connection: connection,
             mpHub: hub);
         service.DiscoverOverrideForTests = _ => Task.FromResult<string?>(null);
         service.DelayAsync = (_, _) => Task.CompletedTask;
@@ -290,11 +509,25 @@ public class LocalLanPlayServiceMpInfrastructureTests
         return service;
     }
 
+    private static async Task WriteLineAsync(PipeWriter writer, string line)
+    {
+        await writer.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"));
+    }
+
+    private static HttpResponseMessage StreamedNdjson(PipeReader reader) =>
+        new(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(reader.AsStream())
+            {
+                Headers = { ContentType = MediaTypeHeaderValue.Parse(V2Ndjson.ContentType) },
+            },
+        };
+
     private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
     private static HttpResponseMessage Ndjson(HttpStatusCode status, params string[] lines) =>
-        new(status) { Content = new StringContent(string.Join("\n", lines) + "\n", Encoding.UTF8, MpNdjson.ContentType) };
+        new(status) { Content = new StringContent(string.Join("\n", lines) + "\n", Encoding.UTF8, V2Ndjson.ContentType) };
 
     private sealed class ScriptHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> next) : HttpMessageHandler
     {

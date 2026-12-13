@@ -135,4 +135,6 @@
 		      Command="USER_SECRETS_ID='$(UserSecretsId)' bash &quot;$(_PatchScriptSh)&quot; &quot;$(SourceAppSettingsPath)&quot;" />
 	</Target>
 
+	<Import Project="..\Directory.WireProxy.targets" />
+
 </Project>

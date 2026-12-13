@@ -49,10 +49,12 @@ public class LocalLanPlayService(
     IOptions<APISettings>? apiSettings = null,
     SelectionState? selectionState = null,
     IStreamHealthClientEnvironment? clientEnvironment = null,
-    MpHarvestHub? mpHub = null) : ILocalLanPlayService, IMpHarvestProbe
+    V2HarvestHub? mpHub = null,
+    ILocalServiceTrust? localServiceTrust = null,
+    ILocalServiceAnnouncementSource? announcements = null) : ILocalLanPlayService, IV2HarvestProbe
 {
-    /// <summary>Shared <c>/mp</c> lane state (<see cref="MpHarvestHub"/>): one per app, not per instance.</summary>
-    private readonly MpHarvestHub _mp = mpHub ?? new MpHarvestHub();
+    /// <summary>Shared <c>/mp</c> lane state (<see cref="V2HarvestHub"/>): one per app, not per instance.</summary>
+    private readonly V2HarvestHub _mp = mpHub ?? new V2HarvestHub();
 
     private static readonly TimeSpan DiscoveryTimeout = TimeSpan.FromMilliseconds(1200);
     private static readonly TimeSpan DiscoveryCacheTtl = TimeSpan.FromSeconds(120);
@@ -101,6 +103,29 @@ public class LocalLanPlayService(
 
     internal LocalServiceEndpointCache EndpointsForTests => _endpoints;
 
+    /// <summary>Test seam for the credential-free TLS handshake used to learn the certificate.</summary>
+    internal LocalServiceEndpointPolicy.CertificateProbe ProbeCertificate { get; set; } =
+        (host, port, cancellationToken) => LocalServiceTls.ProbeCertificateAsync(
+            host,
+            port,
+            ex => logger.LogWarning(
+                "[LocalLanPlay] TLS handshake with {Host}:{Port} failed: {Error}",
+                host,
+                port,
+                DescribeProbeFailure(ex)),
+            cancellationToken);
+
+    internal static string DescribeProbeFailure(Exception ex)
+    {
+        var parts = new List<string>();
+        for (var current = ex; current is not null && parts.Count < 5; current = current.InnerException)
+        {
+            parts.Add(current.GetType().Name + ": " + current.Message);
+        }
+
+        return string.Join(" -> ", parts);
+    }
+
     /// <summary>Test seam for the discovery retry waits.</summary>
     internal Func<TimeSpan, CancellationToken, Task> DelayAsync { get; set; } = Task.Delay;
 
@@ -115,11 +140,12 @@ public class LocalLanPlayService(
     /// Test seam so a failed /play can invalidate discovery without a real UDP probe.
     /// </summary>
     internal Func<CancellationToken, Task<string?>>? DiscoverOverrideForTests { get; set; }
+    private long _trustResetsSeen = localServiceTrust?.ResetCount ?? 0;
     private string[] _cachedCapabilities = [];
     private DateTimeOffset _capabilitiesCachedAt = DateTimeOffset.MinValue;
     private string? _cachedServiceVersion;
     private object _mpHarvestGate => _mp.Gate;
-    private MpHarvestSession? _mpHarvest { get => _mp.Harvest; set => _mp.Harvest = value; }
+    private V2HarvestSession? _mpHarvest { get => _mp.Harvest; set => _mp.Harvest = value; }
     private string? _mpHarvestPage { get => _mp.Page; set => _mp.Page = value; }
     private TaskCompletionSource _mpHarvestStarted { get => _mp.Started; set => _mp.Started = value; }
 
@@ -130,8 +156,8 @@ public class LocalLanPlayService(
     private CancellationTokenSource? _mpHarvestCts { get => _mp.Cts; set => _mp.Cts = value; }
 
     /// <summary>
-    /// Who still wants each MP page: <see cref="CallMpEndpointAsync"/> callers while they
-    /// wait, and resolver runs (<see cref="WantMpPage"/>) until they end. Guarded by
+    /// Who still wants each MP page: <see cref="CallV2EndpointAsync"/> callers while they
+    /// wait, and resolver runs (<see cref="WantV2Page"/>) until they end. Guarded by
     /// <see cref="_mpHarvestGate"/>.
     /// </summary>
     private Dictionary<string, int> _mpWants => _mp.Wants;
@@ -145,22 +171,22 @@ public class LocalLanPlayService(
     /// </summary>
     private SemaphoreSlim _mpPostGate => _mp.PostGate;
 
-    /// <summary>Test seam: clock for the <c>/mp</c> harvest (seed deadline, our harvest timeout).</summary>
+    /// <summary>Test seam: clock for the <c>/v2</c> harvest (seed deadline, our harvest timeout).</summary>
     internal TimeProvider Time { get; set; } = TimeProvider.System;
 
     /// <summary>
-    /// After <c>/mp rejected: V2/MP scrape disabled</c>, MP rows on that
+    /// After <c>/v2 rejected: V2/MP scrape disabled</c>, MP rows on that
     /// service are answered from memory for this long (no POST), as
-    /// <see cref="LocalServiceUnavailableReason.MpDisabled"/>. The client never
+    /// <see cref="LocalServiceUnavailableReason.V2Disabled"/>. The client never
     /// tries to switch V2/MP back on.
     /// </summary>
-    internal static readonly TimeSpan MpDisabledMemory = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan V2DisabledMemory = TimeSpan.FromSeconds(60);
 
     private readonly object _mpDisabledGate = new();
     private string? _mpDisabledBaseUrl;
     private DateTimeOffset _mpDisabledAt;
 
-    /// <summary>Test seam: clock for <see cref="MpDisabledMemory"/>.</summary>
+    /// <summary>Test seam: clock for <see cref="V2DisabledMemory"/>.</summary>
     internal Func<DateTimeOffset> Clock { get; set; } = static () => DateTimeOffset.UtcNow;
 
     public HttpStatusCode? LastHealthStatus { get; private set; }
@@ -276,9 +302,7 @@ public class LocalLanPlayService(
     /// </summary>
     private async Task<string?> ProbeForMovedServiceAsync(string currentBaseUrl, CancellationToken cancellationToken)
     {
-        var discovered = DiscoverOverrideForTests is { } discover
-            ? await discover(cancellationToken).ConfigureAwait(false)
-            : await DiscoverViaUdpAsync(cancellationToken).ConfigureAwait(false);
+        var discovered = await DiscoverAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(discovered))
             return null;
 
@@ -435,7 +459,7 @@ public class LocalLanPlayService(
         await RefreshCapabilitiesIfNeededAsync(cancellationToken);
         // Catalog resolutionStrategy/source + transport plugins choose /mp vs /play — never URL host sniffing.
         // Playlist CTU rewrite stays on LocalService (/mp); client has no playlist body on this path.
-        var useMp = ShouldUseMpEndpoint(resolutionStrategy, source, _cachedCapabilities);
+        var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, _cachedCapabilities);
         var effectiveStreamName = SupportsPlayStreamQuery(_cachedCapabilities)
             ? playerStreamName
             : null;
@@ -451,13 +475,13 @@ public class LocalLanPlayService(
         // time; every dead stream then caused a re-discovery
         // (16:51:43-16:53:03 UK time on 31 Oct 2026) and a double /play
         // (techydeals at 16:49:54 and 16:50:14).
-        // /mp has its own lane (docs/PROBE_SCHEDULING_RULES.md rules 2-5): a new
+        // /v2 has its own lane (docs/PROBE_SCHEDULING_RULES.md rules 2-5): a new
         // harvest takes a /play slot only until LocalService lists the page's chips,
         // then two FB probes run beside the background harvest. _mpPostGate keeps
-        // /mp single-flight for the whole harvest.
+        // /v2 single-flight for the whole harvest.
         if (useMp)
         {
-            return await CallMpEndpointAsync(baseUrl, streamUrl, playerStreamName, cancellationToken);
+            return await CallV2EndpointAsync(baseUrl, streamUrl, playerStreamName, cancellationToken);
         }
 
         // One slot per browser /play. A startup race holds both slots; other
@@ -474,10 +498,11 @@ public class LocalLanPlayService(
     }
 
     /// <inheritdoc />
-    public bool IsMpChipReady(string pageUrl, string? chip)
+    public bool IsV2ChipReady(string pageUrl, string? chip)
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest
                    && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                    && harvest.IsChipReady(chip);
@@ -485,10 +510,11 @@ public class LocalLanPlayService(
     }
 
     /// <inheritdoc />
-    public bool RetryEarlyMpChip(string pageUrl, string? chip)
+    public bool RetryEarlyV2Chip(string pageUrl, string? chip)
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest
                    && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                    && harvest.RetryEarlyChip(chip, EarlyChipRetryDelay);
@@ -496,10 +522,11 @@ public class LocalLanPlayService(
     }
 
     /// <inheritdoc />
-    public string? MpChipHandover(string pageUrl, string? chip)
+    public string? V2ChipHandover(string pageUrl, string? chip)
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                 ? harvest.HandoverOf(chip)
                 : null;
@@ -507,10 +534,11 @@ public class LocalLanPlayService(
     }
 
     /// <inheritdoc />
-    public IReadOnlyList<string> ListedMpChips(string pageUrl)
+    public IReadOnlyList<string> ListedV2Chips(string pageUrl)
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
                 ? harvest.Streams
                 : [];
@@ -522,6 +550,7 @@ public class LocalLanPlayService(
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             // A chip waiting for its early-chip retry (rule 7) would only wait in the lane.
             if (_mpHarvest is { } retrying && retrying.CanReuseFor(_mpHarvestPage, pageUrl) && retrying.IsRetryWaiting(chip))
                 return false;
@@ -539,13 +568,13 @@ public class LocalLanPlayService(
     }
 
     /// <inheritdoc />
-    public IDisposable WantMpPage(string pageUrl, CancellationToken runToken)
+    public IDisposable WantV2Page(string pageUrl, CancellationToken runToken)
     {
-        AddMpWant(pageUrl);
-        return new MpWant(this, pageUrl, runToken);
+        AddV2Want(pageUrl);
+        return new V2Want(this, pageUrl, runToken);
     }
 
-    private void AddMpWant(string pageUrl)
+    private void AddV2Want(string pageUrl)
     {
         lock (_mpHarvestGate)
             _mpWants[pageUrl] = _mpWants.TryGetValue(pageUrl, out var n) ? n + 1 : 1;
@@ -554,10 +583,10 @@ public class LocalLanPlayService(
     /// <summary>
     /// One caller or run no longer wants <paramref name="pageUrl"/>. When the last one
     /// went away because it was cancelled, the page's running harvest is cancelled so
-    /// LocalService's single <c>/mp</c> (and <see cref="_mpPostGate"/>) is free for the
+    /// LocalService's single <c>/v2</c> (and <see cref="_mpPostGate"/>) is free for the
     /// next page. A caller that finished normally leaves the harvest running, as before.
     /// </summary>
-    private void ReleaseMpWant(string pageUrl, bool cancelled)
+    private void ReleaseV2Want(string pageUrl, bool cancelled)
     {
         CancellationTokenSource? cancel = null;
         lock (_mpHarvestGate)
@@ -591,29 +620,36 @@ public class LocalLanPlayService(
         }
     }
 
-    private sealed class MpWant(LocalLanPlayService owner, string pageUrl, CancellationToken runToken) : IDisposable
+    private sealed class V2Want(LocalLanPlayService owner, string pageUrl, CancellationToken runToken) : IDisposable
     {
         private int _released;
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _released, 1) == 0)
-                owner.ReleaseMpWant(pageUrl, runToken.IsCancellationRequested);
+                owner.ReleaseV2Want(pageUrl, runToken.IsCancellationRequested);
         }
     }
 
     /// <inheritdoc />
-    public Task WaitForMpHarvestChangeAsync(CancellationToken cancellationToken)
+    public Task WaitForV2HarvestChangeAsync(CancellationToken cancellationToken)
     {
         Task changed;
+        Task routeChanged;
         lock (_mpHarvestGate)
         {
+            // Captured before the route check, so a flip after this point wakes the waiter.
+            routeChanged = RouteChangeOrNever();
+            // A flip that already happened retires the harvest; the caller wakes and asks again.
+            if (RetireHarvestIfRouteChangedLocked())
+                return Task.CompletedTask;
+
             changed = _mpHarvest is { } harvest
                 ? Task.WhenAny(harvest.Changed, _mpHarvestStarted.Task)
                 : _mpHarvestStarted.Task;
         }
 
-        return changed.WaitAsync(cancellationToken);
+        return Task.WhenAny(changed, routeChanged).WaitAsync(cancellationToken);
     }
 
     /// <summary>Test seam: mark a resolve key slow, as our own <c>/play</c> timeout does.</summary>
@@ -713,15 +749,15 @@ public class LocalLanPlayService(
 
         _usedRemote = true;
         logger.LogInformation("[LocalLanPlay] No LAN service; resolving {Url} via paired compute host", streamUrl);
-        var useMp = ShouldUseMpEndpoint(resolutionStrategy, source, ["play.stream", "mp", "mp.chrome"]);
+        var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, ["play.stream", "mp", "mp.chrome"]);
         return remoteCompute.ResolveAsync(useMp, streamUrl, playerStreamName, cancellationToken);
     }
 
     /// <summary>
     /// Prefer matching <see cref="IPlaybackTransportPlugin"/> endpoint; require <c>mp.chrome</c>
-    /// when the plugin (or fallback) selects <c>mp</c>.
+    /// when the plugin selects <c>mp</c>.
     /// </summary>
-    private bool ShouldUseMpEndpoint(
+    private bool ShouldUseV2Endpoint(
         string? resolutionStrategy,
         string? source,
         IEnumerable<string> capabilities)
@@ -729,15 +765,16 @@ public class LocalLanPlayService(
         var plugin = transportPlugins.FirstOrDefault(p => p.Matches(resolutionStrategy, source));
         if (plugin is not null)
         {
-            var wantsMp = string.Equals(plugin.LocalServiceEndpoint, "mp", StringComparison.OrdinalIgnoreCase);
-            if (!wantsMp)
+            var wantsV2 = string.Equals(plugin.LocalServiceEndpoint, "mp", StringComparison.OrdinalIgnoreCase);
+            if (!wantsV2)
                 return false;
 
             return capabilities.Any(c =>
                 string.Equals(c, "mp.chrome", StringComparison.OrdinalIgnoreCase));
         }
 
-        return MpPageUrl.UseMpEndpoint(resolutionStrategy, source, capabilities);
+        return V2PageUrl.IsV2(resolutionStrategy, source)
+            && capabilities.Any(c => string.Equals(c, "mp.chrome", StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task RefreshCapabilitiesIfNeededAsync(CancellationToken cancellationToken)
@@ -917,50 +954,50 @@ public class LocalLanPlayService(
         }
     }
 
-    /// <summary>Our own cap on one /mp harvest (settable for tests).</summary>
-    internal TimeSpan MpHarvestTimeout { get; set; } = TimeSpan.FromSeconds(330);
+    /// <summary>Our own cap on one /v2 harvest (settable for tests).</summary>
+    internal TimeSpan V2HarvestTimeout { get; set; } = TimeSpan.FromSeconds(330);
 
-    private async Task<M3U8Response?> CallMpEndpointAsync(
+    private async Task<M3U8Response?> CallV2EndpointAsync(
         string baseUrl,
         string streamUrl,
         string? playerStreamName,
         CancellationToken cancellationToken)
     {
-        if (IsMpDisabledRemembered(baseUrl))
+        if (IsV2DisabledRemembered(baseUrl))
         {
-            throw MpDisabledException();
+            throw V2DisabledException();
         }
 
         // This caller wants the page while it waits. Its cancel cancels the harvest
         // only if nobody else (another caller, a resolver run) still wants it.
-        AddMpWant(streamUrl);
+        AddV2Want(streamUrl);
         try
         {
-            return await CallMpEndpointCoreAsync(baseUrl, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+            return await CallV2EndpointCoreAsync(baseUrl, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            ReleaseMpWant(streamUrl, cancellationToken.IsCancellationRequested);
+            ReleaseV2Want(streamUrl, cancellationToken.IsCancellationRequested);
         }
     }
 
-    private async Task<M3U8Response?> CallMpEndpointCoreAsync(
+    private async Task<M3U8Response?> CallV2EndpointCoreAsync(
         string baseUrl,
         string streamUrl,
         string? playerStreamName,
         CancellationToken cancellationToken)
     {
-        if (TryReuseMpHarvest(streamUrl) is { } running)
+        if (TryReuseV2Harvest(streamUrl) is { } running)
         {
-            return await HandOverAsync(running, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+            return await HandOverAsync(baseUrl, running, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
 
         // One POST /mp at LocalService at a time; the gate is released when that
-        // harvest ends (ReadMpHarvestAsync finally), not when its seed returns.
+        // harvest ends (ReadV2HarvestAsync finally), not when its seed returns.
         await _mpPostGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        var reused = TryReuseMpHarvest(streamUrl);
+        var reused = TryReuseV2Harvest(streamUrl);
         IDisposable? slot = null;
-        if (reused is null && !IsMpDisabledRemembered(baseUrl) && raceThrottle is not null)
+        if (reused is null && !IsV2DisabledRemembered(baseUrl) && raceThrottle is not null)
         {
             // Rule 2: a new harvest counts as a LocalService session until the page's
             // chips are listed (ReleaseSlotWhenListedAsync), so LocalService never runs
@@ -977,17 +1014,20 @@ public class LocalLanPlayService(
             }
         }
 
-        MpHarvestSession? harvest = null;
+        V2HarvestSession? harvest = null;
         CancellationTokenSource? harvestCts = null;
         TaskCompletionSource? started = null;
         lock (_mpHarvestGate)
         {
-            if (reused is null && !IsMpDisabledRemembered(baseUrl))
+            if (reused is null && !IsV2DisabledRemembered(baseUrl))
             {
                 // Rule 7: while a stream plays with no backup (BackupWanted), playlist-only
                 // chips are handed over at once instead of after ProbeReadyWait.
                 var throttle = raceThrottle;
-                harvest = new MpHarvestSession(Time, handOverPlaylistOnlyNow: () => throttle?.BackupWanted == true);
+                harvest = new V2HarvestSession(Time, handOverPlaylistOnlyNow: () => throttle?.BackupWanted == true)
+                {
+                    WantsVpn = CurrentWantsVpn,
+                };
                 harvestCts = new CancellationTokenSource();
                 _mpHarvest = harvest;
                 _mpHarvestPage = streamUrl;
@@ -1004,23 +1044,58 @@ public class LocalLanPlayService(
             slot?.Dispose();
             _mpPostGate.Release();
             if (reused is null)
-                throw MpDisabledException();
-            return await HandOverAsync(reused, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+                throw V2DisabledException();
+            return await HandOverAsync(baseUrl, reused, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
         }
 
         started!.TrySetResult();
-        _ = ReadMpHarvestAsync(baseUrl, streamUrl, playerStreamName, harvest, harvestCts!, slot);
-        return await HandOverAsync(harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
+        _ = ReadV2HarvestAsync(baseUrl, streamUrl, playerStreamName, harvest, harvestCts!, slot);
+        return await HandOverAsync(baseUrl, harvest, streamUrl, playerStreamName, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>A labeled wait on the harvest, logged as a <c>[probe-timing]</c> chip handover.</summary>
+    /// <summary>
+    /// A labeled wait on the harvest, logged as a <c>[probe-timing]</c> chip handover.
+    /// A page LocalService confirmed empty (<c>no-player</c>, no chips, no playlist) answers
+    /// with an empty response flagged <see cref="M3U8Response.ConfirmedEmpty"/> instead of a
+    /// bare <c>null</c>, so the resolver can tell it from a transient miss.
+    /// </summary>
     private async Task<M3U8Response?> HandOverAsync(
-        MpHarvestSession harvest,
+        string baseUrl,
+        V2HarvestSession harvest,
         string streamUrl,
         string? label,
         CancellationToken cancellationToken)
     {
-        var response = await harvest.WaitForAsync(label, cancellationToken).ConfigureAwait(false);
+        // A route flip wakes this waiter too: a harvest started under the other route is never handed
+        // over (its chips and playlists are bound to that route), so the call POSTs afresh instead.
+        M3U8Response? response;
+        try
+        {
+            if (IsStaleRoute(harvest))
+                return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+
+            var routeChanged = RouteChangeOrNever();
+            var waiting = harvest.WaitForAsync(label, cancellationToken);
+            await Task.WhenAny(waiting, routeChanged).ConfigureAwait(false);
+            if (IsStaleRoute(harvest))
+                return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+
+            response = await waiting.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && IsStaleRoute(harvest))
+        {
+            // The harvest was cancelled by the route retirement, not by the caller.
+            return await ReissueAfterRouteChangeAsync(baseUrl, harvest, streamUrl, label, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (response is null && harvest.IsConfirmedEmpty)
+        {
+            logger.LogInformation(
+                "[LocalLanPlay] {Page} is confirmed empty (reason {Reason}); no player and no chips",
+                ProbeTimingLog.Host(streamUrl), harvest.Reason);
+            return M3U8Response.ForConfirmedEmptyPage();
+        }
+
         if (!string.IsNullOrWhiteSpace(label) && response is not null)
         {
             Timing.Log(logger, "chip-handover",
@@ -1031,16 +1106,20 @@ public class LocalLanPlayService(
                 ("cdn", ProbeTimingLog.Host(response.Url)));
         }
 
+        // The playlist and its segment tokens belong to the route the harvest started under.
+        if (response is not null)
+            response.ResolvedUnderVpn = harvest.WantsVpn;
+
         return response;
     }
 
     /// <summary>
     /// Rule 2: give the harvest's throttle slot back once LocalService has listed the
     /// page's chips (or sent a chip, or the harvest ended), or when the seed gives up
-    /// after <see cref="MpHarvestSession.ProbeReadyWait"/>. The harvest carries on in
+    /// after <see cref="V2HarvestSession.ProbeReadyWait"/>. The harvest carries on in
     /// the background on <see cref="_mpPostGate"/> alone.
     /// </summary>
-    private async Task ReleaseSlotWhenListedAsync(MpHarvestSession harvest, IDisposable slot, string streamUrl)
+    private async Task ReleaseSlotWhenListedAsync(V2HarvestSession harvest, IDisposable slot, string streamUrl)
     {
         var reason = "listed";
         try
@@ -1059,7 +1138,7 @@ public class LocalLanPlayService(
     }
 
     /// <summary><c>[probe-timing]</c>: when the page listed its chips and when each chip line arrived.</summary>
-    private void LogHarvestLine(string streamUrl, MpPlayEvent ev)
+    private void LogHarvestLine(string streamUrl, V2PlayEvent ev)
     {
         if (ev.Type == "chips" && ev.Streams is { Count: > 0 } chips)
         {
@@ -1071,35 +1150,97 @@ public class LocalLanPlayService(
                 ("chip", (ev.SelectedStream ?? ev.Label)?.Trim()),
                 ("page", ProbeTimingLog.Host(streamUrl)),
                 ("playlist", !string.IsNullOrWhiteSpace(ev.Url)),
-                ("probe_ready", MpRewrittenSegment.HasProbeReady(ev.RewrittenSegments)));
+                ("probe_ready", V2RewrittenSegment.HasProbeReady(ev.RewrittenSegments)));
         }
     }
 
-    private MpHarvestSession? TryReuseMpHarvest(string streamUrl)
+    /// <summary>
+    /// Whether the connection currently routes LocalService through the VPN (the VPN header is
+    /// only sent when it does not, so no connection means the default: on).
+    /// </summary>
+    private bool CurrentWantsVpn => connection?.WantsVpn != false;
+
+    /// <summary>Never completes: the route signal when there is no connection (the route cannot change).</summary>
+    private static readonly Task NeverRouteChanges = new TaskCompletionSource().Task;
+
+    private Task RouteChangeOrNever() => connection?.RouteChanged ?? NeverRouteChanges;
+
+    /// <summary>
+    /// A harvest answers only for the route it started under: its segment tokens are bound to the
+    /// exit (the tunnel IP when the VPN was on), so a direct fetch of its chips gets 471. A retired
+    /// harvest, or one whose route no longer matches, must not answer anyone.
+    /// </summary>
+    private bool IsStaleRoute(V2HarvestSession harvest) =>
+        harvest.IsRetired || harvest.WantsVpn != CurrentWantsVpn;
+
+    /// <summary>
+    /// When the VPN route has changed since the harvest started, retire it (no stale chips,
+    /// playlists or replays are served) and let the next call POST afresh. Nothing is marked dead.
+    /// Caller holds the harvest gate. Returns true when a harvest was retired.
+    /// </summary>
+    private bool RetireHarvestIfRouteChangedLocked()
+    {
+        if (_mpHarvest is not { } harvest || harvest.WantsVpn == CurrentWantsVpn)
+            return false;
+
+        var cts = _mpHarvestCts;
+        logger.LogInformation(
+            "[LocalLanPlay] VPN route changed (was {Was}, now {Now}); dropping the harvest started under the old route",
+            harvest.WantsVpn ? "vpn" : "direct", CurrentWantsVpn ? "vpn" : "direct");
+        _mpHarvest = null;
+        _mpHarvestPage = null;
+        _mpHarvestCts = null;
+        harvest.Retire();
+        try { cts?.Cancel(); } catch (ObjectDisposedException) { }
+        return true;
+    }
+
+    /// <summary>
+    /// A waiter whose harvest went stale under a route flip asks again: the caller retires the
+    /// harvest (if it is still the current one) and runs the call afresh under the current route.
+    /// </summary>
+    private async Task<M3U8Response?> ReissueAfterRouteChangeAsync(
+        string baseUrl,
+        V2HarvestSession harvest,
+        string streamUrl,
+        string? label,
+        CancellationToken cancellationToken)
+    {
+        lock (_mpHarvestGate)
+            RetireHarvestIfRouteChangedLocked();
+        harvest.Retire();
+        logger.LogInformation(
+            "[LocalLanPlay] VPN route changed while waiting on {StreamUrl}; asking again under the current route",
+            ProbeTimingLog.Host(streamUrl));
+        return await CallV2EndpointCoreAsync(baseUrl, streamUrl, label, cancellationToken).ConfigureAwait(false);
+    }
+
+    private V2HarvestSession? TryReuseV2Harvest(string streamUrl)
     {
         lock (_mpHarvestGate)
         {
+            RetireHarvestIfRouteChangedLocked();
             return _mpHarvest?.CanReuseFor(_mpHarvestPage, streamUrl) == true ? _mpHarvest : null;
         }
     }
 
-    private async Task ReadMpHarvestAsync(
+    private async Task ReadV2HarvestAsync(
         string baseUrl,
         string streamUrl,
         string? playerStreamName,
-        MpHarvestSession harvest,
+        V2HarvestSession harvest,
         CancellationTokenSource harvestCts,
         IDisposable? slot)
     {
         var url = $"{baseUrl.TrimEnd('/')}/mp";
         // The harvest's own lifetime: cancelled only when nobody wants the page any
-        // more (ReleaseMpWant), never by one caller among several.
+        // more (ReleaseV2Want), never by one caller among several.
         var cancellationToken = harvestCts.Token;
         if (slot is not null)
             _ = ReleaseSlotWhenListedAsync(harvest, slot, streamUrl);
         try
         {
-            using var harvestTimeout = new CancellationTokenSource(MpHarvestTimeout, Time);
+            using var harvestTimeout = new CancellationTokenSource(V2HarvestTimeout, Time);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, harvestTimeout.Token);
 
             var payload = JsonSerializer.Serialize(new
@@ -1112,8 +1253,8 @@ public class LocalLanPlayService(
             using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
             ApplyDohHeaders(request);
             ApplyScrapeHealthHeaders(request);
-            request.Headers.TryAddWithoutValidation(MpNdjson.RequestHeaderName, "1");
-            request.Headers.Accept.ParseAdd(MpNdjson.ContentType);
+            request.Headers.TryAddWithoutValidation(V2Ndjson.RequestHeaderName, "1");
+            request.Headers.Accept.ParseAdd(V2Ndjson.ContentType);
             logger.LogInformation(
                 "[LocalLanPlay] Resolving MP stream via POST {Url}{StreamSuffix} (stream)",
                 url,
@@ -1147,13 +1288,13 @@ public class LocalLanPlayService(
             if ((int)response.StatusCode >= 500)
             {
                 var body = await ReadErrorBodyAsync(response, cts.Token).ConfigureAwait(false);
-                if (IsMpScrapeDisabled(body))
+                if (IsV2ScrapeDisabled(body))
                 {
-                    RememberMpDisabled(baseUrl);
+                    RememberV2Disabled(baseUrl);
                     logger.LogInformation(
                         "[LocalLanPlay] POST /mp rejected by {BaseUrl}: V2/MP scrape disabled. {StreamUrl} is unavailable here, not dead (deferred, not reported)",
                         baseUrl, streamUrl);
-                    harvest.Fail(MpDisabledException());
+                    harvest.Fail(V2DisabledException());
                 }
                 else
                 {
@@ -1174,7 +1315,7 @@ public class LocalLanPlayService(
                 return;
             }
 
-            if (!MpNdjson.IsNdjson(response.Content.Headers.ContentType?.MediaType))
+            if (!V2Ndjson.IsNdjson(response.Content.Headers.ContentType?.MediaType))
             {
                 var json = await response.Content.ReadAsStringAsync(cts.Token);
                 M3U8Response? result = null;
@@ -1204,9 +1345,9 @@ public class LocalLanPlayService(
             }
 
             await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
-            await foreach (var line in MpNdjson.ReadLinesAsync(stream, cts.Token))
+            await foreach (var line in V2Ndjson.ReadLinesAsync(stream, cts.Token))
             {
-                var ev = MpNdjson.ParseLine(line);
+                var ev = V2Ndjson.ParseLine(line);
                 if (ev is not null)
                 {
                     harvest.Apply(ev);
@@ -1234,7 +1375,7 @@ public class LocalLanPlayService(
         }
         catch (Exception ex) when (ex is OperationCanceledException)
         {
-            // Our MpHarvestTimeout, not the caller. Chrome may still be soaking:
+            // Our V2HarvestTimeout, not the caller. Chrome may still be soaking:
             // that proves nothing about the stream.
             var alive = false;
             try
@@ -1253,12 +1394,12 @@ public class LocalLanPlayService(
 
             logger.LogInformation(
                 "[LocalLanPlay] POST /mp for {StreamUrl} exceeded our {Timeout}s timeout (service alive: {Alive}); deferring, not failing",
-                streamUrl, MpHarvestTimeout.TotalSeconds, alive);
+                streamUrl, V2HarvestTimeout.TotalSeconds, alive);
             harvest.Fail(new LocalServiceUnavailableException(
                 alive || LastHealthStatus is not null
                     ? LocalServiceUnavailableReason.CallTimeout
                     : LocalServiceUnavailableReason.ConnectionFailed,
-                $"POST /mp exceeded {MpHarvestTimeout.TotalSeconds:F0}s", ex));
+                $"POST /mp exceeded {V2HarvestTimeout.TotalSeconds:F0}s", ex));
         }
         catch (Exception ex) when (IsConnectionFailure(ex))
         {
@@ -1280,7 +1421,7 @@ public class LocalLanPlayService(
         finally
         {
             // Every path above ends the harvest; make sure, then free the slot (if the
-            // chip list never came) and the /mp lane.
+            // chip list never came) and the /v2 lane.
             if (!harvest.IsCompleted)
                 harvest.Complete(failed: true);
             slot?.Dispose();
@@ -1311,16 +1452,16 @@ public class LocalLanPlayService(
 
     /// <summary>
     /// LocalService answers <c>503 {"error":"V2/MP scrape disabled on this local service"}</c>
-    /// when its MP gate is off (log line: <c>/mp rejected: V2/MP scrape disabled</c>).
+    /// when its MP gate is off (log line: <c>/v2 rejected: V2/MP scrape disabled</c>).
     /// </summary>
-    internal static bool IsMpScrapeDisabled(string? body) =>
+    internal static bool IsV2ScrapeDisabled(string? body) =>
         !string.IsNullOrEmpty(body)
         && body.Contains("scrape disabled", StringComparison.OrdinalIgnoreCase);
 
-    private static LocalServiceUnavailableException MpDisabledException() =>
-        new(LocalServiceUnavailableReason.MpDisabled, "V2/MP scrape disabled on the local service");
+    private static LocalServiceUnavailableException V2DisabledException() =>
+        new(LocalServiceUnavailableReason.V2Disabled, "V2/MP scrape disabled on the local service");
 
-    private void RememberMpDisabled(string baseUrl)
+    private void RememberV2Disabled(string baseUrl)
     {
         lock (_mpDisabledGate)
         {
@@ -1329,14 +1470,14 @@ public class LocalLanPlayService(
         }
     }
 
-    private bool IsMpDisabledRemembered(string baseUrl)
+    private bool IsV2DisabledRemembered(string baseUrl)
     {
         lock (_mpDisabledGate)
         {
             if (_mpDisabledBaseUrl is null)
                 return false;
             if (!string.Equals(_mpDisabledBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase)
-                || Clock() - _mpDisabledAt >= MpDisabledMemory)
+                || Clock() - _mpDisabledAt >= V2DisabledMemory)
             {
                 _mpDisabledBaseUrl = null;
                 return false;
@@ -1370,6 +1511,8 @@ public class LocalLanPlayService(
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             ApplyDohHeaders(request);
             ApplyScrapeHealthHeaders(request);
+            // The route this call goes out under (the VPN header is set from it above).
+            var routeWantsVpn = CurrentWantsVpn;
             var response = await httpClient.SendAsync(request, cts.Token);
             RecordServiceResponded();
             _slowStreams.TryRemove(resolveKey, out _);
@@ -1410,8 +1553,8 @@ public class LocalLanPlayService(
                 else
                 {
                     logger.LogWarning(
-                        "[LocalLanPlay] GET /play returned {StatusCode} for {StreamUrl}: {Body}",
-                        response.StatusCode, streamUrl, json);
+                        "[LocalLanPlay] GET /play returned {StatusCode} for {StreamUrl}: {Failure}",
+                        response.StatusCode, streamUrl, LocalServicePlayFailure.Describe(json));
                 }
 
                 return null;
@@ -1437,6 +1580,7 @@ public class LocalLanPlayService(
                 return null;
             }
 
+            result.ResolvedUnderVpn = routeWantsVpn;
             logger.LogInformation("[LocalLanPlay] Resolved m3u8 via local service for {StreamUrl}", streamUrl);
             return result;
         }
@@ -1529,6 +1673,9 @@ public class LocalLanPlayService(
         if (!string.IsNullOrWhiteSpace(connection?.Id))
             request.Headers.TryAddWithoutValidation(LocalServiceConnection.HeaderName, connection.Id);
 
+        if (connection is { WantsVpn: false })
+            request.Headers.TryAddWithoutValidation(LocalServiceConnection.VpnHeaderName, "0");
+
         if (dnsPreferences is null)
             return;
 
@@ -1591,9 +1738,40 @@ public class LocalLanPlayService(
     {
         for (var attempt = 0; ; attempt++)
         {
+            if (localServiceTrust is { } resetTrust)
+            {
+                var resets = resetTrust.ResetCount;
+                if (Interlocked.Exchange(ref _trustResetsSeen, resets) != resets)
+                {
+                    // The user reset trust: whatever endpoint was learned before must be learned afresh.
+                    InvalidateDiscoveryCache();
+                }
+            }
+
             var url = await LookupServiceBaseUrlOnceAsync(cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(url)
+                && localServiceTrust is not null
+                && url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                // New clients (which always have a trust service) are HTTPS-only: never
+                // hand out a cleartext LocalService URL, even before a pin and even if
+                // one was cached. Tests that do not wire trust may still use HTTP hosts.
+                localServiceTrust.NoteRefusal(LocalServiceTls.HttpOnlyMessage);
+                InvalidateDiscoveryCache();
+                url = null;
+            }
+
             if (!string.IsNullOrWhiteSpace(url) || attempt >= DiscoveryRetryDelays.Length)
+            {
+                if (!string.IsNullOrWhiteSpace(url)
+                    && localServiceTrust is { } known
+                    && Uri.TryCreate(url, UriKind.Absolute, out var chosen))
+                {
+                    known.RememberHost(chosen.Host);
+                }
+
                 return url;
+            }
 
             logger.LogInformation("[LocalLanPlay] Discovery attempt {Attempt} found no local service; retrying in {Delay}s",
                 attempt + 1, DiscoveryRetryDelays[attempt].TotalSeconds);
@@ -1604,10 +1782,7 @@ public class LocalLanPlayService(
     private async Task<string?> LookupServiceBaseUrlOnceAsync(CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
-        var lookup = _endpoints.LookupOrJoin(now, cancellationToken, ct =>
-            DiscoverOverrideForTests is { } discover
-                ? discover(ct)
-                : DiscoverViaUdpAsync(ct));
+        var lookup = _endpoints.LookupOrJoin(now, cancellationToken, DiscoverAsync);
         switch (lookup.Kind)
         {
             case EndpointLookupKind.Cached:
@@ -1633,6 +1808,111 @@ public class LocalLanPlayService(
 
                 return discovered;
         }
+    }
+
+    private Task<string?> DiscoverAsync(CancellationToken cancellationToken) =>
+        DiscoverOverrideForTests is { } discover
+            ? discover(cancellationToken)
+            : announcements is not null
+                ? DiscoverViaAnnouncementsAsync(announcements, cancellationToken)
+                : DiscoverViaUdpAsync(cancellationToken);
+
+    /// <summary>
+    /// Discovery through an injected announcement source (headless hosts and conformance runs).
+    /// Each announcement goes through the same endpoint and pin policy as a UDP reply.
+    /// </summary>
+    private async Task<string?> DiscoverViaAnnouncementsAsync(ILocalServiceAnnouncementSource source, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<LocalServiceAnnouncement> received;
+        try
+        {
+            received = await source.ReceiveAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "[LocalLanPlay] Announcement source failed");
+            return null;
+        }
+
+        foreach (var announcement in received)
+        {
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(announcement.Json);
+            }
+            catch (JsonException)
+            {
+                logger.LogDebug("[LocalLanPlay] Ignored announcement with invalid JSON from {Host}", announcement.Host);
+                continue;
+            }
+
+            using (doc)
+            {
+                var url = await ChooseFromAnnouncementAsync(announcement.Host, doc.RootElement, cancellationToken).ConfigureAwait(false);
+                if (url is not null)
+                {
+                    return url;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The endpoint a discovery reply leads to, through the endpoint and pin policy, or null
+    /// when the reply is not usable. Records the reply's capabilities when it is.
+    /// </summary>
+    private async Task<string?> ChooseFromAnnouncementAsync(string host, JsonElement root, CancellationToken cancellationToken)
+    {
+        if (!root.TryGetProperty("type", out var typeElement) ||
+            !string.Equals(typeElement.GetString(), DiscoveryProtocol.ResponseType, StringComparison.Ordinal))
+        {
+            logger.LogDebug("[LocalLanPlay] Ignored discovery response with unexpected type from {Host}", host);
+            return null;
+        }
+
+        if (!root.TryGetProperty("httpPort", out var portElement) || !portElement.TryGetInt32(out var httpPort) ||
+            httpPort <= 0)
+        {
+            logger.LogDebug("[LocalLanPlay] Ignored discovery response without valid httpPort from {Host}", host);
+            return null;
+        }
+
+        var httpsPort = root.TryGetProperty("httpsPort", out var httpsElement)
+            && httpsElement.ValueKind == JsonValueKind.Number
+            && httpsElement.TryGetInt32(out var parsedHttpsPort)
+            && parsedHttpsPort is > 0 and <= 65535
+                ? parsedHttpsPort
+                : 0;
+        var advertisedSha = root.TryGetProperty("certSha256", out var shaElement)
+            && shaElement.ValueKind == JsonValueKind.String
+                ? shaElement.GetString()
+                : null;
+        var instanceId = root.TryGetProperty("instanceId", out var instanceElement)
+            && instanceElement.ValueKind == JsonValueKind.String
+                ? instanceElement.GetString()
+                : null;
+        var discoveredUrl = await LocalServiceEndpointPolicy.ChooseAsync(
+            host,
+            httpPort,
+            httpsPort,
+            advertisedSha,
+            instanceId,
+            localServiceTrust,
+            ProbeCertificate,
+            logger,
+            cancellationToken).ConfigureAwait(false);
+        if (discoveredUrl is null)
+        {
+            return null;
+        }
+
+        ApplyHealthPayload(root);
+        _capabilitiesCachedAt = DateTimeOffset.UtcNow;
+        logger.LogInformation("[LocalLanPlay] Successfully discovered local service endpoint: {Endpoint}", discoveredUrl);
+        return discoveredUrl;
     }
 
     private async Task<string?> DiscoverViaUdpAsync(CancellationToken cancellationToken)
@@ -1691,30 +1971,12 @@ public class LocalLanPlayService(
 
                 var text = Encoding.UTF8.GetString(received.Buffer);
                 using var doc = JsonDocument.Parse(text);
-                var root = doc.RootElement;
-
-                if (!root.TryGetProperty("type", out var typeElement) ||
-                    !string.Equals(typeElement.GetString(), DiscoveryProtocol.ResponseType, StringComparison.Ordinal))
+                var discoveredUrl = await ChooseFromAnnouncementAsync(
+                    received.RemoteEndPoint.Address.ToString(), doc.RootElement, cancellationToken).ConfigureAwait(false);
+                if (discoveredUrl is not null)
                 {
-                    logger.LogDebug("[LocalLanPlay] Ignored UDP discovery response with unexpected type from {Endpoint}",
-                        received.RemoteEndPoint);
-                    continue;
+                    return discoveredUrl;
                 }
-
-                if (!root.TryGetProperty("httpPort", out var portElement) || !portElement.TryGetInt32(out var httpPort) ||
-                    httpPort <= 0)
-                {
-                    logger.LogDebug("[LocalLanPlay] Ignored UDP discovery response without valid httpPort from {Endpoint}",
-                        received.RemoteEndPoint);
-                    continue;
-                }
-
-                var host = received.RemoteEndPoint.Address.ToString();
-                var discoveredUrl = $"http://{host}:{httpPort}";
-                ApplyHealthPayload(root);
-                _capabilitiesCachedAt = DateTimeOffset.UtcNow;
-                logger.LogInformation("[LocalLanPlay] Successfully discovered local service endpoint: {Endpoint}", discoveredUrl);
-                return discoveredUrl;
             }
 
             logger.LogInformation("[LocalLanPlay] UDP discovery timed out after {Timeout}ms across ports {Ports}. " +

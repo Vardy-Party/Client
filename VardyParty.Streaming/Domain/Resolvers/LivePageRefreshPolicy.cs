@@ -75,23 +75,18 @@ public static class LivePageRefreshPolicy
     /// they are no longer healthy, and switching then passes over them.
     /// <paramref name="waitingOnCdnRecheck"/> pages are left to the CDN back-off
     /// (rule 13) and are not asked on this pass.
+    /// <paramref name="confirmedEmptyPages"/> are pages LocalService loaded cleanly and
+    /// found with no player and no chips (<c>/mp</c> reason <c>no-player</c>). That is a
+    /// verdict on the page, so they are not asked again this session; a transient failure
+    /// (CDN unreachable, 5xx, timeout) is never in this set and keeps being asked.
     /// </summary>
     public static IReadOnlyList<StreamModel> PagesToAskAgain(
         IEnumerable<StreamModel> catalogRows,
-        IEnumerable<StreamModel>? waitingOnCdnRecheck = null)
+        IEnumerable<StreamModel>? waitingOnCdnRecheck = null,
+        IEnumerable<StreamModel>? confirmedEmptyPages = null)
     {
-        HashSet<string>? waiting = null;
-        if (waitingOnCdnRecheck != null)
-        {
-            waiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var row in waitingOnCdnRecheck)
-            {
-                if (string.IsNullOrWhiteSpace(row.Url))
-                    continue;
-
-                waiting.Add(StreamHealthIdentity.NormalizeStreamUrl(row.Url));
-            }
-        }
+        var waiting = NormalizedPageKeys(waitingOnCdnRecheck);
+        var confirmedEmpty = NormalizedPageKeys(confirmedEmptyPages);
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var mpFirst = new List<StreamModel>();
@@ -108,6 +103,9 @@ public static class LivePageRefreshPolicy
             if (waiting != null && waiting.Contains(key))
                 continue;
 
+            if (confirmedEmpty != null && confirmedEmpty.Contains(key))
+                continue;
+
             var copy = CopyForLocalAsk(row);
             // Viewer-first: re-ask v2/MP seeds before FB so a page that just came
             // online is not stuck behind dozens of dead FB rows in catalog order.
@@ -122,6 +120,24 @@ public static class LivePageRefreshPolicy
 
         mpFirst.AddRange(fbRest);
         return mpFirst;
+    }
+
+    /// <summary>Normalized page URLs of <paramref name="rows"/>, or null when there are none to compare against.</summary>
+    private static HashSet<string>? NormalizedPageKeys(IEnumerable<StreamModel>? rows)
+    {
+        if (rows == null)
+            return null;
+
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows)
+        {
+            if (string.IsNullOrWhiteSpace(row.Url))
+                continue;
+
+            keys.Add(StreamHealthIdentity.NormalizeStreamUrl(row.Url));
+        }
+
+        return keys;
     }
 
     /// <summary>

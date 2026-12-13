@@ -102,7 +102,7 @@ namespace VardyParty.Platforms.Android
             {
                 try
                 {
-                    Toast.MakeText(this, message, ToastLength.Short)?.Show();
+                    ShowSystemToast(message);
                 }
                 catch (Exception ex) { LogIgnored("Toast.SwitchStatus", ex); }
             });
@@ -117,7 +117,7 @@ namespace VardyParty.Platforms.Android
                     : (_switching?.GetHealthyStreams().Count ?? 0) > 1
                         ? PlaybackPolicy.NoOtherWorkingStreamText
                         : "No other stream yet";
-                Toast.MakeText(this, message, ToastLength.Short)?.Show();
+                ShowSystemToast(message);
             }
             catch (Exception ex) { LogIgnored("Toast.SwitchFeedback", ex); }
         }

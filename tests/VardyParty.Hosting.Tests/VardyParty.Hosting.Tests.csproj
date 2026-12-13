@@ -1,5 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <!-- FakeTimeProvider for the VPN diagnostics budget tests. -->
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="9.9.0" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\VardyParty.Auth\VardyParty.Auth.csproj" />
     <ProjectReference Include="..\..\VardyParty.Hosting\VardyParty.Hosting.csproj" />
     <ProjectReference Include="..\..\VardyParty.Kernel\VardyParty.Kernel.csproj" />

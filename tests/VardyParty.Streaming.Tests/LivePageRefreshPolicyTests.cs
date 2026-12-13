@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using VardyParty.Kernel;
 using Xunit;
 using StreamModel = VardyParty.Kernel.Stream;
@@ -262,6 +263,68 @@ public class LivePageRefreshPolicyTests
         // Assert — the playable page is asked again; the CDN-unreachable page stays on its back-off.
         var only = Assert.Single(pages);
         Assert.Equal("https://fb.example/live", only.Url);
+    }
+
+    [Fact]
+    public void PagesToAskAgain_LeavesAConfirmedEmptyPage_AndStillAsksTheOthers()
+    {
+        // Arrange — LocalService loaded the first MP page cleanly and found no player and no chips.
+        var empty = Page("https://mp.example/empty", source: "mp", status: "ready", channel: "");
+        var other = Page("https://mp.example/other", source: "mp", status: "ready", channel: "");
+        var fb = Page("https://fb.example/live", source: "fb", status: "ready", channel: "North");
+
+        // Act
+        var pages = LivePageRefreshPolicy.PagesToAskAgain([empty, other, fb], confirmedEmptyPages: [empty]);
+
+        // Assert — the confirmed-empty page is never asked again; every other page still is.
+        Assert.Equal(["https://mp.example/other", "https://fb.example/live"], pages.Select(p => p.Url));
+    }
+
+    [Fact]
+    public void PagesToAskAgain_ConfirmedEmptyMatchesByNormalizedUrl_NotByRowIdentity()
+    {
+        // Arrange — the verdict was recorded from a chip row; the catalog holds the page under another casing.
+        var catalogRow = Page("https://MP.example/Match", source: "mp", status: "ready", channel: "");
+        var verdictRow = Page("https://mp.example/match", source: "mp", status: "ready", channel: "HD");
+
+        // Act
+        var pages = LivePageRefreshPolicy.PagesToAskAgain([catalogRow], confirmedEmptyPages: [verdictRow]);
+
+        // Assert
+        Assert.Empty(pages);
+    }
+
+    [Fact]
+    public void PagesToAskAgain_ConfirmedEmptyAndCdnWaitingAreIndependentExclusions()
+    {
+        // Arrange — one page is confirmed empty, another waits on the CDN back-off, a third is a plain miss.
+        var empty = Page("https://mp.example/empty", source: "mp", status: "ready", channel: "");
+        var cdn = Page("https://mp.example/cdn", source: "mp", status: "ready", channel: "");
+        var plainMiss = Page("https://mp.example/miss", source: "mp", status: "ready", channel: "");
+
+        // Act
+        var pages = LivePageRefreshPolicy.PagesToAskAgain(
+            [empty, cdn, plainMiss],
+            waitingOnCdnRecheck: [cdn],
+            confirmedEmptyPages: [empty]);
+
+        // Assert — transient pages keep being asked; only the verdict and the CDN back-off are left out.
+        var only = Assert.Single(pages);
+        Assert.Equal("https://mp.example/miss", only.Url);
+    }
+
+    [Fact]
+    public void PagesToAskAgain_EveryPageConfirmedEmpty_ReturnsEmpty()
+    {
+        // Arrange
+        var a = Page("https://mp.example/a", source: "mp", status: "ready", channel: "");
+        var b = Page("https://mp.example/b", source: "mp", status: "ready", channel: "");
+
+        // Act
+        var pages = LivePageRefreshPolicy.PagesToAskAgain([a, b], confirmedEmptyPages: [a, b]);
+
+        // Assert
+        Assert.Empty(pages);
     }
 
     [Fact]

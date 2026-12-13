@@ -501,4 +501,79 @@ public class PlaybackChromePresenterTests
         Assert.Equal("1080p", sut.StreamToast.VerticalResolutionLabel);
         Assert.DoesNotContain("540p", sut.StreamToast.Text);
     }
+
+    [Fact]
+    public void NoteMediaFailed_HidesTheNativeErrorPanel_AndKeepsItHiddenInATerminalError()
+    {
+        // Arrange
+        var sut = new PlaybackChromePresenter();
+        var changes = 0;
+        sut.StateChanged += (_, _) => changes++;
+
+        // Act
+        sut.NoteMediaFailed();
+        sut.SetContentState(PlaybackChromeContentState.Error);
+
+        // Assert
+        Assert.True(sut.IsNativeErrorPanelHidden);
+        Assert.Equal(2, changes);
+    }
+
+    [Fact]
+    public void NoteMediaPlaying_AfterAFailure_ShowsTheNativeErrorPanelAgain()
+    {
+        // Arrange
+        var sut = new PlaybackChromePresenter();
+        sut.NoteMediaFailed();
+
+        // Act
+        sut.NoteMediaPlaying();
+
+        // Assert
+        Assert.False(sut.IsNativeErrorPanelHidden);
+    }
+
+    [Fact]
+    public void NoteMediaFailed_Twice_RaisesStateChangedOnce()
+    {
+        // Arrange
+        var sut = new PlaybackChromePresenter();
+        var changes = 0;
+        sut.StateChanged += (_, _) => changes++;
+
+        // Act
+        sut.NoteMediaFailed();
+        sut.NoteMediaFailed();
+
+        // Assert
+        Assert.Equal(1, changes);
+    }
+
+    [Fact]
+    public void Exit_AfterATerminalError_GivesTheNativeErrorPanelBack()
+    {
+        // Arrange
+        var sut = new PlaybackChromePresenter();
+        sut.NoteMediaFailed();
+        sut.SetContentState(PlaybackChromeContentState.Error);
+
+        // Act
+        sut.Exit();
+
+        // Assert
+        Assert.False(sut.IsNativeErrorPanelHidden);
+    }
+
+    [Fact]
+    public void NativeErrorPanel_IsShownUntilAFailureIsReported()
+    {
+        // Arrange
+        var sut = new PlaybackChromePresenter();
+
+        // Act
+        sut.SetContentState(PlaybackChromeContentState.Opening);
+
+        // Assert
+        Assert.False(sut.IsNativeErrorPanelHidden);
+    }
 }

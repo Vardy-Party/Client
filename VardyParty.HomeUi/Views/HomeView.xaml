@@ -89,6 +89,79 @@
                     <HorizontalStackLayout Grid.Column="2"
                                            Spacing="18"
                                            VerticalOptions="Center">
+                        <!-- VPN chip (every head: Android/TV, Windows, Linux share
+                             this view). Sits left of the clock + menu. Only shown
+                             while Use VPN is on (HomeViewModel.ShowVpnIndicator);
+                             what it says comes from the coordinator's
+                             ConnectionState via VpnIndicator, never from the
+                             switch: green check only while Connected; amber
+                             warning while blocked/reconnecting. Glyph + wording
+                             differ too, so it is not colour alone. Non-focusable:
+                             it never joins the TV D-pad chain. -->
+                        <Border x:Name="VpnChip"
+                                VerticalOptions="Center"
+                                Padding="8,2"
+                                HorizontalOptions="Start"
+                                BackgroundColor="#1C2333"
+                                Stroke="#2B3448"
+                                StrokeThickness="1"
+                                StrokeShape="RoundRectangle 999"
+                                InputTransparent="True"
+                                IsVisible="{Binding ShowVpnIndicator}"
+                                SemanticProperties.Description="{Binding VpnIndicatorText}">
+                            <Border.Triggers>
+                                <DataTrigger TargetType="Border"
+                                             Binding="{Binding VpnIndicatorIsConnected}"
+                                             Value="True">
+                                    <Setter Property="BackgroundColor" Value="#1C4A3A" />
+                                    <Setter Property="Stroke" Value="#34D399" />
+                                </DataTrigger>
+                                <DataTrigger TargetType="Border"
+                                             Binding="{Binding VpnIndicatorIsNotConnected}"
+                                             Value="True">
+                                    <Setter Property="BackgroundColor" Value="#3A2F12" />
+                                    <Setter Property="Stroke" Value="#FDE68A" />
+                                </DataTrigger>
+                            </Border.Triggers>
+                            <HorizontalStackLayout Spacing="6">
+                                <Label Text="{Binding VpnIndicatorGlyph}"
+                                       FontSize="{Binding Layout.PageSubtitleFontSize}"
+                                       FontAttributes="Bold"
+                                       TextColor="#9CA3AF"
+                                       VerticalOptions="Center">
+                                    <Label.Triggers>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#34D399" />
+                                        </DataTrigger>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsNotConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#FDE68A" />
+                                        </DataTrigger>
+                                    </Label.Triggers>
+                                </Label>
+                                <Label Text="{Binding VpnIndicatorText}"
+                                       FontSize="{Binding Layout.PageSubtitleFontSize}"
+                                       FontAttributes="Bold"
+                                       TextColor="#9CA3AF"
+                                       VerticalOptions="Center">
+                                    <Label.Triggers>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#A7F3D0" />
+                                        </DataTrigger>
+                                        <DataTrigger TargetType="Label"
+                                                     Binding="{Binding VpnIndicatorIsNotConnected}"
+                                                     Value="True">
+                                            <Setter Property="TextColor" Value="#FDE68A" />
+                                        </DataTrigger>
+                                    </Label.Triggers>
+                                </Label>
+                            </HorizontalStackLayout>
+                        </Border>
                         <!-- Android TV only: wall clock in the same h:mm tt form as
                              same-day kick-off chips, so unstarted games are easy to
                              compare. Hidden on phone/desktop via Layout.IsTv. -->
@@ -217,7 +290,10 @@
                             SemanticProperties.Hint="Close menu" />
                 </Grid>
 
-                <ScrollView Grid.Row="1">
+                <!-- Scrollbar hidden (matches the rows/strip ScrollViews):
+                     the Android overlay scrollbar paints over the switches. -->
+                <ScrollView Grid.Row="1"
+                            VerticalScrollBarVisibility="Never">
                     <VerticalStackLayout Spacing="10">
                         <Label Text="Leagues"
                                FontSize="16"
@@ -283,17 +359,85 @@
                                     OnColor="#34D399"
                                     VerticalOptions="Center" />
                         </Grid>
-                        <Grid ColumnDefinitions="*,Auto">
-                            <Label Text="DNS over HTTPS"
-                                   TextColor="#E5E7EB"
-                                   FontSize="15"
-                                   VerticalOptions="Center" />
-                            <Switch Grid.Column="1"
-                                    IsToggled="{Binding DnsOverHttpsFallbackEnabled, Mode=TwoWay}"
+                        <!-- VPN on: DoH must stay focusable so TV D-pad can
+                             reach it and scroll the drawer; IsEnabled=false would
+                             remove it from the focus chain entirely. The row is
+                             visually dimmed and the ViewModel ignores toggles. -->
+                        <VerticalStackLayout Spacing="6" Opacity="{Binding DnsOverHttpsOpacity}">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <Label Text="DNS over HTTPS"
+                                       TextColor="#E5E7EB"
+                                       FontSize="15"
+                                       VerticalOptions="Center" />
+                                <Switch Grid.Column="1"
+                                        IsToggled="{Binding DnsOverHttpsFallbackEnabled, Mode=TwoWay}"
+                                        SemanticProperties.Hint="{Binding DnsOverHttpsNote}"
+                                        Focused="OnMenuItemFocused"
+                                        OnColor="#34D399"
+                                        VerticalOptions="Center" />
+                            </Grid>
+                            <Label Text="{Binding DnsOverHttpsNote}"
+                                   TextColor="#9CA3AF"
+                                   FontSize="13" />
+                        </VerticalStackLayout>
+                        <VerticalStackLayout Spacing="6" IsVisible="{Binding ShowVpn}">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <Label Text="Use VPN"
+                                       TextColor="#E5E7EB"
+                                       FontSize="15"
+                                       VerticalOptions="Center" />
+                                <Switch Grid.Column="1"
+                                        IsToggled="{Binding UseVpnEnabled, Mode=TwoWay}"
+                                        Focused="OnMenuItemFocused"
+                                        OnColor="#34D399"
+                                        VerticalOptions="Center" />
+                            </Grid>
+                            <Label Text="{Binding VpnStatus}"
+                                   TextColor="#9CA3AF"
+                                   FontSize="13"
+                                   IsVisible="{Binding HasVpnStatus}" />
+                            <Button Text="Choose WireGuard profile"
+                                    IsVisible="{Binding ShowVpnProfilePicker}"
+                                    Clicked="OnVpnProfileClicked"
                                     Focused="OnMenuItemFocused"
-                                    OnColor="#34D399"
-                                    VerticalOptions="Center" />
-                        </Grid>
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
+                            <!-- Hidden while Use VPN is off (ShowVpnDiagnostics).
+                                 Focused keeps it in the TV D-pad chain when
+                                 shown. Failure self-test also runs automatically
+                                 on CONNECT faults — no button press required. -->
+                            <Button Text="Run VPN diagnostics"
+                                    IsVisible="{Binding ShowVpnDiagnostics}"
+                                    Clicked="OnVpnDiagnosticsClicked"
+                                    Focused="OnMenuItemFocused"
+                                    SemanticProperties.Hint="Run hop-by-hop VPN self-test. Also runs automatically when CONNECT fails."
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
+                        </VerticalStackLayout>
+                        <!-- Shown once a local-service certificate is trusted (or one was refused).
+                             Trust only changes here, never on its own. -->
+                        <VerticalStackLayout Spacing="6"
+                                              IsVisible="{Binding ShowLocalServiceTrust}">
+                            <Label Text="{Binding LocalServiceTrustNote}"
+                                   TextColor="#9CA3AF"
+                                   FontSize="13" />
+                            <Button Text="Reset trusted local-service"
+                                    IsVisible="{Binding ShowLocalServiceTrustReset}"
+                                    Clicked="OnResetLocalServiceTrustClicked"
+                                    Focused="OnMenuItemFocused"
+                                    SemanticProperties.Hint="Forget the local-service certificate this device trusts. Use after reinstalling the local-service."
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
+                        </VerticalStackLayout>
                         <Grid ColumnDefinitions="*,Auto">
                             <Label Text="Share stream health data"
                                    TextColor="#E5E7EB"
@@ -339,7 +483,7 @@
                     <VerticalStackLayout Spacing="10"
                                           IsVisible="{Binding ShowGuestCompute}">
                         <Grid ColumnDefinitions="*,Auto">
-                            <Label Text="Use another user's local device"
+                            <Label Text="Use another user's local-service"
                                    TextColor="#E5E7EB"
                                    FontSize="15"
                                    VerticalOptions="Center" />

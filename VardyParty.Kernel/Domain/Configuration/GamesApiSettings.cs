@@ -28,6 +28,13 @@ public class GamesApiSettings
     public string PlaylistReloadStrategy { get; set; } = "RetrySameUrlThenSwitchBack";
 
     /// <summary>
+    /// Writes the playback diagnostics log (<c>[PlayDiag]</c>: CPU, GC, thread-pool and stall
+    /// lines every few seconds while a stream plays). On by default; set
+    /// <c>GamesApi:PlaybackDiagnostics</c> to false to stop the sampler and its timer.
+    /// </summary>
+    public bool PlaybackDiagnostics { get; set; } = true;
+
+    /// <summary>
     /// Words kept upper-case when an ALL-CAPS league key is title-cased for a Home row
     /// heading (display only). Configurable under <c>GamesApi:LeagueAcronyms</c>; a
     /// configured list replaces <see cref="DefaultLeagueAcronyms"/>. Empty (the default)

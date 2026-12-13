@@ -115,6 +115,12 @@ namespace VardyParty.Platforms.Windows
                     try { healthyStreamsSubscription?.Dispose(); } catch { }
                     try { currentIndexSubscription?.Dispose(); } catch { }
                     try { gamesSubscription?.Dispose(); } catch { }
+                    try { if (geoProbeUpdatedHandler is not null) geoProbe?.Updated -= geoProbeUpdatedHandler; } catch { }
+                    geoProbeUpdatedHandler = null;
+                    geoProbe = null;
+                    try { if (vpnExitUpdatedHandler is not null) vpnExitDescriber?.Updated -= vpnExitUpdatedHandler; } catch { }
+                    vpnExitUpdatedHandler = null;
+                    vpnExitDescriber = null;
                     try { streamInfoHideTimer?.Stop(); } catch { }
                     StopTickerScroll();
                     if (naturalVideoSizeChangedHandler != null)
@@ -131,6 +137,10 @@ namespace VardyParty.Platforms.Windows
                 catch { }
 
                 ReleasePreviousPlaybackResources();
+
+                // The failure handler is gone, so nothing will lift a hidden error panel
+                // (terminal error, or the session ending mid-recovery). Give the controls back.
+                MainThread.BeginInvokeOnMainThread(() => SuppressNativeTransportControls(false));
 
                 try
                 {
@@ -1022,18 +1032,35 @@ namespace VardyParty.Platforms.Windows
             private void ShowSwitchStatus(string message)
             {
                 // Toast text only — streamSwitchInProgress is owned by TrySwitchToCurrentStreamAsync
-                // (set before await / clear in finally). Setting the flag here raced late MainThread
-                // callbacks past finally and left video-info stuck on Status: Switching.
+                // (set before await / clear in finally). Never SetContentState(Switching) from a
+                // late MainThread callback after finally: that stuck chrome on Switching forever
+                // (channel-info bar held, Next forced, 10s auto-hide never armed).
                 MainThread.BeginInvokeOnMainThread(() =>
                 {
                     try
                     {
-                        chrome.SetContentState(PlaybackChromeContentState.Switching);
-                        ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(message, null));
-                        if (!chrome.IsVideoInfoVisible)
+                        if (streamSwitchInProgress)
+                            chrome.SetContentState(PlaybackChromeContentState.Switching);
+                        else
+                            SyncChromeContentStateFromPlayback();
+
+                        // "VPN reconnecting" owns the screen: this status toast is dropped, not delayed.
+                        // Raw status does not set chrome.IsStreamToastVisible — do not route through
+                        // ApplyStreamToastHoldVisuals (that collapses when neither flag is set).
+                        if (!chrome.IsVideoInfoVisible && !VpnToastBlocksOtherToasts)
                         {
+                            ApplyStreamToastText(PlayerOverlayFormatter.SplitSourceChip(message, null));
                             streamInfoPanel.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
-                            streamInfoHideTimer?.Stop();
+                            if (chrome.ShouldHoldStreamToast)
+                            {
+                                streamInfoHideTimer?.Stop();
+                            }
+                            else
+                            {
+                                EnsureStreamInfoHideTimer();
+                                streamInfoHideTimer!.Stop();
+                                streamInfoHideTimer.Start();
+                            }
                         }
                         ApplyNextButtonChrome();
                         UpdateInfo();
@@ -1050,7 +1077,7 @@ namespace VardyParty.Platforms.Windows
                 try
                 {
                     var current = switchingService.GetCurrentStream();
-                    var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow);
+                    var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, switchingService.CurrentWantsVpn);
                     _host._logger.LogInformation(
                         "Switching playback source (force={Force}) to {Channel}: {Plan} ({Reason})",
                         force,

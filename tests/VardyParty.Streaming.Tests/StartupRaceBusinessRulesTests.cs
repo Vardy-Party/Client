@@ -273,6 +273,7 @@ public class StartupRaceBusinessRulesTests
         return _fixture.Build<EnrichedStream>()
             .With(e => e.Stream, stream)
             .With(e => e.ResolvedM3U8Url, (string?)null)
+            .With(e => e.UnusedResolvedUrl, false)
             .With(e => e.Status, StreamResolutionStatus.Healthy)
             .With(e => e.Referer, PageUrl)
             .With(e => e.RequestHeaders, new Dictionary<string, string> { ["Referer"] = PageUrl })

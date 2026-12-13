@@ -268,7 +268,7 @@ public sealed class PlaybackPoolCommandActions(
         ArgumentNullException.ThrowIfNull(runWithIndexSwitchSuppressed);
         var target = switching.GetCurrentStream();
         var playingUrl = session.Snapshot.CurrentUrl;
-        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow);
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn);
         if (plan.Kind == PlaybackSwitchKind.None || target is null)
             return false;
 

@@ -21,6 +21,10 @@ public class App : Application
         // LAN local-service availability monitoring runs for the app lifetime.
         _services.GetService<ILocalLanServiceAvailabilityMonitor>()?.Start();
 
+        // Start the VPN watcher once for the process (not from a view model
+        // constructor). Start is idempotent, so a second window is harmless.
+        _services.GetService<VardyParty.Ports.IVpnCoordinator>()?.Start();
+
         var window = new Window(page)
         {
             Title = "Vardy Party",

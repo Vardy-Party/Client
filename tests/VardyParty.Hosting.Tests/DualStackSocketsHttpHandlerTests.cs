@@ -348,6 +348,143 @@ public class DualStackSocketsHttpHandlerTests
         Assert.Equal(SocketError.HostNotFound, thrown.SocketErrorCode);
     }
 
+    [Fact]
+    public async Task Create_WhenVpnActive_RoutesPublicHostsThroughTunnelWithoutDns()
+    {
+        // Arrange
+        var dnsCalled = false;
+        var resolver = new StubResolver(_ =>
+        {
+            dnsCalled = true;
+            return [IPAddress.Loopback];
+        });
+        var dialedHost = "";
+        var dialedPort = 0;
+        var transport = new VpnClientTransport();
+        transport.Use(new StubVpnDialer((host, port) =>
+        {
+            dialedHost = host;
+            dialedPort = port;
+            return Task.FromResult<Stream>(new CannedResponseStream(
+                System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")));
+        }));
+        using var handler = DualStackSocketsHttpHandler.Create(
+            hostNameResolver: resolver,
+            vpnTransport: transport);
+        using var client = new System.Net.Http.HttpClient(handler);
+
+        // Act
+        var body = await client.GetStringAsync("http://cdn.example:8080/live.m3u8");
+
+        // Assert
+        Assert.Equal("ok", body);
+        Assert.False(dnsCalled);
+        Assert.Equal("cdn.example", dialedHost);
+        Assert.Equal(8080, dialedPort);
+    }
+
+    [Fact]
+    public async Task Create_WhenVpnActiveAndTunnelFails_FailsClosedWithoutDirectFallback()
+    {
+        // Arrange
+        var dnsCalled = false;
+        var resolver = new StubResolver(_ =>
+        {
+            dnsCalled = true;
+            return [IPAddress.Loopback];
+        });
+        var transport = new VpnClientTransport();
+        transport.Use(new StubVpnDialer((_, _) => Task.FromException<Stream>(new IOException("tunnel down"))));
+        using var handler = DualStackSocketsHttpHandler.Create(
+            hostNameResolver: resolver,
+            vpnTransport: transport);
+        using var client = new System.Net.Http.HttpClient(handler);
+
+        // Act
+        await Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(
+            () => client.GetStringAsync("http://cdn.example/live.m3u8"));
+
+        // Assert
+        Assert.False(dnsCalled);
+    }
+
+    [Theory]
+    [InlineData("localhost", true)]
+    [InlineData("127.0.0.1", true)]
+    [InlineData("::1", true)]
+    [InlineData("192.168.1.50", true)]
+    [InlineData("10.0.0.5", true)]
+    [InlineData("172.16.4.2", true)]
+    [InlineData("box.local", true)]
+    [InlineData("cdn.example", false)]
+    [InlineData("203.0.113.10", false)]
+    public void VpnClientTransport_ShouldBypass_MatchesOnlyLocalAndPrivateHosts(string host, bool expected)
+    {
+        // Arrange
+        var input = host;
+
+        // Act
+        var bypassed = VpnClientTransport.ShouldBypass(input);
+
+        // Assert
+        Assert.Equal(expected, bypassed);
+    }
+
+    [Fact]
+    public void SwitchableHandler_WhenVpnTransportChanges_RotatesInnerHandler()
+    {
+        // Arrange
+        var transport = new VpnClientTransport();
+        using var switchable = (VpnSwitchableHttpMessageHandler)DualStackSocketsHttpHandler.CreateSwitchable(
+            vpnTransport: transport);
+        var before = switchable.CurrentInner;
+
+        // Act
+        transport.Use(new StubVpnDialer((_, _) => Task.FromResult<Stream>(new MemoryStream())));
+        var afterEnable = switchable.CurrentInner;
+        transport.Clear();
+        var afterDisable = switchable.CurrentInner;
+
+        // Assert
+        Assert.NotSame(before, afterEnable);
+        Assert.NotSame(afterEnable, afterDisable);
+    }
+
+    private sealed class StubResolver(Func<string, IPAddress[]> resolve) : IHostNameResolver
+    {
+        public Task<IPAddress[]> ResolveAsync(string host, CancellationToken cancellationToken = default) =>
+            Task.FromResult(resolve(host));
+    }
+
+    private sealed class StubVpnDialer(Func<string, int, Task<Stream>> dial) : IVpnDialer
+    {
+        public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
+            dial(host, port);
+    }
+
+    private sealed class CannedResponseStream(byte[] response) : Stream
+    {
+        private int _position;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => response.Length;
+        public override long Position { get => _position; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var available = Math.Min(count, response.Length - _position);
+            if (available <= 0) return 0;
+            Array.Copy(response, _position, buffer, offset, available);
+            _position += available;
+            return available;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+    }
+
     private static async Task<Stream> HangUntilCanceledAsync(CancellationToken cancellationToken)
     {
         var tcs = new TaskCompletionSource<Stream>(TaskCreationOptions.RunContinuationsAsynchronously);

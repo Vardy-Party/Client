@@ -159,6 +159,27 @@
                 </Border>
             </Grid>
 
+            <!-- "VPN reconnecting" toast: shared policy (VpnReconnectToastPolicy),
+                 no timeout, hidden when the VPN is back. Non-interactive. -->
+            <Border x:Name="VpnReconnectToast"
+                    IsVisible="False"
+                    InputTransparent="True"
+                    HorizontalOptions="Center"
+                    VerticalOptions="Start"
+                    Margin="0,48,0,0"
+                    BackgroundColor="#E6101521"
+                    Stroke="#33FFFFFF"
+                    StrokeThickness="1"
+                    StrokeShape="RoundRectangle 12"
+                    Padding="14,10"
+                    SemanticProperties.Description="VPN reconnecting">
+                <Label x:Name="VpnReconnectToastLabel"
+                       TextColor="#F3F4F6"
+                       FontSize="14"
+                       FontAttributes="Bold"
+                       VerticalOptions="Center" />
+            </Border>
+
             <Grid x:Name="PlaybackChromeRow"
                   BackgroundColor="Transparent"
                   VerticalOptions="Start"

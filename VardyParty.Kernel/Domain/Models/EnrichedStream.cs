@@ -28,6 +28,15 @@ public class EnrichedStream
     /// </summary>
     public bool UnusedResolvedUrl { get; set; }
 
+    /// <summary>
+    /// The VPN route <see cref="ResolvedM3U8Url"/> was minted under (<c>true</c> through the
+    /// VPN, <c>false</c> direct). <c>null</c> when unknown (a URL set from a bare string, or
+    /// a row not resolved through LocalService): <see cref="PlaybackUrlReusePolicy.PlanSwitch"/>
+    /// does not gate those. The URL and its segment tokens can be bound to the exit IP, so a
+    /// known route that differs from the current one means the URL is not reused.
+    /// </summary>
+    public bool? ResolvedUnderVpn { get; set; }
+
     public string? Referer { get; set; }
 
     /// <summary>
@@ -48,6 +57,13 @@ public class EnrichedStream
     public StreamHealth? Health { get; set; }
 
     /// <summary>
+    /// Protocol CLI-RB-01 (VAR-6): set when this stream was found healthy with Use VPN on and
+    /// this device's VPN-off history says its host failed without the VPN. Hosts show it as a
+    /// route badge and the "VPN made this stream playable" video-info line, only while VPN is on.
+    /// </summary>
+    public bool VpnMadePlayable { get; set; }
+
+    /// <summary>
     /// Error message if resolution or testing failed
     /// </summary>
     public string? ErrorMessage { get; set; }
@@ -59,6 +75,18 @@ public class EnrichedStream
     /// within seconds.
     /// </summary>
     public StreamDeferReason DeferReason { get; set; }
+
+    /// <summary>
+    /// True on a <see cref="StreamResolutionStatus.Failed"/> row whose page LocalService
+    /// loaded cleanly and found no player and no stream chips (<c>/mp</c> reason
+    /// <c>no-player</c>). Unlike a transient miss, the orchestrator does not ask that
+    /// page again this session. Never set for infrastructure failures (CDN unreachable,
+    /// 5xx, timeouts), which stay Deferred and keep retrying.
+    /// </summary>
+    public bool ConfirmedEmpty { get; private set; }
+
+    /// <summary>Records the confirmed-empty verdict (see <see cref="ConfirmedEmpty"/>).</summary>
+    public void MarkConfirmedEmpty() => ConfirmedEmpty = true;
 
     /// <summary>
     /// Returns the quality label shown in the player UI if metadata is available

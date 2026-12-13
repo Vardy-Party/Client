@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
 using System.Reactive.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -454,6 +456,92 @@ public class EnrichedGameServiceTests
         {
             svc.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task StartBackgroundPolling_NetworkFailure_PublishesUnreachableBannerAndNoBoard()
+    {
+        // Arrange: with VPN on and no reachable exit the fail-closed dialer
+        // throws an IOException; ordinary connectivity loss looks the same.
+        var api = _fixture.GetMock<IGamesCatalogApi>();
+        var bbc = _fixture.GetMock<IBbcFixturesService>();
+        api.Setup(x => x.GetAllGamesAsync(It.IsAny<bool>()))
+            .ThrowsAsync(new IOException("VPN tunnel is not connected."));
+        bbc.Setup(x => x.GetRollingWindowFixturesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+
+        var svc = CreateService(api, bbc);
+        var boards = new List<Dictionary<string, List<Game>>?>();
+        var errors = new List<string?>();
+        using var gamesSub = svc.GamesStream.Subscribe(boards.Add);
+        using var errorSub = svc.ErrorStream.Subscribe(errors.Add);
+
+        try
+        {
+            // Act
+            svc.StartBackgroundPolling();
+
+            for (var i = 0; i < 50 && !errors.Exists(static e => e != null); i++)
+                await Task.Delay(100);
+
+            // Assert
+            Assert.Contains(GamesServiceBanner.Unreachable, errors);
+            Assert.All(boards, Assert.Null);
+        }
+        finally
+        {
+            svc.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task StartBackgroundPolling_NetworkFailureAfterABoard_KeepsTheBoardAndClearsTheBannerOnSuccess()
+    {
+        // Arrange: good board, then the service becomes unreachable, then it recovers.
+        var api = _fixture.GetMock<IGamesCatalogApi>();
+        var bbc = _fixture.GetMock<IBbcFixturesService>();
+        var game = _fixture.Build<Game>()
+            .With(g => g.Home, "Home United")
+            .With(g => g.Away, "Away City")
+            .With(g => g.Start, DateTime.UtcNow)
+            .Create();
+        var board = new Dictionary<string, List<Game>> { ["League Alpha"] = [game] };
+        api.SetupSequence(x => x.GetAllGamesAsync(It.IsAny<bool>()))
+            .ReturnsAsync(board)
+            .ThrowsAsync(new HttpRequestException("connection failed"))
+            .ReturnsAsync(board);
+        bbc.Setup(x => x.GetRollingWindowFixturesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+
+        var svc = CreateService(api, bbc, apiRefreshSeconds: 1);
+        var boards = new List<Dictionary<string, List<Game>>?>();
+        var errors = new List<string?>();
+        using var gamesSub = svc.GamesStream.Subscribe(boards.Add);
+        using var errorSub = svc.ErrorStream.Subscribe(errors.Add);
+
+        try
+        {
+            // Act
+            svc.StartBackgroundPolling();
+
+            for (var i = 0; i < 150 && !HasClearedAfterBanner(errors); i++)
+                await Task.Delay(100);
+
+            // Assert
+            Assert.True(HasClearedAfterBanner(errors), "banner must clear on the next successful fetch");
+            Assert.All(boards, b => Assert.True(b == null || GameCount(b) > 0));
+            Assert.NotEmpty(boards.FindAll(static b => b != null));
+        }
+        finally
+        {
+            svc.Dispose();
+        }
+    }
+
+    private static bool HasClearedAfterBanner(List<string?> errors)
+    {
+        var banner = errors.IndexOf(GamesServiceBanner.Unreachable);
+        return banner >= 0 && errors.FindIndex(banner, static e => e == null) > banner;
     }
 
     [Fact]

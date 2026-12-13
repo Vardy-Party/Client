@@ -41,7 +41,7 @@ public class PlaybackUrlReusePolicyTests
     }
 
     [Fact]
-    public void IsKnownSingleUse_CookieOrRegisteredHost_NotMpHarvest()
+    public void IsKnownSingleUse_CookieOrRegisteredHost_NotV2Harvest()
     {
         // Arrange
         PlaybackUrlReusePolicy.RegisterSingleUseHost("burn-once.northgate.test");
@@ -72,7 +72,7 @@ public class PlaybackUrlReusePolicyTests
     }
 
     [Fact]
-    public void CanReuseCached_MpHarvestProbeReady_RequiresComfortableLifeOrUnused()
+    public void CanReuseCached_V2HarvestProbeReady_RequiresComfortableLifeOrUnused()
     {
         // Arrange — long-lived harvest may AttachCached; unreadable expiry only on first use.
         var longLived = Row(
@@ -232,5 +232,109 @@ public class PlaybackUrlReusePolicyTests
         Assert.Equal("Switching to Channel North\u2026", PlaybackUrlReusePolicy.SwitchPendingText("Channel North"));
         Assert.Equal("Switching to next stream\u2026", PlaybackUrlReusePolicy.SwitchPendingText(" "));
         Assert.Contains("staying on the current stream", PlaybackUrlReusePolicy.SwitchFailedText("Channel North"));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void PlanSwitch_V2HarvestResolvedUnderOtherRoute_ResolvesFresh(bool resolvedUnderVpn, bool currentWantsVpn)
+    {
+        // Arrange - a probe-ready harvest with comfortable life would otherwise AttachCached,
+        // but its segment tokens are bound to the exit it was minted under (471 after a flip).
+        var row = Row(
+            M3u8TokenExpiryTests.UzhiUrl,
+            rewritten: ["https://cdn.example.com/seg.exe?_s2=1"]);
+        row.ResolvedUnderVpn = resolvedUnderVpn;
+
+        // Act
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(row, Now, currentWantsVpn);
+
+        // Assert
+        Assert.Equal(PlaybackSwitchKind.ResolveFresh, plan.Kind);
+        Assert.Null(plan.Url);
+        Assert.Contains("other VPN route", plan.Reason);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void PlanSwitch_V2HarvestResolvedUnderTheCurrentRoute_StillAttachesCached(bool resolvedUnderVpn, bool currentWantsVpn)
+    {
+        // Arrange
+        var row = Row(
+            M3u8TokenExpiryTests.UzhiUrl,
+            rewritten: ["https://cdn.example.com/seg.exe?_s2=1"]);
+        row.ResolvedUnderVpn = resolvedUnderVpn;
+
+        // Act
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(row, Now, currentWantsVpn);
+
+        // Assert
+        Assert.Equal(PlaybackSwitchKind.AttachCached, plan.Kind);
+        Assert.Equal(M3u8TokenExpiryTests.UzhiUrl, plan.Url);
+    }
+
+    [Fact]
+    public void PlanSwitch_UnusedUrlResolvedUnderOtherRoute_ResolvesFresh()
+    {
+        // Arrange - even a URL resolved for this very attach is not played once the route flipped.
+        var row = Row("http://oak-lane.m3u8", headers: RefererSoak());
+        row.UnusedResolvedUrl = true;
+        row.ResolvedUnderVpn = true;
+
+        // Act
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(row, Now, currentWantsVpn: false);
+
+        // Assert
+        Assert.Equal(PlaybackSwitchKind.ResolveFresh, plan.Kind);
+    }
+
+    [Fact]
+    public void PlanSwitch_ProbedChipLinkResolvedUnderOtherRoute_ResolvesFreshInsteadOfPlayingItNow()
+    {
+        // Arrange - the probed-link branch (unreadable expiry) plays at once on the same route only.
+        var row = Row("https://edge7.cdn.example.com/token-AbCdEf1234/live/main.m3u8", headers: RefererSoak());
+        row.ResolvedUnderVpn = false;
+
+        // Act
+        var sameRoute = PlaybackUrlReusePolicy.PlanSwitch(row, Now, currentWantsVpn: false);
+        var otherRoute = PlaybackUrlReusePolicy.PlanSwitch(row, Now, currentWantsVpn: true);
+
+        // Assert
+        Assert.Equal(PlaybackSwitchKind.AttachCached, sameRoute.Kind);
+        Assert.Equal(PlaybackSwitchKind.ResolveFresh, otherRoute.Kind);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(true, null)]
+    [InlineData(null, null)]
+    public void PlanSwitch_UnknownRoute_IsNotGated(bool? resolvedUnderVpn, bool? currentWantsVpn)
+    {
+        // Arrange - a bare URL, a probed candidate or a host with no route source stays as before.
+        var row = Row(
+            M3u8TokenExpiryTests.UzhiUrl,
+            rewritten: ["https://cdn.example.com/seg.exe?_s2=1"]);
+        row.ResolvedUnderVpn = resolvedUnderVpn;
+
+        // Act
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(row, Now, currentWantsVpn);
+
+        // Assert
+        Assert.Equal(PlaybackSwitchKind.AttachCached, plan.Kind);
+    }
+
+    [Fact]
+    public void PlanSwitch_RowWithNoUrlResolvedUnderOtherRoute_StaysNone()
+    {
+        // Arrange - the gate never turns "nothing to play" into a resolve.
+        var row = Row(null);
+        row.ResolvedUnderVpn = true;
+
+        // Act
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(row, Now, currentWantsVpn: false);
+
+        // Assert
+        Assert.Equal(PlaybackSwitchKind.None, plan.Kind);
     }
 }

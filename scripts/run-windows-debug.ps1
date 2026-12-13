@@ -23,7 +23,12 @@ param(
 
     [switch]$Rebuild,
     [switch]$NoLaunch,
-    [switch]$KeepPatchedAppSettings
+    [switch]$KeepPatchedAppSettings,
+
+    # Which headless API the build embeds. production leaves the stored Api:HeadlessBaseUrl
+    # (the production host); preview / local copy their own key onto Api:HeadlessBaseUrl.
+    [ValidateSet('', 'local', 'preview', 'production')]
+    [string]$ApiTarget = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,7 +65,8 @@ try {
         -p:CI=true `
         -p:GenerateTestArtifacts=true `
         -p:RunGenerateBuildInfo=true `
-        -p:PatchAppSettings=true
+        -p:PatchAppSettings=true `
+        $(if ($ApiTarget) { "-p:ApiTarget=$ApiTarget" })
 
     if ($LASTEXITCODE -ne 0) {
         $buildFailed = $true

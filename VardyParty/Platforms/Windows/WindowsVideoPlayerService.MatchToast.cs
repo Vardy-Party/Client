@@ -158,6 +158,8 @@ namespace VardyParty.Platforms.Windows
                     try
                     {
                         if (matchToastBorder == null || !playerOverlayAttached) return;
+                        // Published just before the reconnecting toast went up: drop it.
+                        if (VpnToastBlocksOtherToasts) return;
                         if (matchToastQueue.Count >= MatchToastMaxQueued)
                         {
                             matchToastQueue.Dequeue(); // drop-oldest, same as the homepage toast

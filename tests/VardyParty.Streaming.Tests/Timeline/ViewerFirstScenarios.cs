@@ -40,7 +40,7 @@ internal static class ViewerFirstScenarios
     public static ProbeScenario V2ThirtyMinBefore() => ProbeScenario.Named(
             "v2 online 30 min before kickoff")
         .KickoffAtSeconds(1800)
-        .Mp("v2", MpScript.Normal(["A", "B", "C"]))
+        .Mp("v2", V2Script.Normal(["A", "B", "C"]))
         .DeadFb("d1", "d2", "d3")
         .StopAt(60);
 
@@ -48,7 +48,7 @@ internal static class ViewerFirstScenarios
     public static ProbeScenario V2JustBeforeKickoff() => ProbeScenario.Named(
             "v2 online just before kickoff (t+25, kickoff t+40)")
         .KickoffAtSeconds(40)
-        .Mp("v2", MpScript.Normal(["HD", "SD"]), onlineFrom: 25)
+        .Mp("v2", V2Script.Normal(["HD", "SD"]), onlineFrom: 25)
         .DeadFb("d1", "d2")
         .StopAt(90);
 
@@ -62,7 +62,7 @@ internal static class ViewerFirstScenarios
         .Fb("h1", Play.Dead()).Recommend("h1")
         .Fb("h2", Play.Dead()).Recommend("h2")
         .Fb("h3", Play.Dead()).Recommend("h3")
-        .Mp("v2", MpScript.Normal(["Alpha", "Bravo"]), onlineFrom: 30)
+        .Mp("v2", V2Script.Normal(["Alpha", "Bravo"]), onlineFrom: 30)
         .DeadFb("f0", "f1")
         .StopAt(120);
 
@@ -70,7 +70,7 @@ internal static class ViewerFirstScenarios
     public static ProbeScenario V2ThreeMinAfter() => ProbeScenario.Named(
             "v2 online ~3 min after kickoff")
         .KickoffAtSeconds(0)
-        .Mp("v2", MpScript.Normal(["A", "B"]), onlineFrom: 90)
+        .Mp("v2", V2Script.Normal(["A", "B"]), onlineFrom: 90)
         .DeadFb("d1", "d2", "d3", "d4")
         .ThenCdnRecheckLoop()
         .StopAt(200);
@@ -80,7 +80,7 @@ internal static class ViewerFirstScenarios
             "Live bug clone: CDN block then v2 at kickoff")
         .KickoffAtSeconds(60)
         .TcpBlockedUntil(60)
-        .Mp("v2", MpScript.Normal(["Chip A", "Chip B"]), onlineFrom: 60)
+        .Mp("v2", V2Script.Normal(["Chip A", "Chip B"]), onlineFrom: 60)
         .Fb("fb-a", Play.HealthyAt(5), retry: Play.HealthyAt(5))
         .DeadFb("d1", "d2", "d3")
         .ThenCdnRecheckLoop()
@@ -159,7 +159,7 @@ internal static class ViewerFirstScenarios
     public static ProbeScenario V1RecoversBesideWorkingV2() => ProbeScenario.Named(
             "v2 playable; dark v1 recovers mid-game via sweep")
         .KickoffAtSeconds(0)
-        .Mp("v2", MpScript.Normal(["HD"]))
+        .Mp("v2", V2Script.Normal(["HD"]))
         .Fb("late-v1", Play.HealthyAt(4), onlineFrom: 75)
         .DeadFb("d1")
         .WithLiveSweep()
@@ -192,7 +192,7 @@ internal static class ViewerFirstScenarios
         .Fb("h1", Play.Dead()).Recommend("h1")
         .Fb("h2", Play.Dead()).Recommend("h2")
         .Fb("h3", Play.Dead()).Recommend("h3")
-        .Mp("v2", MpScript.Normal(["Late"]), onlineFrom: 95)
+        .Mp("v2", V2Script.Normal(["Late"]), onlineFrom: 95)
         .WithLiveSweep()
         .StopAt(200);
 
@@ -227,7 +227,7 @@ internal static class ViewerFirstScenarios
     public static ProbeScenario V2OnlineJustInsideSeedWait() => ProbeScenario.Named(
             "v2 online at t+40 within 45s seed wait")
         .KickoffAtSeconds(0)
-        .Mp("v2", MpScript.Normal(["InTime"]), onlineFrom: 40)
+        .Mp("v2", V2Script.Normal(["InTime"]), onlineFrom: 40)
         .DeadFb("d1")
         .StopAt(90);
 

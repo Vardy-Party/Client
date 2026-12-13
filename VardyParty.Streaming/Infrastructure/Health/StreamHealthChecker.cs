@@ -25,6 +25,7 @@ public class StreamHealthChecker(
         StreamHealthProbe? probe,
         CancellationToken cancellationToken = default)
     {
+        using var work = WorkActivity.Begin("health");
         var sw = Stopwatch.StartNew();
         var health = new StreamHealth { Url = m3u8Url, Status = StreamHealthStatus.Unknown };
 

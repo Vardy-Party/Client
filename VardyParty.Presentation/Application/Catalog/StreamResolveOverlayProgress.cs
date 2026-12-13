@@ -68,14 +68,18 @@ public static class StreamResolveOverlayProgress
         int streamsTested,
         int healthyStreams,
         int totalStreams,
-        bool indeterminate)
+        bool indeterminate,
+        int sameStreamPages = 0)
     {
         if (streamsTested == 0 && healthyStreams == 0 && (indeterminate || totalStreams <= 0))
             return string.Empty;
 
-        if (totalStreams > 0)
-            return $"{totalStreams} total • {streamsTested} tested • {healthyStreams} healthy";
+        // Pages that resolved to a stream already counted: shown, not double-counted.
+        var same = sameStreamPages > 0 ? $" (+{sameStreamPages} same stream)" : string.Empty;
 
-        return $"{streamsTested} tested • {healthyStreams} healthy";
+        if (totalStreams > 0)
+            return $"{totalStreams} total • {streamsTested} tested • {healthyStreams} healthy{same}";
+
+        return $"{streamsTested} tested • {healthyStreams} healthy{same}";
     }
 }

@@ -1,6 +1,7 @@
 using System;
 using AutoFixture;
 using VardyParty.Kernel;
+using VardyParty.Ports;
 using VardyParty.Presentation;
 using VardyParty.TestSupport;
 using Xunit;
@@ -321,6 +322,170 @@ public class PlayerChromeTextTests
         Assert.Equal("Aspect ratio: 16:9", lines[0]);
         Assert.Equal("Buffer 0%", lines[1]);
         Assert.DoesNotContain("Channel:", detail);
+    }
+
+    [Theory]
+    [InlineData(true, "VPN: On")]
+    [InlineData(false, "VPN: Off")]
+    public void FormatVideoInfoDetail_ShowsVpnStateWhenKnown(bool vpnEnabled, string expectedLine)
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel
+        {
+            AspectRatio = "16:9",
+            Buffer = "Buffer 80%",
+            VpnEnabled = vpnEnabled
+        };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model);
+        var full = PlayerChromeText.FormatVideoInfo(model);
+
+        // Assert
+        Assert.Contains(expectedLine, detail);
+        Assert.Contains(expectedLine, full);
+    }
+
+    [Fact]
+    public void FormatVideoInfoDetail_OmitsVpnLineWhenUnknown()
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel { AspectRatio = "16:9" };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model);
+
+        // Assert
+        Assert.DoesNotContain("VPN:", detail);
+    }
+
+    [Fact]
+    public void FormatVideoInfoDetail_WhileSwitching_OmitsVpnLine()
+    {
+        // Arrange — detail stays blank during a switch, VPN line included
+        var model = new VideoInfoPanelModel { VpnEnabled = true, Buffer = "Buffer 80%" };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model, whileSwitching: true);
+
+        // Assert
+        Assert.Equal(string.Empty, detail);
+    }
+
+    [Fact]
+    public void FromPlayback_CarriesVpnStateFromOverlay()
+    {
+        // Arrange
+        var overlay = new PlayerOverlayInfo { Index = 1, Total = 1, VpnEnabled = true };
+
+        // Act
+        var model = PlayerChromeText.FromPlayback(
+            overlay,
+            current: null,
+            playbackState: "Playing",
+            title: null,
+            sourceUrl: null,
+            refererUrl: null,
+            bufferPercent: 50);
+
+        // Assert
+        Assert.Equal(true, model.VpnEnabled);
+    }
+
+    [Fact]
+    public void FormatVideoInfoDetail_ShowsLocationWhenProbed()
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel
+        {
+            VpnEnabled = true,
+            Location = "Marseille, Provence-Alpes-Côte d'Azur, France"
+        };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model);
+
+        // Assert
+        var lines = detail.ReplaceLineEndings("\n").Split('\n');
+        Assert.Contains("VPN: On", lines);
+        Assert.Contains("Location: Marseille, Provence-Alpes-Côte d'Azur, France", lines);
+    }
+
+    [Fact]
+    public void FormatVideoInfoDetail_OmitsLocationWhenUnprobed()
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel { VpnEnabled = false };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model);
+
+        // Assert
+        Assert.Contains("VPN: Off", detail);
+        Assert.DoesNotContain("Location:", detail);
+    }
+
+    [Fact]
+    public void FromPlayback_CarriesLocationFromOverlayWhenVpnIsOn()
+    {
+        // Arrange
+        var overlay = new PlayerOverlayInfo { Index = 1, Total = 1, VpnEnabled = true, Location = "Stockholm, Stockholm, Sweden" };
+
+        // Act
+        var model = PlayerChromeText.FromPlayback(
+            overlay,
+            current: null,
+            playbackState: "Playing",
+            title: null,
+            sourceUrl: null,
+            refererUrl: null,
+            bufferPercent: 50);
+
+        // Assert
+        Assert.Equal("Stockholm, Stockholm, Sweden", model.Location);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public void FormatVideoInfoDetail_OmitsLocationWhenVpnIsNotOn(bool? vpnEnabled)
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel
+        {
+            VpnEnabled = vpnEnabled,
+            Location = "Stockholm, Stockholm, Sweden"
+        };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model);
+        var full = PlayerChromeText.FormatVideoInfo(model);
+
+        // Assert
+        Assert.DoesNotContain("Location:", detail);
+        Assert.DoesNotContain("Location:", full);
+    }
+
+    [Fact]
+    public void FromPlayback_WhenVpnIsOff_DropsLocation()
+    {
+        // Arrange
+        var overlay = new PlayerOverlayInfo { Index = 1, Total = 1, VpnEnabled = false, Location = "London, England, United Kingdom" };
+
+        // Act
+        var model = PlayerChromeText.FromPlayback(
+            overlay,
+            current: null,
+            playbackState: "Playing",
+            title: null,
+            sourceUrl: null,
+            refererUrl: null,
+            bufferPercent: 50);
+        var full = PlayerChromeText.FormatVideoInfo(model);
+
+        // Assert
+        Assert.Null(model.Location);
+        Assert.DoesNotContain("Location:", full);
     }
 
     [Fact]
@@ -646,6 +811,105 @@ public class PlayerChromeTextTests
     }
 
     [Fact]
+    public void RedactSourceUrl_HidesTokensInTheirPathAndQuery()
+    {
+        // Arrange
+        const string url = "https://cdn.example.com/token-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/v3b/AbCdEfGhIjKlMnOpQrStUvWxYz0123/s2001/index.m3u8?e=1&sig=secret";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://cdn.example.com/…/index.m3u8", shown);
+    }
+
+    [Theory]
+    [InlineData("https://streams.example.com/live.m3u8")]
+    [InlineData("https://streams.example.com/index.m3u8")]
+    [InlineData("https://streams.example.com/master.m3u8")]
+    [InlineData("https://streams.example.com/manifest.mpd")]
+    public void RedactSourceUrl_KeepsAWellKnownPlaylistName(string url)
+    {
+        // Arrange
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal(url, shown);
+    }
+
+    [Fact]
+    public void RedactSourceUrl_HidesAShortTokenAsTheOnlySegment()
+    {
+        // Arrange
+        var token = _fixture.Create<string>()[..12].Replace("-", "x", StringComparison.Ordinal);
+        var url = $"https://streams.example.com/{token}";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://streams.example.com/…", shown);
+        Assert.DoesNotContain(token, shown, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RedactSourceUrl_HidesAShortTokenThatEndsInAPlaylistExtension()
+    {
+        // Arrange
+        var token = _fixture.Create<string>()[..10].Replace("-", "x", StringComparison.Ordinal);
+        var url = $"https://streams.example.com/live/{token}.m3u8";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://streams.example.com/…/…", shown);
+        Assert.DoesNotContain(token, shown, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("not a url but has a token abc123")]
+    [InlineData("/relative/abc123secrettoken/index.m3u8")]
+    [InlineData("file:///tmp/abc123secrettoken/index.m3u8")]
+    public void RedactSourceUrl_HidesAnythingThatIsNotAnAbsoluteWebUrl(string value)
+    {
+        // Arrange
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(value);
+
+        // Assert
+        Assert.Equal("…", shown);
+    }
+    [Fact]
+    public void RedactSourceUrl_HidesALongFileNameThatIsItselfAToken()
+    {
+        // Arrange
+        const string url = "https://cdn.example.com/live/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789.m3u8";
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal("https://cdn.example.com/…/…", shown);
+    }
+
+    [Fact]
+    public void RedactSourceUrl_ReturnsEmptyForMissingUrl()
+    {
+        // Arrange
+        string? url = null;
+
+        // Act
+        var shown = PlayerChromeText.RedactSourceUrl(url);
+
+        // Assert
+        Assert.Equal(string.Empty, shown);
+    }
+
+    [Fact]
     public void StripQuery_RemovesQueryString()
     {
         // Arrange
@@ -706,7 +970,7 @@ public class PlayerChromeTextTests
     }
 
     [Fact]
-    public void FromPlayback_MpChip_UsesPlayerStreamNotGameTitleOrBadge()
+    public void FromPlayback_V2Chip_UsesPlayerStreamNotGameTitleOrBadge()
     {
         // Arrange
         var stream = _fixture.Build<Stream>()
@@ -765,5 +1029,82 @@ public class PlayerChromeTextTests
         Assert.True(v1);
         Assert.True(legacy);
         Assert.False(other);
+    }
+
+    [Fact]
+    public void FormatVideoInfoDetail_WhenVpnIsOn_NamesTheDeviceAndTheExit()
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel
+        {
+            VpnEnabled = true,
+            VpnDevice = "Good Eel",
+            VpnExit = "fr-mrs-wg-001 \u00b7 Marseille, France"
+        };
+
+        // Act
+        var lines = PlayerChromeText.FormatVideoInfoDetail(model).ReplaceLineEndings("\n").Split('\n');
+
+        // Assert
+        Assert.Contains("VPN: On \u00b7 Good Eel", lines);
+        Assert.Contains("Exit: fr-mrs-wg-001 \u00b7 Marseille, France", lines);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public void FormatVideoInfoDetail_WhenVpnIsNotOn_OmitsTheExit(bool? vpnEnabled)
+    {
+        // Arrange
+        var model = new VideoInfoPanelModel
+        {
+            VpnEnabled = vpnEnabled,
+            VpnDevice = "Good Eel",
+            VpnExit = "fr-mrs-wg-001 \u00b7 Marseille, France"
+        };
+
+        // Act
+        var detail = PlayerChromeText.FormatVideoInfoDetail(model);
+
+        // Assert
+        Assert.DoesNotContain("Exit:", detail);
+        Assert.DoesNotContain("Good Eel", detail);
+        if (vpnEnabled == false)
+            Assert.Contains("VPN: Off", detail);
+    }
+
+    [Fact]
+    public void FromPlayback_CarriesTheVpnExitOnlyWhenVpnIsOn()
+    {
+        // Arrange
+        var on = new PlayerOverlayInfo { Index = 1, Total = 1, VpnEnabled = true, VpnDevice = "Good Eel", VpnExit = "138.199.15.162" };
+        var off = new PlayerOverlayInfo { Index = 1, Total = 1, VpnEnabled = false, VpnDevice = "Good Eel", VpnExit = "138.199.15.162" };
+
+        // Act
+        var onModel = PlayerChromeText.FromPlayback(on, current: null, playbackState: "Playing", title: null, sourceUrl: null, refererUrl: null, bufferPercent: 10);
+        var offModel = PlayerChromeText.FromPlayback(off, current: null, playbackState: "Playing", title: null, sourceUrl: null, refererUrl: null, bufferPercent: 10);
+
+        // Assert
+        Assert.Equal("Good Eel", onModel.VpnDevice);
+        Assert.Equal("138.199.15.162", onModel.VpnExit);
+        Assert.Null(offModel.VpnDevice);
+        Assert.Null(offModel.VpnExit);
+    }
+
+    [Theory]
+    [InlineData("fr-mrs-wg-001", "Marseille", "France", "fr-mrs-wg-001 \u00b7 Marseille, France")]
+    [InlineData(null, null, null, "138.199.15.162")]
+    [InlineData("fr-mrs-wg-001", null, null, "fr-mrs-wg-001")]
+    public void VpnExitDescription_ExitLabel_PrefersRelayAndPlaceThenTheAddress(
+        string? relay, string? city, string? country, string expected)
+    {
+        // Arrange
+        var description = new VpnExitDescription("Good Eel", "138.199.15.162", relay, city, country);
+
+        // Act
+        var label = description.ExitLabel;
+
+        // Assert
+        Assert.Equal(expected, label);
     }
 }

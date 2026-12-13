@@ -33,6 +33,7 @@ namespace VardyParty
         {
             DetectTv();
             AndroidEnvironment.UnhandledExceptionRaiser += OnUnhandledException;
+            VardyParty.Ports.LocalServiceTls.PlatformCertificateFetcher = AndroidLocalServiceCertificateFetcher.FetchAsync;
             return MauiProgram.CreateMauiApp();
         }
 

@@ -189,6 +189,75 @@ public sealed class MatchEventToastViewModelTests
         Assert.True(item.NoAwayBadge);
     }
 
+    [Fact]
+    public void Cancel_DropsTheShowingToastAndEverythingQueued_WithNoCatchUp()
+    {
+        // Arrange
+        var presented = new List<MatchEventToastItem>();
+        _sut.Publish(Item("Alpha", "Beta"));
+        _sut.Publish(Item("Gamma", "Delta"));
+        _sut.Publish(Item("Epsilon", "Zeta"));
+        _sut.Presented += presented.Add;
+
+        // Act
+        _sut.Cancel();
+
+        // Assert
+        Assert.Null(_sut.Current);
+        Assert.False(_sut.IsToastVisible);
+        Assert.Equal(0, _sut.QueuedCount);
+        Assert.Empty(presented);
+    }
+
+    [Fact]
+    public void Cancel_MakesTheCancelledToastsDelayedDismissInert()
+    {
+        // Arrange
+        _sut.Publish(Item("Alpha", "Beta"));
+        var staleToken = _sut.PresentationToken;
+        AdvancePastShowDuration();
+
+        // Act
+        _sut.Cancel();
+        var dismissBegan = _sut.TryBeginDismiss(staleToken);
+        _sut.CompleteDismiss(staleToken);
+
+        // Assert
+        Assert.False(dismissBegan);
+        Assert.Null(_sut.Current);
+    }
+
+    [Fact]
+    public void Cancel_WhenIdle_DoesNothing()
+    {
+        // Arrange
+        var changes = new List<string?>();
+        _sut.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
+
+        // Act
+        _sut.Cancel();
+
+        // Assert
+        Assert.Empty(changes);
+        Assert.Equal(0, _sut.PresentationToken);
+    }
+
+    [Fact]
+    public void Publish_AfterCancel_PresentsTheNewToastImmediately()
+    {
+        // Arrange
+        _sut.Publish(Item("Alpha", "Beta"));
+        _sut.Cancel();
+        var fresh = Item("Gamma", "Delta");
+
+        // Act
+        _sut.Publish(fresh);
+
+        // Assert
+        Assert.Same(fresh, _sut.Current);
+        Assert.Equal(0, _sut.QueuedCount);
+    }
+
     private void AdvancePastShowDuration() =>
         _clock.Advance(MatchEventToastViewModel.ShowDuration + TimeSpan.FromMilliseconds(1));
 
