@@ -111,6 +111,13 @@ public sealed class V2HarvestSession
     /// </summary>
     public TimeSpan ProbeReadyWait { get; }
 
+    /// <summary>
+    /// The route this harvest POSTs to (<see cref="V2PageUrl.EndpointV2"/> or the legacy
+    /// <see cref="V2PageUrl.EndpointLegacyMp"/>), used only so fault messages name the route
+    /// that was really called.
+    /// </summary>
+    public string EndpointPath { get; init; } = V2PageUrl.EndpointLegacyMp;
+
     public IReadOnlyList<string> Streams
     {
         get
@@ -363,7 +370,7 @@ public sealed class V2HarvestSession
                     // captured from MP page.", is the stream's verdict.
                     Fail(new LocalServiceUnavailableException(
                         LocalServiceUnavailableReason.ServiceError,
-                        $"POST /mp error {ev.StatusCode}: {ev.Error}"));
+                        $"POST {EndpointPath} error {ev.StatusCode}: {ev.Error}"));
                 }
                 else
                 {
@@ -699,7 +706,7 @@ public sealed class V2HarvestSession
     /// </summary>
     private LocalServiceUnavailableException SeedTimedOut() =>
         new(LocalServiceUnavailableReason.CallTimeout,
-            $"POST /mp listed no chip within {ProbeReadyWait.TotalSeconds:F0}s");
+            $"POST {EndpointPath} listed no chip within {ProbeReadyWait.TotalSeconds:F0}s");
 
     /// <summary>
     /// A label LocalService has not sent while the harvest made no progress for
@@ -708,7 +715,7 @@ public sealed class V2HarvestSession
     /// </summary>
     private LocalServiceUnavailableException ChipTimedOut(string label) =>
         new(LocalServiceUnavailableReason.CallTimeout,
-            $"POST /mp sent nothing for {ProbeReadyWait.TotalSeconds:F0}s; chip {label} not harvested yet");
+            $"POST {EndpointPath} sent nothing for {ProbeReadyWait.TotalSeconds:F0}s; chip {label} not harvested yet");
 
     /// <summary>Seed answer once the harvest is over or the seed deadline passed (rule 6).</summary>
     private M3U8Response? SeedFallback()

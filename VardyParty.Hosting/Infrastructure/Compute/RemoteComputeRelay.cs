@@ -153,7 +153,9 @@ public sealed class RemoteComputePlayClient(
                 if (useMp)
                 {
                     method = "POST";
-                    path = "/mp";
+                    // Legacy route: the paired host's capabilities are unknown here, so a host on
+                    // LocalService 1.2+ (/v2 only) is not reached yet (Vardy-Party/Client issue 194).
+                    path = V2PageUrl.EndpointLegacyMp;
                     body = JsonSerializer.Serialize(new
                     {
                         pageUrl = streamUrl,
