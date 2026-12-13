@@ -20,6 +20,17 @@ public readonly record struct AdaptiveSourceRouteDecision(AdaptiveSourceRoute Ro
 /// another stack. Master, variant and audio playlists (and segments, after the source exists)
 /// all go through the managed client, exactly like Android and Linux. With the VPN off the
 /// engine keeps its own stack (cookies seeded from the shared jar).
+/// <para>
+/// Accepted window: the route is chosen once, when a create starts, and kept for that source.
+/// If the VPN becomes active during the create (at most the 15 s first-attach or 8 s switch
+/// budget, see <c>PlaybackPolicy.AdaptiveSourceBudget</c>), the engine of that one source keeps
+/// fetching its variant and audio playlists over its own stack until the next attach. The
+/// dialer that is installed while the VPN is on, including the fail-closed one, reports
+/// <c>IsActive</c>, so every create that starts after that point is managed. Segments, which the
+/// player's <c>DownloadRequested</c> handler fetches, are always managed. A re-check after the
+/// create was weighed and not built: it would discard a source that is already playable for a
+/// window of seconds, on a route flip that is itself rare.
+/// </para>
 /// </summary>
 public static class AdaptiveSourceRoutePolicy
 {

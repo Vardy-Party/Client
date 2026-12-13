@@ -10,6 +10,10 @@ namespace VardyParty.Platforms.Windows
     /// </summary>
     internal sealed class WinRtPlaylistCookieStore : IPlaylistCookieStore
     {
+        // The cookie manager is process-wide and persists, so a seeded value must not outlive the
+        // attach it was seeded for: it expires after this long (a source is built in seconds).
+        internal static readonly TimeSpan SeedLifetime = TimeSpan.FromMinutes(10);
+
         // The cookie manager is process-wide; one filter is enough.
         private static readonly Lazy<HttpCookieManager> Manager = new(() => new HttpBaseProtocolFilter().CookieManager);
 
@@ -18,7 +22,8 @@ namespace VardyParty.Platforms.Windows
             {
                 Value = seed.Value,
                 Secure = seed.Secure,
-                HttpOnly = seed.HttpOnly
+                HttpOnly = seed.HttpOnly,
+                Expires = DateTimeOffset.UtcNow + SeedLifetime
             });
     }
 }

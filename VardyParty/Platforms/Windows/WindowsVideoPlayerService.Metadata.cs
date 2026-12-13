@@ -273,12 +273,8 @@ namespace VardyParty.Platforms.Windows
                 uri => (_services.GetService(typeof(VardyParty.Hosting.PlaybackCookieJar)) as VardyParty.Hosting.PlaybackCookieJar)
                     ?.Container.GetCookies(uri).Cast<Cookie>().ToList(),
                 createTimeout ?? PlaybackPolicy.AdaptiveSourceCreateTimeout,
-                late =>
-                {
-                    // Finished after the attach gave up: nothing will use it.
-                    try { late.ManifestStream?.Dispose(); } catch { }
-                    try { (late.Result.MediaSource as IDisposable)?.Dispose(); } catch { }
-                },
+                // Finished after the attach gave up: nothing will use it.
+                late => ReleaseAdaptiveSource(late.Result.MediaSource, late.ManifestStream),
                 (level, message) =>
                 {
                     if (level == AttachLogLevel.Warning)
@@ -331,10 +327,10 @@ namespace VardyParty.Platforms.Windows
                             return (streamResult, rooted);
                         }
 
+                        // Host and short hash only: the manifest URL carries the stream's token.
                         _logger.LogWarning(
-                            "CreateFromStreamAsync returned {Status} for {Uri}",
-                            streamResult.Status,
-                            manifestUri);
+                            "{Message}",
+                            AttachLogMessages.CreateStatus(logContextOrUnknown, manifestUri, streamResult.Status.ToString()));
                         return (streamResult, (InMemoryRandomAccessStream?)null);
                     }
                     finally
@@ -363,6 +359,19 @@ namespace VardyParty.Platforms.Windows
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(outcome.Error!).Throw();
                     throw new InvalidOperationException("unreachable");
             }
+        }
+
+        /// <summary>
+        /// Releases a source nothing will use (a late create, or an attach that went stale after the
+        /// create finished): the manifest stream, and the <see cref="AdaptiveMediaSource"/>. The
+        /// source is a WinRT <c>IClosable</c> (projected as <see cref="IDisposable"/>); closing it
+        /// drops its WinRT <c>HttpClient</c> and the managed filter. Never call it for a source
+        /// that has been handed to the player.
+        /// </summary>
+        private static void ReleaseAdaptiveSource(AdaptiveMediaSource? source, InMemoryRandomAccessStream? manifestStream)
+        {
+            try { manifestStream?.Dispose(); } catch { }
+            try { (source as IDisposable)?.Dispose(); } catch { }
         }
 
         /// <summary>Row headers win; User-Agent, Referer and Origin fill the gaps (shared rule).</summary>

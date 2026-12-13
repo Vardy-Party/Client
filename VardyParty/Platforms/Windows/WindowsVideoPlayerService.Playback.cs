@@ -472,8 +472,8 @@ namespace VardyParty.Platforms.Windows
                 _host._logger.LogInformation(
                     "Segment headers for {Host}: Referer={Referer} Origin={Origin} names=[{Names}]",
                     segmentUri.Host,
-                    Value("Referer") ?? "(none)",
-                    Value("Origin") ?? "(none)",
+                    LogRedaction.RedactUrls(Value("Referer")) ?? "(none)",
+                    LogRedaction.RedactUrls(Value("Origin")) ?? "(none)",
                     string.Join(",", headers.Select(h => h.Key)));
             }
 
@@ -548,7 +548,7 @@ namespace VardyParty.Platforms.Windows
                 public void Attach(string url, bool isRevert)
                 {
                     if (isRevert)
-                        session._host._logger.LogWarning("Reverting to last good stream: {Url}", url);
+                        session._host._logger.LogWarning("Reverting to last good stream: source={Source}", AttachLogMessages.SourceOrUnknown(url));
                     // Each row's CDN checks its own Referer: send the attached row's, never the
                     // opening stream's (403 on Next, Windows log 13 Nov 2026 19:41:33).
                     session.ApplyRequestContextForUrl(url);
@@ -638,7 +638,7 @@ namespace VardyParty.Platforms.Windows
                     _host._logger.LogInformation(
                         "Playback Referer for {Host}: {Referer}",
                         Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "(relative)",
-                        context.Referer);
+                        LogRedaction.RedactUrls(context.Referer));
                 }
 
                 _refererUrl = context.Referer;
@@ -811,6 +811,10 @@ namespace VardyParty.Platforms.Windows
                         createBudget);
                     var adaptiveResult = created.Result;
                     var manifestStream = created.ManifestStream;
+                    // False until the source is given to the player: every earlier exit (stale, a failed
+                    // create status, an exception) releases it, so a create that finishes just as the
+                    // attach goes stale does not leak the source or its WinRT HttpClient and filter.
+                    var sourceHandedOff = false;
 
                     try
                     {
@@ -959,9 +963,9 @@ namespace VardyParty.Platforms.Windows
                                     {
                                         contentType = SegmentPayload.MpegTsContentType;
                                         _host._logger.LogInformation(
-                                            "Unwrapped image-wrapped TS segment ({Bytes} bytes) {Uri}",
+                                            "Unwrapped image-wrapped TS segment ({Bytes} bytes) source={Source}",
                                             body.Length,
-                                            args.ResourceUri);
+                                            AttachLogMessages.Source(args.ResourceUri));
                                     }
                                 }
 
@@ -998,10 +1002,10 @@ namespace VardyParty.Platforms.Windows
 
                                 _host._logger.LogWarning(
                                     ex,
-                                    "Segment download failed ({ResourceType}, status={StatusCode}, uri={Uri})",
+                                    "Segment download failed ({ResourceType}, status={StatusCode}, source={Source})",
                                     args.ResourceType,
                                     statusCode,
-                                    args.ResourceUri);
+                                    AttachLogMessages.Source(args.ResourceUri));
 
                                 lastDownloadFailureStatus = statusCode;
                                 var failureMessage =
@@ -1044,6 +1048,7 @@ namespace VardyParty.Platforms.Windows
                             }
                         };
 
+                        sourceHandedOff = true;
                         activeAdaptiveMediaSource = adaptiveResult.MediaSource;
                         activeDownloadHandler = downloadHandler;
                         adaptiveResult.MediaSource.DownloadRequested += downloadHandler;
@@ -1112,6 +1117,8 @@ namespace VardyParty.Platforms.Windows
                     finally
                     {
                         try { manifestStream?.Dispose(); } catch { }
+                        if (!sourceHandedOff)
+                            ReleaseAdaptiveSource(adaptiveResult.MediaSource, null);
                     }
                 }
                 catch (Exception ex)

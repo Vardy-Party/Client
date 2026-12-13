@@ -63,6 +63,20 @@ public static class AttachLogMessages
     public static string CreateEnd(AttachLogContext c, Uri uri, string outcome, long elapsedMs)
         => $"AdaptiveSource create end: {Who(c)} source={Source(uri)} outcome={outcome} elapsed={elapsedMs.ToString(CultureInfo.InvariantCulture)}ms";
 
+    /// <summary>
+    /// The engine refused to build a source (<paramref name="status"/> is the status enum name, for example
+    /// <c>ManifestParseFailure</c>). Replaces logging the manifest URL, which carries the stream's token.
+    /// </summary>
+    public static string CreateStatus(AttachLogContext c, Uri uri, string status)
+        => $"AdaptiveSource create returned {status}: {Who(c)} source={Source(uri)}";
+
+    /// <summary>
+    /// <see cref="Source"/> for a URL that may not parse: never echoes the text back. Use where a
+    /// log line used to print the whole URL.
+    /// </summary>
+    public static string SourceOrUnknown(string? url)
+        => Uri.TryCreate(url, UriKind.Absolute, out var uri) ? Source(uri) : "(unparseable)";
+
     public static string CreateTimedOut(AttachLogContext c, Uri uri, long elapsedMs)
         => $"AdaptiveSource create timed out after {elapsedMs.ToString(CultureInfo.InvariantCulture)}ms (host={uri.Host}, row={Clean(c.Row)}, switch=#{c.SwitchId})";
 

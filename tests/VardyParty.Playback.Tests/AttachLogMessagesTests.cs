@@ -21,7 +21,7 @@ public class AttachLogMessagesTests
     private const string CookieName = "hlsSessionName";
     private const string CookieValue = "cookie-value-8c1d2e3f";
     private static readonly Uri Source = new($"https://edge7.fictional-lane.test:8443/{TokenSegment}/live/oak/index.m3u8?sig={QuerySecret}&e=1796000000");
-    private static readonly AttachLogContext Context = new(12, "Fubo US", "Fubo US", 3);
+    private static readonly AttachLogContext Context = new(12, "Oak Lane US", "Oak Lane US", 3);
     private static readonly string[] Secrets = [TokenSegment, QuerySecret, CookieName, CookieValue, "sig=", "?", "://", "/live/oak", "index.m3u8"];
 
     private static IEnumerable<string> AllMessages() =>
@@ -32,10 +32,11 @@ public class AttachLogMessagesTests
         AttachLogMessages.CreateEnd(Context, Source, "ok", 41),
         AttachLogMessages.CreateEnd(Context, Source, "timeout", 15000),
         AttachLogMessages.CreateTimedOut(Context, Source, 15000),
+        AttachLogMessages.CreateStatus(Context, Source, "ManifestParseFailure"),
         AttachLogMessages.CreateAbandoned(Context, Source, 220),
         AttachLogMessages.Seeded(Source, 2, 0, 2, 0),
-        AttachLogMessages.QueuedBehind(Context, 11, "streamhd247", 4100),
-        AttachLogMessages.QueuedLong(Context, 11, "streamhd247", 4100),
+        AttachLogMessages.QueuedBehind(Context, 11, "feedhub-oak", 4100),
+        AttachLogMessages.QueuedLong(Context, 11, "feedhub-oak", 4100),
         AttachLogMessages.LockReleased(Context, 15003),
         AttachLogMessages.Route(Context, AdaptiveSourceRoutePolicy.Choose(true)),
         AttachLogMessages.Route(Context, AdaptiveSourceRoutePolicy.Choose(false)),
@@ -62,6 +63,37 @@ public class AttachLogMessagesTests
     }
 
     [Fact]
+    public void CreateStatus_NamesTheStatusAndTheSourceButNotTheUrl()
+    {
+        // Arrange
+
+        // Act
+        var line = AttachLogMessages.CreateStatus(Context, Source, "ManifestParseFailure");
+
+        // Assert
+        Assert.Matches(
+            @"^AdaptiveSource create returned ManifestParseFailure: switch=#12 channel=3 row=Oak Lane US chip=Oak Lane US source=edge7\.fictional-lane\.test/[0-9a-f]{8}$",
+            line);
+    }
+
+    [Theory]
+    [InlineData("https://edge7.fictional-lane.test:8443/token-AbCdEf0123456789AbCdEf0123456789XyZ/live/oak/index.m3u8?sig=SECRETSIGNATURE99")]
+    [InlineData("not a url token-AbCdEf0123456789AbCdEf0123456789XyZ?sig=SECRETSIGNATURE99")]
+    [InlineData(null)]
+    public void SourceOrUnknown_NeverEchoesTheUrlBack(string? url)
+    {
+        // Arrange
+
+        // Act
+        var text = AttachLogMessages.SourceOrUnknown(url);
+
+        // Assert
+        foreach (var secret in Secrets)
+            Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
+        Assert.Matches(@"^(edge7\.fictional-lane\.test/[0-9a-f]{8}|\(unparseable\))$", text);
+    }
+
+    [Fact]
     public void Attach_ShowsChannelRowChipSourceAndFeed_InTheAgreedShape()
     {
         // Arrange
@@ -71,7 +103,7 @@ public class AttachLogMessagesTests
 
         // Assert
         Assert.Matches(
-            @"^Playback attach: channel=3 row=Fubo US chip=Fubo US source=edge7\.fictional-lane\.test/[0-9a-f]{8} feed=[0-9a-f]{8} switch=#12$",
+            @"^Playback attach: channel=3 row=Oak Lane US chip=Oak Lane US source=edge7\.fictional-lane\.test/[0-9a-f]{8} feed=[0-9a-f]{8} switch=#12$",
             line);
     }
 
@@ -100,7 +132,7 @@ public class AttachLogMessagesTests
         var line = AttachLogMessages.CreateTimedOut(Context, Source, 15000);
 
         // Assert
-        Assert.Equal("AdaptiveSource create timed out after 15000ms (host=edge7.fictional-lane.test, row=Fubo US, switch=#12)", line);
+        Assert.Equal("AdaptiveSource create timed out after 15000ms (host=edge7.fictional-lane.test, row=Oak Lane US, switch=#12)", line);
     }
 
     [Fact]
@@ -143,8 +175,8 @@ public class AttachLogMessagesTests
         var other = new Uri("https://edge9.fictional-lane.test/token-ZzZzZzZz0123456789ZzZzZzZz0123456789/live/elm/index.m3u8?sig=other");
         var entries = new[]
         {
-            AttachLogMessages.PoolEntry(1, "1X EN", Source),
-            AttachLogMessages.PoolEntry(2, "Fubo US", other),
+            AttachLogMessages.PoolEntry(1, "Elm Lane EN", Source),
+            AttachLogMessages.PoolEntry(2, "Oak Lane US", other),
             AttachLogMessages.PoolEntry(3, "No Url", null)
         };
 
@@ -152,7 +184,7 @@ public class AttachLogMessagesTests
         var line = AttachLogMessages.PoolSnapshot(12, 2, entries);
 
         // Assert
-        Assert.StartsWith("Pool at switch #12 (playing channel=2): 1:1X EN@edge7.fictional-lane.test/", line, StringComparison.Ordinal);
+        Assert.StartsWith("Pool at switch #12 (playing channel=2): 1:Elm Lane EN@edge7.fictional-lane.test/", line, StringComparison.Ordinal);
         Assert.Contains("| 3:No Url@? ", line + " ", StringComparison.Ordinal);
         foreach (var secret in new[] { TokenSegment, QuerySecret, "token-ZzZz", "sig=", "://", "index.m3u8" })
             Assert.DoesNotContain(secret, line, StringComparison.Ordinal);
