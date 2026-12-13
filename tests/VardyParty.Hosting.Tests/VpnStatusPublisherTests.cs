@@ -1,4 +1,10 @@
 using System;
+using VardyParty.Ports;
+using Moq;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Threading.Tasks;
+using System.Threading;
+using System.Linq;
 using AutoFixture;
 using VardyParty.TestSupport;
 using Xunit;
@@ -167,5 +173,127 @@ public sealed class VpnStatusPublisherTests
 
         // Assert
         Assert.Null(ex);
+    }
+
+    [Fact]
+    public async Task Announce_FromManyThreads_CountsEveryChange()
+    {
+        // Arrange
+        var sut = new VpnStatusPublisher(_fixture.Create<int>());
+        var raised = 0;
+        sut.Changed += () => Interlocked.Increment(ref raised);
+
+        // Act
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            for (var i = 0; i < 250; i++)
+            {
+                sut.Announce();
+            }
+        })));
+
+        // Assert
+        Assert.Equal(2000, sut.ChangeCount);
+        Assert.Equal(2000, raised);
+    }
+
+    [Fact]
+    public async Task TryMove_FromManyThreadsWithTheSameNewKey_MovesExactlyOnce()
+    {
+        // Arrange
+        var key = _fixture.Create<int>();
+        var sut = new VpnStatusPublisher(key);
+        var moved = 0;
+
+        // Act
+        await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => Task.Run(() =>
+        {
+            if (sut.TryMove(key + 1))
+            {
+                Interlocked.Increment(ref moved);
+            }
+        })));
+
+        // Assert
+        Assert.Equal(1, moved);
+        Assert.Equal(1, sut.ChangeCount);
+    }
+
+    [Fact]
+    public void Announce_AfterASubscriberJoinsLate_OnlyTheLaterChangesReachIt()
+    {
+        // Arrange
+        var sut = new VpnStatusPublisher(_fixture.Create<int>());
+        sut.Announce();
+        var seen = 0;
+        sut.Changed += () => seen++;
+
+        // Act
+        sut.Announce();
+        sut.Announce();
+
+        // Assert
+        Assert.Equal(2, seen);
+        Assert.Equal(3, sut.ChangeCount);
+    }
+
+    [Fact]
+    public void Raise_WhenASubscriberThrows_TheExceptionReachesTheCaller()
+    {
+        // Arrange
+        var sut = new VpnStatusPublisher(_fixture.Create<int>());
+        sut.Changed += () => throw new InvalidOperationException(_fixture.Create<string>());
+
+        // Act
+        var ex = Record.Exception(sut.Raise);
+
+        // Assert
+        Assert.IsType<InvalidOperationException>(ex);
+    }
+
+    [Theory]
+    [InlineData(0, 0, false)]
+    [InlineData(0, 1, true)]
+    [InlineData(5, 5, false)]
+    [InlineData(-3, 3, true)]
+    public void TryMove_ComparesOnlyWithTheLastStoredKey(int initial, int next, bool expected)
+    {
+        // Arrange
+        var sut = new VpnStatusPublisher(initial);
+
+        // Act
+        var moved = sut.TryMove(next);
+
+        // Assert
+        Assert.Equal(expected, moved);
+    }
+
+    [Fact]
+    public async Task TheFacade_ReportsOnePublishPerStateMove_NotOnePerCall()
+    {
+        // Arrange
+        var coordinator = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance);
+        using var _ = coordinator;
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
+        var raised = 0;
+        coordinator.Changed += () => raised++;
+
+        // Act
+        await coordinator.RefreshAsync();
+        var afterFirst = raised;
+        await coordinator.RefreshAsync();
+        await coordinator.RefreshAsync();
+
+        // Assert — an unchanged directory causes no further notifications.
+        Assert.Equal(afterFirst, raised);
+        Assert.Equal(VpnConnectionState.Off, coordinator.ConnectionState);
     }
 }

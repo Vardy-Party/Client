@@ -159,4 +159,151 @@ public sealed class VpnProfileSupplyTests
         Assert.False(coordinator.Enabled);
         Assert.Equal(VpnConnectionState.Off, coordinator.ConnectionState);
     }
+
+    [Fact]
+    public async Task SetEnabledAsync_True_RecordsTheUsersChoiceBeforeAnythingElse()
+    {
+        // Arrange
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var coordinator = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            usePreferences: prefs);
+        using var _ = coordinator;
+        var sut = new VpnProfileSupply(coordinator);
+
+        // Act
+        await sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.True(prefs.LoadUseVpn());
+    }
+
+    [Fact]
+    public async Task SetEnabledAsync_False_PersistsTheOptOut()
+    {
+        // Arrange
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var coordinator = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            usePreferences: prefs);
+        using var _ = coordinator;
+        var sut = new VpnProfileSupply(coordinator);
+
+        // Act
+        await sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.False(prefs.LoadUseVpn());
+    }
+
+    [Fact]
+    public async Task SupplyProfileAsync_WhenThisDeviceCannotSupply_DoesNotTouchTheSavedChoice()
+    {
+        // Arrange
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        var coordinator = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false),
+            NullLogger<VpnCoordinator>.Instance,
+            usePreferences: prefs);
+        using var _ = coordinator;
+        var sut = new VpnProfileSupply(coordinator);
+
+        // Act
+        await sut.SupplyProfileAsync(_fixture.Create<string>());
+
+        // Assert
+        Assert.Null(prefs.LoadUseVpn());
+    }
+
+    [Fact]
+    public async Task SupplyProfileAsync_WhenTheTunnelProgramThrowsAnIoError_ReportsItAndStaysOff()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut(canSupply: true);
+        using var _ = coordinator;
+        var message = _fixture.Create<string>();
+        _fixture.GetMock<IVpnTunnelProgram>()
+            .Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new System.IO.IOException(message));
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+
+        // Act
+        await sut.SupplyProfileAsync(_fixture.Create<string>());
+
+        // Assert
+        Assert.False(coordinator.Enabled);
+        Assert.Equal(message, coordinator.Status);
+    }
+
+    [Fact]
+    public async Task SupplyProfileAsync_WhenCancelledWhileWaitingForTheGate_ThrowsAndLeavesTheGateFree()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut(canSupply: true);
+        using var _ = coordinator;
+        await coordinator._gate.WaitAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+
+        // Act
+        var cancelled = await Record.ExceptionAsync(() => sut.SupplyProfileAsync(_fixture.Create<string>(), cts.Token));
+        coordinator._gate.Release();
+        var again = await Record.ExceptionAsync(() => sut.DisableAsync(CancellationToken.None));
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(cancelled);
+        Assert.Null(again);
+    }
+
+    [Fact]
+    public async Task DisableAsync_WhenCancelledWhileWaitingForTheGate_Throws()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut(canSupply: true);
+        using var _ = coordinator;
+        await coordinator._gate.WaitAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => sut.DisableAsync(cts.Token));
+        coordinator._gate.Release();
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(ex);
+    }
+
+    [Fact]
+    public async Task FetchProfileFromServiceAsync_WhenTheServiceReturnsWhitespace_ReturnsNullAndSavesNothing()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut(canSupply: true);
+        using var _ = coordinator;
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("   ");
+
+        // Act
+        var fetched = await sut.FetchProfileFromServiceAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Null(fetched);
+    }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.IO;
 using System.Net.Http;
 using System.Threading;
@@ -136,5 +137,146 @@ public sealed class VpnCarrierLifecycleTests
 
         // Assert
         Assert.True(raised >= 1);
+    }
+
+    [Fact]
+    public async Task TryProbeLocalServiceAsync_WhenCancelled_Propagates()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut();
+        using var _ = coordinator;
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new OperationCanceledException());
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => sut.TryProbeLocalServiceAsync(CancellationToken.None));
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(ex);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_WhenTheDirectoryHasNoSnapshotAtAll_StaysOffAndQuiet()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut();
+        using var _ = coordinator;
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((VpnSnapshot?)null);
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => sut.RefreshAsync(CancellationToken.None));
+
+        // Assert
+        Assert.Null(ex);
+        Assert.False(coordinator.Enabled);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_WhenCancelledWhileWaitingForTheGate_Throws()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut();
+        using var _ = coordinator;
+        await coordinator._gate.WaitAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => sut.RefreshAsync(cts.Token));
+        coordinator._gate.Release();
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(ex);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_RunConcurrently_SerialisesOnTheGateAndAllFinish()
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut();
+        using var _ = coordinator;
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(EmptySnapshot());
+
+        // Act
+        var all = Task.WhenAll(Enumerable.Range(0, 8).Select(_ => sut.RefreshAsync(CancellationToken.None)));
+        var finished = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(20)));
+
+        // Assert
+        Assert.Same(all, finished);
+        await all;
+    }
+
+    [Fact]
+    public async Task AdoptLiveExitAsync_RoutesThroughTheOtherDevicesExitAndTurnsTheSwitchOn()
+    {
+        // Arrange
+        var transport = new VpnClientTransport();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        _fixture.GetMock<IVpnCarrierHost>().SetupGet(c => c.IsConnected).Returns(true);
+        _fixture.GetMock<IVpnCarrierHost>()
+            .Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        using var coordinator = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        var sut = new VpnCarrierLifecycle(coordinator);
+        var live = new VpnSnapshot(
+            true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
+            ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+        // Act
+        await sut.AdoptLiveExitAsync(live, CancellationToken.None);
+
+        // Assert
+        Assert.True(coordinator.Enabled);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        Assert.Equal("VPN is on. Exit is Red Kite.", coordinator.Status);
+    }
+
+    [Fact]
+    public async Task StandDownForLiveExitAsync_StopsTheOwnTunnelAndRoutesThroughTheOtherExit()
+    {
+        // Arrange
+        var transport = new VpnClientTransport();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        _fixture.GetMock<IVpnCarrierHost>().SetupGet(c => c.IsConnected).Returns(true);
+        _fixture.GetMock<IVpnCarrierHost>()
+            .Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        using var coordinator = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            transport);
+        var sut = new VpnCarrierLifecycle(coordinator);
+        var live = new VpnSnapshot(
+            true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
+            ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+        // Act
+        await sut.StandDownForLiveExitAsync(live, CancellationToken.None);
+
+        // Assert
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+        Assert.True(coordinator.Enabled);
+        _fixture.GetMock<IVpnTunnelProgram>().Verify(t => t.StopAsync(), Times.AtLeastOnce);
     }
 }
