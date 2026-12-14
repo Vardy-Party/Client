@@ -1784,9 +1784,12 @@ jobs:
         run: |
           # Apple packages are not released yet. When they succeed they are still
           # attached to the release (iOS and macOS .tar.gz). Both jobs are
-          # continue-on-error, so one that fails reports 'success' here and is
-          # warned about from inside the job; this step only catches an Apple
-          # package that was skipped or cancelled. Either way the release ships
+          # continue-on-error. In observed (not documented) GitHub behaviour a job
+          # that fails this way reports 'success' here, so the failure is warned
+          # about from inside the job and this step is expected to catch only an
+          # Apple package that was skipped or cancelled. If that observation is
+          # wrong nothing breaks: this step would also warn on a failed package.
+          # Either way the release ships
           # Windows, Android and Linux, plus whichever Apple assets already exist
           # (a repackage run keeps an earlier run's Apple asset).
           for pair in "Package iOS=${IOS_RESULT}" "Package macOS=${MACOS_RESULT}"; do
