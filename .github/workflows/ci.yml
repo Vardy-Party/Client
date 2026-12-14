@@ -356,6 +356,8 @@ jobs:
     # Workload installs are pinned to 11.0.100.1 so a later set cannot
     # float to a newer Xcode than the image has.
     runs-on: xcode-27
+    # Apple builds are not released yet: a failure here is informational.
+    continue-on-error: true
     needs:
       - resolve-flags
       - test
@@ -431,11 +433,17 @@ jobs:
             !VardyParty.Hosting/bin/
             !VardyParty.Hosting/obj/
           retention-days: 5
+      - name: Warn that Build iOS is non-blocking
+        if: ${{ failure() }}
+        run: echo "::warning title=Build iOS failed (non-blocking)::Build iOS failed, but Apple builds are not released yet, so this does not fail the workflow."
+        shell: bash
 
   build-macos:
     name: Build macOS
     # Same Xcode 27.2 and workload-set pin as Build iOS. xcode-27 is arm64-only.
     runs-on: xcode-27
+    # Apple builds are not released yet: a failure here is informational.
+    continue-on-error: true
     needs:
       - resolve-flags
       - test
@@ -510,6 +518,10 @@ jobs:
             !VardyParty.Hosting/bin/
             !VardyParty.Hosting/obj/
           retention-days: 5
+      - name: Warn that Build macOS is non-blocking
+        if: ${{ failure() }}
+        run: echo "::warning title=Build macOS failed (non-blocking)::Build macOS failed, but Apple builds are not released yet, so this does not fail the workflow."
+        shell: bash
 
   # Linux head (VardyParty.Linux): the shared MAUI XAML homepage
   # (VardyParty.HomeUi) drawn by Avalonia on the .NET 11 SDK. See
@@ -621,6 +633,19 @@ jobs:
       - linux-runtime-smoke
     if: "${{ always() && !((github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'github-actions[bot]' || startsWith(github.head_ref, 'ci/increment-application-version-') || startsWith(github.event.pull_request.title, 'ci: auto-increment'))) || (github.event_name == 'merge_group' && startsWith(github.head_ref, 'ci/increment-application-version-')) || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'ci: auto-increment') || startsWith(github.event.head_commit.message, 'ci: bump')))) }}"
     steps:
+      # Apple builds (iOS, macOS) are not released yet, so they never gate CI.
+      # Their jobs are continue-on-error; this only surfaces a non-success.
+      - name: Warn about non-blocking Apple builds
+        env:
+          IOS_RESULT: ${{ needs.build-ios.result }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+        run: |
+          for pair in "Build iOS=${IOS_RESULT}" "Build macOS=${MACOS_RESULT}"; do
+            if [[ "${pair#*=}" != "success" ]]; then
+              echo "::warning title=${pair%%=*} ${pair#*=} (non-blocking)::${pair%%=*} ended '${pair#*=}'. Apple builds are not released yet, so this does not fail CI."
+            fi
+          done
+        shell: bash
       - name: Check CI status
         run: |
           if [[ "${{ needs.test.result }}" == "skipped" || "${{ needs.code-quality.result }}" == "skipped" ]]; then
@@ -634,10 +659,6 @@ jobs:
                 "${{ needs.build-android.result }}" == "failure" || \
                 "${{ needs.wireproxy-android.result }}" == "failure" || \
                 "${{ needs.wireproxy-android.result }}" == "skipped" || \
-                "${{ needs.build-ios.result }}" == "failure" || \
-                "${{ needs.build-ios.result }}" == "skipped" || \
-                "${{ needs.build-macos.result }}" == "failure" || \
-                "${{ needs.build-macos.result }}" == "skipped" || \
                 "${{ needs.build-linux.result }}" == "failure" || \
                 "${{ needs.build-linux.result }}" == "skipped" || \
                 "${{ needs.linux-runtime-smoke.result }}" == "failure" || \
