@@ -152,7 +152,7 @@ jobs:
               echo "::warning title=No '${a}' artifact (non-blocking)::CI run ${CI_RUN_ID} has no live '${a}' artifact. Apple builds are not released yet, so the matching Apple package job may fail without blocking the release."
             fi
           done
-          echo "CI run ${CI_RUN_ID} (${RUN_EVENT}, success) matches ${WANT_SHA} (or differs only in Version.props/markdown) and has live build-* artifacts."
+          echo "CI run ${CI_RUN_ID} (${RUN_EVENT}, success) matches ${WANT_SHA} (or differs only in Version.props/markdown) and has live build-windows and build-android artifacts (Apple artifacts optional)."
         shell: bash
 
   package-windows:
@@ -1783,11 +1783,15 @@ jobs:
           MACOS_RESULT: ${{ needs.package-macos.result }}
         run: |
           # Apple packages are not released yet. When they succeed they are still
-          # attached to the release (iOS and macOS .tar.gz); when they fail or are
-          # unavailable the release ships Windows, Android and Linux only.
+          # attached to the release (iOS and macOS .tar.gz). Both jobs are
+          # continue-on-error, so one that fails reports 'success' here and is
+          # warned about from inside the job; this step only catches an Apple
+          # package that was skipped or cancelled. Either way the release ships
+          # Windows, Android and Linux, plus whichever Apple assets already exist
+          # (a repackage run keeps an earlier run's Apple asset).
           for pair in "Package iOS=${IOS_RESULT}" "Package macOS=${MACOS_RESULT}"; do
             if [[ "${pair#*=}" != "success" ]]; then
-              echo "::warning title=${pair%%=*} ${pair#*=} (non-blocking)::${pair%%=*} ended '${pair#*=}'. Apple builds are not released yet; the release has no asset for it."
+              echo "::warning title=${pair%%=*} ${pair#*=} (non-blocking)::${pair%%=*} ended '${pair#*=}'. Apple builds are not released yet; this run did not attach a new asset for it (an Apple asset from an earlier run stays on the release)."
             fi
           done
         shell: bash

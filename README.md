@@ -86,7 +86,7 @@ Full index: **[docs/INDEX.md](docs/INDEX.md)**
 - ✅ **Android (mobile)** + **Android TV** (`arm64-v8a` phones + `armeabi-v7a` TV)
 - ✅ **Windows** 10/11
 - ✅ **Linux** (x64 and ARM64), including **WSL**, via `VardyParty.Linux`
-- ⏳ **iOS** — CI builds; **untested** pending Apple Developer Account
+- ⏳ **iOS** — CI builds (informational, non-blocking; see [CI/CD](.github/CI-CD-SETUP.md#apple-builds-are-non-blocking)); **untested** pending Apple Developer Account
 - ⏳ **macOS (Mac Catalyst)** — CI builds; **untested** pending Apple Developer Account
 
 ## Key Features
