@@ -634,15 +634,20 @@ jobs:
     if: "${{ always() && !((github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'github-actions[bot]' || startsWith(github.head_ref, 'ci/increment-application-version-') || startsWith(github.event.pull_request.title, 'ci: auto-increment'))) || (github.event_name == 'merge_group' && startsWith(github.head_ref, 'ci/increment-application-version-')) || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'ci: auto-increment') || startsWith(github.event.head_commit.message, 'ci: bump')))) }}"
     steps:
       # Apple builds (iOS, macOS) are not released yet, so they never gate CI.
-      # Their jobs are continue-on-error; this only surfaces a non-success.
+      # Their jobs are continue-on-error, so a job that fails reports 'success'
+      # to this job; the in-job failure() step is what warns for a real failure.
+      # This step only catches an Apple job that was skipped or cancelled, and
+      # stays quiet when the test job did not succeed (the gate below is red
+      # and a second pair of Apple warnings would only add noise).
       - name: Warn about non-blocking Apple builds
+        if: ${{ needs.test.result == 'success' }}
         env:
           IOS_RESULT: ${{ needs.build-ios.result }}
           MACOS_RESULT: ${{ needs.build-macos.result }}
         run: |
           for pair in "Build iOS=${IOS_RESULT}" "Build macOS=${MACOS_RESULT}"; do
             if [[ "${pair#*=}" != "success" ]]; then
-              echo "::warning title=${pair%%=*} ${pair#*=} (non-blocking)::${pair%%=*} ended '${pair#*=}'. Apple builds are not released yet, so this does not fail CI."
+              echo "::warning title=${pair%%=*} ${pair#*=} (non-blocking)::${pair%%=*} ended '${pair#*=}'. Apple builds are not released yet, so this alone does not fail CI."
             fi
           done
         shell: bash
