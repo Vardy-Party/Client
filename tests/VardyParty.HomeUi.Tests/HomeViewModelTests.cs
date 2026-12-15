@@ -1627,12 +1627,23 @@ public sealed class HomeViewModelTests : IDisposable
     [Fact]
     public async Task ResetLocalServiceTrust_WhenConfirmed_LooksForTheLocalServiceOnceAndShowsItWhileSearching()
     {
-        // Arrange
+        // Arrange - discovery trusts on first use, so the answering service is pinned during the search
+        // (the real adapter and policy are covered in LocalServiceEndpointPolicyTests; here the mock does what they do).
         var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
         trust.Trust(new string('a', 64), "box");
         var search = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var rediscovery = _fixture.GetMock<ILocalServiceRediscovery>();
-        rediscovery.Setup(r => r.RediscoverAsync(It.IsAny<CancellationToken>())).Returns(search.Task);
+        rediscovery.Setup(r => r.RediscoverAsync(It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                var answered = await search.Task;
+                if (answered)
+                {
+                    trust.Trust(new string('b', 64), "box");
+                }
+
+                return answered;
+            });
         using var sut = NewTrustShell(trust, rediscovery.Object);
         sut.ConfirmLocalServiceTrustReset = _ => Task.FromResult(true);
 
@@ -1640,16 +1651,19 @@ public sealed class HomeViewModelTests : IDisposable
         var reset = sut.ResetLocalServiceTrustAsync();
         var noteWhileSearching = sut.LocalServiceTrustNote;
         var shownWhileSearching = sut.ShowLocalServiceTrust;
+        var pinnedWhileSearching = trust.IsPinned;
         search.SetResult(true);
         await reset;
 
         // Assert
         Assert.Equal(HomeViewModel.LocalServiceSearchingNote, noteWhileSearching);
         Assert.True(shownWhileSearching);
-        Assert.False(trust.IsPinned);
+        Assert.False(pinnedWhileSearching);
         rediscovery.Verify(r => r.RediscoverAsync(It.IsAny<CancellationToken>()), Times.Once);
-        Assert.Equal(string.Empty, sut.LocalServiceTrustNote);
-        Assert.False(sut.ShowLocalServiceTrust);
+        Assert.True(trust.IsPinned);
+        Assert.True(sut.ShowLocalServiceTrustReset);
+        Assert.NotEqual(HomeViewModel.LocalServiceSearchingNote, sut.LocalServiceTrustNote);
+        Assert.NotEqual(HomeViewModel.LocalServiceNotFoundNote, sut.LocalServiceTrustNote);
     }
 
     [Fact]
@@ -1670,7 +1684,6 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.Equal(HomeViewModel.LocalServiceNotFoundNote, sut.LocalServiceTrustNote);
         Assert.True(sut.ShowLocalServiceTrust);
         Assert.False(sut.ShowLocalServiceTrustReset);
-        Assert.False(trust.IsPinned);
     }
 
     [Fact]
@@ -1691,7 +1704,70 @@ public sealed class HomeViewModelTests : IDisposable
         // Assert
         Assert.Null(exception);
         Assert.Equal(HomeViewModel.LocalServiceNotFoundNote, sut.LocalServiceTrustNote);
-        Assert.False(trust.IsPinned);
+        Assert.False(sut.ShowLocalServiceTrustReset);
+    }
+
+    [Fact]
+    public async Task ResetLocalServiceTrust_WhenViewModelIsDisposedWhileSearching_CancelsTheSearchAndClearsTheSearchingNote()
+    {
+        // Arrange
+        var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
+        trust.Trust(new string('a', 64), "box");
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rediscovery = _fixture.GetMock<ILocalServiceRediscovery>();
+        rediscovery.Setup(r => r.RediscoverAsync(It.IsAny<CancellationToken>()))
+            .Returns<CancellationToken>(async token =>
+            {
+                started.SetResult(token);
+                await Task.Delay(Timeout.Infinite, token);
+                return true;
+            });
+        var sut = NewTrustShell(trust, rediscovery.Object);
+        sut.ConfirmLocalServiceTrustReset = _ => Task.FromResult(true);
+
+        // Act
+        var reset = sut.ResetLocalServiceTrustAsync();
+        var token = await started.Task;
+        sut.Dispose();
+        await reset;
+
+        // Assert
+        Assert.True(token.IsCancellationRequested);
+        Assert.NotEqual(HomeViewModel.LocalServiceSearchingNote, sut.LocalServiceTrustNote);
+    }
+
+    [Fact]
+    public async Task ResetLocalServiceTrust_WhenResetAgainWhileSearching_CancelsTheFirstSearchAndTheSecondOwnsTheNote()
+    {
+        // Arrange
+        var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
+        trust.Trust(new string('a', 64), "box");
+        var tokens = new List<CancellationToken>();
+        var second = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rediscovery = _fixture.GetMock<ILocalServiceRediscovery>();
+        rediscovery.Setup(r => r.RediscoverAsync(It.IsAny<CancellationToken>()))
+            .Returns<CancellationToken>(token =>
+            {
+                tokens.Add(token);
+                return tokens.Count == 1 ? Task.Delay(Timeout.Infinite, token).ContinueWith(_ => true, token) : second.Task;
+            });
+        using var sut = NewTrustShell(trust, rediscovery.Object);
+        sut.ConfirmLocalServiceTrustReset = _ => Task.FromResult(true);
+
+        // Act
+        var firstReset = sut.ResetLocalServiceTrustAsync();
+        var secondReset = sut.ResetLocalServiceTrustAsync();
+        await firstReset;
+        var noteAfterFirstEnded = sut.LocalServiceTrustNote;
+        second.SetResult(false);
+        await secondReset;
+
+        // Assert
+        Assert.Equal(2, tokens.Count);
+        Assert.True(tokens[0].IsCancellationRequested);
+        Assert.False(tokens[1].IsCancellationRequested);
+        Assert.Equal(HomeViewModel.LocalServiceSearchingNote, noteAfterFirstEnded);
+        Assert.Equal(HomeViewModel.LocalServiceNotFoundNote, sut.LocalServiceTrustNote);
     }
 
     [Fact]

@@ -45,7 +45,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private bool _isMenuOpen;
     private readonly ILocalServiceTrust? _localServiceTrust;
     private readonly ILocalServiceRediscovery? _rediscovery;
-    private readonly CancellationTokenSource _rediscoveryCts = new();
+    private CancellationTokenSource? _rediscoveryCts;
     private int _rediscoveryRun;
     private string _rediscoveryNote = string.Empty;
     private bool _rediscoveryRunning;
@@ -611,8 +611,12 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     /// <summary>
     /// After a confirmed reset, look for the local-service now instead of on the next stream
-    /// request. Awaiting this never blocks the UI thread (discovery is async). It only
-    /// finds the endpoint; the pin is learned on the next HTTPS contact, as before.
+    /// request. Awaiting this never blocks the UI thread (discovery is async). Discovery is the
+    /// normal endpoint policy, so it also trusts on first use: the first local-service that
+    /// answers is pinned here, during the search, rather than at the next stream request
+    /// (what the confirmation prompt says will happen). A second Reset while a search runs
+    /// cancels that search and starts a fresh one; the older run then ends without touching
+    /// the note.
     /// </summary>
     private async Task RediscoverLocalServiceAsync()
     {
@@ -622,6 +626,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
 
         var run = Interlocked.Increment(ref _rediscoveryRun);
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _rediscoveryCts, cts);
+        if (previous is not null)
+        {
+            // The older search is superseded: cancel it and let go of its source.
+            try { previous.Cancel(); } finally { previous.Dispose(); }
+        }
+
         _rediscoveryRunning = true;
         _rediscoveryNote = LocalServiceSearchingNote;
         RaiseLocalServiceTrust();
@@ -629,11 +641,18 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         var found = false;
         try
         {
-            found = await _rediscovery.RediscoverAsync(_rediscoveryCts.Token).ConfigureAwait(true);
+            found = await _rediscovery.RediscoverAsync(cts.Token).ConfigureAwait(true);
         }
         catch (OperationCanceledException)
         {
-            // Closed while looking: say nothing.
+            // Superseded by a newer Reset (it owns the note) or closed while looking: say nothing,
+            // but never leave the "Looking for…" state behind for the run that is still current.
+            if (run == Volatile.Read(ref _rediscoveryRun))
+            {
+                _rediscoveryRunning = false;
+                _rediscoveryNote = string.Empty;
+            }
+
             return;
         }
         catch (Exception ex)
@@ -1234,7 +1253,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
-        _rediscoveryCts.Cancel();
+        if (Interlocked.Exchange(ref _rediscoveryCts, null) is { } rediscovery)
+        {
+            try { rediscovery.Cancel(); } finally { rediscovery.Dispose(); }
+        }
+
         _leagueFilter.Changed -= OnFilterChanged;
         _updates.OfferChanged -= OnUpdateOfferChanged;
         _updates.ApplyFailed -= OnUpdateApplyFailed;

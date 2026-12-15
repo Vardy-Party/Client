@@ -504,7 +504,12 @@ across a Use VPN flip:
    (`LocalLanPlayService`: the harvest's `WantsVpn` for `/mp`, the route the call went out under
    for `/play`). `EnrichedStreamM3U8Apply.Apply` and the resolver copy it onto
    `EnrichedStream.ResolvedUnderVpn`. A URL set from a bare string (orchestrator fallback, probed
-   candidate) clears the stamp to `null` (route unknown).
+   candidate) clears the stamp to `null` (route unknown). The stamp is **wish-based**: it
+   records the route the Client *requested* (`LocalServiceConnection.WantsVpn`), not the
+   tunnel's state. A harvest is retired when the wish flips, and its age bound
+   (`V2HarvestSession.VerdictMemory`, 60s, counted from the end of the harvest) is the backstop
+   if the stamp and the tokens ever disagree. See "A harvest is valid only for its route,
+   LocalService and time" under the `/mp` harvest rules below.
 2. **Gate.** `PlaybackUrlReusePolicy.PlanSwitch(current, now, currentWantsVpn)` returns
    `ResolveFresh` when the row has a URL, both routes are known and they differ - before any
    cached, unused-URL or probed-link branch. Unknown on either side is not gated, and a row
@@ -752,6 +757,12 @@ On the Android TV on 31 Oct 2026 a premium261 feed played sound with no picture 
   - 503 "V2/MP scrape disabled on this local service" → `MpDisabled`. The client remembers it per endpoint for 60s (`MpDisabledMemory`), so other MP rows in the sweep are answered locally without a POST. The row is "unavailable here", not dead. The client never turns V2/MP on.
 - `MpDisabled` and `Unauthorized` are not retryable (`IsRetryable` false): the resolver defers them at once, without the 2s/5s retries.
 - **One harvest per app (13 Nov 2026).** `ILocalLanPlayService` is a transient typed HttpClient, so the resolver, `ApiService` (switch re-resolve) and the prewarmer each had their own `LocalLanPlayService` and their own harvest; a second `POST /mp` for the same page got nothing from LocalService and failed "sent nothing for 30s". The `/mp` lane state lives in the singleton `V2HarvestHub`, so every instance joins the running harvest (`LocalLanPlayServiceMpInfrastructureTests.Rule_TwoClientInstancesSharingTheHub_JoinOneHarvest_OnlyOnePostMp`).
+- **A harvest is valid only for its route, LocalService and time (15 Dec 2026).** A V2 harvest (chips, playlists, rewritten segment URLs and their tokens) answers only while all three hold: the same route (the VPN wish it started under), the same LocalService, and under `V2HarvestSession.VerdictMemory` (60s, counted from the **end** of the harvest; a harvest still running has no age bound until the 330s cap). Otherwise the next V2 ask retires it and does a fresh `POST /v2`: nothing is replayed, no stale playlist is served and nothing is marked dead (it only retires more than before).
+  - The LocalService identity is app-wide, not per instance: `SharedLocalServiceState` on the `V2HarvestHub` singleton holds the endpoint cache, the instance id of the last **accepted** announcement and a loss epoch (repeated connection failures, a moved service, a rediscovery, a trust reset). Instances never compare private counters.
+  - The instance id is recorded only after the endpoint policy accepts an announcement, so a pin-refused host, a cleartext-only reply or a second LAN host cannot flip the identity and retire a good harvest.
+  - LocalService names itself by machine name and `/health` has no process marker, so a restart on the same endpoint that the Client never sees as a loss is bounded only by the 60s. No protocol marker is invented.
+  - Cost: one extra Chrome scrape per page per 60s on the sweep path (the same trade as the confirmed-empty note below). Each reuse decision for a finished harvest is logged at Information (age, route, identity matched; no URLs or tokens).
+  - Tests: `V2HarvestReuseDecisionTests` (decision table), `SharedLocalServiceStateTests`, `V2HarvestIdentityBusinessRulesTests` (two instances over one hub; refused, cleartext and second-host announcements; a same-endpoint restart through the real announcement parse; e2e against a fake LocalService on 127.0.0.1).
 - **Confirmed-empty pages stop being re-asked (explicit exception, 4 Dec 2026).** See "Confirmed-empty `/mp` pages" below.
 - **Late joiners get their own wait.** A chip waiter's stall deadline counts from `max(last progress, when it joined)`, so a caller arriving after a silence is not failed instantly (`V2HarvestSessionTests.WaitForAsync_NamedChip_JoiningAfterASilence_GetsItsOwnWait_NotAnInstantFailure`).
 

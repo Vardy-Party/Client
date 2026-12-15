@@ -347,6 +347,82 @@ public class LocalServiceEndpointPolicyTests
         Assert.IsAssignableFrom<OperationCanceledException>(exception);
     }
 
+    [Fact]
+    public async Task Rediscover_AfterAReset_PinsTheFirstLocalServiceThatAnswers_DuringTheSearchItself()
+    {
+        // Arrange - rediscovery is the ordinary endpoint policy: trust on first use, now rather than at the next request.
+        var (trust, store) = NewTrust(Pinned);
+        trust.Reset();
+        var announcements = new StaticLocalServiceAnnouncementSource();
+        announcements.Set(Announce("192.168.1.20", 5020, Other));
+        var service = NewAnnouncedService(trust, announcements);
+        service.ProbeCertificate = (_, _, _) => Presents(Other);
+
+        // Act
+        var url = await service.RediscoverAsync();
+
+        // Assert
+        Assert.Equal("https://192.168.1.20:5020", url);
+        Assert.Equal(Other, trust.Pin?.Sha256);
+        Assert.Equal(Other, store.Load()?.Sha256);
+    }
+
+    [Theory]
+    [InlineData("nothing-answers")]
+    [InlineData("plain-http-only")]
+    [InlineData("certificate-not-the-one-announced")]
+    [InlineData("no-tls-handshake")]
+    public async Task Rediscover_AfterAReset_WhenTheReplyIsAbsentOrRefused_PinsNothing(string reply)
+    {
+        // Arrange
+        var (trust, store) = NewTrust(Pinned);
+        trust.Reset();
+        var announcements = new StaticLocalServiceAnnouncementSource();
+        LocalServiceAnnouncement[] replies = reply switch
+        {
+            "nothing-answers" => Array.Empty<LocalServiceAnnouncement>(),
+            "plain-http-only" => new[] { Announce("192.168.1.20", 0, Pinned) },
+            _ => new[] { Announce("192.168.1.20", 5020, Pinned) },
+        };
+        announcements.Set(replies);
+        var service = NewAnnouncedService(trust, announcements);
+        service.ProbeCertificate = (_, _, _) => Presents(reply switch
+        {
+            "certificate-not-the-one-announced" => Other,
+            "no-tls-handshake" => null,
+            _ => Pinned,
+        });
+        service.DelayAsync = (_, _) => Task.CompletedTask;
+
+        // Act
+        var url = await service.RediscoverAsync();
+
+        // Assert
+        Assert.Null(url);
+        Assert.False(trust.IsPinned);
+        Assert.Null(store.Load());
+    }
+
+    private static LocalServiceAnnouncement Announce(string host, int httpsPort, string sha) =>
+        new(host, $$"""
+            {"type":"{{VardyParty.LocalService.Client.Discovery.DiscoveryProtocol.ResponseType}}","httpPort":5019,"httpsPort":{{httpsPort}},"certSha256":"{{sha}}","instanceId":"box","capabilities":["play.stream"],"version":"1.2.0"}
+            """);
+
+    private static LocalLanPlayService NewAnnouncedService(ILocalServiceTrust trust, ILocalServiceAnnouncementSource announcements) =>
+        new(
+            new HttpClient(),
+            Options.Create(new GamesApiSettings
+            {
+                CallTimeoutSeconds = 5,
+                MaxRetries = 0,
+                RefreshSchedule = 60,
+                M3U8CallTimeoutSeconds = 5
+            }),
+            Array.Empty<IPlaybackTransportPlugin>(),
+            NullLogger<LocalLanPlayService>.Instance,
+            localServiceTrust: trust,
+            announcements: announcements);
+
     private static LocalLanPlayService NewService(ILocalServiceTrust trust) =>
         new(
             new HttpClient(),

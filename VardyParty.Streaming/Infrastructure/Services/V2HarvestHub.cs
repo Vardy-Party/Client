@@ -21,4 +21,12 @@ public sealed class V2HarvestHub
     internal TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly Dictionary<string, int> Wants = new(StringComparer.OrdinalIgnoreCase);
     internal readonly SemaphoreSlim PostGate = new(1, 1);
+
+    /// <summary>
+    /// The LocalService this app talks to (endpoint cache, instance, loss epoch), shared for the same
+    /// reason as the harvest: a harvest's service identity is compared against it, so it must be one
+    /// truth for every instance. See <see cref="SharedLocalServiceState"/>.
+    /// </summary>
+    internal readonly SharedLocalServiceState Service =
+        new(LocalLanPlayService.DiscoveryCacheTtl, LocalLanPlayService.DiscoveryFailureCacheTtl);
 }

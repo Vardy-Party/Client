@@ -2,8 +2,11 @@ namespace VardyParty.Ports;
 
 /// <summary>
 /// Looks for the local-service again from scratch: forgets the endpoint this device
-/// learned and runs the normal discovery. It never trusts or pins anything itself;
-/// the certificate pin is learned only on the next HTTPS contact, as before.
+/// learned (for every consumer in the app, the learned endpoint is shared) and runs the
+/// normal discovery. Discovery is the ordinary endpoint policy, so it trusts on first use,
+/// same as before: when no certificate is pinned (after a reset), the first local-service
+/// that answers over HTTPS is pinned during this call, not at the next stream request.
+/// A refused, plain-HTTP-only or absent reply pins nothing.
 /// </summary>
 public interface ILocalServiceRediscovery
 {

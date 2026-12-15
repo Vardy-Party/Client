@@ -107,6 +107,22 @@ public sealed class V2HarvestReuseDecisionTests
     }
 
     [Fact]
+    public void CompletedAge_IsNullWhileRunning_AndCountsFromTheEndOfTheHarvest()
+    {
+        // Arrange
+        var clock = new MilestoneClock(Start);
+        var running = Harvest(clock, Ending.Running, withPlaylist: true);
+        var finished = Harvest(clock, Ending.Done, withPlaylist: true);
+
+        // Act
+        clock.Advance(TimeSpan.FromSeconds(42));
+
+        // Assert
+        Assert.Null(running.CompletedAge);
+        Assert.Equal(TimeSpan.FromSeconds(42), finished.CompletedAge);
+    }
+
+    [Fact]
     public void CanReuseFor_TwoArgument_StillBoundsAFaultFreeHarvestWithAPlaylist()
     {
         // Arrange - callers without a route or service in hand (remote compute) get the age bound too.
