@@ -278,6 +278,75 @@ public class LocalServiceEndpointPolicyTests
         Assert.True(discoveries >= 1);
     }
 
+    [Fact]
+    public async Task Rediscover_ForgetsTheLearnedEndpoint_AndNeverReturnsTheStaleOne()
+    {
+        // Arrange
+        var (trust, _) = NewTrust(Pinned);
+        var service = NewService(trust);
+        service.DelayAsync = (_, _) => Task.CompletedTask;
+        service.EndpointsForTests.Remember("https://192.168.1.20:5020", DateTimeOffset.UtcNow);
+        var discoveries = 0;
+        service.DiscoverOverrideForTests = _ =>
+        {
+            Interlocked.Increment(ref discoveries);
+            return Task.FromResult<string?>("https://192.168.1.21:5020");
+        };
+
+        // Act
+        var url = await service.RediscoverAsync();
+
+        // Assert
+        Assert.Equal("https://192.168.1.21:5020", url);
+        Assert.Equal(1, discoveries);
+        Assert.Equal("https://192.168.1.21:5020", service.EndpointsForTests.LastGood);
+    }
+
+    [Fact]
+    public async Task Rediscover_WhenNothingAnswers_ReturnsNullAfterTheBoundedRetries_AndKeepsNoStaleEndpoint()
+    {
+        // Arrange
+        var (trust, _) = NewTrust(Pinned);
+        var service = NewService(trust);
+        var delays = new System.Collections.Generic.List<TimeSpan>();
+        service.DelayAsync = (delay, _) =>
+        {
+            delays.Add(delay);
+            return Task.CompletedTask;
+        };
+        service.EndpointsForTests.Remember("https://192.168.1.20:5020", DateTimeOffset.UtcNow);
+        service.DiscoverOverrideForTests = _ => Task.FromResult<string?>(null);
+
+        // Act
+        var url = await service.RediscoverAsync();
+
+        // Assert
+        Assert.Null(url);
+        Assert.Equal(LocalLanPlayService.DiscoveryRetryDelays, delays);
+        Assert.Null(service.EndpointsForTests.LastGood);
+    }
+
+    [Fact]
+    public async Task Rediscover_WhenTheCallerCancels_Throws()
+    {
+        // Arrange
+        var (trust, _) = NewTrust(Pinned);
+        var service = NewService(trust);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        service.DiscoverOverrideForTests = token =>
+        {
+            token.ThrowIfCancellationRequested();
+            return Task.FromResult<string?>(null);
+        };
+
+        // Act
+        var exception = await Record.ExceptionAsync(() => service.RediscoverAsync(cts.Token));
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(exception);
+    }
+
     private static LocalLanPlayService NewService(ILocalServiceTrust trust) =>
         new(
             new HttpClient(),

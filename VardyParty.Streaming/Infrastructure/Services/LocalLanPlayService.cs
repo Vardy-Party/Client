@@ -226,6 +226,13 @@ public class LocalLanPlayService(
 
     public void InvalidateHealthCache() => InvalidateDiscoveryCache();
 
+    public Task<string?> RediscoverAsync(CancellationToken cancellationToken = default)
+    {
+        // Drop the learned endpoint (and its last-good fallback) so a stale address is never reused.
+        InvalidateDiscoveryCache();
+        return ResolveServiceBaseUrlAsync(cancellationToken);
+    }
+
     private static bool SupportsPlayStreamQuery(IEnumerable<string> capabilities) =>
         capabilities.Any(c => string.Equals(c, "play.stream", StringComparison.OrdinalIgnoreCase));
 

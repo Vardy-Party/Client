@@ -47,6 +47,16 @@ public interface ILocalLanPlayService
     /// </summary>
     void InvalidateHealthCache();
 
+    /// <summary>
+    /// Forget the cached endpoint and run discovery again, with the same bounded retries as a
+    /// normal request. Returns the discovered base URL, or null when nothing answered.
+    /// </summary>
+    Task<string?> RediscoverAsync(CancellationToken cancellationToken = default)
+    {
+        InvalidateHealthCache();
+        return GetServiceBaseUrlAsync(cancellationToken);
+    }
+
     Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default);
 
     /// <summary>True when this device is paired to a remote compute host.</summary>
