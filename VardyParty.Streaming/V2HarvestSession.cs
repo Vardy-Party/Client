@@ -171,16 +171,36 @@ public sealed class V2HarvestSession
     public bool HasPlaylist => _byLabel.Values.Any(r => !string.IsNullOrWhiteSpace(r.Url));
 
     /// <summary>
-    /// Keep one Chrome harvest for the same page while it is still running, already
-    /// has a playlist, or finished fault-free less than <see cref="VerdictMemory"/>
-    /// ago (its chips are verdicts: no re-POST per chip). An older completed miss must
-    /// not block the next tap. A retired harvest is never reused.
+    /// Opaque identity of the LocalService this harvest was minted by (endpoint, instance id and the
+    /// Client's loss-and-rediscovery epoch, see <c>LocalLanPlayService</c>). Its chips, playlists and
+    /// segment tokens are valid only there, so a harvest answers only while the identity still matches.
+    /// </summary>
+    public string? ServiceIdentity { get; init; }
+
+    /// <summary>
+    /// Keep one Chrome harvest for the same page while it is still running, or for
+    /// <see cref="VerdictMemory"/> after it finished (its chips are verdicts: no re-POST per chip,
+    /// and its playlists and segment tokens are still fresh). Never longer: a fault-free harvest
+    /// with a playlist is not reusable forever. An older completed harvest must not block the next
+    /// tap. A retired or cancelled harvest is never reused. This overload does not know the route or
+    /// the service, so it checks page and age only; callers that can see them use
+    /// <see cref="CanReuseFor(string?, string, bool, string?)"/>.
     /// </summary>
     public bool CanReuseFor(string? page, string streamUrl) =>
         !_cancelled
         && !_retired
         && string.Equals(page, streamUrl, StringComparison.OrdinalIgnoreCase)
-        && (!IsCompleted || (HasPlaylist && (_fault is null || WithinVerdictMemory)) || AnswersFromVerdicts);
+        && (!IsCompleted || (HasPlaylist && WithinVerdictMemory) || AnswersFromVerdicts);
+
+    /// <summary>
+    /// <see cref="CanReuseFor(string?, string)"/> plus the harvest identity: the route (VPN or direct)
+    /// and the LocalService instance that minted it. A segment token minted for one route or service is
+    /// rejected (HTTP 442) when fetched through another, so a harvest never answers for a different one.
+    /// </summary>
+    public bool CanReuseFor(string? page, string streamUrl, bool wantsVpn, string? serviceIdentity) =>
+        wantsVpn == WantsVpn
+        && string.Equals(serviceIdentity, ServiceIdentity, StringComparison.Ordinal)
+        && CanReuseFor(page, streamUrl);
 
     public Task WhenCompleted => _completed.Task;
 
