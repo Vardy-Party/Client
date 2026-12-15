@@ -311,6 +311,7 @@ public class LocalLanPlayService(
             return null;
 
         logger.LogInformation("[LocalLanPlay] Local service moved from {Old} to {New}", currentBaseUrl, normalized);
+        Interlocked.Increment(ref _serviceEpoch);
         _endpoints.Remember(normalized, DateTimeOffset.UtcNow);
         Interlocked.Exchange(ref _consecutiveConnectionFailures, 0);
         return normalized;
@@ -508,7 +509,7 @@ public class LocalLanPlayService(
         {
             RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest
-                   && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
+                   && CanReuseHarvest(harvest, _mpHarvestPage, pageUrl)
                    && harvest.IsChipReady(chip);
         }
     }
@@ -520,7 +521,7 @@ public class LocalLanPlayService(
         {
             RetireHarvestIfRouteChangedLocked();
             return _mpHarvest is { } harvest
-                   && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
+                   && CanReuseHarvest(harvest, _mpHarvestPage, pageUrl)
                    && harvest.RetryEarlyChip(chip, EarlyChipRetryDelay);
         }
     }
@@ -531,7 +532,7 @@ public class LocalLanPlayService(
         lock (_mpHarvestGate)
         {
             RetireHarvestIfRouteChangedLocked();
-            return _mpHarvest is { } harvest && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
+            return _mpHarvest is { } harvest && CanReuseHarvest(harvest, _mpHarvestPage, pageUrl)
                 ? harvest.HandoverOf(chip)
                 : null;
         }
@@ -543,7 +544,7 @@ public class LocalLanPlayService(
         lock (_mpHarvestGate)
         {
             RetireHarvestIfRouteChangedLocked();
-            return _mpHarvest is { } harvest && harvest.CanReuseFor(_mpHarvestPage, pageUrl)
+            return _mpHarvest is { } harvest && CanReuseHarvest(harvest, _mpHarvestPage, pageUrl)
                 ? harvest.Streams
                 : [];
         }
@@ -556,7 +557,7 @@ public class LocalLanPlayService(
         {
             RetireHarvestIfRouteChangedLocked();
             // A chip waiting for its early-chip retry (rule 7) would only wait in the lane.
-            if (_mpHarvest is { } retrying && retrying.CanReuseFor(_mpHarvestPage, pageUrl) && retrying.IsRetryWaiting(chip))
+            if (_mpHarvest is { } retrying && CanReuseHarvest(retrying, _mpHarvestPage, pageUrl) && retrying.IsRetryWaiting(chip))
                 return false;
             // No harvest running: a reuse from a finished one, or a new POST, decides.
             if (_mpHarvest is not { } harvest || harvest.IsCompleted)
@@ -1043,6 +1044,7 @@ public class LocalLanPlayService(
                 {
                     EndpointPath = path,
                     WantsVpn = CurrentWantsVpn,
+                    ServiceIdentity = CurrentServiceIdentity,
                 };
                 harvestCts = new CancellationTokenSource();
                 _mpHarvest = harvest;
@@ -1177,6 +1179,29 @@ public class LocalLanPlayService(
     /// </summary>
     private bool CurrentWantsVpn => connection?.WantsVpn != false;
 
+    private string? _serviceInstance;
+    private int _serviceEpoch;
+
+    /// <summary>
+    /// Records the instance id a discovery reply named (LocalService advertises its machine name). A
+    /// different instance answering is a different LocalService: harvests minted by the old one retire.
+    /// </summary>
+    internal void NoteServiceInstance(string? instanceId) =>
+        Interlocked.Exchange(ref _serviceInstance, string.IsNullOrWhiteSpace(instanceId) ? null : instanceId.Trim());
+
+    /// <summary>
+    /// Which LocalService a harvest was minted by: the endpoint, the instance it advertised and an epoch
+    /// that moves each time the Client loses the endpoint (repeated connection failures, a moved service,
+    /// a trust reset). LocalService names itself by machine name, not by process, so a restart on the
+    /// same endpoint is only visible as that loss; <see cref="V2HarvestSession.VerdictMemory"/> bounds the
+    /// rest. No protocol marker exists for it, none is invented.
+    /// </summary>
+    private string CurrentServiceIdentity =>
+        $"{_endpoints.LastGood}|{Volatile.Read(ref _serviceInstance)}|{Volatile.Read(ref _serviceEpoch)}";
+
+    private bool CanReuseHarvest(V2HarvestSession harvest, string? page, string streamUrl) =>
+        harvest.CanReuseFor(page, streamUrl, CurrentWantsVpn, CurrentServiceIdentity);
+
     /// <summary>Never completes: the route signal when there is no connection (the route cannot change).</summary>
     private static readonly Task NeverRouteChanges = new TaskCompletionSource().Task;
 
@@ -1188,7 +1213,11 @@ public class LocalLanPlayService(
     /// harvest, or one whose route no longer matches, must not answer anyone.
     /// </summary>
     private bool IsStaleRoute(V2HarvestSession harvest) =>
-        harvest.IsRetired || harvest.WantsVpn != CurrentWantsVpn;
+        harvest.IsRetired || HarvestIdentityChanged(harvest);
+
+    private bool HarvestIdentityChanged(V2HarvestSession harvest) =>
+        harvest.WantsVpn != CurrentWantsVpn
+        || !string.Equals(harvest.ServiceIdentity, CurrentServiceIdentity, StringComparison.Ordinal);
 
     /// <summary>
     /// When the VPN route has changed since the harvest started, retire it (no stale chips,
@@ -1197,13 +1226,14 @@ public class LocalLanPlayService(
     /// </summary>
     private bool RetireHarvestIfRouteChangedLocked()
     {
-        if (_mpHarvest is not { } harvest || harvest.WantsVpn == CurrentWantsVpn)
+        if (_mpHarvest is not { } harvest || !HarvestIdentityChanged(harvest))
             return false;
 
         var cts = _mpHarvestCts;
         logger.LogInformation(
-            "[LocalLanPlay] VPN route changed (was {Was}, now {Now}); dropping the harvest started under the old route",
-            harvest.WantsVpn ? "vpn" : "direct", CurrentWantsVpn ? "vpn" : "direct");
+            "[LocalLanPlay] V2 harvest identity changed (route was {Was}, now {Now}; local service {ServiceChanged}); dropping the harvest minted under the old one",
+            harvest.WantsVpn ? "vpn" : "direct", CurrentWantsVpn ? "vpn" : "direct",
+            string.Equals(harvest.ServiceIdentity, CurrentServiceIdentity, StringComparison.Ordinal) ? "unchanged" : "changed");
         _mpHarvest = null;
         _mpHarvestPage = null;
         _mpHarvestCts = null;
@@ -1238,7 +1268,7 @@ public class LocalLanPlayService(
         lock (_mpHarvestGate)
         {
             RetireHarvestIfRouteChangedLocked();
-            return _mpHarvest?.CanReuseFor(_mpHarvestPage, streamUrl) == true ? _mpHarvest : null;
+            return _mpHarvest is { } current && CanReuseHarvest(current, _mpHarvestPage, streamUrl) ? current : null;
         }
     }
 
@@ -1918,6 +1948,7 @@ public class LocalLanPlayService(
             && instanceElement.ValueKind == JsonValueKind.String
                 ? instanceElement.GetString()
                 : null;
+        NoteServiceInstance(instanceId);
         var discoveredUrl = await LocalServiceEndpointPolicy.ChooseAsync(
             host,
             httpPort,
@@ -2025,6 +2056,9 @@ public class LocalLanPlayService(
 
     private void InvalidateDiscoveryCache()
     {
+        // The endpoint is forgotten: whatever answers next may be a restarted LocalService, so
+        // harvests minted before this are no longer valid.
+        Interlocked.Increment(ref _serviceEpoch);
         _endpoints.Invalidate();
         _cachedCapabilities = [];
         _cachedServiceVersion = null;
