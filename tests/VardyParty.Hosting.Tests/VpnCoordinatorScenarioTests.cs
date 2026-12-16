@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -205,7 +209,7 @@ public sealed class VpnCoordinatorScenarioTests
 
     private sealed class Rig : IDisposable
     {
-        public Rig(IFixture fixture, bool canSupply = true, IVpnUsePreferencesStore? prefs = null, IVpnProfileStore? store = null, FakeTimeProvider? time = null, FakeLocalService? service = null)
+        public Rig(IFixture fixture, bool canSupply = true, IVpnUsePreferencesStore? prefs = null, IVpnProfileStore? store = null, FakeTimeProvider? time = null, FakeLocalService? service = null, Func<int, IVpnDialer>? ownRoute = null)
         {
             Service = service ?? new FakeLocalService();
             Time = time ?? new FakeTimeProvider(new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero));
@@ -236,7 +240,11 @@ public sealed class VpnCoordinatorScenarioTests
                 Transport,
                 Store,
                 usePreferences: Prefs,
-                time: Time);
+                time: Time,
+                ownRouteDialerFactory: ownRoute ?? TestOwnRoute.Refusing)
+            {
+                RouteProbeBackoff = TimeSpan.Zero,
+            };
             Log = new StateLog(Sut);
         }
 
@@ -261,6 +269,74 @@ public sealed class VpnCoordinatorScenarioTests
         public StateLog Log { get; }
 
         public void Dispose() => Sut.Dispose();
+
+        /// <summary>
+        /// Completes when the chip reaches <paramref name="wanted"/>: a signal from the coordinator's own
+        /// <c>Changed</c> event, not a poll. The 30 s ceiling only turns a hang into a failure.
+        /// </summary>
+        public async Task WaitForConnectionStateAsync(VpnConnectionState wanted)
+        {
+            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnChanged()
+            {
+                if (Sut.ConnectionState == wanted)
+                {
+                    reached.TrySetResult();
+                }
+            }
+
+            Sut.Changed += OnChanged;
+            try
+            {
+                OnChanged();
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            finally
+            {
+                Sut.Changed -= OnChanged;
+            }
+        }
+    }
+
+    /// <summary>An own-tunnel dialer factory whose dialers connect (or all fail with <c>failure</c>) and count every dial: one dial is one route probe.</summary>
+    private sealed class OwnRoute
+    {
+        private int _dials;
+        private readonly TaskCompletionSource _attemptsMade = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public OwnRoute(IFixture fixture, Exception? failure = null)
+        {
+            Fixture = fixture;
+            Failure = failure;
+        }
+
+        private IFixture Fixture { get; }
+
+        private Exception? Failure { get; }
+
+        public int Dials => Volatile.Read(ref _dials);
+
+        /// <summary>Completes once the probe has made all of its attempts (nothing it does after that can change the state).</summary>
+        public Task AttemptsMade => _attemptsMade.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        public Func<int, IVpnDialer> Factory => _ =>
+        {
+            // One fixture freezes one mock per type, so every installed dialer gets a fixture of its own.
+            var dialer = AutoMoqFixture.Create().GetMock<IVpnDialer>();
+            dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    if (Interlocked.Increment(ref _dials) >= VpnCoordinator.RouteProbeAttempts && Failure is not null)
+                    {
+                        _attemptsMade.TrySetResult();
+                    }
+
+                    return Failure is null
+                        ? Task.FromResult<Stream>(new MemoryStream())
+                        : Task.FromException<Stream>(Failure);
+                });
+            return dialer.Object;
+        };
     }
 
     private sealed class StateLog
@@ -326,8 +402,299 @@ public sealed class VpnCoordinatorScenarioTests
         Assert.Equal(0, rig.Service.TakeoverEnables);
         Assert.Equal(VpnConnectionState.Reconnecting, beforeProof);
         Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
         rig.Tunnel.Verify(t => t.StartAsync(Conf(), 25345, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task FirstRun_OnAnIdleDevice_IsConnectedOnceTheInstalledRouteCarriesTheProbe_WithoutAnyAppConnection()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        var appConnections = 0;
+        rig.Transport.ConnectSucceeded += () => appConnections++;
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(VpnPhase.Connected, rig.Sut.PhaseStatus.Phase);
+        Assert.Equal(0, appConnections);
+        Assert.Equal(1, route.Dials);
+    }
+
+    [Fact]
+    public async Task FirstRun_WhenTheInstalledRouteCannotCarryTheProbe_StaysOnVerifyingTrafficUntilAnAppConnectionGetsThrough()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture, new System.IO.IOException("no route"));
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await route.AttemptsMade;
+        var afterTheProbe = rig.Sut.ConnectionState;
+        var phaseAfterTheProbe = rig.Sut.PhaseStatus.Phase;
+        rig.Transport.NotifyConnectSucceeded();
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, afterTheProbe);
+        Assert.NotEqual(VpnPhase.Connected, phaseAfterTheProbe);
+        Assert.Equal(VpnCoordinator.RouteProbeAttempts, route.Dials);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+    }
+
+    [Fact]
+    public async Task ExitStartUp_FromAStoredProfile_IsConnectedOnceTheInstalledRouteCarriesTheProbe_WithoutAnyAppConnection()
+    {
+        // Arrange
+        var store = new InMemoryVpnProfileStore();
+        await store.SaveAsync(Conf(), CancellationToken.None);
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, store: store, ownRoute: route.Factory);
+        var appConnections = 0;
+        rig.Transport.ConnectSucceeded += () => appConnections++;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(true);
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(0, appConnections);
+        Assert.Equal(1, route.Dials);
+    }
+
+    [Fact]
+    public async Task ExitStartUp_WhenTheOtherDevicesExitIsReleased_ThisDeviceBecomesTheExitAndIsConnectedWithoutAnyAppConnection()
+    {
+        // Arrange
+        var store = new InMemoryVpnProfileStore();
+        await store.SaveAsync(Conf(), CancellationToken.None);
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, store: store, ownRoute: route.Factory);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+        var watching = rig.Sut.Enabled;
+        var dialsWhileWatching = route.Dials;
+        var appConnections = 0;
+        rig.Transport.ConnectSucceeded += () => appConnections++;
+
+        // Act
+        rig.Service.Current = WithProfile();
+        await rig.Sut.RefreshAsync();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.True(watching);
+        Assert.Equal(0, dialsWhileWatching);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(0, appConnections);
+        Assert.Equal(1, route.Dials);
+    }
+    [Fact]
+    public async Task SelfHeal_AfterAFailClosedInstall_IsConnectedAgainWithoutAnyAppConnection()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        rig.Sut.UseRoute(FailClosedDialer.Instance);
+        var blocked = rig.Sut.ConnectionState;
+        var appConnections = 0;
+        rig.Transport.ConnectSucceeded += () => appConnections++;
+
+        // Act
+        rig.Sut.RestoreOwnerRouteIfBlocked();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, blocked);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(0, appConnections);
+        Assert.Equal(2, route.Dials);
+    }
+
+    [Fact]
+    public async Task CrashRestart_AfterTheTunnelProgramDiesAndComesBack_IsConnectedAgainWithoutAnyAppConnection()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        var appConnections = 0;
+        rig.Transport.ConnectSucceeded += () => appConnections++;
+
+        // Act
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        var whileRestarting = rig.Sut.ConnectionState;
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, whileRestarting);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(0, appConnections);
+        Assert.Equal(2, route.Dials);
+    }
+
+    // ---- end to end: the real WireProxyDialer over a loopback HTTP CONNECT proxy ----------
+
+    [Fact]
+    public async Task EndToEnd_TheRealWireProxyDialerCarriesTheProbe_SoConnectedArrivesRightAfterTheRouteIsInstalled()
+    {
+        // Arrange
+        using var proxy = new FakeConnectProxy("HTTP/1.1 200 Connection established");
+        using var rig = new Rig(_fixture, ownRoute: _ => new WireProxyDialer(proxy.Port));
+        var appConnections = 0;
+        rig.Transport.ConnectSucceeded += () => appConnections++;
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        var request = Assert.Single(proxy.Requests);
+        Assert.Equal($"CONNECT {VpnCoordinator.TrafficCheckHost}:{VpnCoordinator.TrafficCheckPort} HTTP/1.1", request);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(0, appConnections);
+        var installed = Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.Equal(proxy.Port, installed.HttpPort);
+        Assert.NotEqual(VpnCoordinator.WireProxyHttpPort, installed.HttpPort);
+    }
+
+    [Fact]
+    public async Task EndToEnd_WhenTheProxyRefusesTheConnect_TheRealDialerLeavesTheRouteUnverified()
+    {
+        // Arrange
+        using var proxy = new FakeConnectProxy("HTTP/1.1 502 Bad Gateway");
+        using var rig = new Rig(_fixture, ownRoute: _ => new WireProxyDialer(proxy.Port));
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await proxy.WaitForRequestsAsync(VpnCoordinator.RouteProbeAttempts);
+
+        // Assert
+        Assert.Equal(VpnCoordinator.RouteProbeAttempts, proxy.Requests.Count);
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+        Assert.False(rig.Sut.IsRouteVerified);
+    }
+
+    /// <summary>
+    /// A stand-in for wireproxy's HTTP listener on a random loopback port: it records each CONNECT request
+    /// line and answers with the given status line. No packet leaves the machine.
+    /// </summary>
+    private sealed class FakeConnectProxy : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly string _statusLine;
+        private readonly object _gate = new();
+        private readonly List<string> _requests = [];
+        private TaskCompletionSource? _waiting;
+        private int _waitingFor;
+
+        public FakeConnectProxy(string statusLine)
+        {
+            _statusLine = statusLine;
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoopAsync);
+        }
+
+        public int Port { get; }
+
+        public IReadOnlyList<string> Requests
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _requests.ToList();
+                }
+            }
+        }
+
+        public Task WaitForRequestsAsync(int count)
+        {
+            lock (_gate)
+            {
+                if (_requests.Count >= count)
+                {
+                    return Task.CompletedTask;
+                }
+
+                _waitingFor = count;
+                _waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                return _waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+            _stop.Dispose();
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            try
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    _ = Task.Run(() => ServeAsync(client));
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    var stream = client.GetStream();
+                    var received = new StringBuilder();
+                    var buffer = new byte[512];
+                    while (!received.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
+                    {
+                        var read = await stream.ReadAsync(buffer, _stop.Token);
+                        if (read == 0)
+                        {
+                            return;
+                        }
+
+                        received.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                    }
+
+                    lock (_gate)
+                    {
+                        _requests.Add(received.ToString().Split("\r\n")[0]);
+                        if (_waiting is not null && _requests.Count >= _waitingFor)
+                        {
+                            _waiting.TrySetResult();
+                        }
+                    }
+
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(_statusLine + "\r\n\r\n"), _stop.Token);
+                    while (await stream.ReadAsync(buffer, _stop.Token) > 0)
+                    {
+                    }
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException or SocketException)
+                {
+                }
+            }
+        }
     }
 
     [Fact]
@@ -526,12 +893,12 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert — within two polls of it returning, the owner has re-claimed the exit on its own tunnel.
         Assert.True(whileDownEnabled);
-        Assert.IsType<WireProxyDialer>(whileDownDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(whileDownDialer);
         Assert.True(rig.Sut.Enabled);
         Assert.True(rig.Service.Enables > enablesBefore);
         Assert.Equal("VPN is on. Exit is Blue Heron.", rig.Sut.Status);
         rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
     }
 
     [Fact]
@@ -643,7 +1010,7 @@ public sealed class VpnCoordinatorScenarioTests
         Assert.Equal(1, enablesAfterFailure);
         Assert.Equal(enablesAfterFailure, enablesInsideBackoff);
         Assert.True(rig.Service.Enables > enablesInsideBackoff);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
     }
 
     [Fact]
@@ -765,7 +1132,7 @@ public sealed class VpnCoordinatorScenarioTests
         // Assert
         Assert.True(rig.Sut.Enabled);
         Assert.Equal(1, rig.Service.Enables);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
     }
 
     [Fact]
@@ -833,7 +1200,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert — the LAN exit attach failed, but this device's own tunnel is up and routes its traffic.
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
         Assert.Equal(1, rig.Service.Disables); // the half-made claim is released
     }
@@ -850,7 +1217,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert — the LAN exit attach failed, but this device's own tunnel is up and routes its traffic.
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
         Assert.Equal(1, rig.Service.Disables); // the half-made claim is released
     }
@@ -867,7 +1234,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert — the LAN exit attach failed, but this device's own tunnel is up and routes its traffic.
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
         Assert.Equal(1, rig.Service.Disables); // the half-made claim is released
     }
@@ -961,7 +1328,7 @@ public sealed class VpnCoordinatorScenarioTests
         // Assert
         Assert.True(rig.Sut.Enabled);
         Assert.Equal(0, rig.Service.Enables);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
     }
 
     [Fact]
@@ -997,7 +1364,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
         Assert.Equal(0, rig.Service.Disables);
     }
 
@@ -1015,7 +1382,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
     }
 

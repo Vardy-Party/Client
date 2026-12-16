@@ -25,7 +25,8 @@ public sealed class VpnCarrierLifecycleTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(canSupply, canPromptForProfile: false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (coordinator, new VpnCarrierLifecycle(coordinator));
     }
 
@@ -230,7 +231,8 @@ public sealed class VpnCarrierLifecycleTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         var sut = new VpnCarrierLifecycle(coordinator);
         var live = new VpnSnapshot(
             true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
@@ -265,7 +267,8 @@ public sealed class VpnCarrierLifecycleTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         var sut = new VpnCarrierLifecycle(coordinator);
         var live = new VpnSnapshot(
             true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",

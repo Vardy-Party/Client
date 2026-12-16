@@ -22,7 +22,8 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(canSupply, canPrompt),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (coordinator, new VpnProfileSupply(coordinator));
     }
 
@@ -172,7 +173,8 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         using var _ = coordinator;
         var sut = new VpnProfileSupply(coordinator);
 
@@ -195,7 +197,8 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         using var _ = coordinator;
         var sut = new VpnProfileSupply(coordinator);
 
@@ -218,7 +221,8 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         using var _ = coordinator;
         var sut = new VpnProfileSupply(coordinator);
 
