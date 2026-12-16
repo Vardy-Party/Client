@@ -106,6 +106,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .ConfigurePrimaryHttpMessageHandler(sp => LocalServiceHttp.CreateHandler(sp.GetRequiredService<ILocalServiceTrust>()))
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromMinutes(3));
         services.AddSingleton<ILocalLanDnsNotifier, LocalLanDnsNotifier>();
+        services.TryAddSingleton<ILocalServiceRediscovery, LocalServiceRediscovery>();
 
         services.AddHttpClient<IBbcFixturesService, BbcFixturesService>()
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));

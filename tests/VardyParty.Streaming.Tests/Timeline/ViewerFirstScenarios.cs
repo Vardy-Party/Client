@@ -282,7 +282,11 @@ internal static class ViewerFirstScenarios
         // Traps
         new(nameof(V2OnlineOnlyAfterFirstPassEnds), "sweep finds v2 after priority ask ends", V2OnlineOnlyAfterFirstPassEnds,
             // First pass ~80s dead Highs + ScanFloor waits before sweep reaches OnlineFrom=95.
-            FirstPlayBy(200), ChipsQueued("v2", 1, by: 190)),
+            // The harvest that listed the chip at t+105 is 77s old when its row starts at t+182: past
+            // VerdictMemory (60s) it is no longer replayed (a V2 harvest is valid for a bounded time),
+            // so the chip comes from a fresh /v2 (~9s scripted LocalService latency) at ~t+191.
+            // FirstPlayBy(200) is unchanged.
+            FirstPlayBy(200), ChipsQueued("v2", 1, by: 195)),
         new(nameof(KickoffExactlyScanFloorHostComesOnline), "kickoff==ScanFloor still recovers host", KickoffExactlyScanFloorHostComesOnline,
             FirstPlayBy(100), InPoolBy("at-ko", 100)),
         new(nameof(DarkFailedNotCdnDeferredThenOnline), "Failed dark page recovers via sweep", DarkFailedNotCdnDeferredThenOnline,

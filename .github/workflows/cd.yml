@@ -138,13 +138,21 @@ jobs:
           fi
           LIVE=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}/artifacts?per_page=100" \
             --jq '[.artifacts[] | select(.expired | not) | .name] | join(" ")')
-          for a in build-windows build-android build-ios build-macos; do
+          for a in build-windows build-android; do
             if [[ " ${LIVE} " != *" ${a} "* ]]; then
               echo "::error::CI run ${CI_RUN_ID} has no live '${a}' artifact (expired or never uploaded). Omit ci_run_id to build from the checkout."
               exit 1
             fi
           done
-          echo "CI run ${CI_RUN_ID} (${RUN_EVENT}, success) matches ${WANT_SHA} (or differs only in Version.props/markdown) and has live build-* artifacts."
+          # Apple builds are not released yet, so their CI artifacts are optional.
+          # Package iOS / Package macOS are non-blocking and will fail on their own
+          # (and warn) if the overlay artifact is missing.
+          for a in build-ios build-macos; do
+            if [[ " ${LIVE} " != *" ${a} "* ]]; then
+              echo "::warning title=No '${a}' artifact (non-blocking)::CI run ${CI_RUN_ID} has no live '${a}' artifact. Apple builds are not released yet, so the matching Apple package job may fail without blocking the release."
+            fi
+          done
+          echo "CI run ${CI_RUN_ID} (${RUN_EVENT}, success) matches ${WANT_SHA} (or differs only in Version.props/markdown) and has live build-windows and build-android artifacts (Apple artifacts optional)."
         shell: bash
 
   package-windows:
@@ -951,11 +959,17 @@ jobs:
           }
           publish_assets "$RELEASE_TAG" "$RELEASE_NAME" "$PACKAGE_FILE"
         shell: bash
+      - name: Warn that Package iOS is non-blocking
+        if: ${{ failure() }}
+        run: echo "::warning title=Package iOS failed (non-blocking)::Package iOS failed, but Apple builds are not released yet, so this does not fail the workflow."
+        shell: bash
 
   package-macos:
     name: Package macOS
     # Same Xcode 27.2 and workload-set pin as Package iOS.
     runs-on: xcode-27
+    # Apple builds are not released yet: a failure here is informational.
+    continue-on-error: true
     needs: [guard-unique-display]
     if: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
@@ -1135,6 +1149,10 @@ jobs:
             done
           }
           publish_assets "$RELEASE_TAG" "$RELEASE_NAME" "$PACKAGE_FILE"
+        shell: bash
+      - name: Warn that Package macOS is non-blocking
+        if: ${{ failure() }}
+        run: echo "::warning title=Package macOS failed (non-blocking)::Package macOS failed, but Apple builds are not released yet, so this does not fail the workflow."
         shell: bash
 
   package-linux-x64:
@@ -1759,6 +1777,27 @@ jobs:
           sed -i.bak "s/<ApplicationVersion>[0-9]*<\/ApplicationVersion>/<ApplicationVersion>${APPLICATION_VERSION}<\/ApplicationVersion>/" Version.props
           rm -f Version.props.bak
           echo "Packaging ApplicationVersion=${APPLICATION_VERSION}"
+      - name: Warn about non-blocking Apple packages
+        env:
+          IOS_RESULT: ${{ needs.package-ios.result }}
+          MACOS_RESULT: ${{ needs.package-macos.result }}
+        run: |
+          # Apple packages are not released yet. When they succeed they are still
+          # attached to the release (iOS and macOS .tar.gz). Both jobs are
+          # continue-on-error. In observed (not documented) GitHub behaviour a job
+          # that fails this way reports 'success' here, so the failure is warned
+          # about from inside the job and this step is expected to catch only an
+          # Apple package that was skipped or cancelled. If that observation is
+          # wrong nothing breaks: this step would also warn on a failed package.
+          # Either way the release ships
+          # Windows, Android and Linux, plus whichever Apple assets already exist
+          # (a repackage run keeps an earlier run's Apple asset).
+          for pair in "Package iOS=${IOS_RESULT}" "Package macOS=${MACOS_RESULT}"; do
+            if [[ "${pair#*=}" != "success" ]]; then
+              echo "::warning title=${pair%%=*} ${pair#*=} (non-blocking)::${pair%%=*} ended '${pair#*=}'. Apple builds are not released yet; this run did not attach a new asset for it (an Apple asset from an earlier run stays on the release)."
+            fi
+          done
+        shell: bash
       - name: Compute shared release tag
         id: release_tag
         run: |

@@ -44,6 +44,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private string? _focusedLeague;
     private bool _isMenuOpen;
     private readonly ILocalServiceTrust? _localServiceTrust;
+    private readonly ILocalServiceRediscovery? _rediscovery;
+    private CancellationTokenSource? _rediscoveryCts;
+    private int _rediscoveryRun;
+    private string _rediscoveryNote = string.Empty;
+    private bool _rediscoveryRunning;
     private string _subtitle = LoadingSubtitle;
     private string _errorMessage = string.Empty;
     private bool _hasGames;
@@ -108,9 +113,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         IRemoteComputeController? remoteCompute = null,
         Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null,
         IVpnCoordinator? vpn = null,
-        ILocalServiceTrust? localServiceTrust = null)
+        ILocalServiceTrust? localServiceTrust = null,
+        ILocalServiceRediscovery? rediscovery = null)
     {
         _localServiceTrust = localServiceTrust;
+        _rediscovery = rediscovery;
         _leagueFilter = leagueFilter ?? throw new ArgumentNullException(nameof(leagueFilter));
         _menu = menu ?? throw new ArgumentNullException(nameof(menu));
         _images = images ?? throw new ArgumentNullException(nameof(images));
@@ -543,7 +550,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// The pin only changes through <see cref="ResetLocalServiceTrustAsync"/>.
     /// </summary>
     public bool ShowLocalServiceTrust =>
-        _localServiceTrust is { } trust && (trust.IsPinned || trust.LastRefusal is not null);
+        _localServiceTrust is { } trust
+        && (trust.IsPinned || trust.LastRefusal is not null || LocalServiceRediscoveryNote.Length > 0);
 
     /// <summary>The Reset button is shown only while a pin exists, so a stale refusal cannot invite a needless reset.</summary>
     public bool ShowLocalServiceTrustReset => _localServiceTrust is { IsPinned: true };
@@ -551,10 +559,22 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     public string LocalServiceTrustNote =>
         _localServiceTrust is not { } trust
             ? ""
-            : trust.LastRefusal
+            : LocalServiceRediscoveryNote.Length > 0
+                ? LocalServiceRediscoveryNote
+                : trust.LastRefusal
                 ?? (trust.IsPinned
                     ? "This device only talks to the local-service it first connected to over HTTPS."
                     : "");
+
+    public const string LocalServiceSearchingNote = "Looking for local-service…";
+    public const string LocalServiceNotFoundNote = "No local-service found yet.";
+
+    /// <summary>
+    /// Progress after a reset: "Looking for…" while discovery runs, "No local-service found yet."
+    /// if it gave up and nothing is pinned, empty once one answered.
+    /// </summary>
+    private string LocalServiceRediscoveryNote =>
+        _rediscoveryRunning || _localServiceTrust is { IsPinned: false } ? _rediscoveryNote : string.Empty;
 
     public const string ResetLocalServiceTrustPrompt =
         "The next local-service this device finds will be trusted. Only do this after reinstalling it.";
@@ -584,6 +604,69 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _localServiceTrust.Reset();
+        _rediscoveryNote = string.Empty;
+        RaiseLocalServiceTrust();
+        await RediscoverLocalServiceAsync().ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// After a confirmed reset, look for the local-service now instead of on the next stream
+    /// request. Awaiting this never blocks the UI thread (discovery is async). Discovery is the
+    /// normal endpoint policy, so it also trusts on first use: the first local-service that
+    /// answers is pinned here, during the search, rather than at the next stream request
+    /// (what the confirmation prompt says will happen). A second Reset while a search runs
+    /// cancels that search and starts a fresh one; the older run then ends without touching
+    /// the note.
+    /// </summary>
+    private async Task RediscoverLocalServiceAsync()
+    {
+        if (_rediscovery is null)
+        {
+            return;
+        }
+
+        var run = Interlocked.Increment(ref _rediscoveryRun);
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _rediscoveryCts, cts);
+        if (previous is not null)
+        {
+            // The older search is superseded: cancel it and let go of its source.
+            try { previous.Cancel(); } finally { previous.Dispose(); }
+        }
+
+        _rediscoveryRunning = true;
+        _rediscoveryNote = LocalServiceSearchingNote;
+        RaiseLocalServiceTrust();
+
+        var found = false;
+        try
+        {
+            found = await _rediscovery.RediscoverAsync(cts.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer Reset (it owns the note) or closed while looking: say nothing,
+            // but never leave the "Looking for…" state behind for the run that is still current.
+            if (run == Volatile.Read(ref _rediscoveryRun))
+            {
+                _rediscoveryRunning = false;
+                _rediscoveryNote = string.Empty;
+            }
+
+            return;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[HomeViewModel] Local-service rediscovery after a trust reset failed");
+        }
+
+        if (run != Volatile.Read(ref _rediscoveryRun))
+        {
+            return;
+        }
+
+        _rediscoveryRunning = false;
+        _rediscoveryNote = found ? string.Empty : LocalServiceNotFoundNote;
         RaiseLocalServiceTrust();
     }
 
@@ -1170,6 +1253,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _rediscoveryCts, null) is { } rediscovery)
+        {
+            try { rediscovery.Cancel(); } finally { rediscovery.Dispose(); }
+        }
+
         _leagueFilter.Changed -= OnFilterChanged;
         _updates.OfferChanged -= OnUpdateOfferChanged;
         _updates.ApplyFailed -= OnUpdateApplyFailed;

@@ -159,9 +159,15 @@ public sealed class V2HarvestSession
 
     public bool IsCancelled => _cancelled;
 
+    /// <summary>How long ago the harvest ended, or null while it is still running. For the reuse log.</summary>
+    public TimeSpan? CompletedAge => _completedAt is { } at ? _time.GetUtcNow() - at : null;
+
     /// <summary>
-    /// Whether the VPN was on for this device when the harvest started. Its segment tokens are
-    /// bound to that route, so the harvest answers only while the route still matches.
+    /// The route the Client REQUESTED when the harvest started (the VPN wish, not tunnel state: the
+    /// VPN header is only sent when the wish is off, so no connection means "on"). Its segment tokens
+    /// are meant to be bound to that route, so the harvest answers only while the wish still matches.
+    /// If the stamp and the tokens ever disagree, the <see cref="VerdictMemory"/> age bound is the
+    /// backstop.
     /// </summary>
     public bool WantsVpn { get; init; } = true;
 
@@ -171,16 +177,41 @@ public sealed class V2HarvestSession
     public bool HasPlaylist => _byLabel.Values.Any(r => !string.IsNullOrWhiteSpace(r.Url));
 
     /// <summary>
-    /// Keep one Chrome harvest for the same page while it is still running, already
-    /// has a playlist, or finished fault-free less than <see cref="VerdictMemory"/>
-    /// ago (its chips are verdicts: no re-POST per chip). An older completed miss must
-    /// not block the next tap. A retired harvest is never reused.
+    /// Opaque identity of the LocalService this harvest was minted by (endpoint, instance id and the
+    /// Client's loss-and-rediscovery epoch, see <c>LocalLanPlayService</c>). Its chips, playlists and
+    /// segment tokens are valid only there, so a harvest answers only while the identity still matches.
+    /// </summary>
+    public string? ServiceIdentity { get; init; }
+
+    /// <summary>
+    /// Keep one Chrome harvest for the same page while it is still running, or for
+    /// <see cref="VerdictMemory"/> after it finished (its chips are verdicts: no re-POST per chip,
+    /// and its playlists and segment tokens are still fresh). Never longer: a fault-free harvest
+    /// with a playlist is not reusable forever. An older completed harvest must not block the next
+    /// tap. A retired or cancelled harvest is never reused. The age is counted from the END of the
+    /// harvest (a playlist captured early in a long harvest is older than this when the window closes).
+    /// <para>
+    /// <b>Only for callers that have no route or LocalService concept</b> (the remote-compute relay: a
+    /// paired host has its own route). This overload checks page and age only and would happily replay
+    /// a harvest minted for another route or LocalService. Anything that talks to the LAN LocalService
+    /// must use <see cref="CanReuseFor(string?, string, bool, string?)"/>.
+    /// </para>
     /// </summary>
     public bool CanReuseFor(string? page, string streamUrl) =>
         !_cancelled
         && !_retired
         && string.Equals(page, streamUrl, StringComparison.OrdinalIgnoreCase)
-        && (!IsCompleted || (HasPlaylist && (_fault is null || WithinVerdictMemory)) || AnswersFromVerdicts);
+        && (!IsCompleted || (HasPlaylist && WithinVerdictMemory) || AnswersFromVerdicts);
+
+    /// <summary>
+    /// <see cref="CanReuseFor(string?, string)"/> plus the harvest identity: the route (VPN or direct)
+    /// and the LocalService instance that minted it. A segment token minted for one route or service is
+    /// rejected (HTTP 442) when fetched through another, so a harvest never answers for a different one.
+    /// </summary>
+    public bool CanReuseFor(string? page, string streamUrl, bool wantsVpn, string? serviceIdentity) =>
+        wantsVpn == WantsVpn
+        && string.Equals(serviceIdentity, ServiceIdentity, StringComparison.Ordinal)
+        && CanReuseFor(page, streamUrl);
 
     public Task WhenCompleted => _completed.Task;
 
