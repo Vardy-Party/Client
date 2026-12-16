@@ -741,7 +741,7 @@ internal sealed class VpnCarrierLifecycle
         _c._activeLocalTunnelPort = boundPort;
         _c.StartTunnelStageMonitor(boundPort);
         await _c._profileStore.SaveAsync(_c._conf, cancellationToken).ConfigureAwait(false);
-        _c.UseRoute(new WireProxyDialer(boundPort));
+        _ = _c.UseOwnTunnelRoute(boundPort);
 
         if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
         {

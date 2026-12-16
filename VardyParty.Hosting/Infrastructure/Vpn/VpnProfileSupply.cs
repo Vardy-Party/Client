@@ -189,7 +189,7 @@ internal sealed class VpnProfileSupply
             await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
 
             // Route this device's own internet traffic through the local Mullvad tunnel immediately.
-            _c.UseRoute(new WireProxyDialer(boundPort));
+            _ = _c.UseOwnTunnelRoute(boundPort);
 
             if (!hasLocalService)
             {

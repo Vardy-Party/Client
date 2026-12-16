@@ -331,6 +331,50 @@ public sealed class VpnCoordinatorScenarioTests
     }
 
     [Fact]
+    public async Task FirstRun_OnAnIdleDevice_IsConnectedOnceTheInstalledRouteCarriesTheProbe_WithoutAnyAppConnection()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture);
+        var dialer = _fixture.GetMock<IVpnDialer>();
+        dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new System.IO.MemoryStream());
+        rig.Sut.OwnRouteDialerFactory = _ => dialer.Object;
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (rig.Sut.ConnectionState != VpnConnectionState.Connected && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(VpnPhase.Connected, rig.Sut.PhaseStatus.Phase);
+        Assert.Same(dialer.Object, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task FirstRun_WhenTheInstalledRouteCannotCarryTheProbe_StaysOnVerifyingTraffic()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture);
+        var dialer = _fixture.GetMock<IVpnDialer>();
+        dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new System.IO.IOException("no route"));
+        rig.Sut.OwnRouteDialerFactory = _ => dialer.Object;
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await Task.Delay(200);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+        Assert.NotEqual(VpnPhase.Connected, rig.Sut.PhaseStatus.Phase);
+        dialer.Verify(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+    }
+
+    [Fact]
     public async Task FirstRun_WithAProfile_SavesTheProfileOnTheDeviceForNextTime()
     {
         // Arrange

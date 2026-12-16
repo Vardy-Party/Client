@@ -1364,8 +1364,59 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, _directory.AccessTokenAsync, pinSha256));
     }
 
+    /// <summary>Counts route installs; a proof taken on an older route never counts for the current one.</summary>
+    private int _routeGeneration;
+
+    /// <summary>Builds the dialer for this device's own tunnel port (tests swap it for a fake).</summary>
+    internal Func<int, IVpnDialer> OwnRouteDialerFactory { get; set; } = port => new WireProxyDialer(port);
+
+    /// <summary>
+    /// Lets the test assembly replace the dialer the route probe actually dials (the installed route is
+    /// untouched), so no test can reach a real wireproxy running on the developer's machine.
+    /// </summary>
+    internal static Func<IVpnDialer, IVpnDialer>? ProbeDialerOverride { get; set; }
+
+    /// <summary>
+    /// Installs this device's own WireGuard tunnel as the route, then proves it at once: one TCP
+    /// connect through the route that was just installed (an IP, so no DNS). Installing a route
+    /// resets the proof, and without this the chip stayed on verifying-traffic until some unrelated
+    /// app request happened to dial (on an idle TV, the next minute's fixtures poll). A failed probe
+    /// changes nothing: the route stays unverified and fail-closed rules apply as before. The
+    /// returned task completes when the probe has finished (callers may ignore it).
+    /// </summary>
+    internal Task UseOwnTunnelRoute(int port)
+    {
+        var dialer = OwnRouteDialerFactory(port);
+        UseRoute(dialer);
+        return ProbeInstalledRouteAsync(dialer, Volatile.Read(ref _routeGeneration), port);
+    }
+
+    private async Task ProbeInstalledRouteAsync(IVpnDialer dialer, int generation, int port)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_watch.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            var probeDialer = ProbeDialerOverride?.Invoke(dialer) ?? dialer;
+            var stream = await probeDialer.DialAsync(TrafficCheckHost, TrafficCheckPort, timeout.Token).ConfigureAwait(false);
+            await stream.DisposeAsync().ConfigureAwait(false);
+            if (Volatile.Read(ref _routeGeneration) != generation || _activeLocalTunnelPort != port)
+            {
+                return;
+            }
+
+            _logger.LogInformation("VPN route verified: a TCP connection completed through the route just installed");
+            OnTransportConnectSucceeded();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _logger.LogDebug(ex, "VPN route probe through the installed route failed; waiting for real traffic");
+        }
+    }
+
     internal void UseRoute(IVpnDialer dialer)
     {
+        Interlocked.Increment(ref _routeGeneration);
         _failClosedInstalled = dialer is FailClosedDialer;
         _realRouteInstalled = dialer is not FailClosedDialer;
         Interlocked.Exchange(ref _routeVerified, 0);
@@ -1423,7 +1474,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             && Volatile.Read(ref _restartInProgress) == 0
             && _activeLocalTunnelPort > 0)
         {
-            UseRoute(new WireProxyDialer(_activeLocalTunnelPort));
+            _ = UseOwnTunnelRoute(_activeLocalTunnelPort);
         }
     }
 
@@ -1635,7 +1686,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                             }
                         }
 
-                        UseRoute(new WireProxyDialer(port));
+                        _ = UseOwnTunnelRoute(port);
                         _restartBackoff.MarkStarted(DateTimeOffset.UtcNow);
                         SetStatus(_attachedToLocalService ? ExitStatus(null) : "VPN is on (this device).");
                         return;
