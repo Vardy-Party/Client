@@ -44,7 +44,8 @@ public sealed class VpnCoordinatorExitPeersTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
     }
 
     [Fact]

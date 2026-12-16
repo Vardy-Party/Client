@@ -184,7 +184,7 @@ internal sealed class VpnProfileSupply
             await _c._tunnel.StartAsync(conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
             var boundPort = _c._tunnel.HttpPort > 0 ? _c._tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
             _c._activeLocalTunnelPort = boundPort;
-            _c.StartTunnelStageMonitor(boundPort);
+            _c.StartTunnelStageMonitor();
             _c._conf = conf;
             await _c._profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
 

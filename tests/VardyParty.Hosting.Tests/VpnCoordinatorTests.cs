@@ -71,7 +71,8 @@ public sealed class VpnCoordinatorTests
             carrier.Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -117,7 +118,8 @@ public sealed class VpnCoordinatorTests
             carrier.Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -125,7 +127,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         carrier.Verify(
             c => c.StartAsync(
-                It.Is<VpnCarrierRequest>(r => r.LocalExit is WireProxyDialer),
+                It.Is<VpnCarrierRequest>(r => r.LocalExit is TestOwnRoute.RefusingDialer),
                 It.IsAny<CancellationToken>()),
             Times.Once);
     }
@@ -162,7 +164,8 @@ public sealed class VpnCoordinatorTests
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -196,7 +199,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -236,7 +240,8 @@ public sealed class VpnCoordinatorTests
             tunnel.Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport);
+            transport: transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -285,7 +290,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport);
+            transport: transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act: the poll routes through the exit first, then the profile
         // supply re-adopts the same exit; the route survives every re-adoption.
@@ -322,7 +328,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -358,7 +365,7 @@ public sealed class VpnCoordinatorTests
         ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
         ctx.Carrier.Verify(c => c.StopAsync(), Times.Once);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
         ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
@@ -388,7 +395,7 @@ public sealed class VpnCoordinatorTests
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
         ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.True(ctx.Sut.Enabled);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
     }
 
     [Fact]
@@ -408,7 +415,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         Assert.True(ctx.Sut.Enabled);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
     }
 
     [Fact]
@@ -432,7 +439,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         Assert.True(ctx.Sut.Enabled);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
     }
 
     [Fact]
@@ -459,7 +466,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Once);
         Assert.True(ctx.Sut.Enabled);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
 
         // Act — past the backoff local-service accepts again.
         ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
@@ -505,7 +512,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            time: new ManualTimeProvider());
+            time: new ManualTimeProvider(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -514,7 +522,7 @@ public sealed class VpnCoordinatorTests
         Assert.True(sut.Enabled);
         Assert.StartsWith("VPN is on (this device).", sut.Status, StringComparison.Ordinal);
         tunnel.Verify(t => t.StopAsync(), Times.Once); // initial stop before start only
-        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(transport.CurrentDialer);
     }
 
     [Fact]
@@ -555,7 +563,8 @@ public sealed class VpnCoordinatorTests
             transport,
             profileStore,
             time: new ManualTimeProvider(),
-            usePreferences: OnPrefs());
+            usePreferences: OnPrefs(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.RefreshAsync();
         Assert.True(sut.Enabled);
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
@@ -568,7 +577,7 @@ public sealed class VpnCoordinatorTests
         Assert.True(sut.Enabled);
         tunnel.Verify(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
         directory.Verify(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), false), Times.Once);
-        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(transport.CurrentDialer);
     }
 
     [Fact]
@@ -616,7 +625,7 @@ public sealed class VpnCoordinatorTests
         ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.StartsWith("VPN is on (this device).", ctx.Sut.Status, StringComparison.Ordinal);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         Assert.Same(ownRoute, ctx.Transport.CurrentDialer);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
         ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
@@ -697,7 +706,7 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.RefreshAsync();
 
         // Assert — the exit's own tunnel keeps serving; only the status changes.
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         Assert.Same(before, ctx.Transport.CurrentDialer);
         Assert.True(ctx.Sut.Enabled);
         Assert.Contains("(retrying)", ctx.Sut.Status, StringComparison.Ordinal);
@@ -770,7 +779,8 @@ public sealed class VpnCoordinatorTests
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -799,7 +809,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            usePreferences: OnPrefs());
+            usePreferences: OnPrefs(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -870,7 +881,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -898,7 +910,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -926,7 +939,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnSnapshot(false, true, false, null, null, null, null, null));
@@ -957,7 +971,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
@@ -987,7 +1002,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         var snapshot = new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
@@ -1028,7 +1044,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
             usePreferences: prefs,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1063,7 +1080,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
             usePreferences: prefs,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1109,7 +1127,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
             usePreferences: prefs,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (sut, tunnel, directory, prefs, time);
     }
 
@@ -1244,7 +1263,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
-            usePreferences: new InMemoryVpnUsePreferencesStore());
+            usePreferences: new InMemoryVpnUsePreferencesStore(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Assert — default ON needs a profile known to work, so nothing is claimed until a snapshot says so.
         directory.Verify(d => d.SetUseVpn(false), Times.Once);
@@ -1268,7 +1288,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Assert
         directory.Verify(d => d.SetUseVpn(true), Times.Once);
@@ -1298,7 +1319,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
             usePreferences: prefs,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1332,7 +1354,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
             usePreferences: prefs,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1369,7 +1392,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
             usePreferences: prefs,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1404,7 +1428,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
             usePreferences: prefs,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1431,7 +1456,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             new VpnClientTransport(),
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1470,7 +1496,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            usePreferences: OnPrefs());
+            usePreferences: OnPrefs(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1498,7 +1525,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -1520,7 +1548,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         sut.Dispose();
@@ -1565,7 +1594,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         var changed = 0;
         sut.Changed += () => changed++;
 
@@ -1594,7 +1624,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
         var changed = 0;
         sut.Changed += () => changed++;
@@ -1619,7 +1650,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SetEnabledAsync(true);
@@ -1644,7 +1676,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SetEnabledAsync(true);
@@ -1667,7 +1700,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(false),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync("[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n");
@@ -1777,7 +1811,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             transport,
             profileStore,
-            usePreferences: prefs);
+            usePreferences: prefs,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         await sut.RefreshAsync();
         await sut.SetEnabledAsync(false);
@@ -2108,7 +2143,7 @@ public sealed class VpnCoordinatorTests
         using var stop = new CancellationTokenSource();
 
         // Act
-        var monitor = ctx.Sut.MonitorTunnelStagesAsync(1, stop.Token);
+        var monitor = ctx.Sut.MonitorTunnelStagesAsync(stop.Token);
         await WaitForAsync(() => ctx.Sut.PhaseStatus.Phase == VpnPhase.VerifyingTraffic, TimeSpan.FromSeconds(10));
         await stop.CancelAsync();
         await monitor;
@@ -2232,7 +2267,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -2276,7 +2312,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport());
+            new VpnClientTransport(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -2503,7 +2540,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            profileStore);
+            profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -2538,7 +2576,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -2572,7 +2611,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         Assert.Equal("VPN is on (this device).", sut.Status);
 
@@ -2614,7 +2654,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -2659,7 +2700,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: new InMemoryVpnProfileStore(),
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         time.Advance(VpnCoordinator.StaleClaimGrace + TimeSpan.FromSeconds(1));
 
@@ -2697,7 +2739,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -2746,7 +2789,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -2785,7 +2829,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.RefreshAsync();
         Assert.True(sut.Enabled);
         Assert.True(transport.IsActive);
@@ -2821,7 +2866,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            pollInterval: TimeSpan.FromMilliseconds(20));
+            pollInterval: TimeSpan.FromMilliseconds(20),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         sut.Start();
@@ -2855,7 +2901,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         Assert.Equal(1, starts);
 
@@ -2893,7 +2940,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            profileStore);
+            profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         sut.ProfileRequested += () => prompted = true;
 
         // Act
@@ -2926,7 +2974,8 @@ public sealed class VpnCoordinatorTests
             tunnel.Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            profileStore: profileStore);
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SetEnabledAsync(true);
@@ -2955,7 +3004,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true, false),
             NullLogger<VpnCoordinator>.Instance,
-            profileStore: profileStore);
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         var prompted = false;
         sut.ProfileRequested += () => prompted = true;
 
@@ -2998,7 +3048,8 @@ public sealed class VpnCoordinatorTests
             // TV-style: no picker, so self-test is allowed without a local conf.
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            usePreferences: OnPrefs());
+            usePreferences: OnPrefs(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -3061,7 +3112,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -3109,7 +3161,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
             new FixedVpnSupplyGate(true),
-            NullLogger<VpnCoordinator>.Instance);
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -3151,7 +3204,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true, canPromptForProfile: true),
             NullLogger<VpnCoordinator>.Instance,
-            profileStore: profileStore);
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         var prompted = false;
         sut.ProfileRequested += () => prompted = true;
 
@@ -3204,7 +3258,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
             transport: transport,
-            profileStore: new InMemoryVpnProfileStore());
+            profileStore: new InMemoryVpnProfileStore(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
         // Adopt installed a real dialer — swap in a throwing one for the CONNECT fault.
         transport.Use(new ThrowingDialer(new TimeoutException("CONNECT timed out")));
@@ -3402,7 +3457,8 @@ public sealed class VpnCoordinatorTests
             NullLogger<VpnCoordinator>.Instance,
             transport: transport,
             profileStore: new InMemoryVpnProfileStore(),
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
         sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
@@ -3483,7 +3539,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport);
+            transport: transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
         sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
@@ -3528,7 +3585,8 @@ public sealed class VpnCoordinatorTests
             tunnel.Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport);
+            transport: transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -3575,7 +3633,8 @@ public sealed class VpnCoordinatorTests
             tunnel.Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport);
+            transport: transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.SupplyProfileAsync(conf);
@@ -3609,7 +3668,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             transport: transport,
-            profileStore: new InMemoryVpnProfileStore());
+            profileStore: new InMemoryVpnProfileStore(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         var secret = Convert.ToBase64String(new byte[32]);
         await sut.SupplyProfileAsync("[Interface]\nPrivateKey = " + secret + "\n");
         Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
@@ -3682,7 +3742,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            profileStore: profileStore);
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
 
         // Act
@@ -3748,7 +3809,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            profileStore: profileStore);
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
 
         // Act
@@ -3805,7 +3867,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            profileStore: profileStore);
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
 
         // Act
@@ -3840,7 +3903,7 @@ public sealed class VpnCoordinatorTests
         directory.Verify(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), true), Times.Once);
         directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
         tunnel.Verify(t => t.StartAsync(conf, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
-        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(transport.CurrentDialer);
         sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         sut.Dispose();
@@ -3903,7 +3966,7 @@ public sealed class VpnCoordinatorTests
         sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
         Assert.StartsWith("VPN is on (this device).", sut.Status, StringComparison.Ordinal);
-        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(transport.CurrentDialer);
         sut.Dispose();
     }
 
@@ -4150,7 +4213,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         ctx.Sut.Dispose();
@@ -4209,10 +4272,11 @@ public sealed class VpnCoordinatorTests
             tunnel.Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         Assert.Equal("VPN is on (this device).", sut.Status);
-        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(transport.CurrentDialer);
         tunnel.Invocations.Clear();
 
         // Act
@@ -4255,7 +4319,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
         ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
         ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.DoesNotContain("in use on another device", ctx.Sut.Status, StringComparison.Ordinal);
@@ -4322,7 +4386,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            profileStore: profileStore);
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
         Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
         await sut.SetForegroundAsync(false);
@@ -4391,7 +4456,8 @@ public sealed class VpnCoordinatorTests
             tunnel.Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (sut, directory, tunnel, transport);
     }
 
@@ -4420,7 +4486,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             logger,
             new VpnClientTransport(),
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
         await sut.RefreshAsync();
         return (sut, directory);
@@ -4476,7 +4543,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -4722,7 +4790,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         var log = new StateLog(sut);
 
         // Act
@@ -4805,7 +4874,8 @@ public sealed class VpnCoordinatorTests
             tunnel.Object,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
@@ -4843,7 +4913,7 @@ public sealed class VpnCoordinatorTests
         // proves it, so only the first reconnecting notifications must be blocked.
         Assert.NotEmpty(blockedWhenReconnecting);
         Assert.True(blockedWhenReconnecting[0]);
-        Assert.IsType<WireProxyDialer>(transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(transport.CurrentDialer);
     }
 
     [Fact]
@@ -4905,7 +4975,7 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.RefreshAsync();
         ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         var ownRoute = ctx.Transport.CurrentDialer;
         ctx.Tunnel.Invocations.Clear();
         ctx.Directory.Invocations.Clear();
@@ -4922,7 +4992,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
         Assert.NotSame(ownRoute, ctx.Transport.CurrentDialer);
-        Assert.IsNotType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsNotType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         ctx.Sut.Dispose();
     }
 
@@ -4939,7 +5009,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null));
         await ctx.Sut.RefreshAsync();
         var ownRoute = ctx.Transport.CurrentDialer;
-        Assert.IsType<WireProxyDialer>(ownRoute);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ownRoute);
         ctx.Tunnel.Invocations.Clear();
         ctx.Directory.Invocations.Clear();
         ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
@@ -4974,7 +5044,7 @@ public sealed class VpnCoordinatorTests
         // takes the claim over and its exit goes live.
         var ctx = await SupplyExitAsync(supply: new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true));
         var ownRoute = ctx.Transport.CurrentDialer;
-        Assert.IsType<WireProxyDialer>(ownRoute);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ownRoute);
         ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
         ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
@@ -5029,7 +5099,7 @@ public sealed class VpnCoordinatorTests
         ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
-        Assert.IsNotType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsNotType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         Assert.True(ctx.Sut.Enabled);
 
         // Act 2 — the TV goes to the background and releases the claim.
@@ -5042,7 +5112,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), false), Times.Once);
         ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), false, It.IsAny<bool>(), It.IsAny<string?>()), Times.Once);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         ctx.Sut.Dispose();
     }
 
@@ -5079,7 +5149,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -5114,7 +5185,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            usePreferences: OnPrefs());
+            usePreferences: OnPrefs(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -5144,7 +5216,8 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnTunnelProgram>().Object,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport);
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
         await sut.RefreshAsync();
@@ -5271,7 +5344,8 @@ public sealed class VpnCoordinatorTests
             supply ?? new FixedVpnSupplyGate(true),
             logger ?? NullLogger<VpnCoordinator>.Instance,
             transport,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         // Later Refresh polls must see this device as the live exit owner.
         directorySnapshot = owned;
@@ -5308,7 +5382,8 @@ public sealed class VpnCoordinatorTests
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            usePreferences: usePreferences ?? OnPrefs());
+            usePreferences: usePreferences ?? OnPrefs(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (sut, transport, directory, carrier);
     }
 
@@ -5610,7 +5685,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         Assert.True(ctx.Sut.Enabled);
 
         // Act — past grace: one takeover.
@@ -5621,7 +5696,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Once);
         ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()), Times.Once);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         ctx.Sut.Dispose();
     }
 
@@ -5656,7 +5731,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Exactly(2));
         Assert.True(ctx.Sut.Enabled);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
-        Assert.IsType<WireProxyDialer>(ctx.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
         ctx.Sut.Dispose();
     }
 
@@ -5672,7 +5747,7 @@ public sealed class VpnCoordinatorTests
         var keyGate = new FixedVpnSupplyGate(true, false, keepsKeyWhileFocused: true);
         var first = NewSharedSupplier(state, "tv-1", "192.0.2.20", keyGate, time);
         await first.Sut.SupplyProfileAsync(first.Conf);
-        Assert.IsType<WireProxyDialer>(first.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(first.Transport.CurrentDialer);
         Assert.True(state.Current is { OwnerKeepsKey: true, Enabled: true });
         var firstEnable = state.EnableCalls;
         var firstTakeover = state.EnableTakeoverCalls;
@@ -5680,7 +5755,7 @@ public sealed class VpnCoordinatorTests
         state.GetThrows = true;
         var second = NewSharedSupplier(state, "phone-1", "192.0.2.30", keyGate, time);
         await second.Sut.SupplyProfileAsync(second.Conf);
-        Assert.IsType<WireProxyDialer>(second.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(second.Transport.CurrentDialer);
         state.GetThrows = false;
         first.Tunnel.Invocations.Clear();
         second.Tunnel.Invocations.Clear();
@@ -5697,8 +5772,8 @@ public sealed class VpnCoordinatorTests
         Assert.Equal(firstTakeover, state.EnableTakeoverCalls);
         first.Tunnel.Verify(t => t.StopAsync(), Times.Never);
         second.Tunnel.Verify(t => t.StopAsync(), Times.Once);
-        Assert.IsType<WireProxyDialer>(first.Transport.CurrentDialer);
-        Assert.IsNotType<WireProxyDialer>(second.Transport.CurrentDialer);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(first.Transport.CurrentDialer);
+        Assert.IsNotType<TestOwnRoute.RefusingDialer>(second.Transport.CurrentDialer);
         Assert.True(state.Current is { ListenHost: "192.0.2.20", OwnerKeepsKey: true });
         first.Sut.Dispose();
         second.Sut.Dispose();
@@ -5839,7 +5914,8 @@ public sealed class VpnCoordinatorTests
             supply,
             NullLogger<VpnCoordinator>.Instance,
             transport,
-            time: time);
+            time: time,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (sut, transport, tunnel, conf);
     }
 }

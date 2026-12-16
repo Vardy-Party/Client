@@ -274,7 +274,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     internal string? _conf;
     internal bool _weAreExit;
     internal bool _attachedToLocalService;
-    internal int _activeLocalTunnelPort;
+    internal volatile int _activeLocalTunnelPort;
     internal string? _exitHost;
     internal int? _exitPort;
     internal string? _tunnelToken;
@@ -416,8 +416,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         TimeSpan? pollInterval = null,
         IVpnUsePreferencesStore? usePreferences = null,
         TimeProvider? time = null,
-        ILocalServiceTrust? localServiceTrust = null)
+        ILocalServiceTrust? localServiceTrust = null,
+        Func<int, IVpnDialer>? ownRouteDialerFactory = null)
     {
+        _ownRouteDialerFactory = ownRouteDialerFactory ?? (port => new WireProxyDialer(port));
         _profileSupply = new VpnProfileSupply(this);
         _carrierLifecycle = new VpnCarrierLifecycle(this);
         _localServiceTrust = localServiceTrust;
@@ -596,26 +598,26 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
     }
 
-    internal void StartTunnelStageMonitor(int port)
+    internal void StartTunnelStageMonitor()
     {
         var monitor = new CancellationTokenSource();
         var previous = Interlocked.Exchange(ref _stageMonitor, monitor);
         previous?.Cancel();
-        _ = Task.Run(() => MonitorTunnelStagesAsync(port, monitor.Token));
+        _ = Task.Run(() => MonitorTunnelStagesAsync(monitor.Token));
     }
 
     private void StopTunnelStageMonitor() => Interlocked.Exchange(ref _stageMonitor, null)?.Cancel();
 
     /// <summary>
-    /// Watches this device's tunnel come up: handshake stages from WireGuard's own stats, and
-    /// traffic verified by a real TCP connect through the tunnel. A tunnel program without
-    /// stats (older build) falls back to its log lines.
+    /// Watches this device's tunnel come up: handshake stages from WireGuard's own stats. Traffic is
+    /// proven elsewhere, by <see cref="UseOwnTunnelRoute"/> right after the route is installed (one
+    /// probe, one log line); the monitor only watches. A tunnel program without stats (older build)
+    /// falls back to its log lines.
     /// </summary>
-    internal async Task MonitorTunnelStagesAsync(int port, CancellationToken cancellationToken)
+    internal async Task MonitorTunnelStagesAsync(CancellationToken cancellationToken)
     {
         var deadline = _time.GetUtcNow() + StageMonitorBudget;
         var sawStats = false;
-        var checkedTraffic = false;
         try
         {
             while (!cancellationToken.IsCancellationRequested && _time.GetUtcNow() < deadline)
@@ -625,12 +627,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 {
                     sawStats = true;
                     ApplyTunnelStats(read);
-                    if (!checkedTraffic)
-                    {
-                        checkedTraffic = true;
-                        _ = CheckTrafficThroughTunnelAsync(port, cancellationToken);
-                    }
-
                     if (read.HasHandshake && Volatile.Read(ref _routeVerified) == 1)
                     {
                         return;
@@ -650,32 +646,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "VPN stage monitor stopped");
-        }
-    }
-
-    private async Task CheckTrafficThroughTunnelAsync(int port, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            var stream = await new WireProxyDialer(port)
-                .DialAsync(TrafficCheckHost, TrafficCheckPort, timeout.Token)
-                .ConfigureAwait(false);
-            await stream.DisposeAsync().ConfigureAwait(false);
-            if (_activeLocalTunnelPort == port)
-            {
-                _logger.LogInformation("VPN traffic verified: a TCP connection completed through this device's WireGuard tunnel");
-                OnTransportConnectSucceeded();
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning("VPN traffic check through this device's tunnel failed: {Error}",
-                VpnLogText.Clean(ex.GetType().Name + ": " + ex.Message));
         }
     }
 
@@ -1364,79 +1334,168 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, _directory.AccessTokenAsync, pinSha256));
     }
 
-    /// <summary>Counts route installs; a proof taken on an older route never counts for the current one.</summary>
+    /// <summary>
+    /// Makes route installs, clears and proofs atomic with each other: the route flags, the generation, the
+    /// proof flag and the probe token only change together under this lock, so a proof taken on a replaced
+    /// route can never be recorded for the route that replaced it.
+    /// </summary>
+    private readonly object _routeLock = new();
+
+    /// <summary>Counts route installs and clears; a proof taken on an older route never counts for the current one.</summary>
     private int _routeGeneration;
 
-    /// <summary>Builds the dialer for this device's own tunnel port (tests swap it for a fake).</summary>
-    internal Func<int, IVpnDialer> OwnRouteDialerFactory { get; set; } = port => new WireProxyDialer(port);
+    /// <summary>Cancels the probe of the route installed now. Replaced or cleared routes cancel it; guarded by <see cref="_routeLock"/>.</summary>
+    private CancellationTokenSource? _probeCts;
 
     /// <summary>
-    /// Lets the test assembly replace the dialer the route probe actually dials (the installed route is
-    /// untouched), so no test can reach a real wireproxy running on the developer's machine.
+    /// The one place a dialer for this device's own tunnel port is built (the installed route, the probe
+    /// and the exit's own dialer all come from it). Production passes nothing and gets a
+    /// <see cref="WireProxyDialer"/>; tests pass a fake so nothing reaches a wireproxy on the developer's machine.
     /// </summary>
-    internal static Func<IVpnDialer, IVpnDialer>? ProbeDialerOverride { get; set; }
+    private readonly Func<int, IVpnDialer> _ownRouteDialerFactory;
+
+    internal IVpnDialer CreateOwnTunnelDialer(int port) => _ownRouteDialerFactory(port);
+
+    /// <summary>True once traffic was proven through the route installed now (tests assert the fact, not the derived state).</summary>
+    internal bool IsRouteVerified => Volatile.Read(ref _routeVerified) == 1;
+
+    /// <summary>Connect attempts the route probe makes while its route stays installed.</summary>
+    internal const int RouteProbeAttempts = 3;
+
+    /// <summary>Longest one probe connect may take. Three attempts plus backoff stay well inside <see cref="StageMonitorBudget"/>.</summary>
+    internal static readonly TimeSpan RouteProbeAttemptTimeout = TimeSpan.FromSeconds(8);
+
+    /// <summary>Wait before probe attempt n+1 is n times this (a handshake may still be in progress). Tests set it to zero.</summary>
+    internal TimeSpan RouteProbeBackoff { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// Installs this device's own WireGuard tunnel as the route, then proves it at once: one TCP
-    /// connect through the route that was just installed (an IP, so no DNS). Installing a route
-    /// resets the proof, and without this the chip stayed on verifying-traffic until some unrelated
-    /// app request happened to dial (on an idle TV, the next minute's fixtures poll). A failed probe
-    /// changes nothing: the route stays unverified and fail-closed rules apply as before. The
-    /// returned task completes when the probe has finished (callers may ignore it).
+    /// Installs this device's own WireGuard tunnel as the route, then proves it at once: a TCP connect
+    /// through the dialer that was just installed (an IP, so no DNS). Installing a route resets the
+    /// proof, and without this the chip stayed on verifying-traffic until some unrelated app request
+    /// happened to dial (on an idle TV, the next minute's fixtures poll). The probe retries a few times
+    /// because wireproxy may still be handshaking. A failed probe changes nothing: the route stays
+    /// unverified and fail-closed rules apply as before. Callers may ignore the returned task: the probe
+    /// swallows every failure, so it never faults, and it must never be awaited while holding
+    /// <see cref="_gate"/> (a dial can take seconds).
     /// </summary>
     internal Task UseOwnTunnelRoute(int port)
     {
-        var dialer = OwnRouteDialerFactory(port);
-        UseRoute(dialer);
-        return ProbeInstalledRouteAsync(dialer, Volatile.Read(ref _routeGeneration), port);
+        var dialer = _ownRouteDialerFactory(port);
+        var generation = UseRoute(dialer);
+        return ProbeInstalledRouteAsync(dialer, generation, port);
     }
 
     private async Task ProbeInstalledRouteAsync(IVpnDialer dialer, int generation, int port)
     {
+        CancellationTokenSource? probe = null;
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_watch.Token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            var probeDialer = ProbeDialerOverride?.Invoke(dialer) ?? dialer;
-            var stream = await probeDialer.DialAsync(TrafficCheckHost, TrafficCheckPort, timeout.Token).ConfigureAwait(false);
-            await stream.DisposeAsync().ConfigureAwait(false);
-            if (Volatile.Read(ref _routeGeneration) != generation || _activeLocalTunnelPort != port)
+            probe = CancellationTokenSource.CreateLinkedTokenSource(_watch.Token);
+            lock (_routeLock)
             {
-                return;
+                if (generation != _routeGeneration)
+                {
+                    return;
+                }
+
+                _probeCts = probe;
             }
 
-            _logger.LogInformation("VPN route verified: a TCP connection completed through the route just installed");
-            OnTransportConnectSucceeded();
+            Exception? last = null;
+            for (var attempt = 1; attempt <= RouteProbeAttempts; attempt++)
+            {
+                try
+                {
+                    using var attemptTimeout = CancellationTokenSource.CreateLinkedTokenSource(probe.Token);
+                    attemptTimeout.CancelAfter(RouteProbeAttemptTimeout);
+                    var stream = await dialer.DialAsync(TrafficCheckHost, TrafficCheckPort, attemptTimeout.Token).ConfigureAwait(false);
+                    await stream.DisposeAsync().ConfigureAwait(false);
+                    if (TryMarkRouteVerified(generation, port))
+                    {
+                        _logger.LogInformation("VPN traffic verified: a TCP connection completed through this device's WireGuard tunnel");
+                    }
+
+                    return;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException && !probe.IsCancellationRequested)
+                {
+                    last = ex;
+                }
+
+                if (attempt < RouteProbeAttempts)
+                {
+                    await Task.Delay(RouteProbeBackoff * attempt, _time, probe.Token).ConfigureAwait(false);
+                }
+            }
+
+            _logger.LogWarning("VPN traffic check through this device's tunnel failed after {Attempts} attempts: {Error}",
+                RouteProbeAttempts,
+                VpnLogText.Clean(last is null ? "no error" : last.GetType().Name + ": " + last.Message));
+        }
+        catch (OperationCanceledException) when (probe is { IsCancellationRequested: true })
+        {
+            // The route was replaced or cleared (or the coordinator is shutting down): nothing to prove.
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            _logger.LogDebug(ex, "VPN route probe through the installed route failed; waiting for real traffic");
+            _logger.LogDebug(ex, "VPN route probe stopped");
+        }
+        finally
+        {
+            if (probe is not null)
+            {
+                lock (_routeLock)
+                {
+                    if (ReferenceEquals(_probeCts, probe))
+                    {
+                        _probeCts = null;
+                    }
+                }
+
+                probe.Dispose();
+            }
         }
     }
 
-    internal void UseRoute(IVpnDialer dialer)
+    /// <summary>Installs a route and returns the generation that install created (call with <see cref="_routeLock"/> free).</summary>
+    internal int UseRoute(IVpnDialer dialer)
     {
-        Interlocked.Increment(ref _routeGeneration);
-        _failClosedInstalled = dialer is FailClosedDialer;
-        _realRouteInstalled = dialer is not FailClosedDialer;
-        Interlocked.Exchange(ref _routeVerified, 0);
-        // Failures against the previous route say nothing about the new one.
-        ResetConnectFailures();
-        _transport?.Use(dialer);
+        int generation;
+        lock (_routeLock)
+        {
+            generation = ++_routeGeneration;
+            _probeCts?.Cancel();
+            _probeCts = null;
+            _failClosedInstalled = dialer is FailClosedDialer;
+            _realRouteInstalled = dialer is not FailClosedDialer;
+            Interlocked.Exchange(ref _routeVerified, 0);
+            // Failures against the previous route say nothing about the new one.
+            ResetConnectFailures();
+            _transport?.Use(dialer);
+        }
+
         PublishStateIfMoved();
+        return generation;
     }
 
     private void ClearRoute()
     {
-        _failClosedInstalled = false;
-        _realRouteInstalled = false;
-        Interlocked.Exchange(ref _routeVerified, 0);
-        Interlocked.Exchange(ref _connectFaultSticky, 0);
-        ResetConnectFailures();
-        _transport?.Clear();
+        lock (_routeLock)
+        {
+            // A probe still in flight for the route being cleared must not verify whatever comes next.
+            _routeGeneration++;
+            _probeCts?.Cancel();
+            _probeCts = null;
+            _failClosedInstalled = false;
+            _realRouteInstalled = false;
+            Interlocked.Exchange(ref _routeVerified, 0);
+            Interlocked.Exchange(ref _connectFaultSticky, 0);
+            ResetConnectFailures();
+            _transport?.Clear();
+        }
+
         PublishStateIfMoved();
     }
-
     /// <summary>
     /// A route change moves <see cref="ConnectionState"/> without a status
     /// line necessarily following, so tell subscribers here. The route is
@@ -1659,7 +1718,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                         await _tunnel.StartAsync(_conf, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
                         var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
                         _activeLocalTunnelPort = port;
-                        StartTunnelStageMonitor(port);
+                        StartTunnelStageMonitor();
 
                         if (!Enabled || !_weAreExit)
                         {
@@ -1852,10 +1911,30 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>What a dial that got through the route does (tests have no real exit to dial).</summary>
     internal void MarkRouteVerified() => OnTransportConnectSucceeded();
 
-    private void OnTransportConnectSucceeded()
+    private void OnTransportConnectSucceeded() => CompleteProof(generation: null, port: 0);
+
+    /// <summary>
+    /// Records a proof from the route probe only if the route it was taken on is still the installed one:
+    /// the generation, the installed flag and the tunnel port are checked and the proof flag is set in one
+    /// step under <see cref="_routeLock"/>, so an install or clear cannot slip in between.
+    /// </summary>
+    private bool TryMarkRouteVerified(int generation, int port) => CompleteProof(generation, port);
+
+    private bool CompleteProof(int? generation, int port)
     {
+        bool firstProof;
+        lock (_routeLock)
+        {
+            if (generation is { } expected
+                && (expected != _routeGeneration || !_realRouteInstalled || _activeLocalTunnelPort != port))
+            {
+                return false;
+            }
+
+            firstProof = _realRouteInstalled && Interlocked.Exchange(ref _routeVerified, 1) == 0;
+        }
+
         ResetConnectFailures();
-        var firstProof = _realRouteInstalled && Interlocked.Exchange(ref _routeVerified, 1) == 0;
         if (Interlocked.Exchange(ref _connectFaultSticky, 0) == 0)
         {
             if (firstProof)
@@ -1863,7 +1942,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 PublishStateIfMoved();
             }
 
-            return;
+            return true;
         }
 
         PublishStateIfMoved();
@@ -1873,6 +1952,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         {
             SetStatus("VPN is on.");
         }
+
+        return true;
     }
 
     /// <summary>

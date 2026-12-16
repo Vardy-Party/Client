@@ -524,7 +524,7 @@ internal sealed class VpnCarrierLifecycle
         CancellationToken cancellationToken,
         bool takeover = false)
     {
-        var exitDialer = new WireProxyDialer(boundPort);
+        var exitDialer = _c.CreateOwnTunnelDialer(boundPort);
         var binding = await _c._exit.StartAsync(
             exitDialer,
             _c._directory.ServiceBaseUrl!,
@@ -739,8 +739,9 @@ internal sealed class VpnCarrierLifecycle
         await _c._tunnel.StartAsync(_c._conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
         var boundPort = _c._tunnel.HttpPort > 0 ? _c._tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
         _c._activeLocalTunnelPort = boundPort;
-        _c.StartTunnelStageMonitor(boundPort);
+        _c.StartTunnelStageMonitor();
         await _c._profileStore.SaveAsync(_c._conf, cancellationToken).ConfigureAwait(false);
+        // Fire and forget on purpose: the probe never faults, and awaiting it here would hold the gate for seconds.
         _ = _c.UseOwnTunnelRoute(boundPort);
 
         if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
