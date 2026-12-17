@@ -689,7 +689,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// local names go straight to system DNS), so the control is disabled.
     /// The stored preference is left untouched and reapplies when VPN is off.
     /// </summary>
-    public bool DnsOverHttpsAvailable => _vpn is null || !_vpn.WantsVpn;
+    public bool DnsOverHttpsAvailable => _vpn is null || !_vpn.Enabled;
 
     /// <summary>
     /// Visual weight for the DoH row. While VPN is on the row is dimmed but

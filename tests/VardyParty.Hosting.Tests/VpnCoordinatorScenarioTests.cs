@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Moq;
@@ -212,9 +213,31 @@ public sealed class VpnCoordinatorScenarioTests
             Task.FromResult(AccessToken);
     }
 
+    private sealed class LogCapture : ILogger<VpnCoordinator>
+    {
+        public List<string> Informations { get; } = [];
+
+        public List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            var text = formatter(state, exception);
+            var target = logLevel == LogLevel.Information ? Informations : logLevel == LogLevel.Warning ? Warnings : null;
+            if (target is null)
+                return;
+            lock (target)
+                target.Add(text);
+        }
+    }
+
     private sealed class Rig : IDisposable
     {
-        public Rig(IFixture fixture, bool canSupply = true, IVpnUsePreferencesStore? prefs = null, IVpnProfileStore? store = null, FakeTimeProvider? time = null, FakeLocalService? service = null, Func<int, IVpnDialer>? ownRoute = null)
+        public Rig(IFixture fixture, bool canSupply = true, IVpnUsePreferencesStore? prefs = null, IVpnProfileStore? store = null, FakeTimeProvider? time = null, FakeLocalService? service = null, Func<int, IVpnDialer>? ownRoute = null, ILogger<VpnCoordinator>? logger = null)
         {
             Service = service ?? new FakeLocalService();
             Time = time ?? new FakeTimeProvider(new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero));
@@ -241,7 +264,7 @@ public sealed class VpnCoordinatorScenarioTests
                 Carrier.Object,
                 Tunnel.Object,
                 new FixedVpnSupplyGate(canSupply, canPromptForProfile: false),
-                NullLogger<VpnCoordinator>.Instance,
+                logger ?? NullLogger<VpnCoordinator>.Instance,
                 Transport,
                 Store,
                 usePreferences: Prefs,
@@ -803,6 +826,58 @@ public sealed class VpnCoordinatorScenarioTests
         Assert.True(rig.Sut.Enabled);
         Assert.Equal(0, rig.Service.Enables);
         rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOn_LogsOneStartupDecisionLineWithoutSecrets()
+    {
+        // Arrange
+        var log = new LogCapture();
+        using var rig = new Rig(_fixture, prefs: SavedChoice(true), service: ServiceWithAStoredProfile(), logger: log);
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        var line = Assert.Single(log.Informations, l => l.StartsWith("VPN startup decision:", StringComparison.Ordinal));
+        Assert.Contains("choice=on", line);
+        Assert.Contains("canSupply=True", line);
+        Assert.Contains("hasProfile=True", line);
+        Assert.Contains("startExit=True", line);
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOnAndNoExit_WarnsOnceTheWantedAndActualStatesHaveDifferedForTenSeconds()
+    {
+        // Arrange
+        var log = new LogCapture();
+        using var rig = new Rig(_fixture, canSupply: false, prefs: SavedChoice(true), service: ServiceWithAStoredProfile(), logger: log);
+        await rig.Sut.RefreshAsync();
+        var quiet = log.Warnings.Count(w => w.StartsWith("VPN wanted but no exit", StringComparison.Ordinal));
+
+        // Act
+        rig.Time.Advance(VpnCoordinator.WantedButNoExitLogAfter + TimeSpan.FromSeconds(1));
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(0, quiet);
+        Assert.Equal(1, log.Warnings.Count(w => w.StartsWith("VPN wanted but no exit", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOnAndNoExit_PhaseIsOffWhileTheStateIsReconnecting()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, canSupply: false, prefs: SavedChoice(true), service: ServiceWithAStoredProfile());
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+        Assert.Equal(VpnPhase.Off, rig.Sut.PhaseStatus.Phase);
+        Assert.Contains("no device is supplying", rig.Sut.Status, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

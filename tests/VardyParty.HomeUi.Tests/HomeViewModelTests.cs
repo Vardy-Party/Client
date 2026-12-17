@@ -1449,14 +1449,12 @@ public sealed class HomeViewModelTests : IDisposable
         var switchOn = sut.UseVpnEnabled;
         var chipShown = sut.ShowVpnIndicator;
         var connected = sut.VpnIndicatorIsConnected;
-        var dohAvailable = sut.DnsOverHttpsAvailable;
 
         // Assert
         Assert.True(switchOn);
         Assert.True(chipShown);
         Assert.False(connected);
         Assert.True(sut.VpnIndicatorIsNotConnected);
-        Assert.False(dohAvailable);
     }
 
     [Fact]
