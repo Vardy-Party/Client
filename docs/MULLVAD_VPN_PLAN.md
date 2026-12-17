@@ -380,6 +380,8 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
   is `Reconnecting`, never `Off`.
 - A 503 `vpn exit is offline`, `no vpn profile on this local-service` or `vpn egress not verified` on
   /play, /v2 or /mp is `LocalServiceUnavailableReason.VpnRefused`: Deferred, never a stream verdict,
-  never marks a row dead, never counted as tested, and the walk stops at the first refusal.
+  never marks a row dead, never counted as tested, and the walk stops at the first refusal. The session ends with its own outcome
+  (`VpnRefused`, banner "VPN is on but no exit is available yet. Try again in a moment."), not "local service
+  unavailable": the service is healthy. Nothing re-runs by itself when the exit connects; the viewer retries.
 - Startup logs one "VPN startup decision" line (choice, can-supply, has-profile, will-start and why);
   a wanted-but-no-exit state older than 10 s logs a warning (at most one a minute).

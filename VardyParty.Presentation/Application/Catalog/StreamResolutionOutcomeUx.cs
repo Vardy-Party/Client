@@ -43,6 +43,10 @@ public static class StreamResolutionOutcomeUx
     public const string LocalServiceUnavailableMessage =
         "Local service unavailable. Ensure VardyParty Local Service is running on your LAN.";
 
+    /// <summary>Banner when Use VPN is on but LocalService has no live exit yet (the service itself is fine).</summary>
+    public const string VpnNoExitMessage =
+        "VPN is on but no exit is available yet. Try again in a moment.";
+
     /// <summary>Fallback when playback failed without its own message.</summary>
     public const string StreamUnavailableMessage = "Stream unavailable";
 
@@ -59,6 +63,11 @@ public static class StreamResolutionOutcomeUx
         if (!string.IsNullOrWhiteSpace(outcome.RemoteComputeError))
         {
             return new StreamResolutionOutcomePlan(ClearSelection: true, outcome.RemoteComputeError);
+        }
+
+        if (outcome.VpnRefused)
+        {
+            return new StreamResolutionOutcomePlan(ClearSelection: true, VpnNoExitMessage);
         }
 
         if (outcome.LocalServiceUnavailable)

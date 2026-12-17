@@ -981,31 +981,46 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal async Task TryStartSavedOnExitAsync(CancellationToken cancellationToken)
     {
-        Exception? failure = null;
         try
         {
             await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is VpnExitInUseException or InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        catch (VpnExitInUseException ex)
         {
-            failure = ex;
+            // Another device claimed the exit first (Windows and a phone both saved On): expected, not
+            // a fault. No pause; the next poll adopts it. Use VPN stays on.
+            _logger.LogInformation(ex, "VPN saved On: another device claimed the exit first; the next poll adopts it");
+            SetStatus("VPN exit is in use on another device; reconnecting.");
+            return;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            // Say why, name the failed hop, and wait out the retry pause. Use VPN stays on; traffic stays
+            // blocked. (BecomeExit already tears down on the claim race and keeps its own tunnel on an
+            // attach failure; what can still throw here fails before any route is installed.)
+            _nextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
+            _logger.LogWarning(
+                ex,
+                "VPN saved On: this device's exit could not start ({Cause}); Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
+                VpnLogText.Clean(ex.Message),
+                (int)AutoStartRetry.TotalSeconds);
+            SetEnabledState(false, ex.Message);
+            ScheduleSelfTestDiagnostics();
+            return;
         }
 
-        if (failure is null && Enabled && _weAreExit)
+        if (Enabled && _weAreExit)
         {
             _nextAutoStartUtc = DateTimeOffset.MinValue;
             return;
         }
 
+        // The start returned without making this device the exit (for example no profile to load): it
+        // has already said why. Pause instead of asking again at once.
         _nextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
         _logger.LogWarning(
-            failure,
-            "VPN saved On: this device's exit could not start; Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
+            "VPN saved On: this device's exit did not start; Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
             (int)AutoStartRetry.TotalSeconds);
-        if (!Enabled)
-        {
-            SetStatus("VPN is on, but this device's exit could not start. Retrying.");
-        }
     }
 
     private string _loggedSavedOnDecision = "";
@@ -1013,21 +1028,29 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private DateTimeOffset _wantedButNoExitLoggedUtc;
 
     /// <summary>
-    /// One Information line whenever the decision about a saved On changes: the saved choice, whether
-    /// this device can supply, whether LocalService knows a profile, and whether this device will start
-    /// its exit and why (or why not). No profile text, key or address.
+    /// One Information line whenever the stable facts about a saved On change: the saved choice, whether
+    /// this device can supply, whether LocalService knows a profile, and whether this device would start
+    /// its exit. The outcome of a start goes through the failure Warning, so a failing start does not
+    /// repeat this line. No profile text, key or address.
     /// </summary>
-    internal void LogSavedOnDecision(VpnSnapshot? snapshot, bool willStart, string why)
+    internal void LogSavedOnDecision(VpnSnapshot? snapshot)
     {
         var line = $"choice={(_useVpnChoice is null ? "none" : _useVpnChoice.Value ? "on" : "off")} canSupply={CanSupply} "
             + $"hasProfile={snapshot?.HasProfile == true} localService={(snapshot is null ? "no snapshot" : snapshot.Enabled ? "claim held" : "no claim")} "
-            + $"suspended={_exitRoleSuspended} startExit={willStart}: {why}";
+            + $"suspended={_exitRoleSuspended} willStartExit={CanSupply && snapshot?.HasProfile == true && !_exitRoleSuspended}";
         if (string.Equals(Interlocked.Exchange(ref _loggedSavedOnDecision, line), line, StringComparison.Ordinal))
         {
             return;
         }
 
         _logger.LogInformation("VPN startup decision: {Decision}", VpnLogText.Clean(line));
+    }
+
+    /// <summary>Forget the wanted-but-no-exit clock (the viewer turned Use VPN off), so a later episode starts at zero.</summary>
+    internal void ClearWantedButNoExit()
+    {
+        _wantedButNoExitSinceUtc = default;
+        _wantedButNoExitLoggedUtc = default;
     }
 
     /// <summary>

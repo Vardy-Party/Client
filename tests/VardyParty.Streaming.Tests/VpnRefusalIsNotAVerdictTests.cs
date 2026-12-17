@@ -202,7 +202,8 @@ public class VpnRefusalIsNotAVerdictTests
         var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object);
 
         // Assert
-        Assert.True(outcome.LocalServiceUnavailable);
+        Assert.True(outcome.VpnRefused);
+        Assert.False(outcome.LocalServiceUnavailable);
         Assert.Equal(74, outcome.DeferredStreamCount);
         // the first pass and each of the two re-queue passes stop at their first refused row
         Assert.Equal(1 + StreamResolutionOrchestrator.DeferredRequeueDelays.Length, pulled);

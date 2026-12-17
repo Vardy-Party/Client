@@ -1398,9 +1398,7 @@ public class LocalLanPlayService(
                     logger.LogWarning(
                         "[LocalLanPlay] POST {Path} refused for {StreamUrl}: LocalService says \"{Refusal}\" (this Client wants VPN). Deferred, not dead",
                         path, streamUrl, vpnRefusal);
-                    harvest.Fail(new LocalServiceUnavailableException(
-                        LocalServiceUnavailableReason.VpnRefused,
-                        $"VPN is on but LocalService has no exit ({vpnRefusal})"));
+                    harvest.Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusal));
                 }
                 else
                 {
@@ -1652,9 +1650,7 @@ public class LocalLanPlayService(
                     logger.LogWarning(
                         "[LocalLanPlay] GET /play refused for {StreamUrl}: LocalService says \"{Refusal}\" (this Client wants VPN). Deferred, not dead",
                         streamUrl, vpnRefusal);
-                    throw new LocalServiceUnavailableException(
-                        LocalServiceUnavailableReason.VpnRefused,
-                        $"VPN is on but LocalService has no exit ({vpnRefusal})");
+                    throw LocalServicePlayFailure.VpnRefusedFailure(vpnRefusal);
                 }
                 else if (LocalServicePlayFailure.TryDescribeCdnUnreachable((int)response.StatusCode, json, out var cdnReason))
                 {

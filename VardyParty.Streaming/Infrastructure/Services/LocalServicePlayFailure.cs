@@ -65,6 +65,10 @@ public static class LocalServicePlayFailure
         return false;
     }
 
+    /// <summary>The one exception every route (GET /play, POST /v2 and /mp, NDJSON error) raises for a VPN refusal.</summary>
+    public static LocalServiceUnavailableException VpnRefusedFailure(string refusal) =>
+        new(LocalServiceUnavailableReason.VpnRefused, $"VPN is on but LocalService has no exit ({refusal})");
+
     /// <summary>The same refusal as <see cref="TryDescribeVpnRefusal"/>, from a bare error line (an NDJSON <c>error</c> on <c>/mp</c>).</summary>
     public static bool TryMatchVpnRefusalError(string? error, out string reason)
     {

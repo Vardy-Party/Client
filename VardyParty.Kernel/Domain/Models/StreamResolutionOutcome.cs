@@ -20,6 +20,12 @@ public class StreamResolutionOutcome
     public bool LocalServiceUnavailable { get; set; }
 
     /// <summary>
+    /// This Client wants VPN, but LocalService has no live exit for it and refused every ask. The service is
+    /// healthy and no row was tested, failed or dropped; the viewer should try again once the exit is up.
+    /// </summary>
+    public bool VpnRefused { get; set; }
+
+    /// <summary>
     /// Set when a paired remote compute host was used and failed. The text
     /// already names the component, the reason, and the correlation id.
     /// </summary>

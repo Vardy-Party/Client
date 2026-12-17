@@ -398,9 +398,7 @@ public sealed class V2HarvestSession
                 {
                     // LocalService refused for a Client that wants VPN while it has no live exit:
                     // the service's state, not a verdict on the page.
-                    Fail(new LocalServiceUnavailableException(
-                        LocalServiceUnavailableReason.VpnRefused,
-                        $"VPN is on but LocalService has no exit ({vpnRefusal})"));
+                    Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusal));
                 }
                 else if (ev.StatusCode is >= 500)
                 {

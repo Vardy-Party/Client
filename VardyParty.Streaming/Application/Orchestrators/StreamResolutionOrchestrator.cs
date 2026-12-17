@@ -825,9 +825,10 @@ public class StreamResolutionOrchestrator(
             else if (vpnRefusedSeen && outcome.DeferredStreamCount > 0)
             {
                 // LocalService refused every ask because this Client wants VPN and the service has no
-                // live exit. Say so; no row was tested, failed or dropped.
+                // live exit. Say so (its own outcome, not "local service unavailable": the service is fine);
+                // no row was tested, failed or dropped.
                 _status = VpnRefusedStatus;
-                outcome.LocalServiceUnavailable = true;
+                outcome.VpnRefused = true;
             }
             else if (outcome.DeferredStreamCount > 0)
             {
