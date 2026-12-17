@@ -364,3 +364,22 @@ The service checks hops in order and stops at the first break:
 The Client additionally validates the conf it loads into wireproxy (`conf.local`) with the same field rules before accepting a green service report, so a truncated or wrong file on the device is named even if LocalService still looks fine.
 
 A failure never collapses to a bare "failed": `failedHop` plus `error` name the break (for example `conf.valid` / "WireGuard profile is missing Peer Endpoint", or `tunnel.connected` / "this client's VPN tunnel websocket is not connected"). When the proxy opened but the probe did not, `viaVpn` is true so the Client can say the proxy was open.
+
+## A saved "Use VPN: On" with no exit (Dec 2026)
+
+A restart with an explicit saved On and no live exit anywhere used to leave the device waiting: the
+chip hid (state Off while `Enabled` was false), LocalService still refused every ask with 503
+"vpn exit is offline", and nothing started the exit. Now:
+
+- A cold start with a saved On, no live exit, no other device's live claim, a profile on LocalService,
+  and the exit role not suspended (not in the background) starts this device's exit like the toggle
+  does. It stays fail-closed until traffic is proven through the route. A failed start keeps Use VPN on,
+  shows "VPN is on, but this device's exit could not start. Retrying." and retries on the 30 s
+  `AutoStartRetry` pause. Nothing new is saved.
+- The header (`X-Vardy-Vpn`), the chip and the Menu switch all follow the choice: wants VPN and no exit
+  is `Reconnecting`, never `Off`.
+- A 503 `vpn exit is offline`, `no vpn profile on this local-service` or `vpn egress not verified` on
+  /play, /v2 or /mp is `LocalServiceUnavailableReason.VpnRefused`: Deferred, never a stream verdict,
+  never marks a row dead, never counted as tested, and the walk stops at the first refusal.
+- Startup logs one "VPN startup decision" line (choice, can-supply, has-profile, will-start and why);
+  a wanted-but-no-exit state older than 10 s logs a warning (at most one a minute).

@@ -23,7 +23,15 @@ public enum StreamDeferReason
     /// durrfity, 643t8a, nothintd and instreams were marked dead for this and
     /// all came back Healthy after 19:52. See <see cref="CdnReachabilityPolicy"/>.
     /// </summary>
-    CdnUnreachable
+    CdnUnreachable,
+
+    /// <summary>
+    /// The local service refused the call because this Client wants VPN but the service has no
+    /// live exit for it (503 "vpn exit is offline" / "no vpn profile on this local-service").
+    /// The service is fine and so is the stream: nothing is known about the row. Never a
+    /// verdict, never counted as tested, never reported or dropped; the walk stops at the first.
+    /// </summary>
+    VpnRefused
 }
 
 /// <summary>

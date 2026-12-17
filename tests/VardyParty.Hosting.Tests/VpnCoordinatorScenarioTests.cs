@@ -94,6 +94,11 @@ public sealed class VpnCoordinatorScenarioTests
 
         public string ConnectionId => "client-1";
 
+        /// <summary>What the Client would tell LocalService on play calls: true until told otherwise, like the real connection.</summary>
+        public bool WantsVpn { get; private set; } = true;
+
+        public void SetUseVpn(bool enabled) => WantsVpn = enabled;
+
         public string? ServiceBaseUrl => BaseUrl;
 
         public Task<VpnSnapshot?> GetAsync(CancellationToken cancellationToken)
@@ -744,7 +749,171 @@ public sealed class VpnCoordinatorScenarioTests
         Assert.False(rig.Sut.Enabled);
         Assert.Equal("wireproxy would not start.", rig.Sut.Status);
         Assert.Equal(0, rig.Service.Enables);
+        // The viewer asked for VPN and it did not start: not Off (blocked, and it says so).
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+    }
+
+    // ---- a saved On found again after a restart -------------------------------------------
+
+    private static IVpnUsePreferencesStore SavedChoice(bool on)
+    {
+        var prefs = new InMemoryVpnUsePreferencesStore();
+        prefs.SaveUseVpn(on);
+        return prefs;
+    }
+
+    private static FakeLocalService ServiceWithAStoredProfile() =>
+        new() { Current = WithProfile(), ServedProfile = Conf() };
+
+    [Fact]
+    public async Task Restart_WithASavedOnAndNoExitAnywhere_StartsThisDevicesExitAndIsConnectedWithoutAnyAppConnection()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, prefs: SavedChoice(true), service: ServiceWithAStoredProfile(), ownRoute: route.Factory);
+        var appConnections = 0;
+        rig.Transport.ConnectSucceeded += () => appConnections++;
+        var beforeThePoll = rig.Sut.ConnectionState;
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, beforeThePoll);
+        Assert.True(rig.Sut.Enabled);
+        Assert.Equal(1, rig.Service.Enables);
+        Assert.Equal(0, appConnections);
+        Assert.True(rig.Service.WantsVpn);
+        rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOnAndAnotherDevicesLiveExit_AdoptsItAndNeverStartsItsOwn()
+    {
+        // Arrange
+        var service = ServiceWithAStoredProfile();
+        service.Current = OtherDeviceExit();
+        using var rig = new Rig(_fixture, prefs: SavedChoice(true), service: service);
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Sut.Enabled);
+        Assert.Equal(0, rig.Service.Enables);
+        rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOff_NeverStartsAnExitAndSaysOff()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, prefs: SavedChoice(false), service: ServiceWithAStoredProfile());
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(rig.Sut.Enabled);
         Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
+        Assert.False(rig.Sut.WantsVpn);
+        Assert.False(rig.Service.WantsVpn);
+        rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOnInTheBackground_NeverStartsAnExit()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, prefs: SavedChoice(true), service: ServiceWithAStoredProfile());
+        rig.Sut._exitRoleSuspended = true;
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(rig.Sut.Enabled);
+        rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOnWhenLocalServiceHoldsNoProfile_DoesNotStartAndKeepsSayingOnWithNoExit()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, prefs: SavedChoice(true), service: new FakeLocalService { Current = Blank() });
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(rig.Sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+        Assert.True(rig.Service.WantsVpn);
+        rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Restart_WithASavedOnWhenTheStartFails_KeepsUseVpnOnSaysWhyAndBacksOffInsteadOfSpinning()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, prefs: SavedChoice(true), service: ServiceWithAStoredProfile());
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("wireproxy would not start."));
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+        var startsInsideThePause = rig.Tunnel.Invocations.Count(i => i.Method.Name == nameof(IVpnTunnelProgram.StartAsync));
+        rig.Time.Advance(VpnCoordinator.AutoStartRetry + TimeSpan.FromSeconds(1));
+        await rig.Sut.RefreshAsync();
+        var startsAfterThePause = rig.Tunnel.Invocations.Count(i => i.Method.Name == nameof(IVpnTunnelProgram.StartAsync));
+
+        // Assert
+        Assert.Equal(1, startsInsideThePause);
+        Assert.Equal(2, startsAfterThePause);
+        Assert.False(rig.Sut.Enabled);
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.True(rig.Service.WantsVpn);
+        Assert.Equal(true, rig.Prefs.LoadUseVpn());
+        Assert.Contains("exit could not start", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task TheViewersOff_AfterASavedOnWithNoExit_SendsVpnOffAndShowsOff()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, prefs: SavedChoice(true), service: new FakeLocalService { Current = Blank() });
+        await rig.Sut.RefreshAsync();
+        var whileWantedWithoutAnExit = rig.Sut.ConnectionState;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, whileWantedWithoutAnExit);
+        Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
+        Assert.False(rig.Sut.WantsVpn);
+        Assert.False(rig.Service.WantsVpn);
+        Assert.Equal(false, rig.Prefs.LoadUseVpn());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HeaderAndChipDeriveFromTheSameFact_WantsVpnIsExactlyWhenTheChipIsNotOff(bool savedOn)
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, prefs: SavedChoice(savedOn), service: new FakeLocalService { Current = Blank() });
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(savedOn, rig.Service.WantsVpn);
+        Assert.Equal(rig.Service.WantsVpn, rig.Sut.WantsVpn);
+        Assert.Equal(rig.Sut.WantsVpn, rig.Sut.ConnectionState != VpnConnectionState.Off);
     }
 
     // ---- toggling -----------------------------------------------------------------------
@@ -1185,7 +1354,8 @@ public sealed class VpnCoordinatorScenarioTests
         // Assert
         Assert.False(rig.Sut.Enabled);
         Assert.Equal("VPN exit profile is in use by Red Kite.", rig.Sut.Status);
-        Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
+        // The viewer asked for VPN and got no exit: not Off (blocked, and it says so).
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
     }
 
     [Fact]

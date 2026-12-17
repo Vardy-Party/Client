@@ -451,6 +451,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     public bool Enabled { get; private set; }
 
+    /// <summary>
+    /// Use VPN is on for this device (the viewer's choice, or the default turned on), whether or not an
+    /// exit is up. It is what LocalLanPlayService reads to decide whether to send "VPN off", so a device
+    /// that wants VPN but has no exit is reported as such (Reconnecting), never as off.
+    /// </summary>
+    public bool WantsVpn => _useVpn || Enabled;
+
     /// <summary>Other devices relaying through this device's exit; zero when this device is not the exit.</summary>
     public int ExitClientCount => _weAreExit ? _exit.PeerCount : 0;
 
@@ -462,7 +469,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     /// <summary>
     /// Derived from the facts instead of set at each call site, so no site can
-    /// be missed: off when not enabled; reconnecting whenever the fail-closed
+    /// be missed: off when not enabled and Use VPN is off; reconnecting when Use VPN is on but no exit is
+    /// up (traffic is blocked and play calls are refused, so the chip must say so); reconnecting whenever the fail-closed
     /// dialer is installed (tunnel crash restart, displaced owner, and an
     /// adopted device waiting for a token or failing its exit check) or a sticky
     /// CONNECT fault is latched; connected once a real dialer is back and
@@ -472,7 +480,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     public VpnConnectionState ConnectionState =>
         !Enabled
-            ? VpnConnectionState.Off
+            ? (_useVpn ? VpnConnectionState.Reconnecting : VpnConnectionState.Off)
             : _failClosedInstalled
               || Volatile.Read(ref _connectFaultSticky) != 0
               || !_realRouteInstalled
@@ -511,6 +519,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                        && stage is >= VpnPhase.LoadingConfig and <= VpnPhase.VerifyingTraffic
                     ? new VpnPhaseStatus(stage)
                     : new VpnPhaseStatus(VpnPhase.Off);
+            }
+
+            // Wants VPN, no exit and no tunnel being brought up: there is no WireGuard stage to show.
+            // The chip says not connected; the status line says why.
+            if (!Enabled && Volatile.Read(ref _tunnelStarting) == 0)
+            {
+                return new VpnPhaseStatus(VpnPhase.Off);
             }
 
             // Playing through another device's exit: show that device's WireGuard stage
@@ -958,6 +973,89 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     }
 
     /// <summary>
+    /// A saved On (an explicit choice, kept across restarts) with no exit anywhere: start this device's
+    /// own exit exactly as the switch does (caller holds the gate). Use VPN stays on whatever happens:
+    /// traffic is blocked, never direct, until the new tunnel verifies traffic (the route proof). A
+    /// failed start keeps the switch on, says why, and the next try is <see cref="AutoStartRetry"/> away
+    /// so the poll never spins. Nothing new is saved.
+    /// </summary>
+    internal async Task TryStartSavedOnExitAsync(CancellationToken cancellationToken)
+    {
+        Exception? failure = null;
+        try
+        {
+            await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is VpnExitInUseException or InvalidOperationException or IOException or HttpRequestException or WebSocketException)
+        {
+            failure = ex;
+        }
+
+        if (failure is null && Enabled && _weAreExit)
+        {
+            _nextAutoStartUtc = DateTimeOffset.MinValue;
+            return;
+        }
+
+        _nextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
+        _logger.LogWarning(
+            failure,
+            "VPN saved On: this device's exit could not start; Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
+            (int)AutoStartRetry.TotalSeconds);
+        if (!Enabled)
+        {
+            SetStatus("VPN is on, but this device's exit could not start. Retrying.");
+        }
+    }
+
+    private string _loggedSavedOnDecision = "";
+    private DateTimeOffset _wantedButNoExitSinceUtc;
+    private DateTimeOffset _wantedButNoExitLoggedUtc;
+
+    /// <summary>
+    /// One Information line whenever the decision about a saved On changes: the saved choice, whether
+    /// this device can supply, whether LocalService knows a profile, and whether this device will start
+    /// its exit and why (or why not). No profile text, key or address.
+    /// </summary>
+    internal void LogSavedOnDecision(VpnSnapshot? snapshot, bool willStart, string why)
+    {
+        var line = $"choice={(_useVpnChoice is null ? "none" : _useVpnChoice.Value ? "on" : "off")} canSupply={CanSupply} "
+            + $"hasProfile={snapshot?.HasProfile == true} localService={(snapshot is null ? "no snapshot" : snapshot.Enabled ? "claim held" : "no claim")} "
+            + $"suspended={_exitRoleSuspended} startExit={willStart}: {why}";
+        if (string.Equals(Interlocked.Exchange(ref _loggedSavedOnDecision, line), line, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _logger.LogInformation("VPN startup decision: {Decision}", VpnLogText.Clean(line));
+    }
+
+    /// <summary>
+    /// The viewer wants VPN but no exit is up. Say so in the log once it has lasted more than a few
+    /// seconds (and at most once a minute after that), so wanted-state and actual-state never differ silently.
+    /// </summary>
+    internal void NoteWantedButNoExit(string status)
+    {
+        var now = _time.GetUtcNow();
+        if (_wantedButNoExitSinceUtc == default)
+        {
+            _wantedButNoExitSinceUtc = now;
+            return;
+        }
+
+        if (now - _wantedButNoExitSinceUtc >= WantedButNoExitLogAfter && now - _wantedButNoExitLoggedUtc >= TimeSpan.FromMinutes(1))
+        {
+            _wantedButNoExitLoggedUtc = now;
+            _logger.LogWarning(
+                "VPN wanted but no exit for {Seconds}s: Use VPN is on, this device has no live exit, play calls are refused, traffic is blocked ({Status})",
+                (int)(now - _wantedButNoExitSinceUtc).TotalSeconds,
+                VpnLogText.Clean(status));
+        }
+    }
+
+    internal static readonly TimeSpan WantedButNoExitLogAfter = TimeSpan.FromSeconds(10);
+
+    /// <summary>
     /// Whether this device's own tunnel may keep the unsaved default on: its traffic is verified,
     /// or it is still inside the <see cref="StageMonitorBudget"/> grace window since it was first
     /// seen unverified. An explicit choice never asks this: an explicit On stays on and fails
@@ -1110,6 +1208,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         if (enabled)
         {
             Volatile.Write(ref _tunnelStarting, 0);
+            _wantedButNoExitSinceUtc = default;
         }
 
         _logger.LogWarning("VPN switched {State}: {Reason}", enabled ? "on" : "off", reason);

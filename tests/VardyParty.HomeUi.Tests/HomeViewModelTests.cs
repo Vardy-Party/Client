@@ -1351,6 +1351,8 @@ public sealed class HomeViewModelTests : IDisposable
         var vpn = _fixture.GetMock<IVpnCoordinator>();
         vpn.SetupGet(v => v.ConnectionState).Returns(state);
         vpn.SetupGet(v => v.Enabled).Returns(enabled);
+        // Unless a test says otherwise, the viewer wants VPN exactly when it is enabled (the interface default).
+        vpn.SetupGet(v => v.WantsVpn).Returns(enabled);
         vpn.SetupGet(v => v.Status).Returns("");
         return vpn;
     }
@@ -1432,6 +1434,46 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.True(sut.ShowVpnIndicator);
         Assert.False(connected);
         Assert.True(sut.VpnIndicatorIsNotConnected);
+    }
+
+    [Fact]
+    public void VpnIndicator_WhenTheViewerWantsVpnButNoExitIsUp_ShowsTheSwitchOnAndTheChipNotConnected()
+    {
+        // Arrange — a saved On after a restart: no exit yet (Enabled is false), but play calls are
+        // refused for a Client that wants VPN. The switch and the chip must say so, not "off".
+        var vpn = CoordinatorIn(VpnConnectionState.Reconnecting, enabled: false);
+        vpn.SetupGet(v => v.WantsVpn).Returns(true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var switchOn = sut.UseVpnEnabled;
+        var chipShown = sut.ShowVpnIndicator;
+        var connected = sut.VpnIndicatorIsConnected;
+        var dohAvailable = sut.DnsOverHttpsAvailable;
+
+        // Assert
+        Assert.True(switchOn);
+        Assert.True(chipShown);
+        Assert.False(connected);
+        Assert.True(sut.VpnIndicatorIsNotConnected);
+        Assert.False(dohAvailable);
+    }
+
+    [Fact]
+    public void VpnIndicator_WhenTheViewerDoesNotWantVpn_ShowsTheSwitchOffAndNoChip()
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Off, enabled: false);
+        vpn.SetupGet(v => v.WantsVpn).Returns(false);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var switchOn = sut.UseVpnEnabled;
+        var chipShown = sut.ShowVpnIndicator;
+
+        // Assert
+        Assert.False(switchOn);
+        Assert.False(chipShown);
     }
 
     [Fact]
