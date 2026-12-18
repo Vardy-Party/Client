@@ -129,11 +129,57 @@ public class LocalLanPlayServiceV2EndpointTests
         Assert.Contains("POST /v2 returned 500", failure.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("vpn exit is offline")]
+    [InlineData("no vpn profile on this local-service")]
+    [InlineData("vpn egress not verified")]
+    public async Task V2Post503VpnRefusal_IsVpnRefused_NotAServiceError_NotRetryable(string error)
+    {
+        // Arrange - LocalService answers a VPN-wanted POST /v2 with a plain 503 JSON body, before any NDJSON
+        var paths = new List<string>();
+        var service = CreateService(
+            """{"capabilities":["play.stream","v2.chrome"],"version":"1.2.0"}""",
+            paths,
+            postStatus: HttpStatusCode.ServiceUnavailable,
+            postBody: $"{{\"error\":\"{error}\"}}");
+        var page = $"https://streams.example.test/{_fixture.Create<Guid>():N}";
+
+        // Act
+        var failure = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() =>
+            service.ResolveM3U8UrlAsync(page, playerStreamName: null, resolutionStrategy: "v2", source: "mp", CancellationToken.None));
+
+        // Assert
+        Assert.Equal(LocalServiceUnavailableReason.VpnRefused, failure.Reason);
+        Assert.False(failure.IsRetryable);
+        Assert.Contains("/v2", paths);
+    }
+
+    [Fact]
+    public async Task V2Post503WithAnUnrelatedError_IsStillAServiceError()
+    {
+        // Arrange
+        var paths = new List<string>();
+        var service = CreateService(
+            """{"capabilities":["play.stream","v2.chrome"],"version":"1.2.0"}""",
+            paths,
+            postStatus: HttpStatusCode.ServiceUnavailable,
+            postBody: "{\"error\":\"busy\"}");
+        var page = $"https://streams.example.test/{_fixture.Create<Guid>():N}";
+
+        // Act
+        var failure = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() =>
+            service.ResolveM3U8UrlAsync(page, playerStreamName: null, resolutionStrategy: "v2", source: "mp", CancellationToken.None));
+
+        // Assert
+        Assert.Equal(LocalServiceUnavailableReason.ServiceError, failure.Reason);
+    }
+
     private static LocalLanPlayService CreateService(
         string health,
         List<string> paths,
         Func<int, Task>? onPost = null,
-        HttpStatusCode postStatus = HttpStatusCode.OK)
+        HttpStatusCode postStatus = HttpStatusCode.OK,
+        string postBody = "{}")
     {
         var service = new LocalLanPlayService(
             new HttpClient(new ScriptHandler(async request =>
@@ -156,7 +202,7 @@ public class LocalLanPlayServiceV2EndpointTests
                     return Json(HttpStatusCode.NotFound, "{}");
                 return postStatus == HttpStatusCode.OK
                     ? Ndjson(HttpStatusCode.OK, NotCaptured)
-                    : Json(postStatus, "{}");
+                    : Json(postStatus, postBody);
             })),
             Options.Create(new GamesApiSettings
             {

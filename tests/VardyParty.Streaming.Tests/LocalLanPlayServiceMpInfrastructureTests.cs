@@ -82,6 +82,25 @@ public class LocalLanPlayServiceV2InfrastructureTests
         Assert.True(ex.IsRetryable);
     }
 
+    [Theory]
+    [InlineData("vpn exit is offline")]
+    [InlineData("no vpn profile on this local-service")]
+    [InlineData("vpn egress not verified")]
+    public async Task Mp503VpnRefusal_IsVpnRefused_NotRetryable_NotAServiceError(string error)
+    {
+        // Arrange
+        var service = CreateService(
+            (_, _) => Task.FromResult(Json(HttpStatusCode.ServiceUnavailable, $"{{\"error\":\"{error}\"}}")),
+            out _);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
+
+        // Assert
+        Assert.Equal(LocalServiceUnavailableReason.VpnRefused, ex.Reason);
+        Assert.False(ex.IsRetryable);
+    }
+
     [Fact]
     public async Task V2NdjsonErrorEvent500_IsServiceError()
     {

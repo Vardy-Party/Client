@@ -92,6 +92,14 @@ public interface IVpnCoordinator
     bool Enabled { get; }
 
     /// <summary>
+    /// The viewer's choice: Use VPN is on for this device, whether or not an exit is up yet. This is
+    /// the same fact that decides whether play calls go out without the "VPN off" header, so the switch
+    /// and the chip read it instead of <see cref="Enabled"/> (a device that wants VPN but has no exit is
+    /// blocked, and must look blocked, not off).
+    /// </summary>
+    bool WantsVpn => Enabled;
+
+    /// <summary>
     /// How many other devices are relaying through this device's VPN exit right now. Zero when
     /// this device is not the exit. Raised with <see cref="Changed"/>.
     /// </summary>

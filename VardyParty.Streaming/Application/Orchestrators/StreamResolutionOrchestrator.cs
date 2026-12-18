@@ -126,6 +126,10 @@ public class StreamResolutionOrchestrator(
     private string _status = string.Empty;
     private int _streamsTested;
 
+    /// <summary>Status line while LocalService refuses calls for a Client that wants VPN and has no exit.</summary>
+    internal const string VpnRefusedStatus = "VPN is on but has no exit. Turn Use VPN off or fix the exit";
+
+
     private int _totalStreams;
 
     public IObservable<StreamResolutionProgress> ProgressUpdated => _progressSubject;
@@ -358,6 +362,8 @@ public class StreamResolutionOrchestrator(
         // no chips). A verdict on the page, not a transient miss: neither live ask re-asks
         // them this session (docs/STREAM_PLAYBACK_RULES.md, "Confirmed-empty /mp pages").
         var confirmedEmpty = new List<StreamModel>();
+        // LocalService refused a row because this Client wants VPN and the service has no live exit.
+        var vpnRefusedSeen = false;
 
         try
         {
@@ -376,9 +382,18 @@ public class StreamResolutionOrchestrator(
                 return true;
             }
 
-            void Accept(EnrichedStream enrichedStream, bool requeued)
+            // True when LocalService refused this row for a Client that wants VPN while it has no
+            // live exit: the walk stops at the first one (the rest would only be refused too).
+            bool Accept(EnrichedStream enrichedStream, bool requeued)
             {
-                if (!requeued)
+                var vpnRefused = enrichedStream is
+                {
+                    Status: StreamResolutionStatus.Deferred,
+                    DeferReason: StreamDeferReason.VpnRefused,
+                };
+
+                // A refusal says nothing about the stream, so it is never "tested".
+                if (!requeued && !vpnRefused)
                 {
                     streamCount++;
                     _streamsTested++;
@@ -414,6 +429,26 @@ public class StreamResolutionOrchestrator(
                         else
                             deferred.Add(enrichedStream.Stream);
                         break;
+                }
+
+                if (vpnRefused)
+                {
+                    vpnRefusedSeen = true;
+                    _status = VpnRefusedStatus;
+                    PublishProgress();
+                }
+
+                return vpnRefused;
+            }
+
+            // Rows the walk never reached before a VPN refusal stopped it wait in the deferred list
+            // (never failed, never dropped) and are asked again on the next re-queue pass.
+            void DeferUnwalked(IEnumerable<StreamModel> all, HashSet<StreamModel> walked)
+            {
+                foreach (var row in all)
+                {
+                    if (!walked.Contains(row) && !deferred.Contains(row))
+                        deferred.Add(row);
                 }
             }
 
@@ -469,6 +504,7 @@ public class StreamResolutionOrchestrator(
             {
                 using (headStart)
                 {
+                    var walked = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
                     await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
                                        orderedStreams,
                                        2,
@@ -483,7 +519,12 @@ public class StreamResolutionOrchestrator(
                         if (await ViewerLeftAsync())
                             return outcome;
 
-                        Accept(enrichedStream, requeued: false);
+                        walked.Add(enrichedStream.Stream);
+                        if (Accept(enrichedStream, requeued: false))
+                        {
+                            DeferUnwalked(orderedStreams, walked);
+                            break;
+                        }
                     }
                 }
 
@@ -498,6 +539,7 @@ public class StreamResolutionOrchestrator(
                     if (await ViewerLeftAsync())
                         return outcome;
 
+                    var retried = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
                     await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
                                        retry, 2, enumerationCts.Token).WithCancellation(enumerationCts.Token))
                     {
@@ -505,7 +547,12 @@ public class StreamResolutionOrchestrator(
                         if (await ViewerLeftAsync())
                             return outcome;
 
-                        Accept(enrichedStream, requeued: true);
+                        retried.Add(enrichedStream.Stream);
+                        if (Accept(enrichedStream, requeued: true))
+                        {
+                            DeferUnwalked(retry, retried);
+                            break;
+                        }
                     }
                 }
 
@@ -774,6 +821,14 @@ public class StreamResolutionOrchestrator(
                 // not reported or dropped; the local service itself was fine.
                 _status = CdnReachabilityPolicy.RecheckingMessage;
                 outcome.NoWorkingStreams = true;
+            }
+            else if (vpnRefusedSeen && outcome.DeferredStreamCount > 0)
+            {
+                // LocalService refused every ask because this Client wants VPN and the service has no
+                // live exit. Say so (its own outcome, not "local service unavailable": the service is fine);
+                // no row was tested, failed or dropped.
+                _status = VpnRefusedStatus;
+                outcome.VpnRefused = true;
             }
             else if (outcome.DeferredStreamCount > 0)
             {

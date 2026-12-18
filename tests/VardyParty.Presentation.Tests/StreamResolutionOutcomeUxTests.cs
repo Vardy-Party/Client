@@ -50,6 +50,21 @@ public class StreamResolutionOutcomeUxTests
     }
 
     [Fact]
+    public void Plan_VpnRefused_SaysVpnHasNoExitYet_NotThatTheLocalServiceIsDown()
+    {
+        // Arrange
+        var outcome = new StreamResolutionOutcome { VpnRefused = true };
+
+        // Act
+        var plan = StreamResolutionOutcomeUx.Plan(outcome);
+
+        // Assert
+        Assert.True(plan.ClearSelection);
+        Assert.Equal(StreamResolutionOutcomeUx.VpnNoExitMessage, plan.ErrorMessage);
+        Assert.NotEqual(StreamResolutionOutcomeUx.LocalServiceUnavailableMessage, plan.ErrorMessage);
+    }
+
+    [Fact]
     public void Plan_StartRefused_ClearsSelectionAndSaysResolverBusy()
     {
         var plan = StreamResolutionOutcomeUx.Plan(new StreamResolutionOutcome { StartRefused = true });

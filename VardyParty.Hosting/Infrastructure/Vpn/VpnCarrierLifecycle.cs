@@ -230,6 +230,7 @@ internal sealed class VpnCarrierLifecycle
                 // snapshot so the status can say that a profile is available
                 // to use, instead of the bare "VPN is off.".
                 _c._lastError = null;
+                _c.ClearWantedButNoExit();
                 _c.SetEnabledState(false, VpnCoordinator.OffStatus(snapshot));
                 return;
             }
@@ -260,6 +261,34 @@ internal sealed class VpnCarrierLifecycle
                 var reclaimReleasedClaim = _c._useVpn
                     && _c.CanSupply
                     && (_c._staleClaimSinceUtc is not null || _c.Enabled);
+
+                // A saved On, found again after a restart: Use VPN is on but this device has no exit
+                // and nobody holds one. Start it exactly as the switch does (the unsaved default and
+                // the switch both did; the saved choice did not, and sat blocked until toggled). Never
+                // after the viewer's own Off (_useVpn is then false and the poll returned above),
+                // never from the background, never when a live exit exists (that branch adopts it),
+                // and a failed start backs off instead of spinning.
+                if (!reclaimReleasedClaim && _c._useVpnChoice == true && _c._useVpn && !_c.Enabled)
+                {
+                    // (A suspended exit role never reaches here: the poll returns at its first line.)
+                    _c.LogSavedOnDecision(snapshot);
+                    var why = !_c.CanSupply
+                        ? "this device cannot supply a profile"
+                        : snapshot is null
+                            ? "local-service not found"
+                            : !snapshot.HasProfile
+                                ? "local-service holds no profile"
+                                : _c._time.GetUtcNow() < _c._nextAutoStartUtc
+                                    ? "waiting out the retry pause after a failed start"
+                                    : null;
+                    if (why is null)
+                    {
+                        _c.ClearStaleClaimClock();
+                        await _c.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+                }
+
                 _c.ClearStaleClaimClock();
                 if (reclaimReleasedClaim && _c._exitRoleSuspended)
                 {
@@ -299,9 +328,9 @@ internal sealed class VpnCarrierLifecycle
                 await _c.StopLocalTunnelAsync().ConfigureAwait(false);
                 _c.ClearExit();
                 _c.ClearRemoteTransport();
-                _c.SetEnabledState(
-                    false,
-                    _c._lastError ?? (userRequestedOn ? VpnCoordinator.NoExitAvailableStatus(snapshot) : VpnCoordinator.OffStatus(snapshot)));
+                var noExitStatus = _c._lastError ?? VpnCoordinator.NoExitAvailableStatus(snapshot);
+                _c.SetEnabledState(false, noExitStatus);
+                _c.NoteWantedButNoExit(noExitStatus);
                 return;
             }
 

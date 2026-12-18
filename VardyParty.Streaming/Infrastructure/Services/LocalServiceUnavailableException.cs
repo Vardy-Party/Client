@@ -47,7 +47,14 @@ public enum LocalServiceUnavailableReason
     /// back-off, never reported (<see cref="CdnReachabilityPolicy"/>).
     /// NAME_NOT_RESOLVED is not this: it stays dead.
     /// </summary>
-    CdnUnreachable
+    CdnUnreachable,
+
+    /// <summary>
+    /// The service answered 503 because this Client wants VPN and the service has no live exit
+    /// (<see cref="LocalServicePlayFailure.TryDescribeVpnRefusal"/>). The service and the stream
+    /// are both fine; nothing about the row is known, so it is deferred, not dead, not tested.
+    /// </summary>
+    VpnRefused
 }
 
 /// <summary>
@@ -79,5 +86,6 @@ public sealed class LocalServiceUnavailableException(
         !FromFinishedHarvest
         && Reason is not (LocalServiceUnavailableReason.V2Disabled
             or LocalServiceUnavailableReason.Unauthorized
-            or LocalServiceUnavailableReason.CdnUnreachable);
+            or LocalServiceUnavailableReason.CdnUnreachable
+            or LocalServiceUnavailableReason.VpnRefused);
 }

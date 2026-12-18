@@ -756,6 +756,17 @@ public class StreamResolver(
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);
             }
+            catch (LocalServiceUnavailableException ex) when (ex.Reason == LocalServiceUnavailableReason.VpnRefused)
+            {
+                // LocalService refused because this Client wants VPN and the service has no live
+                // exit. Nothing is known about the stream: never Failed, never reported, never
+                // counted as tested. The orchestrator stops the walk at the first one.
+                enriched.Status = StreamResolutionStatus.Deferred;
+                enriched.DeferReason = StreamDeferReason.VpnRefused;
+                enriched.ErrorMessage = ex.Message;
+                logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
+                return new ResolveOutcome(enriched, []);
+            }
             catch (LocalServiceUnavailableException ex)
             {
                 // The service didn't answer, so we know nothing about this

@@ -1506,7 +1506,8 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(sut.Enabled);
-        Assert.Equal("VPN is off. A profile is available to use.", sut.Status);
+        // Saved On: it must not say "VPN is off" while play calls still ask for VPN.
+        Assert.Equal("A profile is stored but no device is supplying the exit.", sut.Status);
     }
 
     [Fact]
@@ -4692,7 +4693,8 @@ public sealed class VpnCoordinatorTests
         // Arrange
         var (sut, transport, directory, _) = NewAdoptedWatcher();
         var log = new StateLog(sut);
-        Assert.Equal(VpnConnectionState.Off, sut.ConnectionState);
+        // Use VPN is saved On but no exit is adopted yet: wants VPN, so not Off (blocked, and it says so).
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
 
         // Act — complete snapshot, then the exit loses its token, then it returns, then the user turns VPN off.
         await sut.RefreshAsync();
@@ -5194,7 +5196,8 @@ public sealed class VpnCoordinatorTests
         // Assert
         Assert.False(sut.Enabled);
         Assert.False(transport.IsActive);
-        Assert.Equal(VpnConnectionState.Off, sut.ConnectionState);
+        // Saved On with no usable exit: not Off. Play calls are refused while this holds.
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         Assert.Equal("VPN exit is not available.", sut.Status);
         carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }

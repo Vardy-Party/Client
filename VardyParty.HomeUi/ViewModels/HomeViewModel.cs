@@ -394,15 +394,15 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// supply a profile starts that device's tunnel (the coordinator asks for a
     /// profile first if it has none). From a device that cannot supply, such as
     /// Android TV, it probes the local-service and adopts the exit another
-    /// device runs, or shows why there is none; the switch always snaps back
-    /// when VPN stays off. Turning it off is per-Client: only the exit owner
+    /// device runs, or shows why there is none. The switch shows the saved choice
+    /// (<see cref="IVpnCoordinator.WantsVpn"/>), so it stays on while no exit is up (the chip says not connected). Turning it off is per-Client: only the exit owner
     /// disables the shared exit; any other device just detaches its own route
     /// and persists "off" (which also flips the DoH row back on immediately
     /// via <see cref="DnsOverHttpsAvailable"/>).
     /// </summary>
     public bool UseVpnEnabled
     {
-        get => _vpnIntent ?? _vpn?.Enabled ?? false;
+        get => _vpnIntent ?? _vpn?.WantsVpn ?? false;
         set
         {
             var vpn = _vpn;
@@ -412,7 +412,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             }
 
             // The switch follows the user at once and holds that until the coordinator has
-            // finished; then it shows the real Enabled (snapping back only if VPN stayed off).
+            // finished; then it shows the saved choice.
             _vpnIntent = value;
             var version = Interlocked.Increment(ref _vpnIntentVersion);
             Raise(nameof(UseVpnEnabled));
