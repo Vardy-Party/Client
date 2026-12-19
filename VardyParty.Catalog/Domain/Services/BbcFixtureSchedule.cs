@@ -36,6 +36,12 @@ public static class BbcFixtureSchedule
     }
 
     /// <summary>
+    /// UK date of the BBC window's first page: before 02:00 UK it is still
+    /// yesterday. The "today" used by the Finished ticker's memory.
+    /// </summary>
+    public static DateOnly GetWindowDay(DateTime utcNow) => GetRollingWindowPageDates(utcNow)[0];
+
+    /// <summary>
     /// UTC instant for the end of the client look-ahead window (02:00 UK on day after tomorrow).
     /// </summary>
     public static DateTime GetLookAheadEndUtc(DateTime utcNow)
