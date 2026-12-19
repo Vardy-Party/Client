@@ -435,31 +435,7 @@ public partial class HomeView : ContentView
             return;
         }
 
-        try
-        {
-            var file = await FilePicker.Default.PickAsync(new PickOptions
-            {
-                PickerTitle = "WireGuard configuration"
-            });
-            if (file is null)
-            {
-                return;
-            }
-
-            await using var stream = await file.OpenReadAsync();
-            var conf = await VpnProfileFile.ReadAsync(stream);
-            if (string.IsNullOrWhiteSpace(conf))
-            {
-                ViewModel.NoteVpnProfileUnreadable();
-                return;
-            }
-
-            await ViewModel.SupplyVpnProfileAsync(conf);
-        }
-        catch (Exception)
-        {
-            ViewModel?.NoteVpnProfileUnreadable();
-        }
+        await ViewModel.ChooseVpnProfileAsync();
     }
 
     private void OnUpdateClicked(object? sender, EventArgs e) => ViewModel?.RequestUpdate();
