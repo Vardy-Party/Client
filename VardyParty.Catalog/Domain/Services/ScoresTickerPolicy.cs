@@ -55,6 +55,7 @@ public static partial class ScoresTickerPolicy
 
     public static bool IsFinishedWithScore(Game game) =>
         game.IsFinished
+        && !game.IsPostponed
         && game.HomeScore.HasValue
         && game.AwayScore.HasValue
         && !IsPenaltyShootoutInProgress(game);

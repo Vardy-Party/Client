@@ -31,6 +31,24 @@ public class ScoresTickerPolicyTests
     }
 
     [Fact]
+    public void IsFinishedWithScore_PostponedRowWithStaleScore_IsFalse()
+    {
+        // Arrange
+        var postponed = _fixture.Build<Game>()
+            .With(g => g.IsFinished, true)
+            .With(g => g.HomeScore, 2)
+            .With(g => g.AwayScore, 1)
+            .With(g => g.StatusText, "Postponed")
+            .Create();
+
+        // Act
+        var result = ScoresTickerPolicy.IsFinishedWithScore(postponed);
+
+        // Assert
+        Assert.False(result);
+    }
+
+    [Fact]
     public void IsInPlay_ExcludesFinishedAndPostponed()
     {
         // Arrange

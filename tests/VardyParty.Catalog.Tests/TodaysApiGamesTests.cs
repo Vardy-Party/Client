@@ -134,14 +134,70 @@ public class TodaysApiGamesTests
         scoreless.HomeScore = null;
         var shootout = Scored("North Rovers", "South Wanderers", finished: true);
         shootout.StatusText = "Pens";
+        var postponed = Scored("Old Park", "New Park", finished: true);
+        postponed.StatusText = "Postponed";
         var ok = Scored("East Athletic", "West Town", finished: true);
-        store.Observe([scoreless, shootout, ok], Noon);
+        store.Observe([scoreless, shootout, postponed, ok], Noon);
 
         // Act
         var finished = store.FinishedWithScore(Noon);
 
         // Assert
         Assert.Same(ok, Assert.Single(finished));
+    }
+
+    [Fact]
+    public void FinishedWithScore_ExactlyAt2AmUkInWinter_IsANewDay()
+    {
+        // Arrange
+        var store = new TodaysApiGames();
+        store.Observe([Scored("Home United", "Away City", finished: true)], Noon);
+
+        // Act
+        var justBefore = store.FinishedWithScore(new DateTime(2026, 12, 20, 1, 59, 0, DateTimeKind.Utc));
+        var atBoundary = store.FinishedWithScore(new DateTime(2026, 12, 20, 2, 0, 0, DateTimeKind.Utc));
+
+        // Assert
+        Assert.Single(justBefore);
+        Assert.Empty(atBoundary);
+    }
+
+    [Fact]
+    public void FinishedWithScore_At2AmUkInSummer_RollsOverAt0100Utc()
+    {
+        // Arrange
+        var store = new TodaysApiGames();
+        var summerNoon = new DateTime(2026, 6, 19, 12, 0, 0, DateTimeKind.Utc);
+        store.Observe([Scored("Home United", "Away City", finished: true)], summerNoon);
+
+        // Act
+        var justBefore = store.FinishedWithScore(new DateTime(2026, 6, 20, 0, 59, 0, DateTimeKind.Utc));
+        var atBoundary = store.FinishedWithScore(new DateTime(2026, 6, 20, 1, 0, 0, DateTimeKind.Utc));
+
+        // Assert
+        Assert.Single(justBefore);
+        Assert.Empty(atBoundary);
+    }
+
+    [Fact]
+    public void FinishedWithScore_ApiRelabelledATeamBetweenPolls_ListsTheMatchOnce()
+    {
+        // Arrange
+        var store = new TodaysApiGames();
+        var before = Scored("Home United", "Away City", finished: true);
+        before.BBCHome = "Home United FC";
+        before.BBCAway = "Away City";
+        var after = Scored("Home Utd", "Away City", finished: true);
+        after.BBCHome = "Home United FC";
+        after.BBCAway = "Away City";
+        store.Observe([before], Noon);
+        store.Observe([after], Noon.AddMinutes(5));
+
+        // Act
+        var finished = store.FinishedWithScore(Noon.AddMinutes(5));
+
+        // Assert
+        Assert.Same(after, Assert.Single(finished));
     }
 
     private Game Scored(string home, string away, bool finished) =>

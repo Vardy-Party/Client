@@ -41,6 +41,24 @@ public class ScoresTickerGamesTests
     }
 
     [Fact]
+    public void WithFinishedToday_SameMatchUnderRelabelledApiTeam_AppearsOnce()
+    {
+        // Arrange
+        var live = Game("Home Utd", "Away City", finished: true);
+        live.BBCHome = "Home United FC";
+        live.BBCAway = "Away City";
+        var remembered = Game("Home United", "Away City", finished: true);
+        remembered.BBCHome = "Home United FC";
+        remembered.BBCAway = "Away City";
+
+        // Act
+        var merged = ScoresTickerGames.WithFinishedToday([live], [remembered]);
+
+        // Assert
+        Assert.Same(live, Assert.Single(merged));
+    }
+
+    [Fact]
     public void WithFinishedToday_NullRemembered_ReturnsLiveGamesOnly()
     {
         // Arrange
