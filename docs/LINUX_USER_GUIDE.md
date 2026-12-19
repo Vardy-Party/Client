@@ -113,8 +113,32 @@ Check that a default sink exists with `pactl info`.
 
 ## WSL (Windows Subsystem for Linux)
 
-The client runs under WSLg. If fullscreen misbehaves there, start it with
-`VARDYPARTY_LINUX_FULLSCREEN_AS_MAXIMIZED=1` to maximise instead.
+The client runs under WSLg as a test host. WSLg has no GPU path for the
+client, so Avalonia rasterises in software. Idle decorative animations (the
+pulsing LIVE dots and the crest shimmer) would keep the UI and render threads
+pinned at 100% CPU and make the window look frozen, so **under WSL the client
+starts with reduced motion by default** (measured: ~160% CPU with motion on,
+~6% with it off). Live data, scores and playback are unaffected.
+
+| Variable | Effect |
+|----------|--------|
+| `VARDYPARTY_LINUX_REDUCE_MOTION=0` | Keep the animations on WSL (expect high CPU). |
+| `VARDYPARTY_LINUX_REDUCE_MOTION=1` | Turn them off on native Linux too. |
+| `VARDYPARTY_LINUX_FULLSCREEN_AS_MAXIMIZED=1` | If fullscreen misbehaves, maximise instead. |
+
+The `your 131072x1 screen size is bogus` line seen in a WSL terminal comes
+from the WSLg compositor, not from the client; it is harmless.
+
+A LocalService running on **Windows** is found from WSL through loopback: with
+mirrored networking the limited UDP broadcast never reaches the host's own
+service, so after one silent broadcast round the client also probes
+`127.0.0.1` on the discovery ports (log line `Found local service on this
+machine via loopback`).
+
+If the client says the local service is unavailable after you switch from the
+Windows LocalService to the snap one, the client still pins the old
+certificate. Remove `~/.config/VardyParty/local-service-pin.json` so it trusts
+the new service on first contact.
 
 ## Troubleshooting
 
