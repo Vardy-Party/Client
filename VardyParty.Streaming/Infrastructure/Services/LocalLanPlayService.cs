@@ -2031,7 +2031,13 @@ public class LocalLanPlayService(
         return discoveredUrl;
     }
 
-    private async Task<string?> DiscoverViaUdpAsync(CancellationToken cancellationToken)
+    /// <summary>Broadcast destination of the first discovery round (a test seam; production is the limited broadcast).</summary>
+    internal IPAddress DiscoveryBroadcastAddress { get; set; } = IPAddress.Broadcast;
+
+    /// <summary>Discovery ports probed by both rounds (a test seam; production is <see cref="DiscoveryProtocol.DiscoveryPorts"/>).</summary>
+    internal IReadOnlyList<int>? DiscoveryPortsForTests { get; set; }
+
+    internal async Task<string?> DiscoverViaUdpAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -2049,14 +2055,14 @@ public class LocalLanPlayService(
             });
 
             var bytes = Encoding.UTF8.GetBytes(probePayload);
-            var probePorts = DiscoveryProtocol.DiscoveryPorts;
+            IReadOnlyList<int> probePorts = DiscoveryPortsForTests ?? DiscoveryProtocol.DiscoveryPorts;
             logger.LogDebug("[LocalLanPlay] Sending discovery probes to ports: {Ports}", string.Join(",", probePorts));
 
             foreach (var port in probePorts)
             {
                 try
                 {
-                    var remote = new IPEndPoint(IPAddress.Broadcast, port);
+                    var remote = new IPEndPoint(DiscoveryBroadcastAddress, port);
                     await udp.SendAsync(bytes, bytes.Length, remote);
                 }
                 catch (Exception ex)
@@ -2099,7 +2105,10 @@ public class LocalLanPlayService(
             // (and to its own LAN address) from a different network namespace on the same machine:
             // WSL2 mirrored networking is the field case, where the Windows LocalService answers a
             // loopback probe but never the broadcast. Only tried once the broadcast round found
-            // nothing, so hosts where broadcast works keep their LAN endpoint.
+            // nothing, so hosts where broadcast works keep their LAN endpoint. Cost: a silent
+            // discovery now takes up to LoopbackDiscoveryTimeout (600 ms) longer on EVERY head (Windows,
+            // Android, TV included), on top of the 1200 ms broadcast wait. That only lands when no
+            // service answered at all, i.e. the "service not running" path that already waits.
             var loopbackUrl = await DiscoverViaLoopbackAsync(udp, bytes, probePorts, cancellationToken).ConfigureAwait(false);
             if (loopbackUrl is not null)
             {
@@ -2125,6 +2134,9 @@ public class LocalLanPlayService(
             return null;
         }
     }
+
+    /// <summary>The loopback round only trusts replies that really came from this machine.</summary>
+    internal static bool IsSameMachineReply(IPAddress remote) => IPAddress.IsLoopback(remote);
 
     private static readonly TimeSpan LoopbackDiscoveryTimeout = TimeSpan.FromMilliseconds(600);
 
@@ -2167,9 +2179,26 @@ public class LocalLanPlayService(
                 continue;
             }
 
-            using var doc = JsonDocument.Parse(Encoding.UTF8.GetString(received.Buffer));
+            // Same machine only: the socket is bound to IPAddress.Any, so a LAN host answering inside
+            // this window must not be accepted through the loopback path.
+            if (!IsSameMachineReply(received.RemoteEndPoint.Address))
+            {
+                continue;
+            }
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(Encoding.UTF8.GetString(received.Buffer));
+            }
+            catch (JsonException)
+            {
+                continue; // a stray datagram from a local process must not abort discovery
+            }
+
+            using var announcementDoc = doc;
             var url = await ChooseFromAnnouncementAsync(
-                received.RemoteEndPoint.Address.ToString(), doc.RootElement, cancellationToken).ConfigureAwait(false);
+                received.RemoteEndPoint.Address.ToString(), announcementDoc.RootElement, cancellationToken).ConfigureAwait(false);
             if (url is not null)
             {
                 logger.LogInformation("[LocalLanPlay] Found local service on this machine via loopback: {Endpoint}", url);

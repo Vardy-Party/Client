@@ -21,7 +21,10 @@ public static class HomeIdleAnimationPolicy
     /// Host-wide reduced-motion switch, set once at startup by a head whose
     /// renderer cannot afford idle animation clocks (Linux software raster
     /// under WSLg: field evidence of both the UI and render threads pinned at
-    /// 100% on an idle homepage). While true, no recurring (infinite-repeat)
+    /// 100% on an idle homepage). Set ONCE at startup, before any view is created,
+    /// and not meant to change at runtime: the infinite animations read it only
+    /// when they start, so a mid-run flip would leave a running pulse untouched.
+    /// While true, no recurring (infinite-repeat)
     /// decorative animation may start, whatever the layout class. Finite,
     /// event-driven animations are unaffected.
     /// </summary>
