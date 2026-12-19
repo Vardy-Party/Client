@@ -539,6 +539,31 @@ public sealed class VpnCoordinatorTests
 
     [Fact]
     [Trait("Protocol", "CLI-IND-01")]
+    public async Task Refresh_WhenAMissIsFollowedByARefusalAndAnotherMiss_DoesNotDetachBecauseTheMissesAreNotConsecutive()
+    {
+        // Arrange
+        var ctx = await SupplyExitAsync();
+        ctx.Sut.MarkRouteVerified();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        var calls = 0;
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => Task.FromException<VpnSnapshot?>(++calls == 2
+                ? new InvalidOperationException("local-service returned 503")
+                : Gone(new HttpRequestException("connection refused"))));
+        ctx.Exit.Invocations.Clear();
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+        await ctx.Sut.RefreshAsync();
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(ctx.Sut._attachedToLocalService);
+        ctx.Exit.Verify(e => e.StopAsync(), Times.Never);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task Refresh_WhenTheCallIsCancelledWhileLocalServiceIsGone_PropagatesAndDoesNotDetach()
     {
         // Arrange
@@ -721,22 +746,30 @@ public sealed class VpnCoordinatorTests
         sut.Dispose();
     }
 
+    public static TheoryData<Exception, bool> TransportFailures() => new()
+    {
+        { new HttpRequestException(HttpRequestError.ConnectionError, "refused", new System.Net.Sockets.SocketException()), true },
+        { new HttpRequestException(HttpRequestError.NameResolutionError, "no host"), true },
+        { new IOException("reset", new System.Net.Sockets.SocketException()), true },
+        { new HttpRequestException(HttpRequestError.SecureConnectionError, "pin refused"), false },
+        { new HttpRequestException("pin mismatch", new AuthenticationException("The remote certificate is invalid.")), false },
+        { new IOException("disk"), false },
+        { new InvalidOperationException("local-service returned 503"), false },
+    };
+
     [Theory]
     [Trait("Protocol", "CLI-IND-01")]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void IsTransportFailure_TellsNothingAnsweredFromAnAnswer(bool nothingAnswered)
+    [MemberData(nameof(TransportFailures))]
+    public void IsTransportFailure_TellsNothingAnsweredFromAnAnswer(Exception failure, bool nothingAnswered)
     {
         // Arrange
-        Exception failure = nothingAnswered
-            ? new HttpRequestException(HttpRequestError.ConnectionError, "refused", new System.Net.Sockets.SocketException())
-            : new HttpRequestException(HttpRequestError.SecureConnectionError, "pin refused");
+        var expected = nothingAnswered;
 
         // Act
         var transport = VpnLocalServiceReachability.IsTransportFailure(failure);
 
         // Assert
-        Assert.Equal(nothingAnswered, transport);
+        Assert.Equal(expected, transport);
     }
 
     [Fact]

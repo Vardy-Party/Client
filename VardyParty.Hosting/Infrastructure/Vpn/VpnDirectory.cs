@@ -108,6 +108,7 @@ public sealed class VpnAuthException(string message) : InvalidOperationException
 /// Tells transport-level unreachability (nothing answered: not discovered, connection refused or reset, no route,
 /// timed out) from a service that answered and refused (HTTP status, sign-in, a certificate pin, a bad body).
 /// Only the first means "no local service"; the exception types are unchanged, they are only marked.
+/// The marker must only be set inside <see cref="VpnHttpDirectory"/>, where it is known that nothing answered.
 /// </summary>
 public static class VpnLocalServiceReachability
 {

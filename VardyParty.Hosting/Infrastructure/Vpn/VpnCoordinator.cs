@@ -1442,6 +1442,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _attachedToLocalService = false;
         _localServiceUnreachable = false;
         _localServiceMisses = 0;
+        _lastAttachFailure = null;
         _hasAdoptedExit = false;
         _activeLocalTunnelPort = 0;
         _exitHost = null;

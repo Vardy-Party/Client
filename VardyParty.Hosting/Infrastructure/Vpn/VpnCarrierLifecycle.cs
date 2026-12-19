@@ -515,6 +515,7 @@ internal sealed class VpnCarrierLifecycle
         }
         catch (VpnAuthException ex)
         {
+            _c._localServiceMisses = 0;
             // GET /vpn still 401 after a token refresh: this device's sign-in,
             // not the exit, is the problem. Keep whatever route is installed
             // (never go direct, never fail closed on top of a working tunnel),
@@ -535,6 +536,9 @@ internal sealed class VpnCarrierLifecycle
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
+            // Not a detach-worthy miss: the misses must be consecutive.
+            _c._localServiceMisses = 0;
+
             // A transient directory or carrier error must never send a device
             // that routes through an exit direct. Only an authoritative "off"
             // snapshot or the user's own Off clears the route.
