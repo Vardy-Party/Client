@@ -67,7 +67,8 @@ namespace VardyParty.Playback.Tests
             var replaySeen = 0;
 
             // Act
-            var findThread = Task.Run(() =>
+            Task? findThread = null;
+            findThread = Task.Run(() =>
             {
                 // Waits until the subscriber is inside the subject's replay, then adds the first stream
                 // (which publishes the index) - the interleaving that locked the TV.
@@ -87,8 +88,12 @@ namespace VardyParty.Playback.Tests
 
                     replayEntered.Set();
                     findThreadStarted.Wait(Budget);
-                    // Give the find thread time to take the pool lock and reach its publish.
-                    Thread.Sleep(300);
+                    // Wait until the find thread is observably holding the pool lock (old code: it is then
+                    // blocked in OnNext). Bounded: the fixed service never holds the lock that long.
+                    SpinWait.SpinUntil(
+                        () => findThread!.IsCompleted
+                              || !Task.Run(() => service.GetCurrentStreamIndex()).Wait(50),
+                        TimeSpan.FromMilliseconds(500));
                     // What NativeVideoActivity does in the replayed callback.
                     service.GetCurrentStream();
                 });
@@ -181,24 +186,99 @@ namespace VardyParty.Playback.Tests
         }
 
         [Fact]
-        public void PublishedHealthyList_IsASnapshotThatLaterChangesDoNotMutate()
+        public void PublishedHealthyList_IsNotMutatedByALaterAdd()
         {
             // Arrange
             var service = NewServiceWith(2);
             IReadOnlyList<EnrichedStream>? seen = null;
             using var sub = service.HealthyStreamsUpdated.Subscribe(list => seen = list);
-            var before = seen!.Count;
+            var held = seen!;
 
             // Act
             service.AddHealthyStream(MakeStream("https://example.test/extra.m3u8", "extra"));
 
             // Assert
-            Assert.Equal(2, before);
-            Assert.Equal(3, service.GetHealthyStreams().Count);
+            Assert.Equal(2, held.Count);
             Assert.Equal(3, seen!.Count);
+        }
+
+        [Fact]
+        public void GetHealthyStreams_ResultIsNotMutatedByALaterRemove()
+        {
+            // Arrange
+            var service = NewServiceWith(3);
             var held = service.GetHealthyStreams();
+
+            // Act
             service.RemoveCurrentStream();
+
+            // Assert
             Assert.Equal(3, held.Count);
+            Assert.Equal(2, service.GetHealthyStreams().Count);
+        }
+
+        [Fact]
+        public void ThrowingSubscriber_DoesNotStopTheOtherNotifications_AndLaterCallsStillWork()
+        {
+            // Arrange
+            var service = NewServiceWith(3);
+            var overlays = new List<PlayerOverlayInfo?>();
+            var indexes = new List<int>();
+            using var thrower = service.CurrentStreamIndexChanged.Subscribe(index =>
+            {
+                if (index == 1) throw new InvalidOperationException("subscriber failed");
+            });
+            using var overlay = service.OverlayInfoChanged.Subscribe(overlays.Add);
+            using var idx = service.CurrentStreamIndexChanged.Subscribe(indexes.Add);
+            overlays.Clear();
+            indexes.Clear();
+
+            // Act
+            var thrown = Record.Exception(() => service.SwitchToStream(1));
+            var later = service.SwitchToStream(2);
+
+            // Assert
+            Assert.IsType<InvalidOperationException>(thrown);
+            Assert.Single(overlays, o => o is not null && o.Index == 2);
+            Assert.True(later);
+            Assert.Contains(2, indexes);
+            Assert.Equal(2, overlays.Count);
+        }
+
+        [Fact]
+        public void NotificationsFromManyThreads_AreDeliveredExactlyOnceInPoolOrder()
+        {
+            // Arrange
+            const int threads = 4;
+            const int perThread = 150;
+            for (var round = 0; round < 10; round++)
+            {
+                var service = NewServiceWith(3);
+                var delivered = new List<int>();
+                using var sub = service.CurrentStreamIndexChanged.Subscribe(i => { lock (delivered) delivered.Add(i); });
+                lock (delivered) delivered.Clear();
+                using var start = new Barrier(threads);
+
+                // Act
+                var work = Enumerable.Range(0, threads).Select(t => Task.Run(() =>
+                {
+                    start.SignalAndWait();
+                    for (var i = 0; i < perThread; i++)
+                    {
+                        service.SwitchToStream((t + i) % 3);
+                    }
+                })).ToArray();
+                var finished = Task.WaitAll(work, TimeSpan.FromSeconds(30));
+
+                // Assert
+                Assert.True(finished, "Concurrent switches stalled.");
+                lock (delivered)
+                {
+                    Assert.Equal(threads * perThread, delivered.Count);
+                    // Pool order == delivery order: the last delivered index is the pool's final state.
+                    Assert.Equal(service.GetCurrentStreamIndex() - 1, delivered[^1]);
+                }
+            }
         }
 
         [Fact]

@@ -83,19 +83,37 @@ public class StreamSwitchingService(
     private readonly Subject<EnrichedStream?> _playingConfirmedSubject = new();
     public IObservable<EnrichedStream?>? PlayingConfirmed => _playingConfirmedSubject;
 
-    // Subject notifications are queued under lock(_healthyStreams) and delivered after the lock is
-    // released. An Rx BehaviorSubject holds its own gate while it replays on Subscribe and while it
-    // delivers OnNext, so raising OnNext inside the pool lock inverted the lock order against a
-    // subscriber that reads the pool (the Android activity subscribing in OnCreate): a permanent
-    // UI-thread deadlock (ANR on the TV, 2026-12-19). One drainer at a time keeps delivery in order.
-    private readonly Queue<Action> _published = new();
-    private bool _draining;
+    // Delivery contract (also on IStreamSwitchingService):
+    //  - Notifications are queued while the pool lock is held, so queue order == pool state order, and are
+    //    delivered after it is released. Subscribers are never called under the pool lock.
+    //  - Why: Rx 6 BehaviorSubject.Subscribe replays the current value inside the subject's gate, and the
+    //    replay callback may read the pool (NativeVideoActivity.OnCreate does). OnNext needs that same gate
+    //    briefly to store the value. Raising OnNext inside the pool lock therefore took the two locks in the
+    //    opposite order to the UI thread: a permanent deadlock (TV ANR, 2026-12-19). Unlocked OnNext calls
+    //    could also interleave out of order; the single drainer keeps delivery in FIFO order.
+    //  - A mutator returns only after its own notifications were delivered (by itself or by the thread that
+    //    was already draining), so a caller can still bracket a change with state a subscriber reads at
+    //    delivery time (PlaybackCommandExecutor: Begin/EndIndexSwitchSuppression around RemoveCurrentStream).
+    //    That wait is bounded by DeliveryWait and holds no lock; on timeout the call returns and the drainer
+    //    still delivers later. A subscriber that mutates the pool is on the drainer, so its own notifications
+    //    are delivered after it returns instead of recursively.
+    private readonly Queue<(long Sequence, Action Deliver)> _published = new();
+    private long _enqueuedSequence;
+    private long _deliveredSequence;
+    private int _drainerThreadId = -1;
+    private TimeSpan _deliveryWait = DefaultDeliveryWait;
+
+    /// <summary>Upper bound a mutator waits for another thread's drain to deliver its notifications. Far below the 5 s Android input limit.</summary>
+    internal static readonly TimeSpan DefaultDeliveryWait = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Test seam: how long a mutator waits for notifications another thread is delivering.</summary>
+    internal void SetDeliveryWait(TimeSpan wait) => _deliveryWait = wait;
 
     private void Publish<T>(BehaviorSubject<T> subject, T value)
     {
         lock (_published)
         {
-            _published.Enqueue(() => subject.OnNext(value));
+            _published.Enqueue((++_enqueuedSequence, () => subject.OnNext(value)));
         }
     }
 
@@ -108,44 +126,71 @@ public class StreamSwitchingService(
         if (Monitor.IsEntered(_healthyStreams))
             return;
 
+        var self = Environment.CurrentManagedThreadId;
         lock (_published)
         {
-            if (_draining)
-                return;
-            _draining = true;
+            if (_drainerThreadId == self)
+                return; // A subscriber mutating the pool: the running drain delivers it next.
+
+            if (_drainerThreadId != -1)
+            {
+                // Another thread is delivering. Wait (bounded, no pool lock) until everything queued so
+                // far, which includes this caller's notifications, has been delivered.
+                var target = _enqueuedSequence;
+                var deadline = Environment.TickCount64 + (long)_deliveryWait.TotalMilliseconds;
+                while (_deliveredSequence < target)
+                {
+                    var remaining = deadline - Environment.TickCount64;
+                    if (remaining <= 0 || _drainerThreadId == -1)
+                        break;
+                    Monitor.Wait(_published, (int)remaining);
+                }
+
+                if (_drainerThreadId != -1 || _published.Count == 0)
+                    return;
+            }
+
+            _drainerThreadId = self;
         }
 
+        Exception? first = null;
         while (true)
         {
-            Action next;
+            (long Sequence, Action Deliver) next;
             lock (_published)
             {
-                // Release drainer status in the same critical section as the empty check, so a
+                // Give up drainer status in the same critical section as the empty check, so a
                 // concurrent Publish + Drain can never be left with an undelivered item.
-                if (!_published.TryDequeue(out next!))
+                if (!_published.TryDequeue(out next))
                 {
-                    _draining = false;
-                    return;
+                    _drainerThreadId = -1;
+                    Monitor.PulseAll(_published);
+                    break;
                 }
             }
 
             try
             {
-                next();
+                next.Deliver();
             }
             catch (ObjectDisposedException)
             {
             }
-            catch
+            catch (Exception ex)
             {
-                lock (_published)
-                {
-                    _draining = false;
-                }
+                // Keep delivering the rest: other subjects must still hear about this change.
+                first ??= ex;
+            }
 
-                throw;
+            lock (_published)
+            {
+                _deliveredSequence = next.Sequence;
+                Monitor.PulseAll(_published);
             }
         }
+
+        if (first is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
     }
 
     public void ConfirmPlaying(EnrichedStream? row)
@@ -179,21 +224,24 @@ public class StreamSwitchingService(
 
     private void InitializeCore(string league, string homeTeam, string awayTeam)
     {
-        _league = league;
-        _homeTeam = homeTeam;
-        _awayTeam = awayTeam;
-        _healthyStreams.Clear();
-        _identityKeys.Clear();
-        _fallbacks.Clear();
-        _mirrorKeyAliases.Clear();
-        _triedRows.Clear();
-        _failedFeeds.Clear();
-        _sweepUnhealthy.Clear();
-        _currentStreamIndex = -1;
-        Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
-        Publish(_currentIndexSubject, -1);
-        Publish(_currentStreamSubject, null);
-        Publish(_overlayInfoSubject, null);
+        lock (_healthyStreams)
+        {
+            _league = league;
+            _homeTeam = homeTeam;
+            _awayTeam = awayTeam;
+            _healthyStreams.Clear();
+            _identityKeys.Clear();
+            _fallbacks.Clear();
+            _mirrorKeyAliases.Clear();
+            _triedRows.Clear();
+            _failedFeeds.Clear();
+            _sweepUnhealthy.Clear();
+            _currentStreamIndex = -1;
+            Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
+            Publish(_currentIndexSubject, -1);
+            Publish(_currentStreamSubject, null);
+            Publish(_overlayInfoSubject, null);
+        }
     }
 
     public void AddHealthyStream(EnrichedStream stream)
