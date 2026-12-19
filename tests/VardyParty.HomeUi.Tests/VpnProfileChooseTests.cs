@@ -12,6 +12,7 @@ using Moq;
 using VardyParty.Catalog;
 using VardyParty.Kernel;
 using VardyParty.HomeUi.Views;
+using VardyParty.Hosting;
 using VardyParty.Ports;
 using VardyParty.Presentation;
 using VardyParty.TestSupport;
@@ -67,16 +68,16 @@ public sealed class VpnProfileChooseTests
         return vpn;
     }
 
-    private static Mock<IVpnProfileInput> InputReturning(VpnProfileInputResult result)
+    private Mock<IVpnProfileInput> InputReturning(VpnProfileInputResult result)
     {
-        var input = new Mock<IVpnProfileInput>();
+        var input = _fixture.GetMock<IVpnProfileInput>();
         input.Setup(i => i.RequestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(result);
         return input;
     }
 
-    private static Mock<IVpnProfileValidator> ValidatorReturning(string? reason)
+    private Mock<IVpnProfileValidator> ValidatorReturning(string? reason)
     {
-        var validator = new Mock<IVpnProfileValidator>();
+        var validator = _fixture.GetMock<IVpnProfileValidator>();
         validator.Setup(v => v.Validate(It.IsAny<string?>())).Returns(reason);
         return validator;
     }
@@ -118,7 +119,7 @@ public sealed class VpnProfileChooseTests
     public async Task Choose_WhenTheChooserThrows_IsNotSwallowedSilently()
     {
         // Arrange
-        var input = new Mock<IVpnProfileInput>();
+        var input = _fixture.GetMock<IVpnProfileInput>();
         input.Setup(i => i.RequestAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException(FakeKey));
         var sut = NewSut(input.Object, ValidatorReturning(null).Object, NewVpn().Object);
 
@@ -126,7 +127,7 @@ public sealed class VpnProfileChooseTests
         await sut.ChooseVpnProfileAsync();
 
         // Assert
-        Assert.Equal("The WireGuard profile could not be read.", sut.VpnStatus);
+        Assert.Equal("The WireGuard profile chooser failed unexpectedly.", sut.VpnStatus);
         Assert.Contains(_log.Lines, l => l.Contains(nameof(InvalidOperationException), StringComparison.Ordinal));
         Assert.DoesNotContain(_log.Lines, l => l.Contains(FakeKey, StringComparison.Ordinal));
     }
@@ -231,11 +232,148 @@ public sealed class VpnProfileChooseTests
     [InlineData("[Interface]", VpnProfileInputKind.Text)]
     public void FromEntered_MapsDialogAnswers(string? entered, VpnProfileInputKind expected)
     {
-        // Arrange / Act
-        var result = VpnProfileInputResult.FromEntered(entered);
+        // Arrange
+        var text = entered;
+
+        // Act
+        var result = VpnProfileInputResult.FromEntered(text);
 
         // Assert
         Assert.Equal(expected, result.Kind);
+    }
+
+    [Fact]
+    public async Task Choose_WithNoValidatorRegistered_RefusesVisiblyAndSendsNothing()
+    {
+        // Arrange
+        var vpn = NewVpn();
+        var sut = NewSut(InputReturning(VpnProfileInputResult.FromText(FakeConf())).Object, null, vpn.Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        Assert.Equal("Checking a WireGuard profile is not available on this device.", sut.VpnStatus);
+        vpn.Verify(v => v.SupplyProfileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Choose_WhenTheRequestIsCancelled_SaysNothing()
+    {
+        // Arrange
+        var input = _fixture.GetMock<IVpnProfileInput>();
+        input.Setup(i => i.RequestAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new OperationCanceledException());
+        var sut = NewSut(input.Object, ValidatorReturning(null).Object, NewVpn().Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        Assert.False(sut.HasVpnStatus);
+    }
+
+    [Fact]
+    public async Task Choose_WhenFailedWithoutText_StillSaysSomething()
+    {
+        // Arrange
+        var sut = NewSut(InputReturning(new VpnProfileInputResult(VpnProfileInputKind.Failed)).Object, ValidatorReturning(null).Object, NewVpn().Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        Assert.Equal("The WireGuard profile chooser failed.", sut.VpnStatus);
+    }
+
+    [Fact]
+    public async Task Choose_WhenSupplyingIsCancelled_SaysNothing()
+    {
+        // Arrange
+        var vpn = NewVpn();
+        vpn.Setup(v => v.SupplyProfileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new OperationCanceledException());
+        var sut = NewSut(InputReturning(VpnProfileInputResult.FromText(FakeConf())).Object, ValidatorReturning(null).Object, vpn.Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        Assert.False(sut.HasVpnStatus);
+    }
+
+    [Fact]
+    public async Task Choose_WithTheRealValidator_AcceptsAFullProfile()
+    {
+        // Arrange
+        var good = FakeConf();
+        var vpn = NewVpn();
+        var sut = NewSut(InputReturning(VpnProfileInputResult.FromText(good)).Object, new WireGuardConfValidator(), vpn.Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        vpn.Verify(v => v.SupplyProfileAsync(good, It.IsAny<CancellationToken>()), Times.Once);
+        Assert.False(sut.HasVpnStatus);
+    }
+
+    [Fact]
+    public async Task Choose_WithTheRealValidator_RejectsAProfileWithoutAPeer()
+    {
+        // Arrange
+        var noPeer = $"[Interface]\nPrivateKey = {FakeKey}\nAddress = {FakeAddress}\nDNS = 100.64.0.0\n";
+        var vpn = NewVpn();
+        var sut = NewSut(InputReturning(VpnProfileInputResult.FromText(noPeer)).Object, new WireGuardConfValidator(), vpn.Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        vpn.Verify(v => v.SupplyProfileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Equal("WireGuard profile has no [Peer] section.", sut.VpnStatus);
+        Assert.DoesNotContain(FakeKey, sut.VpnStatus, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EndToEnd_PickerThrowsPermissionDenied_SaysPermissionNotUnreadable()
+    {
+        // Arrange
+        var input = new MauiVpnProfileInput(_ => throw new UnauthorizedAccessException(FakeKey));
+        var sut = NewSut(input, ValidatorReturning(null).Object, NewVpn().Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        Assert.Equal(MauiVpnProfileInput.PermissionDenied, sut.VpnStatus);
+    }
+
+    [Fact]
+    public async Task EndToEnd_PickerThrowsIo_SaysTheFileCouldNotBeOpened()
+    {
+        // Arrange
+        var input = new MauiVpnProfileInput(_ => throw new FileNotFoundException(FakeKey));
+        var sut = NewSut(input, ValidatorReturning(null).Object, NewVpn().Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        Assert.Equal(MauiVpnProfileInput.FileNotReadable, sut.VpnStatus);
+    }
+
+    [Fact]
+    public async Task EndToEnd_PickedFileIsHuge_IsRefusedWithoutReadingItAll()
+    {
+        // Arrange
+        var huge = new MemoryStream(new byte[MauiVpnProfileInput.MaxFileBytes + 1]);
+        var input = new MauiVpnProfileInput(_ => Task.FromResult<Stream?>(huge));
+        var sut = NewSut(input, ValidatorReturning(null).Object, NewVpn().Object);
+
+        // Act
+        await sut.ChooseVpnProfileAsync();
+
+        // Assert
+        Assert.Equal(MauiVpnProfileInput.TooLarge, sut.VpnStatus);
     }
 
     // ---- e2e-style through the file chooser (MauiVpnProfileInput) and the view model ----

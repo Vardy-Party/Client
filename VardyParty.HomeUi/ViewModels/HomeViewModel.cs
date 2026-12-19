@@ -503,6 +503,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
+        if (_vpnProfileValidator is null)
+        {
+            // Never send text nobody checked: a head without a validator refuses, visibly.
+            NoteVpnProfileProblem("Checking a WireGuard profile is not available on this device.");
+            return;
+        }
+
         VpnProfileInputResult result;
         try
         {
@@ -515,7 +522,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning("VPN profile chooser failed ({ExceptionType})", ex.GetType().Name);
-            NoteVpnProfileUnreadable();
+            NoteVpnProfileProblem("The WireGuard profile chooser failed unexpectedly.");
             return;
         }
 
@@ -525,15 +532,13 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 return;
             case VpnProfileInputKind.Failed:
                 NoteVpnProfileProblem(string.IsNullOrWhiteSpace(result.Error)
-                    ? "The WireGuard profile could not be read."
+                    ? "The WireGuard profile chooser failed."
                     : result.Error);
                 return;
         }
 
         var conf = result.Conf;
-        var reason = _vpnProfileValidator is { } validator
-            ? validator.Validate(conf)
-            : string.IsNullOrWhiteSpace(conf) ? "WireGuard profile is empty" : null;
+        var reason = _vpnProfileValidator.Validate(conf);
         if (reason is not null)
         {
             _logger.LogInformation("VPN profile rejected before supplying: {Reason}", reason);
@@ -546,7 +551,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         {
             await SupplyVpnProfileAsync(conf);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            // The app is going away or the request was cancelled: nothing to explain.
+        }
+        catch (Exception ex)
         {
             _logger.LogWarning("Supplying the VPN profile failed ({ExceptionType})", ex.GetType().Name);
             NoteVpnProfileProblem("The WireGuard profile could not be applied.");

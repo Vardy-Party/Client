@@ -14,6 +14,7 @@
     <ProjectReference Include="..\..\VardyParty.Catalog\VardyParty.Catalog.csproj" />
     <ProjectReference Include="..\..\VardyParty.Presentation\VardyParty.Presentation.csproj" />
     <ProjectReference Include="..\..\VardyParty.Ports\VardyParty.Ports.csproj" />
+    <ProjectReference Include="..\..\VardyParty.Hosting\VardyParty.Hosting.csproj" />
     <ProjectReference Include="..\..\VardyParty.Kernel\VardyParty.Kernel.csproj" />
   </ItemGroup>
 </Project>

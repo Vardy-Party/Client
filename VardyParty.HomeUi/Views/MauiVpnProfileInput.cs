@@ -5,12 +5,19 @@ namespace VardyParty.HomeUi.Views;
 /// <summary>
 /// The system file picker (Windows, Android phone). A picked file may be a WireGuard
 /// file or a QR image of one. A head without a picker registers its own
-/// <see cref="IVpnProfileInput"/> instead.
+/// <see cref="IVpnProfileInput"/> instead. Every failure says which step failed and never
+/// contains profile content.
 /// </summary>
 public sealed class MauiVpnProfileInput : IVpnProfileInput
 {
+    /// <summary>A WireGuard file is a few hundred bytes; a QR image a few MB at most.</summary>
+    public const int MaxFileBytes = 4 * 1024 * 1024;
+
     public const string PickerUnavailable = "A file picker is not available on this device.";
     public const string NotAProfile = "That file is not a WireGuard profile or a QR code of one.";
+    public const string PermissionDenied = "Permission to read that file was denied.";
+    public const string FileNotReadable = "That file could not be opened or read.";
+    public const string TooLarge = "That file is too large to be a WireGuard profile.";
 
     private readonly Func<CancellationToken, Task<Stream?>> _openPicked;
 
@@ -36,6 +43,14 @@ public sealed class MauiVpnProfileInput : IVpnProfileInput
         {
             return VpnProfileInputResult.Failure(PickerUnavailable);
         }
+        catch (UnauthorizedAccessException)
+        {
+            return VpnProfileInputResult.Failure(PermissionDenied);
+        }
+        catch (IOException)
+        {
+            return VpnProfileInputResult.Failure(FileNotReadable);
+        }
 
         if (stream is null)
         {
@@ -44,21 +59,58 @@ public sealed class MauiVpnProfileInput : IVpnProfileInput
 
         await using (stream)
         {
-            string? conf;
-            try
+            return await ReadAsync(stream, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Reads a chosen file (WireGuard text, or a QR image of it) with a size bound, and maps
+    /// each failure to its own content-free message. Shared by every head's chooser.
+    /// </summary>
+    public static async Task<VpnProfileInputResult> ReadAsync(Stream stream, CancellationToken cancellationToken = default)
+    {
+        byte[] bytes;
+        try
+        {
+            using var copy = new MemoryStream();
+            var buffer = new byte[16 * 1024];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, cancellationToken)) > 0)
             {
-                conf = await VpnProfileFile.ReadAsync(stream, cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // Not text and not a decodable image (or no image decoder here): the file is not usable.
-                conf = null;
+                if (copy.Length + read > MaxFileBytes)
+                {
+                    return VpnProfileInputResult.Failure(TooLarge);
+                }
+
+                copy.Write(buffer, 0, read);
             }
 
-            return string.IsNullOrWhiteSpace(conf)
-                ? VpnProfileInputResult.Failure(NotAProfile)
-                : VpnProfileInputResult.FromText(conf);
+            bytes = copy.ToArray();
         }
+        catch (UnauthorizedAccessException)
+        {
+            return VpnProfileInputResult.Failure(PermissionDenied);
+        }
+        catch (IOException)
+        {
+            return VpnProfileInputResult.Failure(FileNotReadable);
+        }
+
+        string? conf;
+        try
+        {
+            using var memory = new MemoryStream(bytes, writable: false);
+            conf = await VpnProfileFile.ReadAsync(memory, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Not text and not a decodable image (or no image decoder on this head).
+            conf = null;
+        }
+
+        return string.IsNullOrWhiteSpace(conf)
+            ? VpnProfileInputResult.Failure(NotAProfile)
+            : VpnProfileInputResult.FromText(conf);
     }
 
     private static async Task<Stream?> OpenWithSystemPickerAsync(CancellationToken cancellationToken)

@@ -1,38 +1,49 @@
 using Avalonia;
-using Button = Avalonia.Controls.Button;
-using Dispatcher = Avalonia.Threading.Dispatcher;
-using HorizontalAlignment = Avalonia.Layout.HorizontalAlignment;
-using Thickness = Avalonia.Thickness;
-using Window = Avalonia.Controls.Window;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using VardyParty.HomeUi.Views;
 using VardyParty.Ports;
+using Button = Avalonia.Controls.Button;
+using Dispatcher = Avalonia.Threading.Dispatcher;
+using HorizontalAlignment = Avalonia.Layout.HorizontalAlignment;
+using Thickness = Avalonia.Thickness;
+using Window = Avalonia.Controls.Window;
 
 namespace VardyParty.Linux.Services;
 
 /// <summary>
 /// Linux has no MAUI file picker, so Choose WireGuard profile opens a dialog that takes the
 /// profile either from a file (Avalonia storage provider, when the desktop offers one) or
-/// pasted as text. The text sits only in the dialog's box: it is not bound, not logged, and
-/// is cleared when the dialog closes.
+/// pasted as text. The text sits only in the dialog's box: it is not bound, not logged and
+/// has no undo history, and the box is emptied when the dialog closes (best effort: .NET
+/// strings are immutable, so copies can linger until collected). An invalid paste is
+/// explained inside the dialog and kept, so it is not lost.
 /// </summary>
 public sealed class LinuxVpnProfileInput : IVpnProfileInput
 {
     public const string NoWindow = "The window is not ready to show the profile dialog.";
+    public const string NoChooser = "This desktop has no file chooser. Paste the profile text instead.";
+
+    private readonly IVpnProfileValidator? _validator;
+
+    public LinuxVpnProfileInput(IVpnProfileValidator? validator = null)
+    {
+        _validator = validator;
+    }
 
     public async Task<VpnProfileInputResult> RequestAsync(CancellationToken cancellationToken = default)
     {
-        var entered = await Dispatcher.UIThread.InvokeAsync(ShowAsync);
+        var entered = await Dispatcher.UIThread.InvokeAsync(() => ShowAsync(cancellationToken));
         return entered.NoWindow
             ? VpnProfileInputResult.Failure(NoWindow)
             : VpnProfileInputResult.FromEntered(entered.Text);
     }
 
-    private static async Task<(string? Text, bool NoWindow)> ShowAsync()
+    private async Task<(string? Text, bool NoWindow)> ShowAsync(CancellationToken cancellationToken)
     {
         var owner = (Avalonia.Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
         if (owner is null)
@@ -44,12 +55,13 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
         var box = new TextBox
         {
             AcceptsReturn = true,
+            IsUndoEnabled = false,
             TextWrapping = Avalonia.Media.TextWrapping.NoWrap,
             Height = 260,
             PlaceholderText = "Paste the WireGuard file here ([Interface] and [Peer]), or choose a file or QR image.",
         };
         var chooseFile = new Button { Content = "Choose file…" };
-        var use = new Button { Content = "Use profile", IsDefault = false };
+        var use = new Button { Content = "Use profile" };
         var cancel = new Button { Content = "Cancel", IsCancel = true };
         var dialog = new Window
         {
@@ -64,7 +76,7 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                 Spacing = 10,
                 Children =
                 {
-                    new TextBlock { Text = "Choose a WireGuard file or QR image, or paste the profile text.", TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                    new TextBlock { Text = "Choose a WireGuard file or QR image, or paste the profile text. Ctrl+Enter uses it.", TextWrapping = Avalonia.Media.TextWrapping.Wrap },
                     box,
                     note,
                     new StackPanel
@@ -78,14 +90,31 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
             },
         };
 
+        void Accept()
+        {
+            var text = box.Text ?? "";
+            if (_validator is not null && !string.IsNullOrWhiteSpace(text))
+            {
+                var reason = _validator.Validate(text);
+                if (reason is not null)
+                {
+                    note.Text = reason + ".";
+                    return;
+                }
+            }
+
+            dialog.Close(text);
+        }
+
         chooseFile.Click += async (_, _) =>
         {
+            chooseFile.IsEnabled = false;
             try
             {
                 var provider = dialog.StorageProvider;
                 if (!provider.CanOpen)
                 {
-                    note.Text = "This desktop has no file chooser. Paste the profile text instead.";
+                    note.Text = NoChooser;
                     return;
                 }
 
@@ -100,24 +129,39 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                 }
 
                 await using var stream = await files[0].OpenReadAsync();
-                var conf = await VpnProfileFile.ReadAsync(stream);
-                if (string.IsNullOrWhiteSpace(conf))
+                var read = await MauiVpnProfileInput.ReadAsync(stream);
+                if (read.Kind == VpnProfileInputKind.Text)
                 {
-                    note.Text = MauiVpnProfileInput.NotAProfile;
-                    return;
+                    box.Text = read.Conf;
+                    note.Text = "";
                 }
-
-                box.Text = conf;
-                note.Text = "";
+                else
+                {
+                    note.Text = read.Error ?? MauiVpnProfileInput.NotAProfile;
+                }
             }
             catch (Exception ex)
             {
                 note.Text = "The file chooser failed (" + ex.GetType().Name + "). Paste the profile text instead.";
             }
+            finally
+            {
+                chooseFile.IsEnabled = true;
+            }
         };
-        use.Click += (_, _) => dialog.Close(box.Text ?? "");
+        use.Click += (_, _) => Accept();
         cancel.Click += (_, _) => dialog.Close(null);
+        dialog.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Control))
+            {
+                e.Handled = true;
+                Accept();
+            }
+        };
+        dialog.Opened += (_, _) => box.Focus();
 
+        using var registration = cancellationToken.Register(() => Dispatcher.UIThread.Post(() => dialog.Close(null)));
         try
         {
             return (await dialog.ShowDialog<string?>(owner), false);
