@@ -105,6 +105,12 @@ public interface IVpnCoordinator
     /// </summary>
     int ExitClientCount { get; }
 
+    /// <summary>
+    /// False while local-service cannot be reached. Playing a resolved row and this device's own tunnel do not
+    /// need it, so this never changes <see cref="ConnectionState"/>; it only limits resolving new rows and sharing the exit.
+    /// </summary>
+    bool LocalServiceReachable => true;
+
     /// <summary>False on Android TV, which cannot scan or drop a profile.</summary>
     bool CanSupply { get; }
 

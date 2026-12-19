@@ -442,6 +442,162 @@ public sealed class VpnCoordinatorTests
         Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
     }
 
+    [Theory]
+    [Trait("Protocol", "CLI-IND-01")]
+    [InlineData(typeof(InvalidOperationException))]
+    [InlineData(typeof(HttpRequestException))]
+    [InlineData(typeof(IOException))]
+    public async Task Refresh_WhenAnAttachedOwnersLocalServiceIsUnreachableAndItsCarrierIsDown_DetachesAndFollowsTheOwnTunnel(Type failure)
+    {
+        // Arrange — attached owner, own tunnel proven, the service then disappears (the 19 Dec 2026 TV chip).
+        var ctx = await SupplyExitAsync();
+        ctx.Sut.MarkRouteVerified();
+        ctx.Tunnel.Invocations.Clear();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync((Exception)Activator.CreateInstance(failure, "local-service was not found.")!);
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — the chip follows this device's own proof; only the LocalService note says what is missing.
+        Assert.False(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut._weAreExit);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.False(ctx.Sut.LocalServiceReachable);
+        Assert.Equal("No local service", ctx.Sut.Status);
+        Assert.True("No local service".Length <= 18);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+        Assert.IsType<TestOwnRoute.RefusingDialer>(ctx.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
+    public async Task Refresh_WhenAnAttachedOwnersLocalServiceFailsButItsCarrierIsStillUp_DoesNotDetach()
+    {
+        // Arrange — one flaky poll while the carrier is up is not a gone service.
+        var ctx = await SupplyExitAsync();
+        ctx.Sut.MarkRouteVerified();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("timeout"));
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert — the outer handler only reports the failure; the attach is kept.
+        Assert.Contains("(retrying)", ctx.Sut.Status, StringComparison.Ordinal);
+        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.LocalServiceReachable);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
+    public async Task Refresh_WhenTheOwnTunnelIsNotProvenAndLocalServiceIsGone_StillSaysReconnecting()
+    {
+        // Arrange — LocalService down and this device's own tunnel never proved traffic: genuinely not connected.
+        var ctx = await SupplyExitAsync();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("connection refused"));
+        Assert.False(ctx.Sut.IsRouteVerified);
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(ctx.Sut._attachedToLocalService);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
+    public async Task Refresh_WhenLocalServiceIsReachableButTheCarrierIsDown_StillSaysReconnecting()
+    {
+        // Arrange — the 6 Dec 2026 rule: a reachable service that cannot relay through this exit is not connected.
+        var ctx = await SupplyExitAsync();
+        ctx.Sut.MarkRouteVerified();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.LocalServiceReachable);
+        Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
+    public async Task Refresh_WhenLocalServiceStaysGoneForManyTicks_DetachesOnceAndStaysQuiet()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time);
+        ctx.Sut.MarkRouteVerified();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("connection refused"));
+        ctx.Exit.Invocations.Clear();
+        ctx.Carrier.Invocations.Clear();
+        ctx.Directory.Invocations.Clear();
+
+        // Act
+        for (var tick = 0; tick < 20; tick++)
+        {
+            await ctx.Sut.RefreshAsync();
+            time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        // Assert — one detach (one stop of the exit and the carrier), no attach attempts, still Connected.
+        ctx.Exit.Verify(e => e.StopAsync(), Times.Once);
+        ctx.Carrier.Verify(c => c.StopAsync(), Times.Once);
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        Assert.False(ctx.Sut.LocalServiceReachable);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
+    public async Task Refresh_WhenLocalServiceGoesAndComesBackRefusingTwice_RecoversByItselfWithoutAnOffOn()
+    {
+        // Arrange — service gone, then a new one that first answers 403 ("not running as its service account").
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time);
+        ctx.Sut.MarkRouteVerified();
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("connection refused"));
+        await ctx.Sut.RefreshAsync();
+        var refusals = 0;
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .Returns(() => ++refusals <= 2
+                ? throw new InvalidOperationException("403 not running as its service account")
+                : Task.FromResult(Snapshot(enabled: false, token: null)));
+        ctx.Carrier.SetupGet(c => c.IsConnected).Returns(true);
+        ctx.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
+        ctx.Tunnel.Invocations.Clear();
+
+        // Act — ticks across the backoff until it accepts.
+        for (var tick = 0; tick < 6 && !ctx.Sut._attachedToLocalService; tick++)
+        {
+            await ctx.Sut.RefreshAsync();
+            Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+            time.Advance(TimeSpan.FromSeconds(61));
+        }
+
+        // Assert
+        Assert.Equal(3, refusals);
+        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.LocalServiceReachable);
+        Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
+        ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
+    }
+
     [Fact]
     [Trait("Protocol", "CLI-IND-01")]
     public async Task Refresh_WhenTheReattachFails_StaysOnTheOwnTunnelAndRetriesAfterTheBackoff()

@@ -80,7 +80,10 @@ internal sealed class VpnCarrierLifecycle
                     return;
                 }
 
-                if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
+                // Each 5s poll probes; a miss is silent, so this is the backoff and cannot flood the log.
+                var reachable = await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
+                _c._localServiceUnreachable = !reachable;
+                if (!reachable)
                 {
                     return;
                 }
@@ -173,7 +176,32 @@ internal sealed class VpnCarrierLifecycle
                 return;
             }
 
-            var snapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
+            VpnSnapshot? snapshot;
+            try
+            {
+                snapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException
+                && ex is not VpnAuthException
+                && _c._weAreExit
+                && _c._attachedToLocalService
+                && !_c._carrier.IsConnected)
+            {
+                // local-service is unreachable (stopped, restarting, replaced) and the link this device
+                // relays through it is down: this device is no longer its exit. Same outcome as a null
+                // snapshot: keep the tunnel, the route and Use VPN, end only the LAN-exit role, and let
+                // the standalone branch re-attach on the backoff. Without this the attached flag stayed
+                // set for as long as the service was gone and the chip stayed Reconnecting although the
+                // device's own tunnel was verified.
+                _c._localServiceUnreachable = true;
+                await DetachFromLocalServiceKeepTunnelAsync(
+                        "local-service is unreachable",
+                        VpnCoordinator.NoLocalServiceStatus)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            _c._localServiceUnreachable = false;
             _c._lastSnapshot = snapshot;
 
             if (_c._useVpnChoice is null && snapshot is not null)

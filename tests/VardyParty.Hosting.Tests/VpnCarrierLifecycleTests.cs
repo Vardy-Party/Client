@@ -282,4 +282,42 @@ public sealed class VpnCarrierLifecycleTests
         Assert.True(coordinator.Enabled);
         _fixture.GetMock<IVpnTunnelProgram>().Verify(t => t.StopAsync(), Times.AtLeastOnce);
     }
+
+    [Fact]
+    public async Task RefreshAsync_WhenAdoptingAnotherDevicesExitAndLocalServiceIsUnreachable_ChangesNothingHere()
+    {
+        // Arrange — a device that does not own the exit has no attached flag to clear.
+        var transport = new VpnClientTransport();
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.SetupGet(d => d.ConnectionId).Returns("client-1");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.10:8756");
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
+        _fixture.GetMock<IVpnCarrierHost>().SetupGet(c => c.IsConnected).Returns(false);
+        _fixture.GetMock<IVpnCarrierHost>()
+            .Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        using var coordinator = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            transport,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
+        var sut = new VpnCarrierLifecycle(coordinator);
+        var live = new VpnSnapshot(
+            true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
+            ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        await sut.AdoptLiveExitAsync(live, CancellationToken.None);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("connection refused"));
+
+        // Act
+        await sut.RefreshAsync(CancellationToken.None);
+
+        // Assert — unchanged behaviour: the poll failure is only reported and retried; the route stays through the other exit.
+        Assert.False(coordinator._weAreExit);
+        Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
+    }
 }
