@@ -281,6 +281,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>The last poll or probe could not reach local-service. Says nothing about this device's own tunnel.</summary>
     internal volatile bool _localServiceUnreachable;
 
+    /// <summary>Consecutive polls in which nothing answered while this device was attached; detaching needs two.</summary>
+    internal int _localServiceMisses;
+
+    /// <summary>The last attach refusal that was logged, so a repeated refusal is logged once, not on every retry.</summary>
+    internal string? _lastAttachFailure;
+
     /// <inheritdoc />
     public bool LocalServiceReachable => !_localServiceUnreachable;
     internal volatile int _activeLocalTunnelPort;
@@ -1434,6 +1440,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _weAreExit = false;
         _attachedToLocalService = false;
+        _localServiceUnreachable = false;
+        _localServiceMisses = 0;
         _hasAdoptedExit = false;
         _activeLocalTunnelPort = 0;
         _exitHost = null;

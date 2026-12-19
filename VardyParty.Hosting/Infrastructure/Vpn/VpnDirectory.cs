@@ -104,6 +104,39 @@ public sealed class VpnExitInUseException : InvalidOperationException
 /// </summary>
 public sealed class VpnAuthException(string message) : InvalidOperationException(message);
 
+/// <summary>
+/// Tells transport-level unreachability (nothing answered: not discovered, connection refused or reset, no route,
+/// timed out) from a service that answered and refused (HTTP status, sign-in, a certificate pin, a bad body).
+/// Only the first means "no local service"; the exception types are unchanged, they are only marked.
+/// </summary>
+public static class VpnLocalServiceReachability
+{
+    private const string Key = "vpn.local-service-unreachable";
+
+    public static TException MarkUnreachable<TException>(TException exception)
+        where TException : Exception
+    {
+        exception.Data[Key] = true;
+        return exception;
+    }
+
+    public static bool IsUnreachable(Exception exception) => exception.Data.Contains(Key);
+
+    /// <summary>True for a connect-level failure that proves nothing answered; a TLS or pin refusal is an answer.</summary>
+    internal static bool IsTransportFailure(Exception exception) => exception switch
+    {
+        HttpRequestException http when http.HttpRequestError is HttpRequestError.SecureConnectionError
+            or HttpRequestError.InvalidResponse or HttpRequestError.UserAuthenticationError
+            or HttpRequestError.ProxyTunnelError or HttpRequestError.ExtendedConnectNotSupported
+            or HttpRequestError.VersionNegotiationError or HttpRequestError.HttpProtocolError => false,
+        HttpRequestException http when http.InnerException is System.Security.Authentication.AuthenticationException => false,
+        HttpRequestException http => http.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError
+            || http.InnerException is System.Net.Sockets.SocketException,
+        IOException io => io.InnerException is System.Net.Sockets.SocketException,
+        _ => false,
+    };
+}
+
 public interface IVpnDirectory
 {
     string ConnectionId { get; }
@@ -468,7 +501,7 @@ public sealed class VpnHttpDirectory(
         var baseUrl = await lan.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
-            throw new InvalidOperationException("local-service was not found.");
+            throw VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found."));
         }
 
         ServiceBaseUrl = baseUrl.TrimEnd('/');
@@ -527,7 +560,13 @@ public sealed class VpnHttpDirectory(
             {
                 // HttpClient reports its own timeout as a cancellation. Surface it
                 // as a network failure so callers do not mistake it for shutdown.
-                throw new HttpRequestException("local-service did not respond in time.");
+                throw VpnLocalServiceReachability.MarkUnreachable(new HttpRequestException("local-service did not respond in time."));
+            }
+            catch (Exception ex) when (VpnLocalServiceReachability.IsTransportFailure(ex))
+            {
+                // Nothing answered (refused, reset, no route). A TLS or pin refusal is not marked: that is an answer.
+                VpnLocalServiceReachability.MarkUnreachable(ex);
+                throw;
             }
 
             break;

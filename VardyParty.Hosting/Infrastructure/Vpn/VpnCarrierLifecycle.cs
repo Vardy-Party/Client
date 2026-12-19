@@ -80,10 +80,9 @@ internal sealed class VpnCarrierLifecycle
                     return;
                 }
 
-                // Each 5s poll probes; a miss is silent, so this is the backoff and cannot flood the log.
-                var reachable = await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
-                _c._localServiceUnreachable = !reachable;
-                if (!reachable)
+                // Each 5s poll probes; a miss is silent, so this poll cadence is the backoff and cannot flood the log.
+                // The probe records whether nothing answered (no local service) or the service answered and refused.
+                if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
                 {
                     return;
                 }
@@ -160,6 +159,7 @@ internal sealed class VpnCarrierLifecycle
                         cancellationToken,
                         reclaimOwn).ConfigureAwait(false);
                     _c._nextDeferredAttachUtc = DateTimeOffset.MinValue;
+                    _c._lastAttachFailure = null;
                     _c._attachedToLocalService = true;
                     _c._exitHost = binding.Host;
                     _c._exitPort = binding.Port;
@@ -170,7 +170,16 @@ internal sealed class VpnCarrierLifecycle
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
                 {
                     // Keep standalone client VPN running even if local-service attach fails transiently.
-                    _c._logger.LogDebug(ex, "Deferred attach to local-service did not succeed; staying in standalone VPN mode");
+                    // The service answered (the probe above reached it), so say it is reconnecting, not missing,
+                    // and log a refusal once per change, not on every retry.
+                    var failure = ex.GetType().Name + ": " + ex.Message;
+                    if (!string.Equals(_c._lastAttachFailure, failure, StringComparison.Ordinal))
+                    {
+                        _c._lastAttachFailure = failure;
+                        _c._logger.LogWarning("Deferred attach to local-service did not succeed; staying in standalone VPN mode: {Failure}", VpnLogText.Clean(failure));
+                    }
+
+                    _c.SetStatus("VPN is on (this device). Reconnecting to local-service (retrying).");
                 }
 
                 return;
@@ -181,19 +190,24 @@ internal sealed class VpnCarrierLifecycle
             {
                 snapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException
-                && ex is not VpnAuthException
+            catch (Exception ex) when (VpnLocalServiceReachability.IsUnreachable(ex)
                 && _c._weAreExit
                 && _c._attachedToLocalService
                 && !_c._carrier.IsConnected)
             {
-                // local-service is unreachable (stopped, restarting, replaced) and the link this device
-                // relays through it is down: this device is no longer its exit. Same outcome as a null
-                // snapshot: keep the tunnel, the route and Use VPN, end only the LAN-exit role, and let
-                // the standalone branch re-attach on the backoff. Without this the attached flag stayed
-                // set for as long as the service was gone and the chip stayed Reconnecting although the
-                // device's own tunnel was verified.
+                // Nothing answered (not found, refused, reset, timed out; never an HTTP status, sign-in or
+                // certificate refusal: those are answers) and the link this device relays through the service
+                // is down: this device is no longer its exit. Same outcome as a null snapshot: keep the tunnel,
+                // the route and Use VPN, end only the LAN-exit role, and re-attach on the next polls. Without
+                // this the attached flag stayed set for as long as the service was gone and the chip stayed
+                // Reconnecting although the device's own tunnel was verified. Two misses in a row (about 10 s)
+                // are required, so a service restart that the carrier reconnects through does not flap the exit.
                 _c._localServiceUnreachable = true;
+                if (++_c._localServiceMisses < 2)
+                {
+                    return;
+                }
+
                 await DetachFromLocalServiceKeepTunnelAsync(
                         "local-service is unreachable",
                         VpnCoordinator.NoLocalServiceStatus)
@@ -202,6 +216,7 @@ internal sealed class VpnCarrierLifecycle
             }
 
             _c._localServiceUnreachable = false;
+            _c._localServiceMisses = 0;
             _c._lastSnapshot = snapshot;
 
             if (_c._useVpnChoice is null && snapshot is not null)
@@ -567,10 +582,15 @@ internal sealed class VpnCarrierLifecycle
         try
         {
             await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
-            return !string.IsNullOrWhiteSpace(_c._directory.ServiceBaseUrl);
+            var found = !string.IsNullOrWhiteSpace(_c._directory.ServiceBaseUrl);
+            _c._localServiceUnreachable = !found;
+            _c._localServiceMisses = 0;
+            return found;
         }
         catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException)
         {
+            // Only "nothing answered" is no local service; a refusal means it is there.
+            _c._localServiceUnreachable = VpnLocalServiceReachability.IsUnreachable(ex);
             return false;
         }
     }
