@@ -6,6 +6,19 @@ namespace VardyParty.Ports;
 /// Service that manages stream switching during video playback.
 /// Provides a way to notify the video player about new healthy streams discovered during testing.
 /// </summary>
+/// <remarks>
+/// Delivery contract for the four observables: notifications are delivered in the order the pool changed
+/// (FIFO, each exactly once), never while the pool lock is held, and a subscriber may read the pool freely.
+/// A mutating call returns only after its own notifications were delivered, either on the calling thread or
+/// by another thread that was already delivering; hosts rely on this to bracket a change with a flag that the
+/// subscriber reads (index-switch suppression). The wait for another thread's delivery is bounded (500 ms,
+/// no lock held); after that a warning is logged and the call returns, so the guarantee is best effort
+/// past the bound: delivery is still in order and exactly once but may follow the call, and consumers must
+/// stay idempotent (for example the existing "already on this URL" guard). A subscriber that itself mutates
+/// the pool has its notifications delivered after it returns, not recursively. A subscriber that throws is
+/// logged and swallowed: it never surfaces in a caller (which may be delivering another thread's change) and
+/// does not stop the remaining notifications.
+/// </remarks>
 public interface IStreamSwitchingService
 {
     /// <summary>
