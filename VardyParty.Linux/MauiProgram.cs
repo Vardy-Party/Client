@@ -118,6 +118,8 @@ public static class MauiProgram
             builder.Services.AddSingleton<VardyParty.Ports.IUiSoundPlayer, SoundFlowUiSoundPlayer>();
         }
 
+        // No MAUI file picker on Linux: choose a file or paste the profile. Before AddVardyPartyHomeUi (its TryAdd is the fallback).
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnProfileInput, VardyParty.Linux.Services.LinuxVpnProfileInput>();
         builder.Services.AddVardyPartyHomeUi();
         if (LinuxSnapSideload.IsVardyPartySnap())
         {
