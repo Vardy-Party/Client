@@ -94,9 +94,11 @@ public class StreamSwitchingService(
     //  - A mutator returns only after its own notifications were delivered (by itself or by the thread that
     //    was already draining), so a caller can still bracket a change with state a subscriber reads at
     //    delivery time (PlaybackCommandExecutor: Begin/EndIndexSwitchSuppression around RemoveCurrentStream).
-    //    That wait is bounded by DeliveryWait and holds no lock; on timeout the call returns and the drainer
-    //    still delivers later. A subscriber that mutates the pool is on the drainer, so its own notifications
-    //    are delivered after it returns instead of recursively.
+    //    That wait is bounded by DeliveryWait and holds no lock; on timeout a warning is logged and the call
+    //    returns (best effort: delivery is still in order and exactly once but follows the call).
+    //  - A subscriber exception is logged and swallowed per notification; it never reaches a caller.
+    //  - A subscriber that mutates the pool is on the drainer, so its own notifications are delivered
+    //    after it returns instead of recursively.
     private readonly Queue<(long Sequence, Action Deliver)> _published = new();
     private long _enqueuedSequence;
     private long _deliveredSequence;
@@ -109,11 +111,38 @@ public class StreamSwitchingService(
     /// <summary>Test seam: how long a mutator waits for notifications another thread is delivering.</summary>
     internal void SetDeliveryWait(TimeSpan wait) => _deliveryWait = wait;
 
-    private void Publish<T>(BehaviorSubject<T> subject, T value)
+    private int _waitingMutators;
+
+    /// <summary>Test seam: mutators currently waiting for another thread to deliver their notifications.</summary>
+    internal int WaitingMutatorCount => Volatile.Read(ref _waitingMutators);
+
+    private void Publish<T>(
+        BehaviorSubject<T> subject,
+        T value,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(subject))] string? subjectName = null)
     {
         lock (_published)
         {
-            _published.Enqueue((++_enqueuedSequence, () => subject.OnNext(value)));
+            _published.Enqueue((++_enqueuedSequence, () => Deliver(subject, value, subjectName)));
+        }
+    }
+
+    /// <summary>
+    /// One subscriber's failure is not the failure of whichever caller happens to be draining (it may be
+    /// another thread's change), and must not hide the remaining notifications: log it and carry on.
+    /// </summary>
+    private void Deliver<T>(BehaviorSubject<T> subject, T value, string? subjectName)
+    {
+        try
+        {
+            subject.OnNext(value);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[Pool] A subscriber of {Subject} threw; the remaining notifications are still delivered", subjectName);
         }
     }
 
@@ -127,6 +156,9 @@ public class StreamSwitchingService(
             return;
 
         var self = Environment.CurrentManagedThreadId;
+        var timedOut = false;
+        var queuedAtTimeout = 0;
+        var becomeDrainer = false;
         lock (_published)
         {
             if (_drainerThreadId == self)
@@ -138,59 +170,82 @@ public class StreamSwitchingService(
                 // far, which includes this caller's notifications, has been delivered.
                 var target = _enqueuedSequence;
                 var deadline = Environment.TickCount64 + (long)_deliveryWait.TotalMilliseconds;
-                while (_deliveredSequence < target)
+                Interlocked.Increment(ref _waitingMutators);
+                try
                 {
-                    var remaining = deadline - Environment.TickCount64;
-                    if (remaining <= 0 || _drainerThreadId == -1)
-                        break;
-                    Monitor.Wait(_published, (int)remaining);
+                    while (_deliveredSequence < target)
+                    {
+                        var remaining = deadline - Environment.TickCount64;
+                        if (remaining <= 0 || _drainerThreadId == -1)
+                            break;
+                        Monitor.Wait(_published, (int)remaining);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _waitingMutators);
                 }
 
-                if (_drainerThreadId != -1 || _published.Count == 0)
-                    return;
+                timedOut = _deliveredSequence < target && _drainerThreadId != -1;
+                queuedAtTimeout = _published.Count;
+                becomeDrainer = _drainerThreadId == -1 && _published.Count > 0;
+            }
+            else
+            {
+                becomeDrainer = true;
             }
 
-            _drainerThreadId = self;
+            if (becomeDrainer)
+                _drainerThreadId = self;
         }
 
-        Exception? first = null;
-        while (true)
+        if (timedOut)
         {
-            (long Sequence, Action Deliver) next;
-            lock (_published)
+            // Best effort after the bound: delivery stays in order and exactly once but follows this call.
+            _logger.LogWarning(
+                "[Pool] Gave up waiting {WaitMs} ms for another thread to deliver {Queued} queued pool notification(s); a subscriber is slow or blocked",
+                (int)_deliveryWait.TotalMilliseconds,
+                queuedAtTimeout);
+        }
+
+        if (!becomeDrainer)
+            return;
+
+        try
+        {
+            while (true)
             {
-                // Give up drainer status in the same critical section as the empty check, so a
-                // concurrent Publish + Drain can never be left with an undelivered item.
-                if (!_published.TryDequeue(out next))
+                (long Sequence, Action Deliver) next;
+                lock (_published)
                 {
-                    _drainerThreadId = -1;
+                    // Give up drainer status in the same critical section as the empty check, so a
+                    // concurrent Publish + Drain can never be left with an undelivered item.
+                    if (!_published.TryDequeue(out next))
+                    {
+                        _drainerThreadId = -1;
+                        Monitor.PulseAll(_published);
+                        return;
+                    }
+                }
+
+                next.Deliver();
+
+                lock (_published)
+                {
+                    _deliveredSequence = next.Sequence;
                     Monitor.PulseAll(_published);
-                    break;
                 }
             }
-
-            try
-            {
-                next.Deliver();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (Exception ex)
-            {
-                // Keep delivering the rest: other subjects must still hear about this change.
-                first ??= ex;
-            }
-
+        }
+        finally
+        {
             lock (_published)
             {
-                _deliveredSequence = next.Sequence;
+                if (_drainerThreadId == self)
+                    _drainerThreadId = -1;
                 Monitor.PulseAll(_published);
             }
         }
-
-        if (first is not null)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
     }
 
     public void ConfirmPlaying(EnrichedStream? row)

@@ -54,6 +54,18 @@ namespace VardyParty.Playback.Tests
             return service;
         }
 
+        private static void AwaitOrThrow(ManualResetEventSlim gate)
+        {
+            if (!gate.Wait(Hard))
+                throw new TimeoutException("A test gate was never reached.");
+        }
+
+        private static void WaitUntilMutatorIsWaiting(StreamSwitchingService service)
+        {
+            if (!SpinWait.SpinUntil(() => service.WaitingMutatorCount > 0, Hard))
+                throw new TimeoutException("No mutator ever waited for the drain.");
+        }
+
         [Fact]
         public void MutatorWaitingOnAnotherThreadsDelivery_ReturnsOnlyAfterItsOwnNotificationWasDelivered()
         {
@@ -78,7 +90,7 @@ namespace VardyParty.Playback.Tests
             blocked = 0;
 
             var drainer = Task.Run(() => service.SwitchToStream(1));
-            Assert.True(firstDeliveryEntered.Wait(Hard));
+            AwaitOrThrow(firstDeliveryEntered);
             var deliveredWhenSecondReturned = new List<int>();
 
             // Act
@@ -87,7 +99,7 @@ namespace VardyParty.Playback.Tests
                 service.SwitchToStream(2);
                 lock (delivered) deliveredWhenSecondReturned.AddRange(delivered);
             });
-            Thread.Sleep(100); // second is now queued behind the blocked drain
+            WaitUntilMutatorIsWaiting(service); // second is now queued behind the blocked drain
             var returnedEarly = second.IsCompleted;
             releaseFirstDelivery.Set();
             var finished = Task.WaitAll(new[] { drainer, second }, Hard);
@@ -102,7 +114,9 @@ namespace VardyParty.Playback.Tests
         public void MutatorWait_IsBoundedSoAUiThreadCanNeverBeHeldForLong()
         {
             // Arrange
-            var service = NewServiceWith(3);
+            var log = new CapturingLogger();
+            var service = new StreamSwitchingService(log);
+            for (var n = 0; n < 3; n++) service.AddHealthyStream(MakeStream($"https://example.test/{n}.m3u8", $"ch{n}"));
             var budget = TimeSpan.FromMilliseconds(250);
             service.SetDeliveryWait(budget);
             using var firstDeliveryEntered = new ManualResetEventSlim(false);
@@ -122,7 +136,7 @@ namespace VardyParty.Playback.Tests
             lock (delivered) delivered.Clear();
             blocked = 0;
             var drainer = Task.Run(() => service.SwitchToStream(1));
-            Assert.True(firstDeliveryEntered.Wait(Hard));
+            AwaitOrThrow(firstDeliveryEntered);
 
             // Act
             var watch = Stopwatch.StartNew();
@@ -139,6 +153,7 @@ namespace VardyParty.Playback.Tests
                 "The default wait must stay far below the 5 s Android input-dispatch limit.");
             Assert.True(allFinished);
             lock (delivered) Assert.Equal(new[] { 1, 2 }, delivered);
+            Assert.Contains(log.Warnings, w => w.Contains("Gave up waiting", StringComparison.Ordinal));
         }
 
         [Fact]
@@ -162,8 +177,12 @@ namespace VardyParty.Playback.Tests
             using var indexSubscriber = service.CurrentStreamIndexChanged.Subscribe(_ => host.OnIndexChanged());
             host.ResetCounters();
             var findPhase = Task.Run(() => service.AddHealthyStream(MakeStream("https://example.test/joined.m3u8", "joined")));
-            Assert.True(findPhaseDeliveryEntered.Wait(Hard));
-            var releaser = Task.Run(() => { Thread.Sleep(150); releaseFindPhase.Set(); });
+            AwaitOrThrow(findPhaseDeliveryEntered);
+            var releaser = Task.Run(() =>
+            {
+                WaitUntilMutatorIsWaiting(service); // the removal is queued behind the find-phase delivery
+                releaseFindPhase.Set();
+            });
 
             // Act: the same call the platforms make when a stream fails (RemoveCurrentFromPool).
             var closed = PlaybackCommandExecutor.Apply(new PlaybackCommand(RemoveCurrentFromPool: true), host);
@@ -218,6 +237,28 @@ namespace VardyParty.Playback.Tests
             // Assert
             Assert.True(finished, "Contended switches stalled.");
             Assert.Equal(0, leaked);
+        }
+
+        private sealed class CapturingLogger : Microsoft.Extensions.Logging.ILogger<StreamSwitchingService>
+        {
+            private readonly List<string> _warnings = new();
+
+            public List<string> Warnings { get { lock (_warnings) return _warnings.ToList(); } }
+
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                Microsoft.Extensions.Logging.LogLevel logLevel,
+                Microsoft.Extensions.Logging.EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (logLevel >= Microsoft.Extensions.Logging.LogLevel.Warning)
+                    lock (_warnings) _warnings.Add(formatter(state, exception));
+            }
         }
 
         /// <summary>A host like the platforms': suppression flag, pool-backed remove, subscriber checks the flag at delivery.</summary>

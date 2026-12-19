@@ -67,6 +67,7 @@ namespace VardyParty.Playback.Tests
             var replaySeen = 0;
 
             // Act
+            using var findThreadAssigned = new ManualResetEventSlim(false);
             Task? findThread = null;
             findThread = Task.Run(() =>
             {
@@ -76,6 +77,8 @@ namespace VardyParty.Playback.Tests
                 findThreadStarted.Set();
                 service.AddHealthyStream(stream);
             });
+
+            findThreadAssigned.Set();
 
             var uiThread = Task.Run(() =>
             {
@@ -88,6 +91,7 @@ namespace VardyParty.Playback.Tests
 
                     replayEntered.Set();
                     findThreadStarted.Wait(Budget);
+                    findThreadAssigned.Wait(Budget);
                     // Wait until the find thread is observably holding the pool lock (old code: it is then
                     // blocked in OnNext). Bounded: the fixed service never holds the lock that long.
                     SpinWait.SpinUntil(
@@ -238,7 +242,7 @@ namespace VardyParty.Playback.Tests
             var later = service.SwitchToStream(2);
 
             // Assert
-            Assert.IsType<InvalidOperationException>(thrown);
+            Assert.Null(thrown); // a subscriber's failure never reaches the caller (it may be another thread's change)
             Assert.Single(overlays, o => o is not null && o.Index == 2);
             Assert.True(later);
             Assert.Contains(2, indexes);
