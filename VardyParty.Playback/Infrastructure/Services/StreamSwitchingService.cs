@@ -83,6 +83,71 @@ public class StreamSwitchingService(
     private readonly Subject<EnrichedStream?> _playingConfirmedSubject = new();
     public IObservable<EnrichedStream?>? PlayingConfirmed => _playingConfirmedSubject;
 
+    // Subject notifications are queued under lock(_healthyStreams) and delivered after the lock is
+    // released. An Rx BehaviorSubject holds its own gate while it replays on Subscribe and while it
+    // delivers OnNext, so raising OnNext inside the pool lock inverted the lock order against a
+    // subscriber that reads the pool (the Android activity subscribing in OnCreate): a permanent
+    // UI-thread deadlock (ANR on the TV, 2026-12-19). One drainer at a time keeps delivery in order.
+    private readonly Queue<Action> _published = new();
+    private bool _draining;
+
+    private void Publish<T>(BehaviorSubject<T> subject, T value)
+    {
+        lock (_published)
+        {
+            _published.Enqueue(() => subject.OnNext(value));
+        }
+    }
+
+    /// <summary>Copy handed to subscribers, so they can enumerate it after the lock is released.</summary>
+    private IReadOnlyList<EnrichedStream> SnapshotHealthy() => _healthyStreams.ToArray();
+
+    private void DrainPublished()
+    {
+        // Still inside an outer call that holds the pool lock: that call drains on its way out.
+        if (Monitor.IsEntered(_healthyStreams))
+            return;
+
+        lock (_published)
+        {
+            if (_draining)
+                return;
+            _draining = true;
+        }
+
+        while (true)
+        {
+            Action next;
+            lock (_published)
+            {
+                // Release drainer status in the same critical section as the empty check, so a
+                // concurrent Publish + Drain can never be left with an undelivered item.
+                if (!_published.TryDequeue(out next!))
+                {
+                    _draining = false;
+                    return;
+                }
+            }
+
+            try
+            {
+                next();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch
+            {
+                lock (_published)
+                {
+                    _draining = false;
+                }
+
+                throw;
+            }
+        }
+    }
+
     public void ConfirmPlaying(EnrichedStream? row)
     {
         if (row is null)
@@ -101,6 +166,19 @@ public class StreamSwitchingService(
 
     public void Initialize(string league, string homeTeam, string awayTeam)
     {
+        try
+        {
+            InitializeCore(league, homeTeam, awayTeam);
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private void InitializeCore(string league, string homeTeam, string awayTeam)
+    {
         _league = league;
         _homeTeam = homeTeam;
         _awayTeam = awayTeam;
@@ -112,13 +190,26 @@ public class StreamSwitchingService(
         _failedFeeds.Clear();
         _sweepUnhealthy.Clear();
         _currentStreamIndex = -1;
-        _healthyStreamsSubject.OnNext(new List<EnrichedStream>().AsReadOnly());
-        _currentIndexSubject.OnNext(-1);
-        _currentStreamSubject.OnNext(null);
-        _overlayInfoSubject.OnNext(null);
+        Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
+        Publish(_currentIndexSubject, -1);
+        Publish(_currentStreamSubject, null);
+        Publish(_overlayInfoSubject, null);
     }
 
     public void AddHealthyStream(EnrichedStream stream)
+    {
+        try
+        {
+            AddHealthyStreamCore(stream);
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private void AddHealthyStreamCore(EnrichedStream stream)
     {
         lock (_healthyStreams)
         {
@@ -173,15 +264,15 @@ public class StreamSwitchingService(
             if (_currentStreamIndex == -1)
             {
                 _currentStreamIndex = 0;
-                _currentIndexSubject.OnNext(0);
+                Publish(_currentIndexSubject, 0);
                 var cur = _healthyStreams[_currentStreamIndex];
-                _currentStreamSubject.OnNext(cur);
+                Publish(_currentStreamSubject, cur);
             }
 
-            _healthyStreamsSubject.OnNext(_healthyStreams.AsReadOnly());
+            Publish(_healthyStreamsSubject, SnapshotHealthy());
 
             // Always update overlay info so UI sees new totals and current stream metadata
-            _overlayInfoSubject.OnNext(PlayerOverlayFormatter.BuildOverlayInfo(
+            Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
                 GetCurrentStream(),
                 GetCurrentStreamIndex(),
                 _healthyStreams.Count));
@@ -281,8 +372,8 @@ public class StreamSwitchingService(
         _healthyStreams[existingIndex] = incoming;
         alternates.Insert(0, existing);
 
-        _healthyStreamsSubject.OnNext(_healthyStreams.AsReadOnly());
-        _overlayInfoSubject.OnNext(PlayerOverlayFormatter.BuildOverlayInfo(
+        Publish(_healthyStreamsSubject, SnapshotHealthy());
+        Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
             GetCurrentStream(),
             GetCurrentStreamIndex(),
             _healthyStreams.Count));
@@ -338,6 +429,19 @@ public class StreamSwitchingService(
 
     public bool SwitchToNextStream()
     {
+        try
+        {
+            return SwitchToNextStreamCore();
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private bool SwitchToNextStreamCore()
+    {
         lock (_healthyStreams)
         {
             if (_healthyStreams.Count == 0) return false;
@@ -360,6 +464,19 @@ public class StreamSwitchingService(
     }
 
     public bool SwitchToPreviousStream()
+    {
+        try
+        {
+            return SwitchToPreviousStreamCore();
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private bool SwitchToPreviousStreamCore()
     {
         lock (_healthyStreams)
         {
@@ -384,19 +501,32 @@ public class StreamSwitchingService(
 
     public bool SwitchToStream(int index)
     {
+        try
+        {
+            return SwitchToStreamCore(index);
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private bool SwitchToStreamCore(int index)
+    {
         lock (_healthyStreams)
         {
             if (index < 0 || index >= _healthyStreams.Count)
                 return false;
             _currentStreamIndex = index;
-            _currentIndexSubject.OnNext(index);
+            Publish(_currentIndexSubject, index);
 
             // Publish current stream object as well
             var current = _healthyStreams[_currentStreamIndex];
-            _currentStreamSubject.OnNext(current);
+            Publish(_currentStreamSubject, current);
 
             // Publish overlay info for UI/platform consumers
-            _overlayInfoSubject.OnNext(PlayerOverlayFormatter.BuildOverlayInfo(
+            Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
                 current,
                 GetCurrentStreamIndex(),
                 _healthyStreams.Count));
@@ -458,6 +588,19 @@ public class StreamSwitchingService(
 
     public bool SwitchToMatchingStream(string streamUrl, string? streamName)
     {
+        try
+        {
+            return SwitchToMatchingStreamCore(streamUrl, streamName);
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private bool SwitchToMatchingStreamCore(string streamUrl, string? streamName)
+    {
         lock (_healthyStreams)
         {
             for (var i = 0; i < _healthyStreams.Count; i++)
@@ -505,7 +648,7 @@ public class StreamSwitchingService(
     {
         lock (_healthyStreams)
         {
-            return _healthyStreams.AsReadOnly();
+            return SnapshotHealthy();
         }
     }
 
@@ -520,6 +663,19 @@ public class StreamSwitchingService(
 
     public void Cleanup()
     {
+        try
+        {
+            CleanupCore();
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private void CleanupCore()
+    {
         lock (_healthyStreams)
         {
             _healthyStreams.Clear();
@@ -530,15 +686,28 @@ public class StreamSwitchingService(
             _failedFeeds.Clear();
             _sweepUnhealthy.Clear();
             _currentStreamIndex = -1;
-            _healthyStreamsSubject.OnNext(new List<EnrichedStream>().AsReadOnly());
-            _currentIndexSubject.OnNext(-1);
-            _currentStreamSubject.OnNext(null);
+            Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
+            Publish(_currentIndexSubject, -1);
+            Publish(_currentStreamSubject, null);
             // Also publish null overlay so UI/platform consumers know to clear overlays
-            _overlayInfoSubject.OnNext(null);
+            Publish(_overlayInfoSubject, null);
         }
     }
 
     public bool RemoveCurrentStream()
+    {
+        try
+        {
+            return RemoveCurrentStreamCore();
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private bool RemoveCurrentStreamCore()
     {
         lock (_healthyStreams)
         {
@@ -549,10 +718,10 @@ public class StreamSwitchingService(
             if (TryTakeFallback(_healthyStreams[_currentStreamIndex], out var promoted))
             {
                 _healthyStreams[_currentStreamIndex] = promoted;
-                _currentIndexSubject.OnNext(_currentStreamIndex);
-                _currentStreamSubject.OnNext(promoted);
-                _healthyStreamsSubject.OnNext(_healthyStreams.AsReadOnly());
-                _overlayInfoSubject.OnNext(PlayerOverlayFormatter.BuildOverlayInfo(
+                Publish(_currentIndexSubject, _currentStreamIndex);
+                Publish(_currentStreamSubject, promoted);
+                Publish(_healthyStreamsSubject, SnapshotHealthy());
+                Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
                     promoted,
                     GetCurrentStreamIndex(),
                     _healthyStreams.Count));
@@ -565,21 +734,21 @@ public class StreamSwitchingService(
             if (_healthyStreams.Count == 0)
             {
                 _currentStreamIndex = -1;
-                _currentIndexSubject.OnNext(-1);
-                _currentStreamSubject.OnNext(null);
+                Publish(_currentIndexSubject, -1);
+                Publish(_currentStreamSubject, null);
             }
             else
             {
                 // clamp index
                 if (_currentStreamIndex >= _healthyStreams.Count) _currentStreamIndex = _healthyStreams.Count - 1;
-                _currentIndexSubject.OnNext(_currentStreamIndex);
-                _currentStreamSubject.OnNext(_healthyStreams[_currentStreamIndex]);
+                Publish(_currentIndexSubject, _currentStreamIndex);
+                Publish(_currentStreamSubject, _healthyStreams[_currentStreamIndex]);
             }
 
-            _healthyStreamsSubject.OnNext(_healthyStreams.AsReadOnly());
+            Publish(_healthyStreamsSubject, SnapshotHealthy());
 
             // Publish updated overlay info
-            _overlayInfoSubject.OnNext(PlayerOverlayFormatter.BuildOverlayInfo(
+            Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
                 GetCurrentStream(),
                 GetCurrentStreamIndex(),
                 _healthyStreams.Count));
