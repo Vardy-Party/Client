@@ -16,6 +16,11 @@ public static class MauiProgram
 {
     public static MauiApp CreateMauiApp()
     {
+        // Before any view exists: WSLg software raster cannot afford idle
+        // animation clocks (see LinuxRenderPolicy).
+        VardyParty.Presentation.HomeIdleAnimationPolicy.ReduceMotion =
+            LinuxRenderPolicy.ReduceMotion(LinuxPlatformProbe.IsWsl, Environment.GetEnvironmentVariable);
+
         var builder = MauiApp.CreateBuilder();
 
         builder

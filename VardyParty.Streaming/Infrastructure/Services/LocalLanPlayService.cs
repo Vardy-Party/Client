@@ -2031,7 +2031,13 @@ public class LocalLanPlayService(
         return discoveredUrl;
     }
 
-    private async Task<string?> DiscoverViaUdpAsync(CancellationToken cancellationToken)
+    /// <summary>Broadcast destination of the first discovery round (a test seam; production is the limited broadcast).</summary>
+    internal IPAddress DiscoveryBroadcastAddress { get; set; } = IPAddress.Broadcast;
+
+    /// <summary>Discovery ports probed by both rounds (a test seam; production is <see cref="DiscoveryProtocol.DiscoveryPorts"/>).</summary>
+    internal IReadOnlyList<int>? DiscoveryPortsForTests { get; set; }
+
+    internal async Task<string?> DiscoverViaUdpAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -2049,14 +2055,14 @@ public class LocalLanPlayService(
             });
 
             var bytes = Encoding.UTF8.GetBytes(probePayload);
-            var probePorts = DiscoveryProtocol.DiscoveryPorts;
+            IReadOnlyList<int> probePorts = DiscoveryPortsForTests ?? DiscoveryProtocol.DiscoveryPorts;
             logger.LogDebug("[LocalLanPlay] Sending discovery probes to ports: {Ports}", string.Join(",", probePorts));
 
             foreach (var port in probePorts)
             {
                 try
                 {
-                    var remote = new IPEndPoint(IPAddress.Broadcast, port);
+                    var remote = new IPEndPoint(DiscoveryBroadcastAddress, port);
                     await udp.SendAsync(bytes, bytes.Length, remote);
                 }
                 catch (Exception ex)
@@ -2095,6 +2101,20 @@ public class LocalLanPlayService(
                 }
             }
 
+            // Same-machine fallback. A service on THIS host is invisible to a limited broadcast
+            // (and to its own LAN address) from a different network namespace on the same machine:
+            // WSL2 mirrored networking is the field case, where the Windows LocalService answers a
+            // loopback probe but never the broadcast. Only tried once the broadcast round found
+            // nothing, so hosts where broadcast works keep their LAN endpoint. Cost: a silent
+            // discovery now takes up to LoopbackDiscoveryTimeout (600 ms) longer on EVERY head (Windows,
+            // Android, TV included), on top of the 1200 ms broadcast wait. That only lands when no
+            // service answered at all, i.e. the "service not running" path that already waits.
+            var loopbackUrl = await DiscoverViaLoopbackAsync(udp, bytes, probePorts, cancellationToken).ConfigureAwait(false);
+            if (loopbackUrl is not null)
+            {
+                return loopbackUrl;
+            }
+
             logger.LogInformation("[LocalLanPlay] UDP discovery timed out after {Timeout}ms across ports {Ports}. " +
                 "Ensure VardyParty.LocalService is running on a machine on your local network.",
                 DiscoveryTimeout.TotalMilliseconds, string.Join(",", probePorts));
@@ -2113,6 +2133,80 @@ public class LocalLanPlayService(
             logger.LogWarning(ex, "[LocalLanPlay] UDP discovery failed with exception. Verify VardyParty.LocalService is installed and running on your network.");
             return null;
         }
+    }
+
+    /// <summary>The loopback round only trusts replies that really came from this machine.</summary>
+    internal static bool IsSameMachineReply(IPAddress remote) => IPAddress.IsLoopback(remote);
+
+    private static readonly TimeSpan LoopbackDiscoveryTimeout = TimeSpan.FromMilliseconds(600);
+
+    internal async Task<string?> DiscoverViaLoopbackAsync(
+        UdpClient udp, byte[] probe, IReadOnlyList<int> ports, CancellationToken cancellationToken)
+    {
+        foreach (var port in ports)
+        {
+            try
+            {
+                await udp.SendAsync(probe, probe.Length, new IPEndPoint(IPAddress.Loopback, port));
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "[LocalLanPlay] Failed to send loopback discovery probe to UDP port {Port}", port);
+            }
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(LoopbackDiscoveryTimeout);
+        while (!timeoutCts.IsCancellationRequested)
+        {
+            UdpReceiveResult received;
+            try
+            {
+                received = await udp.ReceiveAsync(timeoutCts.Token).AsTask();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (SocketException)
+            {
+                // Windows surfaces an ICMP port-unreachable for a probe nobody answered as a reset on
+                // the next receive; the other discovery ports may still reply.
+                continue;
+            }
+
+            // Same machine only: the socket is bound to IPAddress.Any, so a LAN host answering inside
+            // this window must not be accepted through the loopback path.
+            if (!IsSameMachineReply(received.RemoteEndPoint.Address))
+            {
+                continue;
+            }
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(Encoding.UTF8.GetString(received.Buffer));
+            }
+            catch (JsonException)
+            {
+                continue; // a stray datagram from a local process must not abort discovery
+            }
+
+            using var announcementDoc = doc;
+            var url = await ChooseFromAnnouncementAsync(
+                received.RemoteEndPoint.Address.ToString(), announcementDoc.RootElement, cancellationToken).ConfigureAwait(false);
+            if (url is not null)
+            {
+                logger.LogInformation("[LocalLanPlay] Found local service on this machine via loopback: {Endpoint}", url);
+                return url;
+            }
+        }
+
+        return null;
     }
 
     private void InvalidateDiscoveryCache()

@@ -65,4 +65,64 @@ public class HomeIdleAnimationPolicyTests
         // Assert
         Assert.True(allowed);
     }
+    [Theory]
+    [InlineData(HomeLayoutClass.Tv)]
+    [InlineData(HomeLayoutClass.Desktop)]
+    [InlineData(HomeLayoutClass.PhoneLandscape)]
+    [InlineData(HomeLayoutClass.PhonePortrait)]
+    public void ReduceMotion_DeniesEveryRecurringAnimation_OnEveryLayoutClass(HomeLayoutClass layoutClass)
+    {
+        // Arrange
+        HomeIdleAnimationPolicy.ReduceMotion = true;
+
+        try
+        {
+            // Act
+            var pulse = HomeIdleAnimationPolicy.AllowLiveDotPulse(layoutClass);
+            var shimmer = HomeIdleAnimationPolicy.AllowAmbientCrestShimmer(layoutClass);
+
+            // Assert
+            Assert.False(pulse);
+            Assert.False(shimmer);
+        }
+        finally
+        {
+            HomeIdleAnimationPolicy.ReduceMotion = false;
+        }
+    }
+
+    [Fact]
+    public void ReduceMotion_DefaultsOff_SoDesktopKeepsItsAnimations()
+    {
+        // Arrange
+        // Act
+        var reduce = HomeIdleAnimationPolicy.ReduceMotion;
+
+        // Assert
+        Assert.False(reduce);
+        Assert.True(HomeIdleAnimationPolicy.AllowLiveDotPulse(HomeLayoutClass.Desktop));
+    }
+
+    [Fact]
+    public void AllowResolvingPulse_FollowsReduceMotion()
+    {
+        // Arrange
+        HomeIdleAnimationPolicy.ReduceMotion = true;
+
+        try
+        {
+            // Act
+            var reduced = HomeIdleAnimationPolicy.AllowResolvingPulse();
+            HomeIdleAnimationPolicy.ReduceMotion = false;
+            var normal = HomeIdleAnimationPolicy.AllowResolvingPulse();
+
+            // Assert
+            Assert.False(reduced);
+            Assert.True(normal);
+        }
+        finally
+        {
+            HomeIdleAnimationPolicy.ReduceMotion = false;
+        }
+    }
 }
