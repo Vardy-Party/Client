@@ -32,6 +32,7 @@ public static class HomeUiServiceCollectionExtensions
         services.TryAddSingleton<DnsOverHttpsPreference>();
         services.TryAddSingleton<IRemoteComputeController, NullRemoteComputeController>();
         services.TryAddSingleton<MatchEventBus>();
+        services.TryAddSingleton<IVpnProfileInput, Views.MauiVpnProfileInput>();
         services.AddSingleton<HomeViewModel>();
         services.AddSingleton<Views.HomePage>();
         return services;

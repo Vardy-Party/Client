@@ -69,6 +69,7 @@ public static class VpnPlatformServiceCollectionExtensions
         services.RemoveAll<IVpnSupplyGate>();
         services.AddSingleton(_ => profile());
         services.AddSingleton(sp => sp.GetRequiredService<VpnPlatformProfile>().ToSupplyGate());
+        services.TryAddSingleton<VardyParty.Ports.IVpnProfileValidator, WireGuardConfValidator>();
         return services;
     }
 }

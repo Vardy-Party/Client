@@ -25,6 +25,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly MatchEventBus _events;
     private readonly SelectionState _selection;
     private readonly ILogger<HomeViewModel> _logger;
+    private readonly IVpnProfileInput? _vpnProfileInput;
+    private readonly IVpnProfileValidator? _vpnProfileValidator;
     private readonly MatchEventDetector _matchEvents = new();
     private readonly object _pendingLock = new();
     /// <summary>
@@ -114,8 +116,12 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         Microsoft.Extensions.Options.IOptions<GamesApiSettings>? gamesApi = null,
         IVpnCoordinator? vpn = null,
         ILocalServiceTrust? localServiceTrust = null,
-        ILocalServiceRediscovery? rediscovery = null)
+        ILocalServiceRediscovery? rediscovery = null,
+        IVpnProfileInput? vpnProfileInput = null,
+        IVpnProfileValidator? vpnProfileValidator = null)
     {
+        _vpnProfileInput = vpnProfileInput;
+        _vpnProfileValidator = vpnProfileValidator;
         _localServiceTrust = localServiceTrust;
         _rediscovery = rediscovery;
         _leagueFilter = leagueFilter ?? throw new ArgumentNullException(nameof(leagueFilter));
@@ -470,11 +476,90 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>
     /// The chosen file could not be read. The status line does not include the file.
     /// </summary>
-    public void NoteVpnProfileUnreadable()
+    public void NoteVpnProfileUnreadable() =>
+        NoteVpnProfileProblem("The WireGuard profile could not be read.");
+
+    /// <summary>
+    /// Shows why a profile was not used. The text must never contain profile content
+    /// (the validator reasons name the missing field, never a key).
+    /// </summary>
+    public void NoteVpnProfileProblem(string problem)
     {
-        _vpnProfileNote = "The WireGuard profile could not be read.";
+        _vpnProfileNote = problem;
         Raise(nameof(VpnStatus));
         Raise(nameof(HasVpnStatus));
+    }
+
+    /// <summary>
+    /// Menu: asks the head's chooser (file picker, or file-or-paste dialog) for a profile,
+    /// checks it, and only then supplies it. Every outcome that is not a supply says why
+    /// in <see cref="VpnStatus"/>; nothing is swallowed and the profile is never logged.
+    /// </summary>
+    public async Task ChooseVpnProfileAsync(CancellationToken cancellationToken = default)
+    {
+        if (_vpnProfileInput is null)
+        {
+            NoteVpnProfileProblem("Choosing a WireGuard profile is not available on this device.");
+            return;
+        }
+
+        if (_vpnProfileValidator is null)
+        {
+            // Never send text nobody checked: a head without a validator refuses, visibly.
+            NoteVpnProfileProblem("Checking a WireGuard profile is not available on this device.");
+            return;
+        }
+
+        VpnProfileInputResult result;
+        try
+        {
+            result = await _vpnProfileInput.RequestAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("VPN profile chooser failed ({ExceptionType})", ex.GetType().Name);
+            NoteVpnProfileProblem("The WireGuard profile chooser failed unexpectedly.");
+            return;
+        }
+
+        switch (result.Kind)
+        {
+            case VpnProfileInputKind.Cancelled:
+                return;
+            case VpnProfileInputKind.Failed:
+                NoteVpnProfileProblem(string.IsNullOrWhiteSpace(result.Error)
+                    ? "The WireGuard profile chooser failed."
+                    : result.Error);
+                return;
+        }
+
+        var conf = result.Conf;
+        var reason = _vpnProfileValidator.Validate(conf);
+        if (reason is not null)
+        {
+            _logger.LogInformation("VPN profile rejected before supplying: {Reason}", reason);
+            NoteVpnProfileProblem(reason + ".");
+            return;
+        }
+
+        _logger.LogInformation("VPN profile accepted ({Length} chars)", conf!.Length);
+        try
+        {
+            await SupplyVpnProfileAsync(conf);
+        }
+        catch (OperationCanceledException)
+        {
+            // The app is going away or the request was cancelled: nothing to explain.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Supplying the VPN profile failed ({ExceptionType})", ex.GetType().Name);
+            NoteVpnProfileProblem("The WireGuard profile could not be applied.");
+        }
     }
 
     public bool HasVpnStatus => VpnStatus.Length > 0;
