@@ -2095,6 +2095,17 @@ public class LocalLanPlayService(
                 }
             }
 
+            // Same-machine fallback. A service on THIS host is invisible to a limited broadcast
+            // (and to its own LAN address) from a different network namespace on the same machine:
+            // WSL2 mirrored networking is the field case, where the Windows LocalService answers a
+            // loopback probe but never the broadcast. Only tried once the broadcast round found
+            // nothing, so hosts where broadcast works keep their LAN endpoint.
+            var loopbackUrl = await DiscoverViaLoopbackAsync(udp, bytes, probePorts, cancellationToken).ConfigureAwait(false);
+            if (loopbackUrl is not null)
+            {
+                return loopbackUrl;
+            }
+
             logger.LogInformation("[LocalLanPlay] UDP discovery timed out after {Timeout}ms across ports {Ports}. " +
                 "Ensure VardyParty.LocalService is running on a machine on your local network.",
                 DiscoveryTimeout.TotalMilliseconds, string.Join(",", probePorts));
@@ -2113,6 +2124,60 @@ public class LocalLanPlayService(
             logger.LogWarning(ex, "[LocalLanPlay] UDP discovery failed with exception. Verify VardyParty.LocalService is installed and running on your network.");
             return null;
         }
+    }
+
+    private static readonly TimeSpan LoopbackDiscoveryTimeout = TimeSpan.FromMilliseconds(600);
+
+    internal async Task<string?> DiscoverViaLoopbackAsync(
+        UdpClient udp, byte[] probe, IReadOnlyList<int> ports, CancellationToken cancellationToken)
+    {
+        foreach (var port in ports)
+        {
+            try
+            {
+                await udp.SendAsync(probe, probe.Length, new IPEndPoint(IPAddress.Loopback, port));
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "[LocalLanPlay] Failed to send loopback discovery probe to UDP port {Port}", port);
+            }
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(LoopbackDiscoveryTimeout);
+        while (!timeoutCts.IsCancellationRequested)
+        {
+            UdpReceiveResult received;
+            try
+            {
+                received = await udp.ReceiveAsync(timeoutCts.Token).AsTask();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (SocketException)
+            {
+                // Windows surfaces an ICMP port-unreachable for a probe nobody answered as a reset on
+                // the next receive; the other discovery ports may still reply.
+                continue;
+            }
+
+            using var doc = JsonDocument.Parse(Encoding.UTF8.GetString(received.Buffer));
+            var url = await ChooseFromAnnouncementAsync(
+                received.RemoteEndPoint.Address.ToString(), doc.RootElement, cancellationToken).ConfigureAwait(false);
+            if (url is not null)
+            {
+                logger.LogInformation("[LocalLanPlay] Found local service on this machine via loopback: {Endpoint}", url);
+                return url;
+            }
+        }
+
+        return null;
     }
 
     private void InvalidateDiscoveryCache()

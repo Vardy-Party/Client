@@ -1050,6 +1050,15 @@ public partial class MatchCardView : ContentView
     private void StartResolvingPulse()
     {
         if (_resolvingPulseRunning) return;
+
+        // Reduced-motion hosts (Linux/WSLg software raster): a steady wash
+        // instead of an infinite repeat.
+        if (!Presentation.HomeIdleAnimationPolicy.AllowResolvingPulse())
+        {
+            SelectedVeil.Opacity = 0.1;
+            return;
+        }
+
         _resolvingPulseRunning = true;
 
         var pulse = new Animation();

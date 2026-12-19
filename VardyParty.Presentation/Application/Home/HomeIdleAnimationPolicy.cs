@@ -18,17 +18,34 @@ namespace VardyParty.Presentation;
 public static class HomeIdleAnimationPolicy
 {
     /// <summary>
+    /// Host-wide reduced-motion switch, set once at startup by a head whose
+    /// renderer cannot afford idle animation clocks (Linux software raster
+    /// under WSLg: field evidence of both the UI and render threads pinned at
+    /// 100% on an idle homepage). While true, no recurring (infinite-repeat)
+    /// decorative animation may start, whatever the layout class. Finite,
+    /// event-driven animations are unaffected.
+    /// </summary>
+    public static volatile bool ReduceMotion;
+
+    /// <summary>
     /// Per-card LIVE-dot pulse (infinite repeat). Denied on TV: live cards get
     /// a static LIVE treatment (solid dot + red chip) instead of 17 competing
     /// animation clocks.
     /// </summary>
     public static bool AllowLiveDotPulse(HomeLayoutClass layoutClass) =>
-        layoutClass != HomeLayoutClass.Tv;
+        !ReduceMotion && layoutClass != HomeLayoutClass.Tv;
+
+    /// <summary>
+    /// The selected card's resolving pulse (infinite repeat while a stream
+    /// resolution is in flight). Allowed everywhere except reduced-motion
+    /// hosts, which show a steady wash instead.
+    /// </summary>
+    public static bool AllowResolvingPulse() => !ReduceMotion;
 
     /// <summary>
     /// The crest's ambient sheen loop (infinite repeat, re-armed after every
     /// settle). Denied on TV: the crest may only sheen on focus change.
     /// </summary>
     public static bool AllowAmbientCrestShimmer(HomeLayoutClass layoutClass) =>
-        layoutClass != HomeLayoutClass.Tv;
+        !ReduceMotion && layoutClass != HomeLayoutClass.Tv;
 }
