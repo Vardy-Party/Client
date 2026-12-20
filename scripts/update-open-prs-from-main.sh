@@ -43,6 +43,9 @@ needs_ci() {
   local f
   while IFS= read -r f; do
     case "${f}" in
+      # ci.yml itself still runs CI; every other workflow and script path never does.
+      .github/workflows/ci.yml) return 0 ;;
+      .github/workflows/*|scripts/*) continue ;;
       *.sln|*.slnx|*.csproj|*.cs|*.xaml|*.axaml|*.resx|*.yml|*.yaml) return 0 ;;
       Directory.Build.props|Directory.Build.targets|Directory.Packages.props|Directory.WireProxy.targets) return 0 ;;
       Tools/wireproxy-android/*|AndroidManifest.xml|*/AndroidManifest.xml|*.plist) return 0 ;;

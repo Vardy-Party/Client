@@ -36,6 +36,8 @@ CD Workflow (Package Artifacts)
 ### 1. **CI - Build & Test** (`.github/workflows/ci.yml`)
 **Triggers:** On pull requests and pushes to `main`, `develop`, and `feature/github-builds`
 
+**Path filters (pull_request):** the `paths` list in `ci.yml` is an allowlist of product files. Changes only under `.github/workflows/**` or `scripts/**` start no CI: they are carved out with negated patterns (`!.github/workflows/**`, `!scripts/**`; GitHub does not allow `paths` and `paths-ignore` together). Exception: `.github/workflows/ci.yml` is re-included last so a PR that edits `ci.yml` still runs CI and a broken `ci.yml` cannot merge unvalidated. Other workflows (`cd.yml`, `release.yml`, `update-open-prs-from-main.yml`) are not validated by CI; run them with `workflow_dispatch` when you change them. A PR that also touches product files runs the full matrix. Docs-only changes still skip. `scripts/update-open-prs-from-main.sh` mirrors this in `needs_ci`; keep the two in step.
+
 **Jobs:**
 - **test** (Ubuntu): Runs unit tests for the core library
 - **code-quality** (Ubuntu): Runs StyleCop and code formatting checks
@@ -100,12 +102,12 @@ Installers will be automatically created and attached to the GitHub Release.
 
 iOS and macOS (Mac Catalyst) are not released yet, so their jobs are informational and never gate CI, CD or a release.
 
-- **CI**: `build-ios` and `build-macos` are `continue-on-error: true` and end with an `if: failure()` step that emits a `::warning::`. `CI Complete` still lists them in `needs:` but does not fail on them. A failing Apple job keeps a red cross on its own row; the workflow run and `CI Complete` stay green. The `CI Complete` warning step is expected to catch only an Apple job that was skipped or cancelled: GitHub's documentation does not say what `needs.<job>.result` is for a job that fails under job-level `continue-on-error`, but in observed behaviour it is `success`, so the in-job `failure()` step does the warning for real failures. If that observation is wrong nothing breaks, because the aggregate step would simply warn on a failed Apple job too. The step stays quiet when the test job did not succeed.
+- **CI**: `build-ios` and `build-macos` have no job-level `continue-on-error` (it still draws the job red). Every step is `continue-on-error: true` with an `id`, each step runs only if the previous step succeeded, and a final `if: always() && contains(steps.*.outcome, 'failure')` step emits a `::warning::`. A failing Apple build therefore concludes the job **success**: the check stays green and the warning is on the run summary. A genuinely cancelled or skipped Apple job is still caught by the `CI Complete` warning step, which stays quiet when the test job did not succeed. `CI Complete` still lists the Apple jobs in `needs:` but never fails on them; every other job (test, code quality, Windows, Android, wireproxy, Linux, smoke) still fails `CI Complete` as before.
 - **CD**: `package-ios` and `package-macos` are `continue-on-error: true`, and the `ci_run_id` guard requires only the `build-windows` and `build-android` CI artifacts; missing `build-ios` / `build-macos` artifacts are a warning. When the Apple packages build they are attached to the release as before; otherwise the release ships Windows, Android and Linux only. A repackage run keeps an Apple asset that an earlier run already attached.
 - **Release** (`release.yml`): the iOS and macOS package jobs are `continue-on-error: true` with the same in-job warning.
 - **Not surfaced as a failure**: because those jobs no longer fail CD, an Apple asset that was only half uploaded (the "delete it by hand" error from `publish_assets`) sits on the release without failing the workflow. Check the warning annotations if an Apple asset matters.
 - **Limit**: `continue-on-error` does not help when a job is cancelled because no runner could be acquired. Only branch protection or a ruleset can unblock that, and no Apple job is a required check today.
-- **If Apple checks are ever made required**: remove `continue-on-error` from the Apple jobs in `ci.yml`, `cd.yml` and `release.yml`, drop the Apple special-casing in `CI Complete` and in the `ci_run_id` guard, and add the Apple jobs back to the required checks.
+- **If Apple checks are ever made required**: remove `continue-on-error` from the Apple jobs in `cd.yml` and `release.yml`, and drop the step-level `continue-on-error`, the `if:` chaining and the warning step from the Apple jobs in `ci.yml`, drop the Apple special-casing in `CI Complete` and in the `ci_run_id` guard, and add the Apple jobs back to the required checks.
 
 The Xcode 27.2 and workload pins are unchanged by this policy.
 

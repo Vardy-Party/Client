@@ -60,6 +60,11 @@ mkbranch flaky src/Flaky.cs x               # first push refused, retry succeeds
 mkbranch dispatchfails src/Df.cs x
 mkbranch current docs/current.md x
 mkbranch noproduct scripts/only.sh x         # not in ci.yml paths: no dispatch
+mkbranch wfonly .github/workflows/cd.yml x       # workflow yml only: carved out of **/*.yml
+mkbranch scriptcs scripts/gen/Helper.cs x         # C# under scripts/: carved out of **/*.cs
+mkbranch ciyml .github/workflows/ci.yml x         # ci.yml itself still runs CI
+mkbranch wfmixed src/Mixed.cs x                   # workflow + product file: runs CI
+mkdir -p .github/workflows; echo y > .github/workflows/cd.yml; git add -A; git commit --quiet -m "also a workflow"; git push --quiet origin HEAD:refs/heads/wfmixed
 
 # main moves: touches a.txt (conflict) and b.txt
 git checkout --quiet -B main origin/main
@@ -90,7 +95,11 @@ printf '%s\t%s\t%s\t%s\t%s\n' \
   10 flaky false o/r User \
   11 dispatchfails false o/r User \
   12 current false o/r User \
-  13 noproduct false o/r User > "${STUB_PRS}"
+  13 noproduct false o/r User \
+  14 wfonly false o/r User \
+  15 scriptcs false o/r User \
+  16 ciyml false o/r User \
+  17 wfmixed false o/r User > "${STUB_PRS}"
 
 git clone --quiet "${ORIGIN}" "${CI_CLONE}" 2>/dev/null
 cd "${CI_CLONE}" || exit 1
@@ -134,8 +143,13 @@ has 10 updated && contains_main flaky && pass "a push refused once succeeds on t
 has 11 updated && has 11 "dispatch failed" && pass "a failed CI dispatch is reported, PR still counted updated" || fail "dispatchfails: $(row 11)"
 has 12 "up to date" && pass "up-to-date PR is left alone" || fail "current: $(row 12)"
 has 13 updated && ! grep -q -- '--ref noproduct' "${STUB_LOG}" && pass "non-product head merged, no dispatch" || fail "noproduct: $(row 13)"
+has 14 updated && ! grep -q -- "--ref wfonly" "${STUB_LOG}" && pass "workflow yml only (not ci.yml): merged, no dispatch" || fail "wfonly: $(row 14)"
+has 15 updated && ! grep -q -- "--ref scriptcs" "${STUB_LOG}" && pass ".cs under scripts/ only: merged, no dispatch" || fail "scriptcs: $(row 15)"
+has 16 updated && grep -q -- "--ref ciyml$" "${STUB_LOG}" && pass "ci.yml itself: dispatched (a broken ci.yml must be validated)" || fail "ciyml: $(row 16)"
+has 17 updated && grep -q -- "--ref wfmixed$" "${STUB_LOG}" && pass "workflow change plus a product file: dispatched" || fail "wfmixed: $(row 17)"
 
-grep -q 'updated: 6 · conflicts: 1 · merge failed: 0 · push rejected: 1 · skipped: 5' "${summary}" && pass "summary counts are right" || fail "counts: $(sed -n 3p "${summary}")"
+grep -q 'updated: 10 · conflicts: 1 · merge failed: 0 · push rejected: 1 · skipped: 5' "${summary}" && pass "summary counts are right" || fail "counts: $(sed -n 3p "${summary}")"
+
 
 # --- unit: escaping of author-controlled text ---------------------------------
 bash -c 'source <(sed -n "/^esc_cmd()/,/^esc_cell()/p" "$1"); [[ "$(esc_cmd $'"'"'a%b\nc'"'"')" == "a%25b%0Ac" ]] && [[ "$(esc_cell "a|b")" == "a/b" ]]' _ "${SCRIPT}" \

@@ -113,7 +113,7 @@ The merge is pushed with `GITHUB_TOKEN`, which starts no workflows, so no
 `pull_request` run appears by itself. The job therefore runs
 `gh workflow run ci.yml --ref <branch>` for each updated head, but only when the head
 changes a file in `ci.yml`'s `pull_request` `paths` list (`needs_ci` in the script
-mirrors that list; keep the two in step). A
+mirrors that list, including its carve-outs: workflow and script changes alone never trigger CI, except `ci.yml` itself; keep the two in step). A
 `workflow_dispatch` run is not held for approval, so Jon approves nothing for CI, and
 no PAT is used. What he still does: review the merge head (a new push dismisses stale
 approvals) and merge. The run shows on the PR as `CI - Build & Test` on the branch.
