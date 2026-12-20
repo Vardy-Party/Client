@@ -47,6 +47,10 @@ public static class StreamResolutionOutcomeUx
     public const string VpnNoExitMessage =
         "VPN is on but no exit is available yet. Try again in a moment.";
 
+    /// <summary>Banner when the video engine cannot run (the player result normally carries its own detail).</summary>
+    public const string PlayerUnavailableMessage =
+        "Video player unavailable on this computer. Restart the app, or reinstall it if this keeps happening.";
+
     /// <summary>Fallback when playback failed without its own message.</summary>
     public const string StreamUnavailableMessage = "Stream unavailable";
 
@@ -63,6 +67,14 @@ public static class StreamResolutionOutcomeUx
         if (!string.IsNullOrWhiteSpace(outcome.RemoteComputeError))
         {
             return new StreamResolutionOutcomePlan(ClearSelection: true, outcome.RemoteComputeError);
+        }
+
+        if (outcome.PlayerUnavailable)
+        {
+            var detail = outcome.PlaybackResult?.Message;
+            return new StreamResolutionOutcomePlan(
+                ClearSelection: true,
+                string.IsNullOrWhiteSpace(detail) ? PlayerUnavailableMessage : detail);
         }
 
         if (outcome.VpnRefused)
