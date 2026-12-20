@@ -94,7 +94,9 @@ public class ManagedRouteSwitchScenarioTests
             var decision = AdaptiveSourceRoutePolicy.Choose(_vpnActive);
             Log.Add(AttachLogMessages.Route(new AttachLogContext(generation, $"row{row}", string.Empty, row), decision));
             var fetcher = new ManagedPlaylistFetcher(new HttpClient(new ExitHandler(_wire)), context: new AttachLogContext(generation, $"row{row}", string.Empty, row), log: Log.Add);
-            var pipeline = new PlaylistAttachPipeline<string>(null, null, !_vpnActive && row == ExitOnlyRow ? Budget : Generous, pollInterval: TimeSpan.FromMilliseconds(10));
+            // Only the row that hangs on the engine stack (VPN off, exit-only host) must time out; it alone gets the short budget.
+            var mustTimeOut = !_vpnActive && row == ExitOnlyRow;
+            var pipeline = new PlaylistAttachPipeline<string>(null, null, mustTimeOut ? Budget : Generous, pollInterval: TimeSpan.FromMilliseconds(10));
 
             await _lock.WaitAsync();
             try

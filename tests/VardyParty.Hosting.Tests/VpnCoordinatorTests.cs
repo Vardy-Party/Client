@@ -2475,7 +2475,7 @@ public sealed class VpnCoordinatorTests
 
         // Act
         var monitor = ctx.Sut.MonitorTunnelStagesAsync(stop.Token);
-        await WaitForAsync(() => ctx.Sut.PhaseStatus.Phase == VpnPhase.VerifyingTraffic, TimeSpan.FromSeconds(10));
+        await WaitForAsync(() => ctx.Sut.PhaseStatus.Phase == VpnPhase.VerifyingTraffic, DefaultCap);
         await stop.CancelAsync();
         await monitor;
 
@@ -2559,9 +2559,9 @@ public sealed class VpnCoordinatorTests
 
         // Act
         ctx.Sut.OnTunnelStageReached(VpnPhase.HandshakeInitiated);
-        await WaitForAsync(() => { lock (reported) return reported.Any(r => r.Phase == VpnPhase.HandshakeInitiated); }, TimeSpan.FromSeconds(5));
+        await WaitForAsync(() => { lock (reported) return reported.Any(r => r.Phase == VpnPhase.HandshakeInitiated); }, DefaultCap);
         ctx.Sut.MarkRouteVerified();
-        await WaitForAsync(() => { lock (reported) return reported.Any(r => r.Phase == VpnPhase.Connected); }, TimeSpan.FromSeconds(5));
+        await WaitForAsync(() => { lock (reported) return reported.Any(r => r.Phase == VpnPhase.Connected); }, DefaultCap);
 
         // Assert
         lock (reported)
@@ -3243,7 +3243,7 @@ public sealed class VpnCoordinatorTests
         // alone is announced earlier, so waiting on it only would read the status mid-restart.
         await WaitForAsync(
             () => Volatile.Read(ref starts) >= 2 && sut.Status == "VPN is on (this device).",
-            TimeSpan.FromSeconds(30));
+            DefaultCap);
 
         // Assert — the coordinator restarted the dead tunnel program.
         Assert.Equal(2, starts);
@@ -3385,7 +3385,7 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await sut.RefreshAsync();
-        await WaitForAsync(() => sut.Status.Contains("self-test failed at exit.ready", StringComparison.Ordinal), TimeSpan.FromSeconds(3));
+        await WaitForAsync(() => sut.Status.Contains("self-test failed at exit.ready", StringComparison.Ordinal), DefaultCap);
 
         // Assert
         Assert.Contains("self-test failed at exit.ready", sut.Status, StringComparison.Ordinal);
@@ -3449,7 +3449,7 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await sut.SupplyProfileAsync(conf);
-        await WaitForAsync(() => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal), TimeSpan.FromSeconds(3));
+        await WaitForAsync(() => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal), DefaultCap);
 
         // Assert
         Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
@@ -3498,7 +3498,7 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await sut.SupplyProfileAsync(conf);
-        await WaitForAsync(() => sut.Status.Contains("self-test failed at conf.local", StringComparison.Ordinal), TimeSpan.FromSeconds(3));
+        await WaitForAsync(() => sut.Status.Contains("self-test failed at conf.local", StringComparison.Ordinal), DefaultCap);
 
         // Assert
         Assert.Contains("self-test failed at conf.local", sut.Status, StringComparison.Ordinal);
@@ -3616,10 +3616,10 @@ public sealed class VpnCoordinatorTests
         await WaitForAsync(
             () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal)
                 || sut.Status.Contains("VPN CONNECT failed", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         await WaitForAsync(
             () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
 
         // Healthy directory poll must not paint "Exit is Blue Heron" over the fault.
@@ -3753,10 +3753,10 @@ public sealed class VpnCoordinatorTests
         await FailDialsAsync(transport, 1);
 
         // Assert
-        await WaitForAsync(() => sut.ConnectionState == VpnConnectionState.Reconnecting, TimeSpan.FromSeconds(3));
+        await WaitForAsync(() => sut.ConnectionState == VpnConnectionState.Reconnecting, DefaultCap);
         await WaitForAsync(
             () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         sut.Dispose();
     }
 
@@ -3813,7 +3813,7 @@ public sealed class VpnCoordinatorTests
         // the assertions see its (lack of) effect.
         await WaitForAsync(
             () => directory.Invocations.Any(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync)),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         await Task.Delay(100);
     }
 
@@ -4082,7 +4082,7 @@ public sealed class VpnCoordinatorTests
         await sut.RunDiagnosticsAsync();
         await WaitForAsync(
             () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         await sut.RefreshAsync();
 
         // Assert — CONNECT/proxy path failure keeps Reconnecting + held status.
@@ -4149,7 +4149,7 @@ public sealed class VpnCoordinatorTests
         await sut.RunDiagnosticsAsync();
         await WaitForAsync(
             () => sut.Status.Contains("egress via VPN is OK", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         await sut.RefreshAsync();
 
         // Assert — OK diagnostic yields to Exit poll; chip stays Connected; no throttle wording.
@@ -4208,7 +4208,7 @@ public sealed class VpnCoordinatorTests
         await WaitForAsync(
             () => sut.Status.Contains("VPN self-test", StringComparison.OrdinalIgnoreCase)
                 || sut.Status.Contains("203.0.113.9", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
 
         // Assert
         directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
@@ -4291,7 +4291,7 @@ public sealed class VpnCoordinatorTests
         await sut.SupplyProfileAsync(conf);
         await WaitForAsync(
             () => sut.Status.Contains("local-service reports", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
 
         // Assert
         Assert.True(sut.Enabled);
@@ -4334,7 +4334,7 @@ public sealed class VpnCoordinatorTests
         await FailDialsAsync(ctx.Transport, 1);
 
         // Assert
-        await WaitForAsync(() => ctx.Sut.ConnectionState == VpnConnectionState.Reconnecting, TimeSpan.FromSeconds(3));
+        await WaitForAsync(() => ctx.Sut.ConnectionState == VpnConnectionState.Reconnecting, DefaultCap);
         ctx.Sut.Dispose();
     }
 
@@ -4358,7 +4358,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         await WaitForAsync(
             () => sut.Status == "VPN exit is in use by Good Eel and is not responding.",
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         lock (logger.Warnings)
         {
             Assert.Contains(logger.Warnings, w => w.Contains("did not finish within 25s", StringComparison.Ordinal));
@@ -4386,7 +4386,7 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.RunDiagnosticsAsync();
         time.Advance(VpnCoordinator.SelfTestBudget);
-        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", TimeSpan.FromSeconds(3));
+        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", DefaultCap);
         await sut.RefreshAsync();
         var duringHold = sut.Status;
         time.Advance(VpnCoordinator.DiagnosticResultHold);
@@ -4435,11 +4435,11 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await sut.RunDiagnosticsAsync();
-        await WaitForAsync(() => sut.Status == "Running VPN diagnostics…", TimeSpan.FromSeconds(3));
+        await WaitForAsync(() => sut.Status == "Running VPN diagnostics…", DefaultCap);
         time.Advance(VpnCoordinator.SelfTestBudget);
         await WaitForAsync(
             () => sut.Status.Contains("203.0.113.50", StringComparison.Ordinal),
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
 
         // Assert
         Assert.Equal(2, Volatile.Read(ref calls));
@@ -4466,7 +4466,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         await WaitForAsync(
             () => sut.Status == "VPN diagnostics did not get an answer from local-service.",
-            TimeSpan.FromSeconds(3));
+            DefaultCap);
         sut.Dispose();
     }
 
@@ -4837,13 +4837,12 @@ public sealed class VpnCoordinatorTests
             Task.FromResult<Stream>(new MemoryStream());
     }
 
-    private static readonly TimeSpan MinimumWait = TimeSpan.FromSeconds(30);
+    /// <summary>The cap for every wait on a condition that must become true. A pass returns the moment the condition holds; only a failing test waits this long.</summary>
+    private static readonly TimeSpan DefaultCap = TimeSpan.FromSeconds(30);
 
     private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout)
     {
-        // The timeout is only a cap on a condition that must become true; a loaded runner may need longer
-        // than the 3 to 10 seconds callers ask for, and a pass returns the moment the condition holds.
-        var deadline = DateTime.UtcNow + (timeout < MinimumWait ? MinimumWait : timeout);
+        var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
         {
             if (condition())
@@ -5230,6 +5229,7 @@ public sealed class VpnCoordinatorTests
         var log = new StateLog(sut);
 
         // Act
+        log.Mark(); // anything announced before this belongs to the supply work, not to the crash
         tunnel.Raise(t => t.ExitedUnexpectedly += null);
         // The restart is finished once the tunnel has started again and the real route replaced the
         // fail-closed one. Only a dial that gets through after that may mark the route verified; an
@@ -5237,18 +5237,28 @@ public sealed class VpnCoordinatorTests
         // conditions with a generous cap, never on elapsed time.
         await WaitForAsync(
             () => Volatile.Read(ref starts) >= 2 && transport.CurrentDialer is TestOwnRoute.RefusingDialer,
-            TimeSpan.FromSeconds(30));
+            DefaultCap);
         await WaitForAsync(
             () =>
             {
                 sut.MarkRouteVerified(); // a dial got through once the route is back
                 return sut.ConnectionState == VpnConnectionState.Connected;
             },
-            TimeSpan.FromSeconds(30));
+            DefaultCap);
+
+        // The crash handler installs the fail-closed route, which announces Changed, before it sets the
+        // "reconnecting" status, so a listener can read a Changed announcement that still says Connected just
+        // ahead of Reconnecting (production ordering, tracked in #255 item 4). Only that one leading Connected
+        // directly followed by Reconnecting is tolerated; a Connected anywhere later, or Connected alone, fails.
+        var afterTheCrash = log.TransitionsSinceMark();
+        if (afterTheCrash is [VpnConnectionState.Connected, VpnConnectionState.Reconnecting, ..])
+        {
+            afterTheCrash = afterTheCrash.Skip(1).ToList();
+        }
 
         // Assert
         Assert.Equal(2, starts);
-        Assert.Equal([VpnConnectionState.Reconnecting, VpnConnectionState.Connected], log.TransitionsFromTheStart());
+        Assert.Equal([VpnConnectionState.Reconnecting, VpnConnectionState.Connected], afterTheCrash);
         // Traffic is blocked as soon as the crash is seen. Once the restart installs the
         // real route the chip still reads reconnecting (verifying traffic) until a dial
         // proves it, so only the first reconnecting notifications must be blocked.
@@ -5597,11 +5607,10 @@ public sealed class VpnCoordinatorTests
         private readonly object _gate = new();
         private readonly List<VpnConnectionState> _seen = [];
 
-        private readonly VpnConnectionState _initial;
+        private int _mark;
 
         public StateLog(IVpnCoordinator coordinator)
         {
-            _initial = coordinator.ConnectionState;
             coordinator.Changed += () =>
             {
                 lock (_gate)
@@ -5611,14 +5620,34 @@ public sealed class VpnCoordinatorTests
             };
         }
 
-        /// <summary>
-        /// The states announced after the one the log started in. An announcement that repeats the starting
-        /// state (a late notification from the work that got it there) is not a transition.
-        /// </summary>
-        public IReadOnlyList<VpnConnectionState> TransitionsFromTheStart()
+        /// <summary>Notes the announcements so far; <see cref="TransitionsSinceMark"/> reports only what comes after.</summary>
+        public void Mark()
         {
-            var all = Transitions();
-            return all.Count > 0 && all[0] == _initial ? all.Skip(1).ToList() : all;
+            lock (_gate)
+            {
+                _mark = _seen.Count;
+            }
+        }
+
+        /// <summary>
+        /// The states announced after <see cref="Mark"/>, consecutive repeats collapsed. Nothing is dropped or
+        /// seeded: an announcement of the old state after the mark is part of the result.
+        /// </summary>
+        public IReadOnlyList<VpnConnectionState> TransitionsSinceMark()
+        {
+            lock (_gate)
+            {
+                var result = new List<VpnConnectionState>();
+                foreach (var state in _seen.Skip(_mark))
+                {
+                    if (result.Count == 0 || result[^1] != state)
+                    {
+                        result.Add(state);
+                    }
+                }
+
+                return result;
+            }
         }
 
         /// <summary>The states announced, with consecutive repeats collapsed.</summary>
