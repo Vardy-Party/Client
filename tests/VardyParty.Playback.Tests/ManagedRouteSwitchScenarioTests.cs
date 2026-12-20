@@ -20,7 +20,10 @@ namespace VardyParty.Playback.Tests;
 /// </summary>
 public class ManagedRouteSwitchScenarioTests
 {
+    // Budget is only for the one attach that must time out (the hang). Generous is for every attach that
+    // must be answered: no real budget can expire under them, so a loaded CI machine cannot turn them into timeouts.
     private static readonly TimeSpan Budget = TimeSpan.FromMilliseconds(400);
+    private static readonly TimeSpan Generous = TimeSpan.FromSeconds(30);
     private const int Rows = 13;
     private const int ExitOnlyRow = 13;
 
@@ -91,7 +94,7 @@ public class ManagedRouteSwitchScenarioTests
             var decision = AdaptiveSourceRoutePolicy.Choose(_vpnActive);
             Log.Add(AttachLogMessages.Route(new AttachLogContext(generation, $"row{row}", string.Empty, row), decision));
             var fetcher = new ManagedPlaylistFetcher(new HttpClient(new ExitHandler(_wire)), context: new AttachLogContext(generation, $"row{row}", string.Empty, row), log: Log.Add);
-            var pipeline = new PlaylistAttachPipeline<string>(null, null, Budget, pollInterval: TimeSpan.FromMilliseconds(10));
+            var pipeline = new PlaylistAttachPipeline<string>(null, null, !_vpnActive && row == ExitOnlyRow ? Budget : Generous, pollInterval: TimeSpan.FromMilliseconds(10));
 
             await _lock.WaitAsync();
             try

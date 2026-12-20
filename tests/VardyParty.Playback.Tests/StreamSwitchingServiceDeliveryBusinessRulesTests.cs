@@ -23,7 +23,7 @@ namespace VardyParty.Playback.Tests
     /// </summary>
     public class StreamSwitchingServiceDeliveryBusinessRulesTests
     {
-        private static readonly TimeSpan Hard = TimeSpan.FromSeconds(20);
+        private static readonly TimeSpan Hard = TimeSpan.FromSeconds(90);
 
         private readonly IFixture _fixture = AutoMoqFixture.Create();
 

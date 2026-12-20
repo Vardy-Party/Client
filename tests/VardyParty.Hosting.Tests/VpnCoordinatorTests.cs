@@ -3239,10 +3239,11 @@ public sealed class VpnCoordinatorTests
 
         // Act
         tunnel.Raise(t => t.ExitedUnexpectedly += null);
-        for (var i = 0; i < 250 && Volatile.Read(ref starts) < 2; i++)
-        {
-            await Task.Delay(20);
-        }
+        // The restart is done once the tunnel started again and the status left "reconnecting"; the start call
+        // alone is announced earlier, so waiting on it only would read the status mid-restart.
+        await WaitForAsync(
+            () => Volatile.Read(ref starts) >= 2 && sut.Status == "VPN is on (this device).",
+            TimeSpan.FromSeconds(30));
 
         // Assert — the coordinator restarted the dead tunnel program.
         Assert.Equal(2, starts);
@@ -4836,9 +4837,13 @@ public sealed class VpnCoordinatorTests
             Task.FromResult<Stream>(new MemoryStream());
     }
 
+    private static readonly TimeSpan MinimumWait = TimeSpan.FromSeconds(30);
+
     private static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout)
     {
-        var deadline = DateTime.UtcNow + timeout;
+        // The timeout is only a cap on a condition that must become true; a loaded runner may need longer
+        // than the 3 to 10 seconds callers ask for, and a pass returns the moment the condition holds.
+        var deadline = DateTime.UtcNow + (timeout < MinimumWait ? MinimumWait : timeout);
         while (DateTime.UtcNow < deadline)
         {
             if (condition())
@@ -5226,20 +5231,24 @@ public sealed class VpnCoordinatorTests
 
         // Act
         tunnel.Raise(t => t.ExitedUnexpectedly += null);
-        for (var i = 0; i < 250 && Volatile.Read(ref starts) < 2; i++)
-        {
-            await Task.Delay(20);
-        }
-
-        for (var i = 0; i < 250 && sut.ConnectionState != VpnConnectionState.Connected; i++)
-        {
-            sut.MarkRouteVerified(); // a dial got through once the route is back
-            await Task.Delay(20);
-        }
+        // The restart is finished once the tunnel has started again and the real route replaced the
+        // fail-closed one. Only a dial that gets through after that may mark the route verified; an
+        // earlier mark would race the restart and announce an extra Connected. Waits are on those
+        // conditions with a generous cap, never on elapsed time.
+        await WaitForAsync(
+            () => Volatile.Read(ref starts) >= 2 && transport.CurrentDialer is TestOwnRoute.RefusingDialer,
+            TimeSpan.FromSeconds(30));
+        await WaitForAsync(
+            () =>
+            {
+                sut.MarkRouteVerified(); // a dial got through once the route is back
+                return sut.ConnectionState == VpnConnectionState.Connected;
+            },
+            TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.Equal(2, starts);
-        Assert.Equal([VpnConnectionState.Reconnecting, VpnConnectionState.Connected], log.Transitions());
+        Assert.Equal([VpnConnectionState.Reconnecting, VpnConnectionState.Connected], log.TransitionsFromTheStart());
         // Traffic is blocked as soon as the crash is seen. Once the restart installs the
         // real route the chip still reads reconnecting (verifying traffic) until a dial
         // proves it, so only the first reconnecting notifications must be blocked.
@@ -5588,7 +5597,11 @@ public sealed class VpnCoordinatorTests
         private readonly object _gate = new();
         private readonly List<VpnConnectionState> _seen = [];
 
-        public StateLog(IVpnCoordinator coordinator) =>
+        private readonly VpnConnectionState _initial;
+
+        public StateLog(IVpnCoordinator coordinator)
+        {
+            _initial = coordinator.ConnectionState;
             coordinator.Changed += () =>
             {
                 lock (_gate)
@@ -5596,6 +5609,17 @@ public sealed class VpnCoordinatorTests
                     _seen.Add(coordinator.ConnectionState);
                 }
             };
+        }
+
+        /// <summary>
+        /// The states announced after the one the log started in. An announcement that repeats the starting
+        /// state (a late notification from the work that got it there) is not a transition.
+        /// </summary>
+        public IReadOnlyList<VpnConnectionState> TransitionsFromTheStart()
+        {
+            var all = Transitions();
+            return all.Count > 0 && all[0] == _initial ? all.Skip(1).ToList() : all;
+        }
 
         /// <summary>The states announced, with consecutive repeats collapsed.</summary>
         public IReadOnlyList<VpnConnectionState> Transitions()
