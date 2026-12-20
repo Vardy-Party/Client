@@ -1,0 +1,77 @@
+name: Update open PRs from main
+
+# After any push to main, merge main INTO every open, non-draft, same-repo PR
+# branch that is behind it (merge commit; never a rebase, never a force-push), so
+# PRs stay current without an agent session. Requested by Jon on Vardy-Party/Client#235
+# (AGENTS.md normally says "do not change CI unless asked").
+#
+# Design and the three rules it rests on: docs/VERSION_MANAGEMENT.md, "Open PRs follow main".
+#   1. Branches no longer bump Version.props, so siblings stop conflicting on it.
+#      A leftover old bump is the one conflict the script resolves (takes main's file).
+#   2. This job pushes with GITHUB_TOKEN, which starts no workflows. So it dispatches
+#      "CI - Build & Test" itself (workflow_dispatch IS allowed for GITHUB_TOKEN and is
+#      not held for approval). No PAT, no broader access than contents/actions write.
+#   3. Drafts, forks, automation PRs, up-to-date PRs and conflicting PRs are skipped
+#      and listed in the run summary. The run never fails because of them.
+#
+# The uopm-test/* push trigger is the e2e harness: a throwaway base branch with its own
+# PRs lets this file be exercised without touching main (BASE is the pushed branch).
+on:
+  push:
+    branches:
+      - main
+      - "uopm-test/*"
+  # Runs only the script tests (job below) when the merge scripts change.
+  pull_request:
+    paths:
+      - "scripts/merge-base-into-branch.sh"
+      - "scripts/update-open-prs-from-main.sh"
+      - "scripts/tests/merge-base-into-branch.test.sh"
+      - ".github/workflows/update-open-prs-from-main.yml"
+  workflow_dispatch:
+    inputs:
+      dispatch_ci:
+        description: "Start CI on each updated head"
+        type: boolean
+        default: true
+
+# Serialise: each run merges the CURRENT tip of the base, so a queued run after a
+# second merge is enough; never cancel one that is part-way through pushing.
+concurrency:
+  group: update-open-prs-from-main-${{ github.repository }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # push the merge commit to the PR branch
+  actions: write    # gh workflow run ci.yml (workflow_dispatch)
+  pull-requests: read
+
+jobs:
+  update:
+    name: Merge main into open PR branches
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Merge ${{ github.ref_name }} into open PR branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          DISPATCH_CI: ${{ github.event_name != 'workflow_dispatch' || inputs.dispatch_ci }}
+        run: bash scripts/update-open-prs-from-main.sh
+
+  # Unit and business-rule tests for the merge script (throwaway git repositories).
+  # Runs on pull requests that touch the scripts, and on manual dispatch.
+  script-tests:
+    name: Merge script tests
+    if: ${{ github.event_name != 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/tests/merge-base-into-branch.test.sh
