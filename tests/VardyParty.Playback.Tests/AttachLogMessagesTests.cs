@@ -223,11 +223,11 @@ public class AttachLogMessagesTests
 
     // ---------- the pipeline's own lines, captured ----------
 
-    private static (List<(AttachLogLevel Level, string Message)> Lines, PlaylistAttachPipeline<string> Pipeline) Pipeline(
+    private static (LogLines Lines, PlaylistAttachPipeline<string> Pipeline) Pipeline(
         TimeSpan budget,
         Func<Uri, IEnumerable<Cookie>?>? jar = null)
     {
-        var lines = new List<(AttachLogLevel, string)>();
+        var lines = new LogLines();
         var store = new NullStore();
         var pipeline = new PlaylistAttachPipeline<string>(
             store,
@@ -237,6 +237,27 @@ public class AttachLogMessagesTests
             pollInterval: TimeSpan.FromMilliseconds(10),
             context: Context);
         return (lines, pipeline);
+    }
+
+    /// <summary>The pipeline logs from its worker thread as well as the caller's, so reads see a snapshot taken under the lock.</summary>
+    private sealed class LogLines : IEnumerable<(AttachLogLevel Level, string Message)>
+    {
+        private readonly object _gate = new();
+        private readonly List<(AttachLogLevel Level, string Message)> _items = [];
+
+        public void Add((AttachLogLevel Level, string Message) line)
+        {
+            lock (_gate)
+                _items.Add(line);
+        }
+
+        public IEnumerator<(AttachLogLevel Level, string Message)> GetEnumerator()
+        {
+            lock (_gate)
+                return _items.ToList().GetEnumerator();
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     private sealed class NullStore : IPlaylistCookieStore
