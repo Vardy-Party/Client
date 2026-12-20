@@ -168,9 +168,10 @@ namespace VardyParty.Platforms.Windows
             {
                 lock (gamesLock)
                 {
-                    return latestGamesByLeague == null
+                    var live = latestGamesByLeague == null
                         ? new List<Game>()
                         : latestGamesByLeague.Values.SelectMany(v => v).ToList();
+                    return ScoresTickerGames.ForTicker(live, _host._enrichedGames);
                 }
             }
 
