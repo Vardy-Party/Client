@@ -1,0 +1,2 @@
+// throwaway
+class Z{}
