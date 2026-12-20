@@ -22,6 +22,28 @@ public class StreamResolutionOutcomeUxTests
     }
 
     [Fact]
+    public void Plan_PlayerUnavailable_ShowsThePlayersOwnMessage()
+    {
+        var plan = StreamResolutionOutcomeUx.Plan(new StreamResolutionOutcome
+        {
+            PlayerUnavailable = true,
+            PlaybackResult = PlaybackResult.PlayerUnavailable("libvlc did not finish starting within 120s"),
+        });
+
+        Assert.True(plan.ClearSelection);
+        Assert.Contains("libvlc did not finish starting", plan.ErrorMessage);
+    }
+
+    [Fact]
+    public void Plan_PlayerUnavailableWithoutAMessage_FallsBackToTheGenericBanner()
+    {
+        var plan = StreamResolutionOutcomeUx.Plan(new StreamResolutionOutcome { PlayerUnavailable = true });
+
+        Assert.True(plan.ClearSelection);
+        Assert.Equal(StreamResolutionOutcomeUx.PlayerUnavailableMessage, plan.ErrorMessage);
+    }
+
+    [Fact]
     public void Plan_NoWorkingStreams_ClearsSelectionAndSaysSo()
     {
         var plan = StreamResolutionOutcomeUx.Plan(new StreamResolutionOutcome { NoWorkingStreams = true });

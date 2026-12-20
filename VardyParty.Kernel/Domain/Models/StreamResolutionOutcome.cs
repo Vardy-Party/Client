@@ -26,6 +26,13 @@ public class StreamResolutionOutcome
     public bool VpnRefused { get; set; }
 
     /// <summary>
+    /// The video engine cannot run on this machine (<see cref="PlaybackResult.IsPlayerUnavailable"/>).
+    /// No row was reported or dropped and candidate testing was stopped; the viewer-facing text
+    /// is on <see cref="PlaybackResult"/>.
+    /// </summary>
+    public bool PlayerUnavailable { get; set; }
+
+    /// <summary>
     /// Set when a paired remote compute host was used and failed. The text
     /// already names the component, the reason, and the correlation id.
     /// </summary>

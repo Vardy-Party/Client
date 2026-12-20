@@ -374,6 +374,12 @@ public class StreamResolutionOrchestrator(
                     return false;
 
                 var playbackResult = await playbackTask;
+                if (playbackResult?.IsPlayerUnavailable == true)
+                {
+                    ApplyPlayerUnavailable(outcome, playbackResult);
+                    return true;
+                }
+
                 if (playbackResult?.ViewerLeft != true)
                     return false;
 
@@ -742,6 +748,10 @@ public class StreamResolutionOrchestrator(
             {
                 outcome.UserClosed = true;
             }
+            else if (playbackResult?.IsPlayerUnavailable == true)
+            {
+                ApplyPlayerUnavailable(outcome, playbackResult);
+            }
 
             _isResolving = false;
             PublishProgress();
@@ -784,6 +794,11 @@ public class StreamResolutionOrchestrator(
             {
                 outcome.UserClosed = true;
             }
+            else if (playbackResult?.IsPlayerUnavailable == true)
+            {
+                // The video engine cannot run: nothing was reported or dropped, testing stopped.
+                ApplyPlayerUnavailable(outcome, playbackResult);
+            }
             else if (playbackResult is { Success: false, IsLocalServiceUnavailable: true })
             {
                 // The local service gave no verdict on the fresh /play even after
@@ -807,7 +822,7 @@ public class StreamResolutionOrchestrator(
             }
         }
 
-        if (_healthyStreamCount == 0)
+        if (_healthyStreamCount == 0 && !outcome.PlayerUnavailable)
         {
             var remoteError = localLanPlayService?.LastRemoteComputeError;
             if (!string.IsNullOrWhiteSpace(remoteError))
@@ -863,13 +878,27 @@ public class StreamResolutionOrchestrator(
 
     /// <summary>
     /// Stops candidate testing the moment the viewer leaves the player (user close or the player window
-    /// going away). Returns the continuation so callers and tests can await it deterministically.
+    /// going away) or the video player turns out to be unavailable. Returns the continuation so callers and tests can await it deterministically.
     /// </summary>
+    internal const string PlayerUnavailableStatus = "Video player unavailable";
+
+    /// <summary>
+    /// The player result says the engine itself cannot run: end the session with a clear message.
+    /// </summary>
+    private void ApplyPlayerUnavailable(StreamResolutionOutcome outcome, PlaybackResult playbackResult)
+    {
+        outcome.PlaybackResult = playbackResult;
+        outcome.PlayerUnavailable = true;
+        _status = PlayerUnavailableStatus;
+        _isResolving = false;
+        PublishProgress();
+    }
+
     internal static Task CancelEnumerationWhenViewerLeaves(Task<PlaybackResult?> playbackTask, CancellationTokenSource enumerationCts) =>
         playbackTask.ContinueWith(
             t =>
             {
-                if (t.Status != TaskStatus.RanToCompletion || t.Result?.ViewerLeft != true) return;
+                if (t.Status != TaskStatus.RanToCompletion || t.Result is not { } r || (!r.ViewerLeft && !r.IsPlayerUnavailable)) return;
                 try { enumerationCts.Cancel(); }
                 catch (ObjectDisposedException) { }
             },
@@ -1059,7 +1088,7 @@ public class StreamResolutionOrchestrator(
         // If we used a cached URL and it failed immediately, the token may have been
         // invalidated. Re-resolve fresh and retry this same stream once.
         if (usedCachedUrl && result != null && !result.Success &&
-            !result.ViewerLeft && !result.IsLocalServiceUnavailable)
+            !result.ViewerLeft && !result.IsLocalServiceUnavailable && !result.IsPlayerUnavailable)
         {
             logger.LogInformation("[StreamResolution] Cached URL failed for {Channel} — retrying with fresh M3U8", enrichedStream.Stream.Channel);
             string? freshUrl;
@@ -1463,6 +1492,16 @@ public class StreamResolutionOrchestrator(
                 .ConfigureAwait(false);
             if (result is null || result.Success || result.ViewerLeft || cancellationToken.IsCancellationRequested)
                 return result;
+
+            if (result.IsPlayerUnavailable)
+            {
+                // The engine, not the stream, failed: no report, nothing removed, no retry, and
+                // onPoolEmpty is NOT called, so a later healthy row cannot restart playback.
+                logger.LogError(
+                    "[StreamResolution] Playback stopped - the video player is unavailable: {Message}",
+                    result.Message);
+                return result;
+            }
 
             if (result.IsLocalServiceUnavailable)
             {

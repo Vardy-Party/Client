@@ -40,6 +40,13 @@ public static class PlaybackCloseReasons
     /// </summary>
     public const string CdnUnreachable = CdnReachabilityPolicy.RecheckingMessage;
 
+    /// <summary>
+    /// The video engine itself cannot run on this machine (Linux: libvlc missing or its
+    /// initialisation never finished). Says nothing about any stream: the orchestrator must not
+    /// report or drop rows, retry, or keep testing candidates, and the viewer must be told.
+    /// </summary>
+    public const string PlayerUnavailable = "Video player unavailable";
+
     /// <summary>The reason an Android player activity reports from OnDestroy.</summary>
     /// <param name="isChangingConfigurations">Activity.IsChangingConfigurations: a recreate, not a departure.</param>
     public static string ForDestroy(bool isChangingConfigurations) => isChangingConfigurations ? PlayerRecreated : PlayerClosed;
@@ -86,11 +93,26 @@ public class PlaybackResult
     public bool IsCdnUnreachable =>
         (Message ?? string.Empty).Contains(PlaybackCloseReasons.CdnUnreachable, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The video engine cannot run at all (see <see cref="PlaybackCloseReasons.PlayerUnavailable"/>).
+    /// A fresh M3U8, another row or another attempt cannot help: stop and tell the viewer.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsPlayerUnavailable =>
+        (Message ?? string.Empty).Contains(PlaybackCloseReasons.PlayerUnavailable, StringComparison.OrdinalIgnoreCase);
+
     public static PlaybackResult Completed(string message, bool recoverable = false) => new()
     {
         Success = false,
         Message = message,
         IsRecoverable = recoverable
+    };
+
+    public static PlaybackResult PlayerUnavailable(string detail) => new()
+    {
+        Success = false,
+        Message = $"{PlaybackCloseReasons.PlayerUnavailable}: {detail}",
+        IsRecoverable = false
     };
 
     public static PlaybackResult SuccessResult(string message) => new()
