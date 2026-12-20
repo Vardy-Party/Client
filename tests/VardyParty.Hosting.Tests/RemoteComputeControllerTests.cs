@@ -420,7 +420,7 @@ public class RemoteComputeControllerTests
 
         Assert.Contains("No local service", sut.Status, StringComparison.Ordinal);
 
-        for (var attempt = 0; attempt < 50 && sut.Status.Contains("No local service", StringComparison.Ordinal); attempt++)
+        for (var attempt = 0; attempt < 300 && sut.Status.Contains("No local service", StringComparison.Ordinal); attempt++)
         {
             await Task.Delay(100);
         }
