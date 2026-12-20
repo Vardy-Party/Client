@@ -401,7 +401,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal Action? DiagnosticsRunEnding { get; set; }
 
-    /// <summary>Matches LocalService owner-gone grace before reclaiming a dead claim.</summary>
+    /// <summary>
+    /// Matches LocalService owner-gone grace before reclaiming a dead claim. The grace is for an unclean loss
+    /// (crash, network drop): a clean close releases the claim at once (<see cref="CloseReleaseBudget"/>). The
+    /// clock starts when this device first sees an unready claim, so a switch-on waits at most this long plus
+    /// one poll (5 s), and a claim the service releases sooner is taken at the very next poll.
+    /// </summary>
     public static readonly TimeSpan StaleClaimGrace = TimeSpan.FromSeconds(30);
 
     /// <summary>
@@ -859,6 +864,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         _transport?.Clear();
+        ReleaseOwnClaimOnClose();
         try
         {
             _tunnel.StopAsync().GetAwaiter().GetResult();
@@ -920,6 +926,43 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
 
 
+
+    /// <summary>
+    /// Longest a clean close waits for LocalService to confirm the release. A close must never hang on an
+    /// unreachable service; the service's owner-gone grace still frees the claim if this does not get through.
+    /// </summary>
+    internal static readonly TimeSpan CloseReleaseBudget = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// A clean close by the exit owner releases its claim at once with its token, so adopters are not left
+    /// waiting out the service's owner-gone grace (reserved for an unclean loss: crash, network drop).
+    /// </summary>
+    private void ReleaseOwnClaimOnClose()
+    {
+        var token = _weAreExit ? _tunnelToken : null;
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return;
+        }
+
+        try
+        {
+            using var budget = new CancellationTokenSource(CloseReleaseBudget);
+            var done = Task.Run(() => _directory.DisableOwnClaimAsync(token, budget.Token)).Wait(CloseReleaseBudget + TimeSpan.FromSeconds(1));
+            _logger.LogInformation(
+                done
+                    ? "VPN claim released on local-service: this device is closing"
+                    : "VPN claim release on close timed out; the local-service owner-gone grace applies");
+        }
+        catch (Exception ex) when (ex is AggregateException or InvalidOperationException or IOException or HttpRequestException
+            or WebSocketException or OperationCanceledException)
+        {
+            _logger.LogInformation(ex, "VPN claim release on close did not reach the local-service; its owner-gone grace applies");
+        }
+    }
+
+    internal static string WaitingForExitStatus =>
+        "VPN is on. Waiting for the exit (up to " + (int)StaleClaimGrace.TotalSeconds + " s); traffic is blocked.";
 
     internal void NoteStaleClaim()
     {

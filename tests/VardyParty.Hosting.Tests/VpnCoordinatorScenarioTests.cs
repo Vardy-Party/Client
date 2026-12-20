@@ -72,6 +72,9 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Exception? DisableFailure { get; set; }
 
+        /// <summary>A release that never answers (LocalService reachable but stuck); it ends only when cancelled.</summary>
+        public bool DisableHangs { get; set; }
+
         public Exception? GetFailure { get; set; }
 
         /// <summary>Directory reads after this many succeed no more (a hiccup after the first probe).</summary>
@@ -179,6 +182,11 @@ public sealed class VpnCoordinatorScenarioTests
         public Task DisableAsync(CancellationToken cancellationToken, bool takeover = false)
         {
             Disables++;
+            if (DisableHangs)
+            {
+                return Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
             if (DisableFailure is { } disableFailure)
             {
                 throw disableFailure;
@@ -1783,5 +1791,155 @@ public sealed class VpnCoordinatorScenarioTests
         // Assert
         rig.Tunnel.Verify(t => t.StopAsync(), Times.AtLeastOnce);
         rig.Exit.Verify(e => e.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task Dispose_WhenThisDeviceIsTheAttachedExit_ReleasesTheClaimAtOnce()
+    {
+        // Arrange
+        var rig = new Rig(_fixture);
+        await rig.Sut.SupplyProfileAsync(Conf());
+        var claimedBefore = rig.Service.Current is { Enabled: true };
+
+        // Act
+        rig.Dispose();
+
+        // Assert
+        Assert.True(claimedBefore);
+        Assert.Equal(1, rig.Service.Disables);
+        Assert.False(rig.Service.Current!.Enabled);
+        rig.Tunnel.Verify(t => t.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task Dispose_WhenThisDeviceOnlyAdoptsAnotherDevicesExit_LeavesThatClaimAlone()
+    {
+        // Arrange
+        var rig = new Rig(_fixture, canSupply: false);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Act
+        rig.Dispose();
+
+        // Assert
+        Assert.Equal(0, rig.Service.Disables);
+        Assert.True(rig.Service.Current!.Enabled);
+    }
+
+    [Fact]
+    public async Task Dispose_WhenTheReleaseCannotReachTheService_StillStopsTheTunnel()
+    {
+        // Arrange
+        var rig = new Rig(_fixture);
+        await rig.Sut.SupplyProfileAsync(Conf());
+        rig.Service.DisableFailure = new HttpRequestException("connection refused");
+
+        // Act
+        var closing = Record.Exception(rig.Dispose);
+
+        // Assert
+        Assert.Null(closing);
+        Assert.Equal(1, rig.Service.Disables);
+        rig.Tunnel.Verify(t => t.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task Dispose_WhenTheServiceNeverAnswersTheRelease_GivesUpWithinTheBudgetAndStillStopsTheTunnel()
+    {
+        // Arrange
+        var rig = new Rig(_fixture);
+        await rig.Sut.SupplyProfileAsync(Conf());
+        rig.Service.DisableHangs = true;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        // Act
+        rig.Dispose();
+        started.Stop();
+
+        // Assert
+        Assert.True(started.Elapsed < VpnCoordinator.CloseReleaseBudget + TimeSpan.FromSeconds(4), started.Elapsed.ToString());
+        rig.Tunnel.Verify(t => t.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task OwnerCloses_AnotherDeviceSeesTheClaimGoneAtItsNextPollWithoutAnyGrace()
+    {
+        // Arrange
+        var service = new FakeLocalService();
+        var owner = new Rig(_fixture, service: service);
+        await owner.Sut.SupplyProfileAsync(Conf());
+        using var adopter = new Rig(_fixture, canSupply: false, service: service);
+        await adopter.Sut.SetEnabledAsync(true);
+
+        // Act
+        owner.Dispose();
+        await adopter.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(service.Current!.Enabled);
+        Assert.Equal(0, adopter.Time.GetUtcNow().Subtract(new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero)).Ticks);
+        Assert.DoesNotContain("no exit", adopter.Sut.Status, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SwitchOn_WhileAnotherClaimIsNotReady_ShowsAPlainWaitWithoutTheExitIdentityAndTakesOverAtTheGrace()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture);
+        rig.Service.Current = OtherDeviceExit() with { ExitReady = false, TunnelToken = null };
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        var waitingStatus = rig.Sut.Status;
+        var enablesWhileWaiting = rig.Service.Enables;
+        rig.Time.Advance(VpnCoordinator.StaleClaimGrace - TimeSpan.FromSeconds(1));
+        await rig.Sut.RefreshAsync();
+        var enablesJustBeforeGrace = rig.Service.Enables;
+        rig.Time.Advance(TimeSpan.FromSeconds(2));
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(VpnCoordinator.WaitingForExitStatus, waitingStatus);
+        Assert.DoesNotContain("Red Kite", waitingStatus, StringComparison.Ordinal);
+        Assert.Equal(0, enablesWhileWaiting);
+        Assert.Equal(0, enablesJustBeforeGrace);
+        Assert.Equal(1, rig.Service.TakeoverEnables);
+    }
+
+    [Fact]
+    public async Task SwitchOn_WhileAnotherClaimIsNotReady_AndTheServiceReleasesItFirst_TakesTheExitAtTheNextPollNotAtTheClientsOwnGrace()
+    {
+        // Arrange — the service already waited part of its own grace: this device's clock must not add a second full one.
+        using var rig = new Rig(_fixture);
+        rig.Service.Current = OtherDeviceExit() with { ExitReady = false, TunnelToken = null };
+        await rig.Sut.SupplyProfileAsync(Conf());
+        rig.Time.Advance(TimeSpan.FromSeconds(10));
+
+        // Act
+        rig.Service.Current = WithProfile();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(1, rig.Service.Enables);
+        Assert.Equal(0, rig.Service.TakeoverEnables);
+        Assert.True(rig.Service.Current!.Enabled);
+    }
+
+    [Fact]
+    public async Task SwitchOn_WhileAnotherClaimIsReadyAndLive_IsRespectedAndNeverTakenOverEvenPastTheGrace()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, canSupply: false);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Act
+        rig.Time.Advance(VpnCoordinator.StaleClaimGrace * 3);
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(0, rig.Service.Enables);
+        Assert.Equal(0, rig.Service.Disables);
     }
 }
