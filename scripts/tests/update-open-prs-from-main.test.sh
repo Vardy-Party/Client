@@ -60,11 +60,23 @@ mkbranch flaky src/Flaky.cs x               # first push refused, retry succeeds
 mkbranch dispatchfails src/Df.cs x
 mkbranch current docs/current.md x
 mkbranch noproduct scripts/only.sh x         # not in ci.yml paths: no dispatch
-mkbranch wfonly .github/workflows/cd.yml x       # workflow yml only: carved out of **/*.yml
-mkbranch scriptcs scripts/gen/Helper.cs x         # C# under scripts/: carved out of **/*.cs
-mkbranch ciyml .github/workflows/ci.yml x         # ci.yml itself still runs CI
-mkbranch wfmixed src/Mixed.cs x                   # workflow + product file: runs CI
-mkdir -p .github/workflows; echo y > .github/workflows/cd.yml; git add -A; git commit --quiet -m "also a workflow"; git push --quiet origin HEAD:refs/heads/wfmixed
+# Build-affecting workflows/scripts keep triggering CI; housekeeping ones do not.
+# KEEP IN STEP WITH ci.yml `paths` (the drift guard below fails if they diverge).
+RUN_FILES=(.github/workflows/ci.yml .github/workflows/cd.yml .github/workflows/release.yml
+  .github/workflows/increment-build-version.yml .github/workflows/bump-display-version.yml
+  scripts/merge-appsettings-secrets.sh scripts/install-msix.ps1
+  scripts/sync-application-version.sh scripts/dispatch-cd-for-release.sh)
+SKIP_FILES=(.github/workflows/update-open-prs-from-main.yml .github/workflows/bump-version-on-pr.yml
+  .github/workflows/auto-increment-build-version.yml scripts/update-open-prs-from-main.sh
+  scripts/merge-base-into-branch.sh scripts/tests/example.test.sh scripts/gen/Helper.cs
+  scripts/launch-linux-app.sh)
+n=13; declare -A RUN_ROW SKIP_ROW
+for fl in "${RUN_FILES[@]}"; do n=$((n+1)); RUN_ROW["${fl}"]=${n}; mkbranch "run${n}" "${fl}" x; done
+for fl in "${SKIP_FILES[@]}"; do n=$((n+1)); SKIP_ROW["${fl}"]=${n}; mkbranch "skip${n}" "${fl}" x; done
+n=$((n+1)); MIXED_ROW=${n}
+git checkout --quiet -B mixed origin/main; mkdir -p .github/workflows src
+echo x > .github/workflows/update-open-prs-from-main.yml; echo x > src/Mixed.cs
+git add -A; git commit --quiet -m "workflow plus product"; git push --quiet origin HEAD:refs/heads/mixed
 
 # main moves: touches a.txt (conflict) and b.txt
 git checkout --quiet -B main origin/main
@@ -95,11 +107,10 @@ printf '%s\t%s\t%s\t%s\t%s\n' \
   10 flaky false o/r User \
   11 dispatchfails false o/r User \
   12 current false o/r User \
-  13 noproduct false o/r User \
-  14 wfonly false o/r User \
-  15 scriptcs false o/r User \
-  16 ciyml false o/r User \
-  17 wfmixed false o/r User > "${STUB_PRS}"
+  13 noproduct false o/r User > "${STUB_PRS}"
+for fl in "${RUN_FILES[@]}"; do printf '%s\t%s\t%s\t%s\t%s\n' "${RUN_ROW[${fl}]}" "run${RUN_ROW[${fl}]}" false o/r User >> "${STUB_PRS}"; done
+for fl in "${SKIP_FILES[@]}"; do printf '%s\t%s\t%s\t%s\t%s\n' "${SKIP_ROW[${fl}]}" "skip${SKIP_ROW[${fl}]}" false o/r User >> "${STUB_PRS}"; done
+printf '%s\t%s\t%s\t%s\t%s\n' "${MIXED_ROW}" mixed false o/r User >> "${STUB_PRS}"
 
 git clone --quiet "${ORIGIN}" "${CI_CLONE}" 2>/dev/null
 cd "${CI_CLONE}" || exit 1
@@ -143,12 +154,31 @@ has 10 updated && contains_main flaky && pass "a push refused once succeeds on t
 has 11 updated && has 11 "dispatch failed" && pass "a failed CI dispatch is reported, PR still counted updated" || fail "dispatchfails: $(row 11)"
 has 12 "up to date" && pass "up-to-date PR is left alone" || fail "current: $(row 12)"
 has 13 updated && ! grep -q -- '--ref noproduct' "${STUB_LOG}" && pass "non-product head merged, no dispatch" || fail "noproduct: $(row 13)"
-has 14 updated && ! grep -q -- "--ref wfonly" "${STUB_LOG}" && pass "workflow yml only (not ci.yml): merged, no dispatch" || fail "wfonly: $(row 14)"
-has 15 updated && ! grep -q -- "--ref scriptcs" "${STUB_LOG}" && pass ".cs under scripts/ only: merged, no dispatch" || fail "scriptcs: $(row 15)"
-has 16 updated && grep -q -- "--ref ciyml$" "${STUB_LOG}" && pass "ci.yml itself: dispatched (a broken ci.yml must be validated)" || fail "ciyml: $(row 16)"
-has 17 updated && grep -q -- "--ref wfmixed$" "${STUB_LOG}" && pass "workflow change plus a product file: dispatched" || fail "wfmixed: $(row 17)"
+for fl in "${RUN_FILES[@]}"; do
+  r=${RUN_ROW[${fl}]}
+  has "${r}" updated && grep -q -- "--ref run${r}\$" "${STUB_LOG}" && pass "${fl}: build-affecting, CI dispatched" || fail "${fl}: $(row "${r}")"
+done
+for fl in "${SKIP_FILES[@]}"; do
+  r=${SKIP_ROW[${fl}]}
+  has "${r}" updated && ! grep -q -- "--ref skip${r}\$" "${STUB_LOG}" && pass "${fl}: housekeeping, merged without CI dispatch" || fail "${fl}: $(row "${r}")"
+done
+has "${MIXED_ROW}" updated && grep -q -- '--ref mixed$' "${STUB_LOG}" && pass "housekeeping workflow plus a product file: CI dispatched" || fail "mixed: $(row "${MIXED_ROW}")"
 
-grep -q 'updated: 10 · conflicts: 1 · merge failed: 0 · push rejected: 1 · skipped: 5' "${summary}" && pass "summary counts are right" || fail "counts: $(sed -n 3p "${summary}")"
+# Drift guard: every negation and re-include in ci.yml `paths` must appear in needs_ci
+# with the same file name (and the other way round for the explicit files).
+CIYML="$(cd "$(dirname "${SCRIPT}")/.." && pwd)/.github/workflows/ci.yml"
+needs_body="$(sed -n '/^needs_ci()/,/^}/p' "${SCRIPT}")"
+drift=""
+for fl in "${RUN_FILES[@]}"; do
+  grep -qF "      - \"${fl}\"" "${CIYML}" || drift+=" ci.yml-missing:${fl}"
+  grep -qF "${fl}" <<< "${needs_body}" || drift+=" needs_ci-missing:${fl}"
+done
+for neg in '!.github/workflows/**' '!scripts/**'; do grep -qF "      - \"${neg}\"" "${CIYML}" || drift+=" ci.yml-missing:${neg}"; done
+listed="$(sed -n '/^  pull_request:/,/^  merge_group:/p' "${CIYML}" | grep -oE '"(\.github/workflows|scripts)/[^*"]+"' | tr -d '"' | sort -u)"
+for fl in ${listed}; do printf '%s\n' "${RUN_FILES[@]}" | grep -qxF "${fl}" || drift+=" test-list-missing:${fl}"; done
+[[ -z "${drift}" ]] && pass "needs_ci, ci.yml paths and the test list agree" || fail "drift:${drift}"
+
+grep -q "updated: $((6+${#RUN_FILES[@]}+${#SKIP_FILES[@]}+1)) · conflicts: 1 · merge failed: 0 · push rejected: 1 · skipped: 5" "${summary}" && pass "summary counts are right" || fail "counts: $(sed -n 3p "${summary}")"
 
 
 # --- unit: escaping of author-controlled text ---------------------------------
