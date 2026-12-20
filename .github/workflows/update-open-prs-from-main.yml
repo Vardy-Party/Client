@@ -5,7 +5,7 @@ name: Update open PRs from main
 # PRs stay current without an agent session. Requested by Jon on Vardy-Party/Client#235
 # (AGENTS.md normally says "do not change CI unless asked").
 #
-# Design and the three rules it rests on: docs/VERSION_MANAGEMENT.md, "Open PRs follow main".
+# Design and the rules it rests on: docs/VERSION_MANAGEMENT.md, "Open PRs follow main".
 #   1. Branches no longer bump Version.props, so siblings stop conflicting on it.
 #      A leftover old bump is the one conflict the script resolves (takes main's file).
 #   2. This job pushes with GITHUB_TOKEN, which starts no workflows. So it dispatches
@@ -14,19 +14,20 @@ name: Update open PRs from main
 #   3. Drafts, forks, automation PRs, up-to-date PRs and conflicting PRs are skipped
 #      and listed in the run summary. The run never fails because of them.
 #
-# The uopm-test/* push trigger is the e2e harness: a throwaway base branch with its own
-# PRs lets this file be exercised without touching main (BASE is the pushed branch).
+# Limits (also in the docs): merges to main made with GITHUB_TOKEN (Bump Display
+# Version) do not start this workflow, and a PR opened while behind waits for the next
+# push to main. Run it by hand (Actions > Run workflow) to catch up.
 on:
   push:
     branches:
       - main
-      - "uopm-test/*"
   # Runs only the script tests (job below) when the merge scripts change.
   pull_request:
     paths:
       - "scripts/merge-base-into-branch.sh"
       - "scripts/update-open-prs-from-main.sh"
       - "scripts/tests/merge-base-into-branch.test.sh"
+      - "scripts/tests/update-open-prs-from-main.test.sh"
       - ".github/workflows/update-open-prs-from-main.yml"
   workflow_dispatch:
     inputs:
@@ -35,43 +36,51 @@ on:
         type: boolean
         default: true
 
-# Serialise: each run merges the CURRENT tip of the base, so a queued run after a
+# Serialise: each run merges the CURRENT tip of main, so a queued run after a
 # second merge is enough; never cancel one that is part-way through pushing.
 concurrency:
-  group: update-open-prs-from-main-${{ github.repository }}-${{ github.ref_name }}
+  group: update-open-prs-from-main-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write   # push the merge commit to the PR branch
-  actions: write    # gh workflow run ci.yml (workflow_dispatch)
-  pull-requests: read
+# Least privilege: nothing by default, each job asks for what it needs.
+permissions: {}
 
 jobs:
   update:
     name: Merge main into open PR branches
-    if: ${{ github.event_name != 'pull_request' }}
+    # Only ever main: a manual run from another ref must not touch other bases.
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write   # push the merge commit to the PR branch
+      actions: write    # gh workflow run ci.yml (workflow_dispatch)
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ github.token }}
 
-      - name: Merge ${{ github.ref_name }} into open PR branches
+      - name: Merge main into open PR branches
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.ref_name }}
+          BASE: main
           DISPATCH_CI: ${{ github.event_name != 'workflow_dispatch' || inputs.dispatch_ci }}
         run: bash scripts/update-open-prs-from-main.sh
 
-  # Unit and business-rule tests for the merge script (throwaway git repositories).
-  # Runs on pull requests that touch the scripts, and on manual dispatch.
+  # Unit and business-rule tests for both scripts (throwaway git repositories, stub gh).
+  # Read-only token: it executes scripts from the pull request branch.
   script-tests:
     name: Merge script tests
     if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: bash scripts/tests/merge-base-into-branch.test.sh
+      - run: bash scripts/tests/update-open-prs-from-main.test.sh

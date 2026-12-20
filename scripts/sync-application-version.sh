@@ -2,8 +2,10 @@
 # Allocate the next ApplicationVersion from origin/main, GitHub -bN releases,
 # and (in Actions) other open PRs. Optionally write Version.props (--write).
 #
-# GitHub.com cannot run a git hook on main. Bump on the feature branch instead
-# so the number lands in the already-reviewed PR.
+# RETIRED as a branch bump (Client#235): feature branches no longer edit
+# Version.props, because that conflicted every open PR after each merge. Nothing
+# calls this script now (the pre-commit hook and ApplicationVersion on PR are
+# retired); it is kept for manual use. Do not run --write on a feature branch.
 set -euo pipefail
 
 WRITE=0

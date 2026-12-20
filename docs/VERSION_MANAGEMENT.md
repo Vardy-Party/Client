@@ -67,11 +67,29 @@ Workflow: [`update-open-prs-from-main.yml`](../.github/workflows/update-open-prs
 (logic in `scripts/update-open-prs-from-main.sh` and `scripts/merge-base-into-branch.sh`,
 tests in `scripts/tests/`). After every push to `main` it merges `main` into each
 open, non-draft, same-repo PR branch that is behind (merge commit; never a rebase,
-never a force-push). Drafts, forks, bot or `ci:` PRs and PRs already up to date are
-skipped. A PR with a real conflict is left alone and listed in the run summary (and
-as a warning); the run does not fail. Run it by hand with Actions > Update open PRs
-from main. Agents: when it lists your PR as a conflict, merge `origin/main` into the
-branch yourself.
+never a force-push). Drafts, forks, bot-authored PRs (and the bot branches
+`ci/bump-display-version-*`, `ci/increment-application-version-*`) and PRs already up
+to date are skipped; a human PR titled `ci: ...` is updated like any other. A PR with
+a real conflict, or a merge that fails for another reason, is left alone and listed in
+the run summary (and as a warning); the run does not fail. A push refused because the
+branch moved meanwhile is retried once (re-fetch, merge again); never forced. Agents:
+when it lists your PR, merge `origin/main` into the branch yourself.
+
+### Limits (run it by hand to catch up)
+
+Run it with Actions > Update open PRs from main > Run workflow when any of these apply:
+
+- **Merges made with `GITHUB_TOKEN` start no workflows.** Bump Display Version
+  squash-merges its own PR that way, so this workflow does not run after a display
+  bump. Open PRs catch up on the next normal merge, or when you run it by hand.
+- **A PR opened while behind, or taken out of draft, waits** for the next push to
+  `main` (or a manual run).
+- **The dispatched CI can duplicate the PR's own run.** It is a `workflow_dispatch`
+  run, so it does not cancel with, and can overlap, the `pull_request` run that a
+  later push to the branch starts.
+- **Runner cost.** Each product-file PR it updates starts one full `CI - Build & Test`
+  (Windows, Android, Apple, Linux) per main merge, so cost scales with open PRs. Docs
+  and script-only heads are not dispatched.
 
 ### Why branches no longer bump `Version.props`
 
@@ -84,15 +102,18 @@ GitHub's Update Branch) fails on all of them. Now only `main` owns the number:
 - Display version bumps still rewrite `Version.props` on `main`; branches that do not
   touch the file merge that cleanly.
 - A branch opened before this change may still carry an old bump. When
-  `Version.props` is the only conflicting file, the update takes `main`'s copy and
-  drops the old bump. Any other conflict is left for a session.
+  `Version.props` is the only conflicting file **and** the branch's own change to it
+  is nothing but the `<ApplicationVersion>` line, the update takes `main`'s copy and
+  drops the old bump. A deliberate edit to anything else in the file (for example
+  `ApplicationDisplayVersion`), or any other conflict, is left for a session.
 
 ### CI and approval on an updated head
 
 The merge is pushed with `GITHUB_TOKEN`, which starts no workflows, so no
 `pull_request` run appears by itself. The job therefore runs
-`gh workflow run ci.yml --ref <branch>` for each updated head (skipped when the PR
-only changes `*.md` / `Version.props`, which `ci.yml` ignores too). A
+`gh workflow run ci.yml --ref <branch>` for each updated head, but only when the head
+changes a file in `ci.yml`'s `pull_request` `paths` list (`needs_ci` in the script
+mirrors that list; keep the two in step). A
 `workflow_dispatch` run is not held for approval, so Jon approves nothing for CI, and
 no PAT is used. What he still does: review the merge head (a new push dismisses stale
 approvals) and merge. The run shows on the PR as `CI - Build & Test` on the branch.

@@ -92,7 +92,7 @@ grep -q '<ApplicationVersion>105<' Version.props && pass "Version.props ends as 
 # --- business rule: Version.props plus another conflict is NOT auto-resolved
 w="$(new_repo mixed)"; cd "${w}" || exit 1
 commit_on feature a.txt mine
-echo "101" > /dev/null; props 101 > Version.props; git add -A; git commit --quiet -m "bump"; git push --quiet origin HEAD:refs/heads/feature
+props 101 > Version.props; git add -A; git commit --quiet -m "bump"; git push --quiet origin HEAD:refs/heads/feature
 git checkout --quiet -B main origin/main; echo theirs > a.txt; props 105 > Version.props; git add -A; git commit --quiet -m "main both"; git push --quiet origin HEAD:main
 git fetch --quiet origin
 run_script feature main
@@ -103,6 +103,52 @@ w="$(new_repo cleanprops)"; cd "${w}" || exit 1
 commit_on feature a.txt two; advance_main Version.props 105; git fetch --quiet origin
 run_script feature main
 [[ ${code} -eq 0 ]] && grep -q '<ApplicationVersion>105<' Version.props && pass "branch without a Version.props edit takes main's bump cleanly" || fail "clean props: exit ${code}: ${out}"
+
+# --- business rule: the Version.props resolve keeps merge shape and message -
+w="$(new_repo vpmerge)"; cd "${w}" || exit 1
+commit_on feature a.txt two; commit_on feature Version.props 101 origin/feature; advance_main Version.props 105; git fetch --quiet origin
+run_script feature main
+[[ "$(git rev-list --parents -n1 HEAD | wc -w)" -eq 3 ]] && pass "Version.props resolve still yields a two-parent merge commit" || fail "resolve: not a merge commit"
+[[ "$(git log -1 --format=%s)" == "Merge main into feature" ]] && pass "merge message is 'Merge main into <branch>'" || fail "message: $(git log -1 --format=%s)"
+
+# --- business rule: a deliberate display-version edit is NOT dropped --------
+w="$(new_repo displayver)"; cd "${w}" || exit 1
+# Arrange: branch changes ApplicationDisplayVersion (and the counter); main moves the counter
+git checkout --quiet -B feature origin/main
+printf '<Project><PropertyGroup><ApplicationVersion>101</ApplicationVersion><ApplicationDisplayVersion>9.9.9</ApplicationDisplayVersion></PropertyGroup></Project>\n' > Version.props
+git add -A; git commit --quiet -m "branch: display version"; git push --quiet origin HEAD:refs/heads/feature
+advance_main Version.props 105; git fetch --quiet origin
+run_script feature main
+[[ ${code} -eq 11 && "${out}" == "Version.props" ]] && pass "display-version edit stays a conflict and is listed" || fail "display: exit ${code}: ${out}"
+
+# --- unit: missing refs -----------------------------------------------------
+w="$(new_repo missing)"; cd "${w}" || exit 1
+run_script nosuchbranch main
+[[ ${code} -eq 2 ]] && pass "missing branch ref is exit 2" || fail "missing: exit ${code}: ${out}"
+run_script
+[[ ${code} -eq 2 ]] && pass "no arguments is exit 2" || fail "usage: exit ${code}"
+
+# --- unit: merge failure without conflicting paths --------------------------
+w="$(new_repo untracked)"; cd "${w}" || exit 1
+commit_on feature a.txt two; advance_main newfile.txt fromMain; git fetch --quiet origin
+git checkout --quiet --detach origin/feature; echo local > newfile.txt   # untracked, in main's way
+run_script feature main
+[[ ${code} -eq 12 ]] && pass "untracked file in the way is exit 12, not a conflict" || fail "untracked: exit ${code}: ${out}"
+[[ "${out}" == *newfile.txt* ]] && pass "exit 12 prints git's own message" || fail "message missing: ${out}"
+
+w="$(new_repo unrelated)"; cd "${w}" || exit 1
+git checkout --quiet --orphan other; git rm -rfq . ; echo x > z.txt; git add -A; git commit --quiet -m "orphan"; git push --quiet origin HEAD:refs/heads/feature
+git fetch --quiet origin
+run_script feature main
+[[ ${code} -eq 12 ]] && pass "unrelated histories is exit 12" || fail "unrelated: exit ${code}: ${out}"
+[[ -z "$(git status --porcelain)" ]] && pass "tree is clean after a failed merge" || fail "dirty after exit 12"
+
+# --- unit: MERGE_BASE_RESET cleans a dirty disposable clone ------------------
+w="$(new_repo reset)"; cd "${w}" || exit 1
+commit_on feature a.txt two; advance_main b.txt two; git fetch --quiet origin
+git checkout --quiet --detach origin/feature; echo junk > stray.txt; echo dirty >> a.txt
+out="$(MERGE_BASE_RESET=1 bash "${SCRIPT}" feature main 2>&1)"; code=$?
+[[ ${code} -eq 0 && ! -e stray.txt ]] && pass "MERGE_BASE_RESET=1 discards leftovers and merges" || fail "reset: exit ${code}: ${out}"
 
 echo
 if [[ ${failures} -eq 0 ]]; then echo "all passed"; exit 0; fi
