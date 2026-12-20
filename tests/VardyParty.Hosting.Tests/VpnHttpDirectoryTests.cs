@@ -1,6 +1,9 @@
 using System;
+using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -390,6 +393,73 @@ public sealed class VpnHttpDirectoryTests
         Assert.True(initially);
         Assert.False(off);
         Assert.True(connection.WantsVpn);
+    }
+
+    [Theory]
+    [InlineData("503")]
+    [InlineData("403")]
+    [InlineData("401-twice")]
+    [InlineData("not-json")]
+    [InlineData("not-signed-in")]
+    [InlineData("tls-refusal")]
+    [InlineData("pin-refusal")]
+    public async Task GetAsync_WhenTheServiceAnswersAndRefuses_IsNotMarkedUnreachable(string refusal)
+    {
+        // Arrange
+        var sut = NewSut(request => refusal switch
+        {
+            "503" => Task.FromResult(Reply(HttpStatusCode.ServiceUnavailable, "{\"error\":\"busy\"}")),
+            "403" => Task.FromResult(Reply(HttpStatusCode.Forbidden, "{\"error\":\"not running as its service account\"}")),
+            "401-twice" => Task.FromResult(Reply(HttpStatusCode.Unauthorized, "")),
+            "not-json" => Task.FromResult(Reply(HttpStatusCode.OK, "<html>sign in to the network</html>")),
+            "tls-refusal" => Task.FromException<HttpResponseMessage>(new HttpRequestException(HttpRequestError.SecureConnectionError, "tls")),
+            "pin-refusal" => Task.FromException<HttpResponseMessage>(new HttpRequestException("pin mismatch", new AuthenticationException("The remote certificate is invalid."))),
+            _ => Task.FromResult(Reply(HttpStatusCode.OK, "{}")),
+        });
+        if (refusal == "not-signed-in")
+        {
+            _fixture.GetMock<IAuthTokenProvider>()
+                .Setup(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+                .ReturnsAsync((string?)null);
+        }
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sut.GetAsync(CancellationToken.None));
+
+        // Assert — the service is there and answered: never "no local service".
+        Assert.NotNull(error);
+        Assert.False(VpnLocalServiceReachability.IsUnreachable(error!));
+        Assert.Equal(refusal == "401-twice", error is VpnAuthException);
+    }
+
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("reset")]
+    [InlineData("timeout")]
+    [InlineData("no-base-url")]
+    public async Task GetAsync_WhenNothingAnswers_IsMarkedUnreachable(string failure)
+    {
+        // Arrange
+        var sut = NewSut(request => failure switch
+        {
+            "refused" => Task.FromException<HttpResponseMessage>(new HttpRequestException(HttpRequestError.ConnectionError, "refused", new SocketException())),
+            "reset" => Task.FromException<HttpResponseMessage>(new IOException("reset", new SocketException())),
+            "timeout" => Task.FromException<HttpResponseMessage>(new TaskCanceledException("timed out")),
+            _ => Task.FromResult(Reply(HttpStatusCode.OK, "{}")),
+        });
+        if (failure == "no-base-url")
+        {
+            _fixture.GetMock<ILocalLanPlayService>()
+                .Setup(l => l.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync((string?)null);
+        }
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sut.GetAsync(CancellationToken.None));
+
+        // Assert
+        Assert.NotNull(error);
+        Assert.True(VpnLocalServiceReachability.IsUnreachable(error!));
     }
 
     private VpnHttpDirectory NewSut(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond)
