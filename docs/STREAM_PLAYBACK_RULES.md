@@ -219,6 +219,7 @@ Native players report through `StreamHealthIdentity.ResolvePlaybackReportIdentit
 9. **Buffering always raises** `BufferingStateChanged` into Core on every OS.
 10. **Retry the same stream before switching** (supersedes the "remove + advance" in rules 3 and 5 for a stream that has played). See [Same-stream recovery](#same-stream-recovery-and-infrastructure-failures-31-oct-2026).
 11. **An infrastructure failure is never a stream failure.** No endpoint, our own `/play` timeout, or a refused connection never marks a row Failed and never reports it. The row is `Deferred` and re-queued.
+11a. **A player-unavailable result is not a stream verdict.** When the video engine itself cannot run (`PlaybackResult.IsPlayerUnavailable`: Linux libvlc missing or never finished starting), no row is reported or dropped, the cached-URL "retry with a fresh M3U8" is skipped, nothing is retried or re-opened for later rows (`onPoolEmpty` is not called), candidate testing stops, and the viewer gets one message (`StreamResolutionOutcome.PlayerUnavailable`). Retrying cannot help and only burns CPU behind a Finding streams dialog that never closes (Client#252).
 12. **Report once.** `ReportFailed` / `ReportDeclined` run before the pool is cleared, so the report carries the stream that failed; the reporter drops duplicates.
 
 ### Slim OS adapter surface (target)

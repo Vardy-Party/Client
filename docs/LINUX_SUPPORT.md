@@ -124,6 +124,30 @@ LibVLC and SoundFlow (UI sounds) share Pulse/ALSA. Policy:
 
 Phase 3b code hardening is on the PR tip; **live WSL/Ubuntu acceptance still needs a machine with Pulse/WSLg**.
 
+### Snap: libvlc start-up and `plugins.dat`
+
+The snap stages the libvlc plugins with `stage-packages`, which does not run dpkg triggers, so
+the plugin cache (`plugins.dat`) that a normal VLC install gets from `libvlc-bin` is missing, and
+the squashfs is read-only so libvlc cannot write one. Without it the first `libvlc_new` of every
+run opens all ~375 plugins through the FUSE-mounted snap (`snapfuse` under WSL). Measured on an
+idle WSL2 Ubuntu 24.04 box: about 10 s cold, 2.7 s warm, 1.75 s with a cache. A busy box (VPN,
+stream probes) takes longer, and the old 15 s cut-off then disabled playback for the whole run
+(Vardy-Party/Client#252). What the Client does about it:
+
+- Shipping a `plugins.dat` in the snap (a `vlc-cache-gen` step in the `cd.yml` snap jobs) is a
+  separate, not yet validated proposal; the snap does not have one today. It is unproven on a built
+  snap (x64 or arm64), so it is not part of this change.
+- `LinuxVideoPlayerService` starts libvlc in the background at app start (`WarmUp`) and waits for
+  a slow start (hard cap 120 s) instead of abandoning it at 15 s. If it still cannot start, the
+  player result is `Video player unavailable: ...` and the stream flow stops (no retries, no
+  "failed" reports) and shows that message.
+  Closing the dialog or the player cancels the wait for libvlc (the start itself keeps going).
+
+Field verify on a snap build: `grep "LibVLC" ~/.config/VardyParty/logs/vardyparty-*.log` should
+show `LibVLC initialized successfully` before any stream is opened. Without a shipped cache a cold
+start can take 10 s or more and logs `still initialising` after 15 s; that is expected until the
+plugin cache is shipped, and playback still starts once it finishes.
+
 ### Fullscreen playback
 
 Host/window fullscreen (Avalonia `WindowState.FullScreen`) - not LibVLC-only -
