@@ -52,11 +52,11 @@ body) ends up in `main`'s merge commit, and `main` gets no push CI at all.
 2. **Never write the literal token in a commit message**, not even to explain
    it. Write "skip-ci token" or similar. A quote triggers it exactly like real use.
    (Docs and code files are fine: GitHub only reads commit messages.)
-3. **Bots don't need it.** The ApplicationVersion on PR workflow
-   (`.github/workflows/bump-version-on-pr.yml`) pushes with `GITHUB_TOKEN`, and
-   GitHub never starts workflows (push or `pull_request` synchronize) from a
-   `GITHUB_TOKEN` push. So the in-flight PR CI is never cancelled or restarted,
-   and the bot's message carries no token. Keep it that way: a token in a bot
+3. **Bots don't need it.** Bots that push with `GITHUB_TOKEN` (today: Update open
+   PRs from main, `.github/workflows/update-open-prs-from-main.yml`; formerly the
+   ApplicationVersion on PR workflow) never start workflows (push or
+   `pull_request` synchronize), so the in-flight PR CI is never cancelled or
+   restarted, and the bot's message carries no token. Keep it that way: a token in a bot
    commit on a PR branch reaches `main` through the squash message. The main-only
    version commits (`ci: bump …` from Bump Display Version, `ci: auto-increment …`)
    are skipped by `ci.yml`'s subject guards on those prefixes, not by a token.

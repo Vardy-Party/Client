@@ -5,9 +5,10 @@ name: Bump Display Version
 # lands on main, this workflow dispatches CD so the GitHub release uses the
 # new display version (product-merge CI still has the old Version.props).
 #
-# ApplicationVersion on a product PR is set on the feature branch. Tick
-# bump_build_number here only when you want another build number with the
-# display bump.
+# Feature branches do not touch Version.props (Client#235), so main's
+# ApplicationVersion only moves here. Tick bump_build_number to also advance it;
+# the new value is max(Version.props, newest published -bN) + 1, the same rule
+# Increment Build Version uses, so it can never land on a published number.
 on:
   workflow_dispatch:
     inputs:
@@ -55,6 +56,8 @@ jobs:
 
       - name: Parse and bump versions
         id: bump-version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           BUILD_VERSION="${{ steps.read-version.outputs.build_version }}"
           DISPLAY_VERSION="${{ steps.read-version.outputs.display_version }}"
@@ -62,7 +65,14 @@ jobs:
           BUMP_BUILD="${{ github.event.inputs.bump_build_number }}"
 
           if [[ "${BUMP_BUILD}" == "true" ]]; then
-            NEW_BUILD_VERSION=$((BUILD_VERSION + 1))
+            # Branches no longer bump Version.props, so it can trail the published
+            # -bN releases. Never land on or below one: max(Version.props, newest -bN) + 1.
+            RELEASED=$(gh release list --limit 50 --json tagName --jq '
+              [ .[].tagName | capture("-b(?<n>[0-9]+)$") | .n | tonumber ] | max // 0
+            ')
+            RELEASED="${RELEASED:-0}"
+            BASE_BUILD=$(( BUILD_VERSION > RELEASED ? BUILD_VERSION : RELEASED ))
+            NEW_BUILD_VERSION=$((BASE_BUILD + 1))
           else
             NEW_BUILD_VERSION="${BUILD_VERSION}"
           fi

@@ -6,9 +6,9 @@ name: Increment Build Version
 # Display bumps are released by "Bump Display Version" (not here): main CI
 # skips `ci: bump*` commits, so this workflow never sees them.
 #
-# ApplicationVersion is set on the feature branch so it lands with the PR.
-# If Version.props on the merge is still behind published -bN tags, package
-# last-release+1 (does not rewrite main).
+# Feature branches do not bump ApplicationVersion (Client#235): main's
+# Version.props is only a floor. Package max(Version.props, newest -bN + 1);
+# this does not rewrite main.
 on:
   workflow_run:
     workflows:

@@ -52,12 +52,10 @@ Workflow behaviour that drives the ordering decision below:
   `VardyParty v<display>-b<build>` with tag `<display>-b<build>` (no leading `v`).
 - `.github/workflows/release.yml` — triggered by `v*` tags only. CD's tags have no `v`
   prefix, so the normal main flow does **not** touch `release.yml`. Ignore it here.
-- `.github/workflows/bump-version-on-pr.yml` ("ApplicationVersion on PR") — on every
-  PR open/synchronize/reopen/ready_for_review against `main`, runs
-  `scripts/sync-application-version.sh --write` and commits `ApplicationVersion` onto the PR
-  head. The script picks `max(origin/main, highest released -bN, other open PR heads) + 1`
-  unless the local value is already higher. It skips markdown-only / `Version.props`-only
-  diffs and PRs titled `ci:`.
+- `.github/workflows/bump-version-on-pr.yml` ("ApplicationVersion on PR") — **retired**
+  (Client#235). It used to commit an `ApplicationVersion` bump onto every PR head; PR branches
+  no longer touch `Version.props` (see `docs/VERSION_MANAGEMENT.md`). Read the rest of this
+  playbook with that in mind: where it describes a bump on the PR branch, there is none now.
 
 Out of scope: this is Client packaging. The Worker production-deploy rules from the `api`
 repo do not apply — there is no Worker step in this release.
@@ -98,16 +96,11 @@ Why this is the safe order:
    `main` unpackaged until either the *next* product merge or a manual CD dispatch. Re-running
    CI on `main` by hand does not help: Increment Build Version still sees a `ci: bump` tip and
    skips.
-4. Unchecking `bump_build_number` is what avoids the `Version.props` fight. The PR branch
-   changed only the `ApplicationVersion` line (155 → 156); the bump then changes only the
-   `ApplicationDisplayVersion` line. Different, non-adjacent lines merge cleanly, and if
-   branch protection makes the human update the branch, `sync-application-version.sh` sees
-   `main` still at 155 and leaves the branch at 156. Leave `bump_build_number` ticked and
-   `main` moves to 156 too; any later push to the PR then re-syncs the branch to 157 and you
-   get a genuine three-way conflict on that one line.
-5. Losing nothing: `ApplicationVersion` 156 is already on the PR branch (that is exactly what
-   the "ApplicationVersion on PR" workflow is for), and Increment Build Version would bump to
-   `released_max + 1` anyway if it were behind.
+4. PR branches no longer edit `Version.props` (Client#235), so the bump merges cleanly into
+   any PR, with `bump_build_number` ticked or not. If it is ticked, `main`'s counter becomes
+   `max(Version.props, newest -bN) + 1`.
+5. Losing nothing: Increment Build Version packages `max(Version.props, newest -bN + 1)`
+   anyway, so the counter is never behind a published release.
 
 The window to respect: between the bump landing and PR #74 merging, `main` is `2.0.0`, so any
 *other* merge in that window ships `2.0.0` with unrelated content. Keep the gap short and
@@ -180,8 +173,9 @@ git merge origin/main
 git push origin cursor/maui-avalonia-homepage-1e7d
 ```
 
-That push re-triggers "ApplicationVersion on PR"; with `bump_build_number` unticked in Step 2
-it should log `ApplicationVersion already 156` (or move it to `156` if something else landed).
+"ApplicationVersion on PR" is retired, so this push adds no version commit (the branch's
+`Version.props` is not touched). If the "Update open PRs from main" workflow has not already
+merged `main` into the branch, this manual merge does the same job.
 
 Then merge, matching the repo's existing history style (squash, PR title as subject):
 
@@ -291,11 +285,11 @@ pwsh ./package-android.ps1       # -Mode all for the fat/store APK; -Api preview
   the merge alone publishes `1.7.116-b156` automatically, within minutes, with no further
   clicks. Bump first.
 - **`ApplicationVersion` is not the display version.** `ApplicationVersion` (155/156) is an
-  integer build counter, set on the PR branch by the "ApplicationVersion on PR" workflow and
-  finalised by Increment Build Version. `ApplicationDisplayVersion` (`1.7.116` → `2.0.0`) is
+  integer build counter, owned by `main` (PR branches do not bump it) and resolved by
+  Increment Build Version. `ApplicationDisplayVersion` (`1.7.116` → `2.0.0`) is
   the user-facing semver. "Bumping the version" is ambiguous — always say which one.
-- **Leaving `bump_build_number` ticked** moves `main`'s counter and sets up a one-line
-  three-way conflict on the next push to the PR. Untick it.
+- **`bump_build_number`** is safe either way now: PR branches do not edit `Version.props`,
+  so there is no one-line conflict to set up.
 - **A `ci:`-prefixed squash subject** on the product merge makes CI, Increment Build Version
   and therefore CD skip the merge entirely — no release at all.
 - **A `[skip ci]` line left in the squash body** does the same: no push CI, no CodeQL, no CD.
