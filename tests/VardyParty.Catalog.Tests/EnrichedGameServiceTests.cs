@@ -538,6 +538,91 @@ public class EnrichedGameServiceTests
         }
     }
 
+    [Fact]
+    public async Task StartBackgroundPolling_WhenALaterBbcFetchFails_KeepsEnrichingFromTheCachedFixtures()
+    {
+        // Arrange: the first BBC fetch lands a finished score, every later one fails (no live exit, BBC unreachable).
+        // Each API poll returns a brand-new game, so a score can only come from the cached fixtures.
+        var api = _fixture.GetMock<IGamesCatalogApi>();
+        var bbc = _fixture.GetMock<IBbcFixturesService>();
+        var kickoff = DateTime.UtcNow.AddHours(-2);
+        var fixture = _fixture.Create<BbcFixture>() with
+        {
+            Home = "Home United",
+            Away = "Away City",
+            KickoffUtc = kickoff,
+            HomeScore = 2,
+            AwayScore = 1,
+            IsFinished = true,
+            IsInProgress = false,
+            IsHalfTime = false,
+            Minute = null,
+        };
+        var bbcCalls = 0;
+        bbc.Setup(x => x.GetRollingWindowFixturesAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => Interlocked.Increment(ref bbcCalls) == 1
+                ? Task.FromResult(new List<BbcFixture> { fixture })
+                : Task.FromException<List<BbcFixture>>(new BbcFixturesUnavailableException(2)));
+        api.Setup(x => x.GetAllGamesAsync(It.IsAny<bool>()))
+            .ReturnsAsync(() => new Dictionary<string, List<Game>>
+            {
+                ["League Alpha"] =
+                [
+                    _fixture.Build<Game>()
+                        .With(g => g.Home, "Home United")
+                        .With(g => g.Away, "Away City")
+                        .With(g => g.Start, kickoff)
+                        .Without(g => g.HomeScore)
+                        .Without(g => g.AwayScore)
+                        .Create()
+                ],
+            });
+
+        var svc = CreateService(api, bbc, apiRefreshSeconds: 1, bbcRefreshSeconds: 1);
+        var boards = new List<Dictionary<string, List<Game>>>();
+        using var sub = svc.GamesStream.Subscribe(b =>
+        {
+            if (b is { Count: > 0 })
+                lock (boards) boards.Add(b);
+        });
+
+        try
+        {
+            // Act: let the failed BBC fetch happen, then at least one API poll after it.
+            svc.StartBackgroundPolling();
+            for (var i = 0; i < 100 && Volatile.Read(ref bbcCalls) < 2; i++)
+                await Task.Delay(100);
+            var boardsAtFailure = 0;
+            lock (boards) boardsAtFailure = boards.Count;
+            for (var i = 0; i < 100; i++)
+            {
+                lock (boards)
+                {
+                    if (boards.Count > boardsAtFailure) break;
+                }
+
+                await Task.Delay(100);
+            }
+
+            // Assert
+            Assert.True(Volatile.Read(ref bbcCalls) >= 2, "the failing BBC fetch must have run");
+            Dictionary<string, List<Game>> last;
+            lock (boards)
+            {
+                Assert.True(boards.Count > boardsAtFailure, "an API poll must publish after the BBC failure");
+                last = boards[^1];
+            }
+
+            var game = Assert.Single(last["League Alpha"]);
+            Assert.Equal(2, game.HomeScore);
+            Assert.Equal(1, game.AwayScore);
+        }
+        finally
+        {
+            svc.Dispose();
+        }
+    }
+
     private static bool HasClearedAfterBanner(List<string?> errors)
     {
         var banner = errors.IndexOf(GamesServiceBanner.Unreachable);
@@ -570,8 +655,15 @@ public class EnrichedGameServiceTests
         Mock<IBbcFixturesService> bbc,
         int? apiRefreshSeconds = null,
         TimeSpan? valve = null,
+        int? bbcRefreshSeconds = null,
         ILogger<EnrichedGameService>? logger = null)
     {
+        var bbcSettings = _fixture.Create<BbcFixturesSettings>();
+        if (bbcRefreshSeconds.HasValue)
+        {
+            bbcSettings.RefreshSchedule = bbcRefreshSeconds.Value;
+        }
+
         var apiSettings = _fixture.Create<GamesApiSettings>();
         if (apiRefreshSeconds.HasValue)
         {
@@ -582,7 +674,7 @@ public class EnrichedGameServiceTests
             api.Object,
             bbc.Object,
             _fixture.Create<GameMatcher>(),
-            Options.Create(_fixture.Create<BbcFixturesSettings>()),
+            Options.Create(bbcSettings),
             Options.Create(apiSettings),
             logger ?? NullLogger<EnrichedGameService>.Instance,
             valve);

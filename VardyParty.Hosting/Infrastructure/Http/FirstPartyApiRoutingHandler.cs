@@ -27,10 +27,16 @@ public sealed class FirstPartyApiRoutingHandler : HttpMessageHandler
     private readonly HttpMessageInvoker _direct;
     private readonly Func<bool> _vpnRouteUp;
     private readonly bool _issuesTokens;
+    private readonly bool _requiresToken;
 
     /// <param name="viaVpn">Handler whose dialer uses the VPN transport.</param>
     /// <param name="direct">Handler with no VPN transport (ordinary gateway).</param>
     /// <param name="vpnRouteUp">True only while the VPN is connected and its route is verified.</param>
+    /// <param name="requiresToken">
+    /// True (the default) for API-host clients: only a request with a bearer token goes through the VPN.
+    /// False for token-less metadata clients (the BBC fixtures): every request goes through the VPN while it
+    /// is verified up and direct otherwise, never blocked by the fail-closed dialer.
+    /// </param>
     /// <param name="issuesTokens">
     /// True for the Auth0 sign-in client: every request is part of obtaining or refreshing the
     /// token (including a userinfo call that may carry an expired one), so it always goes direct.
@@ -39,18 +45,20 @@ public sealed class FirstPartyApiRoutingHandler : HttpMessageHandler
         HttpMessageHandler viaVpn,
         HttpMessageHandler direct,
         Func<bool> vpnRouteUp,
-        bool issuesTokens = false)
+        bool issuesTokens = false,
+        bool requiresToken = true)
     {
         _viaVpn = new HttpMessageInvoker(viaVpn ?? throw new ArgumentNullException(nameof(viaVpn)));
         _direct = new HttpMessageInvoker(direct ?? throw new ArgumentNullException(nameof(direct)));
         _vpnRouteUp = vpnRouteUp ?? throw new ArgumentNullException(nameof(vpnRouteUp));
         _issuesTokens = issuesTokens;
+        _requiresToken = requiresToken;
     }
 
     /// <summary>The route this request takes right now.</summary>
     public bool UsesVpn(HttpRequestMessage request) =>
         !_issuesTokens
-        && request.Headers.Authorization is { Parameter.Length: > 0 }
+        && (!_requiresToken || request.Headers.Authorization is { Parameter.Length: > 0 })
         && _vpnRouteUp();
 
     protected override Task<HttpResponseMessage> SendAsync(
@@ -82,7 +90,8 @@ public sealed class FirstPartyApiRoutingHandler : HttpMessageHandler
         IServiceProvider services,
         bool ignoreSslCertificateErrors = false,
         bool issuesTokens = false,
-        ILocalServiceTrust? localServiceTrust = null)
+        ILocalServiceTrust? localServiceTrust = null,
+        bool requiresToken = true)
     {
         var resolver = (IHostNameResolver)services.GetService(typeof(IHostNameResolver))!;
         var transport = (IVpnClientTransport)services.GetService(typeof(IVpnClientTransport))!;
@@ -100,6 +109,7 @@ public sealed class FirstPartyApiRoutingHandler : HttpMessageHandler
             () => transport.IsActive
                   && (services.GetService(typeof(IVpnCoordinator)) as IVpnCoordinator)?.ConnectionState
                   == VpnConnectionState.Connected,
-            issuesTokens);
+            issuesTokens,
+            requiresToken);
     }
 }
