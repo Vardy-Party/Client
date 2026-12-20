@@ -374,6 +374,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal bool _exitRoleSuspended;
     private int _started;
+    private int _closed;
     private Task _watchTask = Task.CompletedTask;
     private readonly TimeSpan _pollInterval;
     internal readonly TimeProvider _time;
@@ -404,8 +405,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>
     /// Matches LocalService owner-gone grace before reclaiming a dead claim. The grace is for an unclean loss
     /// (crash, network drop): a clean close releases the claim at once (<see cref="CloseReleaseBudget"/>). The
-    /// clock starts when this device first sees an unready claim, so a switch-on waits at most this long plus
-    /// one poll (5 s), and a claim the service releases sooner is taken at the very next poll.
+    /// clock starts when this device first sees an unready claim and a timer from the injected clock wakes the
+    /// poll loop at its end, so a switch-on waits at most this long; a claim the service releases sooner is taken
+    /// at the very next poll.
     /// </summary>
     public static readonly TimeSpan StaleClaimGrace = TimeSpan.FromSeconds(30);
 
@@ -853,6 +855,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _closed, 1) == 1)
+        {
+            return;
+        }
+
         _watch.Cancel();
         _exit.PeersChanged -= OnExitPeersChanged;
         _tunnel.ExitedUnexpectedly -= OnTunnelExitedUnexpectedly;
@@ -864,6 +871,18 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         _transport?.Clear();
+
+        // Let a poll that is mid-refresh end first (it observes the cancelled token), so it cannot re-claim
+        // what is released below; then release under the gate. Both waits are bounded.
+        try
+        {
+            _watchTask.Wait(CloseReleaseBudget);
+        }
+        catch (AggregateException)
+        {
+            // The loop only ends by cancellation.
+        }
+
         ReleaseOwnClaimOnClose();
         try
         {
@@ -904,17 +923,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // The carrier socket had already left.
         }
 
-        // Let a poll that is mid-refresh finish (it observes the cancelled
-        // token) before the gate it holds is disposed.
-        try
-        {
-            _watchTask.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch (AggregateException)
-        {
-            // The loop only ends by cancellation.
-        }
-
+        // A second Dispose finds these already disposed; both are idempotent.
+        _staleClaimTimer?.Dispose();
         _watch.Dispose();
         _gate.Dispose();
     }
@@ -928,50 +938,105 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
 
     /// <summary>
-    /// Longest a clean close waits for LocalService to confirm the release. A close must never hang on an
-    /// unreachable service; the service's owner-gone grace still frees the claim if this does not get through.
+    /// Longest a clean close waits (for a poll in flight, then for LocalService to confirm the release). The
+    /// close is synchronous, so it can block the caller up to this long twice; an unreachable service never
+    /// hangs it, and the service's owner-gone grace still frees the claim if the release does not get through.
     /// </summary>
-    internal static readonly TimeSpan CloseReleaseBudget = TimeSpan.FromSeconds(2);
+    internal TimeSpan CloseReleaseBudget { get; set; } = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// A clean close by the exit owner releases its claim at once with its token, so adopters are not left
-    /// waiting out the service's owner-gone grace (reserved for an unclean loss: crash, network drop).
+    /// waiting out the service's owner-gone grace (reserved for an unclean loss: crash, network drop). Same order
+    /// as the explicit off path: the claim is released before the tunnel stops, so adopters never route into a
+    /// half-torn-down exit. The token and exit flag are cleared afterwards so nothing can reuse them.
     /// </summary>
     private void ReleaseOwnClaimOnClose()
     {
+        var gateHeld = false;
+        try
+        {
+            gateHeld = _gate.Wait(CloseReleaseBudget);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
         var token = _weAreExit ? _tunnelToken : null;
+        _weAreExit = false;
+        _tunnelToken = null;
         if (string.IsNullOrWhiteSpace(token))
         {
             return;
         }
 
+        if (!gateHeld)
+        {
+            _logger.LogWarning("VPN close: a refresh is still running; releasing the claim anyway");
+        }
+
         try
         {
             using var budget = new CancellationTokenSource(CloseReleaseBudget);
-            var done = Task.Run(() => _directory.DisableOwnClaimAsync(token, budget.Token)).Wait(CloseReleaseBudget + TimeSpan.FromSeconds(1));
-            _logger.LogInformation(
-                done
-                    ? "VPN claim released on local-service: this device is closing"
-                    : "VPN claim release on close timed out; the local-service owner-gone grace applies");
+            var release = Task.Run(() => _directory.DisableOwnClaimAsync(token, budget.Token));
+            _ = release.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            if (release.Wait(CloseReleaseBudget))
+            {
+                _logger.LogWarning("VPN claim released on local-service: this device is closing");
+            }
+            else
+            {
+                _logger.LogWarning("VPN claim release on close timed out; the local-service owner-gone grace applies");
+            }
         }
-        catch (Exception ex) when (ex is AggregateException or InvalidOperationException or IOException or HttpRequestException
-            or WebSocketException or OperationCanceledException)
+        catch (AggregateException ex)
         {
-            _logger.LogInformation(ex, "VPN claim release on close did not reach the local-service; its owner-gone grace applies");
+            // Task.Run wraps every failure (including a synchronous throw), so this is the only type that can arrive.
+            _logger.LogWarning(ex.GetBaseException(), "VPN claim release on close did not reach the local-service; its owner-gone grace applies");
         }
     }
+    /// <summary>Progress while this device waits for another device's unready claim to release or time out.</summary>
+    internal string WaitingForExitStatus()
+    {
+        var elapsed = _staleClaimSinceUtc is { } since ? _time.GetUtcNow() - since : TimeSpan.Zero;
+        var seconds = (int)Math.Clamp(elapsed.TotalSeconds, 0, StaleClaimGrace.TotalSeconds);
+        return "VPN is on. Waiting for the exit: " + seconds + " s of " + (int)StaleClaimGrace.TotalSeconds + " s; traffic is blocked.";
+    }
 
-    internal static string WaitingForExitStatus =>
-        "VPN is on. Waiting for the exit (up to " + (int)StaleClaimGrace.TotalSeconds + " s); traffic is blocked.";
+    private ITimer? _staleClaimTimer;
+    private readonly SemaphoreSlim _staleDeadline = new(0);
 
     internal void NoteStaleClaim()
     {
-        _staleClaimSinceUtc ??= _time.GetUtcNow();
+        if (_staleClaimSinceUtc is not null)
+        {
+            return;
+        }
+
+        _staleClaimSinceUtc = _time.GetUtcNow();
+
+        // One timer from the injected clock: at the end of the grace it only signals the poll loop, which runs one
+        // gated refresh (and only if the takeover is due). The wait is therefore StaleClaimGrace, not plus a poll.
+        _staleClaimTimer?.Dispose();
+        _staleClaimTimer = _time.CreateTimer(_ => SignalStaleDeadline(), null, StaleClaimGrace, Timeout.InfiniteTimeSpan);
     }
 
+    private void SignalStaleDeadline()
+    {
+        try
+        {
+            _staleDeadline.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The app is closing.
+        }
+    }
     internal void ClearStaleClaimClock()
     {
         _staleClaimSinceUtc = null;
+        _staleClaimTimer?.Dispose();
+        _staleClaimTimer = null;
     }
 
     /// <summary>
@@ -1963,9 +2028,32 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             // First poll immediately (not after 5s) to close the window where
             // a watching client would be direct before knowing an exit is wanted.
             await RefreshSafeAsync(cancellationToken).ConfigureAwait(false);
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            Task<bool>? tick = null;
+            Task? deadline = null;
+            while (true)
             {
-                await RefreshSafeAsync(cancellationToken).ConfigureAwait(false);
+                tick ??= timer.WaitForNextTickAsync(cancellationToken).AsTask();
+                deadline ??= _staleDeadline.WaitAsync(cancellationToken);
+                var done = await Task.WhenAny(tick, deadline).ConfigureAwait(false);
+                if (done == tick)
+                {
+                    if (!await tick.ConfigureAwait(false))
+                    {
+                        break;
+                    }
+
+                    tick = null;
+                    await RefreshSafeAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await deadline.ConfigureAwait(false);
+                    deadline = null;
+                    if (ShouldTakeOverStaleClaim())
+                    {
+                        await RefreshSafeAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                }
             }
         }
         catch (OperationCanceledException)

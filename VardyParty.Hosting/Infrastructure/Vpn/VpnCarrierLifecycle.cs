@@ -492,11 +492,15 @@ internal sealed class VpnCarrierLifecycle
                     // it first would leave a moment with no route (direct).
                     _c.ForgetRemoteExit();
                     _c.UseRoute(FailClosedDialer.Instance);
+                    // A device that can take the exit over shows the countdown to that takeover; one that can not keeps the plain text.
+                    var supplierWaiting = _c._useVpn && _c.CanSupply && !_c._exitRoleSuspended;
                     _c.SetEnabledState(
                         true,
-                        string.IsNullOrWhiteSpace(snapshot.ExitCertSha256)
-                            ? "VPN is on. Waiting for a tunnel token; traffic is blocked."
-                            : "VPN is on. Exit is not ready yet; traffic is blocked.");
+                        supplierWaiting
+                            ? _c.WaitingForExitStatus()
+                            : string.IsNullOrWhiteSpace(snapshot.ExitCertSha256)
+                                ? "VPN is on. Waiting for a tunnel token; traffic is blocked."
+                                : "VPN is on. Exit is not ready yet; traffic is blocked.");
                     _c.ScheduleSelfTestDiagnostics();
                 }
                 else
@@ -780,7 +784,7 @@ internal sealed class VpnCarrierLifecycle
             "VPN profile claimed by {ExitDevice}; waiting for exit ready (takeover after {Grace}s if it stays unready)",
             snapshot.ExitDevice,
             (int)VpnCoordinator.StaleClaimGrace.TotalSeconds);
-        _c.SetStatus(VpnCoordinator.WaitingForExitStatus);
+        _c.SetStatus(_c.WaitingForExitStatus());
         _ = cancellationToken;
     }
 

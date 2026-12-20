@@ -2993,7 +2993,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert — within grace: watcher only, no store/enable takeover.
         Assert.True(sut.Enabled);
-        Assert.Equal(VpnCoordinator.WaitingForExitStatus, sut.Status);
+        Assert.Equal("VPN is on. Waiting for the exit: 0 s of 30 s; traffic is blocked.", sut.Status);
         directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
     }
@@ -3926,7 +3926,7 @@ public sealed class VpnCoordinatorTests
         Assert.True(sut.Enabled);
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
-        Assert.Equal(VpnCoordinator.WaitingForExitStatus, sut.Status);
+        Assert.Equal("VPN is on. Waiting for the exit: 0 s of 30 s; traffic is blocked.", sut.Status);
         tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         sut.Dispose();
@@ -3974,7 +3974,7 @@ public sealed class VpnCoordinatorTests
         Assert.True(sut.Enabled);
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
-        Assert.Equal(VpnCoordinator.WaitingForExitStatus, sut.Status);
+        Assert.Equal("VPN is on. Waiting for the exit: 0 s of 30 s; traffic is blocked.", sut.Status);
         Assert.DoesNotContain("in use", sut.Status, StringComparison.OrdinalIgnoreCase);
         directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -4018,7 +4018,6 @@ public sealed class VpnCoordinatorTests
 
         // Assert — wait/blocked status preserved; no sticky CONNECT / self-test.
         Assert.Equal(waitStatus, sut.Status);
-        Assert.Equal(VpnCoordinator.WaitingForExitStatus, sut.Status);
         Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
