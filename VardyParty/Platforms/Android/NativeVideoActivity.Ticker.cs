@@ -41,9 +41,10 @@ namespace VardyParty.Platforms.Android
         {
             lock (_gamesLock)
             {
-                return _latestGamesByLeague == null
+                var live = _latestGamesByLeague == null
                     ? new List<Game>()
                     : _latestGamesByLeague.Values.SelectMany(v => v).ToList();
+                return ScoresTickerGames.ForTicker(live, _enrichedGames);
             }
         }
 
