@@ -308,6 +308,7 @@ public class DualStackSocketsHttpHandlerTests
         var port = 1024 + _fixture.Create<byte>();
         var plan = DualStackSocketsHttpHandler.PlanConnect([ipv6, ipv4]);
         var attempts = new ConcurrentQueue<IPAddress>();
+        var ipv4Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Act
         await using var stream = await DualStackSocketsHttpHandler.ConnectAsync(
@@ -317,9 +318,14 @@ public class DualStackSocketsHttpHandlerTests
             {
                 attempts.Enqueue(address);
                 if (address.Equals(ipv4))
+                {
+                    ipv4Started.TrySetResult();
                     return HangUntilCanceledAsync(cancellationToken);
+                }
 
-                return SucceedAfterAsync(address, TimeSpan.FromMilliseconds(50), cancellationToken);
+                // IPv6 may only answer once the staggered IPv4 attempt has started, however late a loaded
+                // machine runs the stagger timer; the timer stays a real 20 ms, the ordering is by signal.
+                return AnswerOnceAsync(address, ipv4Started.Task, cancellationToken);
             },
             TimeSpan.FromMilliseconds(20));
 
@@ -594,6 +600,15 @@ public class DualStackSocketsHttpHandlerTests
         {
             return await tcs.Task.ConfigureAwait(false);
         }
+    }
+
+    private static async Task<Stream> AnswerOnceAsync(
+        IPAddress address,
+        Task gate,
+        CancellationToken cancellationToken)
+    {
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return new OakLaneStream(address);
     }
 
     private static async Task<Stream> SucceedAfterAsync(
