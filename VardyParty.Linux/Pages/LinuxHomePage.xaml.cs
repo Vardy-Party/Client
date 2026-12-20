@@ -186,6 +186,8 @@ public partial class LinuxHomePage : ContentPage
         }
 
         service.AcquireFramePresenterAsync = AcquireFramePresenterOnUiAsync;
+        // libvlc bring-up (first run: a full plugin scan) starts now, not at the first stream.
+        service.WarmUp();
         service.DetachSurfaceRequested += OnDetachSurfaceRequested;
         service.SurfacePoisoned += OnSurfacePoisoned;
         service.EmbeddingStateChanged += OnEmbeddingStateChanged;
