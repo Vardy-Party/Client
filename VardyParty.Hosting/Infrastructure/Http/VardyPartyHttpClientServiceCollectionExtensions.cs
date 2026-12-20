@@ -91,7 +91,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         // First-party API-host clients (Auth0 sign-in, games API, stream-health reports, remote
         // compute, LocalService update catalogue) all take FirstPartyApiRoutingHandler.Create: through
         // the VPN when it is verified up and the request has a token, direct otherwise, never the
-        // fail-closed dialer. Stream, probe and playback clients below keep CreateHandler (fail-closed).
+        // fail-closed dialer. The BBC fixtures client below is the one token-less client on the policy
+        // (requiresToken: false, Client#232). Stream, probe and playback clients keep CreateHandler (fail-closed).
         services.AddHttpClient(Auth0HttpClients.Name)
             .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, issuesTokens: true));
 

@@ -254,51 +254,50 @@ public class FirstPartyHttpClientsRoutingTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    public async Task Send_BusinessRule_TokenlessMetadataGoesDirectOnlyWithNoVerifiedExit_AndNeverWhenOneExists(
-        bool verifiedExit,
-        bool failClosedInstalled)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Send_BusinessRule_TokenlessMetadataWithNoVerifiedExit_GoesDirectAndNeverDials(bool failClosedInstalled)
     {
         // Arrange
         var fixture = AutoMoqFixture.Create();
         var dialer = fixture.GetMock<IVpnDialer>();
-        dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new IOException("sentinel dial"));
         var direct = new RecordingHandler();
         using var sut = CreateHandler(
-            failClosedInstalled && !verifiedExit ? FailClosedDialer.Instance : dialer.Object,
+            failClosedInstalled ? FailClosedDialer.Instance : dialer.Object,
             direct,
-            vpnUp: () => verifiedExit,
+            vpnUp: () => false,
             requiresToken: false);
         using var http = new HttpClient(sut);
 
         // Act
-        Exception? failure = null;
-        try
-        {
-            using var response = await http.SendAsync(Request(token: null));
-        }
-        catch (HttpRequestException ex)
-        {
-            failure = ex;
-        }
+        using var response = await http.SendAsync(Request(token: null));
 
         // Assert
-        if (verifiedExit)
-        {
-            Assert.NotNull(failure);
-            Assert.Equal(0, direct.Sent);
-            dialer.Verify(d => d.DialAsync("api.example.test", 443, It.IsAny<CancellationToken>()), Times.Once);
-        }
-        else
-        {
-            Assert.Null(failure);
-            Assert.Equal(1, direct.Sent);
-            dialer.Verify(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
-        }
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, direct.Sent);
+        dialer.Verify(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Send_BusinessRule_TokenlessMetadataWithAVerifiedExit_NeverGoesDirect()
+    {
+        // Arrange
+        var fixture = AutoMoqFixture.Create();
+        var sentinel = new IOException("sentinel dial");
+        var dialer = fixture.GetMock<IVpnDialer>();
+        dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(sentinel);
+        var direct = new RecordingHandler();
+        using var sut = CreateHandler(dialer.Object, direct, vpnUp: () => true, requiresToken: false);
+        using var http = new HttpClient(sut);
+
+        // Act
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => http.SendAsync(Request(token: null)));
+
+        // Assert
+        Assert.Same(sentinel, failure.InnerException);
+        Assert.Equal(0, direct.Sent);
+        dialer.Verify(d => d.DialAsync("api.example.test", 443, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
