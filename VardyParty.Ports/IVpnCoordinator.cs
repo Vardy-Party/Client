@@ -105,6 +105,12 @@ public interface IVpnCoordinator
     /// </summary>
     int ExitClientCount { get; }
 
+    /// <summary>
+    /// False while nothing answers from local-service. Written by the exit owner's polls and probes only; adopting devices and devices with VPN off leave it true. Playing a resolved row and this device's own tunnel do not
+    /// need it, so this never changes <see cref="ConnectionState"/>; it only limits resolving new rows and sharing the exit.
+    /// </summary>
+    bool LocalServiceReachable => true;
+
     /// <summary>False on Android TV, which cannot scan or drop a profile.</summary>
     bool CanSupply { get; }
 
