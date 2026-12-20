@@ -840,6 +840,17 @@ The client `/play` timeout must outlast LocalService's own final wait, or the cl
 - A stream that hit our timeout in the last 10 minutes gets double the base, capped at **120s** (`MaxPlayCallTimeout`). The slowest V1 path observed is about 70s, which the doubled timeout covers.
 - `/mp` harvests keep their own 330s timeout.
 
+## Scores ticker modes (19 Dec 2026)
+
+The in-player ticker cycles four modes (Core `ScoresTickerPolicy` / `ScoresTickerText`; platforms only render). Every head builds its list with `ScoresTickerGames.ForTicker`.
+
+- **In-play** (same league / all leagues) and **Upcoming** use the live API snapshot only.
+- **Finished** means games the API listed today that have since finished with a score (`ScoresTickerPolicy.IsFinishedWithScore`: not postponed, no shootout in progress). The API drops a match when it finishes, so `TodaysApiGames` remembers every API-listed game for the day and `EnrichedGameService` keeps enriching dropped ones with BBC, so a late full time still gets its score. BBC fixtures the API never listed are never shown.
+- **Day boundary:** the BBC window day (`BbcFixtureSchedule.GetWindowDay`): before 02:00 UK is still yesterday. The memory clears at rollover. A game from last night still listed by the API just after rollover counts as today's until the next one.
+- **Dedupe:** a live row wins over a remembered one. Rows are the same match if the raw API pair or the BBC pair matches, so an API team relabel does not show a match twice.
+- **In memory only:** a restart forgets earlier finishes.
+- `FinishedGameGrace` (30 minutes) is homepage-only and does not affect the ticker.
+
 ## Known remaining work
 
 | Item | Status |

@@ -432,7 +432,7 @@ public partial class LinuxHomePage
         if (_playbackChrome is null)
             return;
 
-        var games = EnumerateLatestGames();
+        var games = ScoresTickerGames.ForTicker(EnumerateLatestGames(), _gameService);
         var watched = _selection.CurrentGame ?? _homeShell.SelectedGame;
         var linux = _videoPlayer as LinuxVideoPlayerService;
         var snapshot = ScoresTickerText.Build(

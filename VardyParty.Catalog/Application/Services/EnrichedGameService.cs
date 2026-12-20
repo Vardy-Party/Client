@@ -43,6 +43,7 @@ public class EnrichedGameService(
     private readonly object _startLock = new();
     private readonly object _stateLock = new();
     private readonly object _publishLock = new();
+    private readonly TodaysApiGames _todaysApiGames = new();
     private readonly BehaviorSubject<Dictionary<string, List<Game>>?> _subject = new(null);
     private Timer? _apiTimer;
     private Timer? _bbcTimer;
@@ -69,6 +70,8 @@ public class EnrichedGameService(
     public IObservable<Unit> CatalogUnauthorized => _catalogUnauthorized.AsObservable();
 
     public Dictionary<string, List<Game>>? GetLatestGames() => _subject.Value;
+
+    public IReadOnlyList<Game> GetFinishedTodayGames() => _todaysApiGames.FinishedWithScore(DateTime.UtcNow);
 
     public void StartBackgroundPolling()
     {
@@ -274,7 +277,11 @@ public class EnrichedGameService(
             try
             {
                 var flatGames = apiCopy.Values.SelectMany(x => x).ToList();
-                if (flatGames.Count > 0) matcher.EnrichGames(flatGames, bbcCopy, "(background)");
+                // Games the API listed earlier today but has since dropped stay in the
+                // Finished ticker; keep enriching them so a late full time gets its score.
+                var dropped = _todaysApiGames.Observe(flatGames, DateTime.UtcNow);
+                var toEnrich = dropped.Count == 0 ? flatGames : flatGames.Concat(dropped).ToList();
+                if (toEnrich.Count > 0) matcher.EnrichGames(toEnrich, bbcCopy, "(background)");
 
                 // Push raw enriched API data update (do not mutate structure here)
                 _subject.OnNext(apiCopy);
