@@ -757,6 +757,7 @@ internal sealed class VpnCarrierLifecycle
         }
 
         _c.UseRemoteTransportIfChanged(listenHost, listenPort, pin);
+        _c.EnsureAdopterProof();
         _c.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
     }
 

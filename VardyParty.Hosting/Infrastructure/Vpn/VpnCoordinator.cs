@@ -1471,7 +1471,53 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _remoteExitHost = listenHost;
         _remoteExitPort = listenPort;
         _remoteTunnelToken = pinSha256;
-        UseRoute(new RemoteExitProxyDialer(listenHost, listenPort, _directory.AccessTokenAsync, pinSha256));
+        var dialer = RemoteDialerFactory?.Invoke(listenHost, listenPort, pinSha256)
+            ?? new RemoteExitProxyDialer(listenHost, listenPort, _directory.AccessTokenAsync, pinSha256);
+        var generation = UseRoute(dialer);
+        StartAdopterProof(dialer, generation);
+    }
+
+    /// <summary>
+    /// An adopter proves the exit it routes through the same way an owner proves its own tunnel: one TCP
+    /// connect through the installed route. Without it the proof waited for some unrelated request to dial,
+    /// and requests were held back by the very state that waited for them (an owner that dropped and returned
+    /// left the adopter on verifying-traffic until Use VPN was toggled, Client#229).
+    /// </summary>
+    private void StartAdopterProof(IVpnDialer dialer, int generation)
+    {
+        if (_weAreExit)
+        {
+            return;
+        }
+
+        _ = ProbeInstalledRouteAsync(dialer, generation, _activeLocalTunnelPort);
+    }
+
+    /// <summary>
+    /// Called on each poll while an exit is adopted and the installed route is still unproven: starts another
+    /// proof when none is running (one at a time, so a dead exit is retried at the poll cadence, never flooded).
+    /// </summary>
+    internal void EnsureAdopterProof()
+    {
+        IVpnDialer? dialer;
+        int generation;
+        lock (_routeLock)
+        {
+            if (_weAreExit
+                || !_realRouteInstalled
+                || _failClosedInstalled
+                || Volatile.Read(ref _routeVerified) == 1
+                || _probeCts is not null
+                || _installedDialer is null)
+            {
+                return;
+            }
+
+            dialer = _installedDialer;
+            generation = _routeGeneration;
+        }
+
+        StartAdopterProof(dialer, generation);
     }
 
     /// <summary>
@@ -1495,6 +1541,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     private readonly Func<int, IVpnDialer> _ownRouteDialerFactory;
 
     internal IVpnDialer CreateOwnTunnelDialer(int port) => _ownRouteDialerFactory(port);
+
+    /// <summary>
+    /// Builds the dialer for another device's exit (host, port, certificate pin). Production uses the real
+    /// <see cref="RemoteExitProxyDialer"/>; tests set a fake so the adopter's proof never touches a network.
+    /// </summary>
+    internal Func<string, int, string, IVpnDialer>? RemoteDialerFactory { get; set; }
+
+    /// <summary>The dialer installed as the route now (null when cleared); the adopter's proof dials through it.</summary>
+    private IVpnDialer? _installedDialer;
 
     /// <summary>True once traffic was proven through the route installed now (tests assert the fact, not the derived state).</summary>
     internal bool IsRouteVerified => Volatile.Read(ref _routeVerified) == 1;
@@ -1552,7 +1607,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                     await stream.DisposeAsync().ConfigureAwait(false);
                     if (TryMarkRouteVerified(generation, port))
                     {
-                        _logger.LogInformation("VPN traffic verified: a TCP connection completed through this device's WireGuard tunnel");
+                        _logger.LogInformation(
+                            _weAreExit
+                                ? "VPN traffic verified: a TCP connection completed through this device's WireGuard tunnel"
+                                : "VPN traffic verified: a TCP connection completed through the adopted exit");
                     }
 
                     return;
@@ -1606,6 +1664,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             generation = ++_routeGeneration;
             _probeCts?.Cancel();
             _probeCts = null;
+            _installedDialer = dialer;
             _failClosedInstalled = dialer is FailClosedDialer;
             _realRouteInstalled = dialer is not FailClosedDialer;
             Interlocked.Exchange(ref _routeVerified, 0);
@@ -1626,6 +1685,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _routeGeneration++;
             _probeCts?.Cancel();
             _probeCts = null;
+            _installedDialer = null;
             _failClosedInstalled = false;
             _realRouteInstalled = false;
             Interlocked.Exchange(ref _routeVerified, 0);
