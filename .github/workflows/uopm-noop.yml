@@ -1,0 +1,8 @@
+name: uopm noop
+on:
+  workflow_dispatch:
+jobs:
+  n:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo noop
