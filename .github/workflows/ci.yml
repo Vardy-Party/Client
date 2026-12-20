@@ -17,9 +17,12 @@ env:
 # branch-push workflow.
 #
 # Version.props-only bot bump PRs used to skip this workflow (paths allowlist).
-# ApplicationVersion now lands on the feature branch; Version.props is in the
-# allowlist so that commit still gets checks. Job-level skip still covers
-# leftover ci/increment-application-version-* / "ci: auto-increment" PRs.
+# Feature branches no longer bump ApplicationVersion (Client#235), so Version.props
+# is not in the allowlist. Job-level skip still covers leftover
+# ci/increment-application-version-* / "ci: auto-increment" PRs.
+# scripts/update-open-prs-from-main.sh mirrors this `paths` list in needs_ci();
+# keep the two in step. That job also starts this workflow with workflow_dispatch
+# on heads it updated (GITHUB_TOKEN pushes start no pull_request run).
 on:
   push:
     branches:
