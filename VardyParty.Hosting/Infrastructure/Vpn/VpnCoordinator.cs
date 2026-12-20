@@ -1495,7 +1495,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     /// <summary>
     /// Called on each poll while an exit is adopted and the installed route is still unproven: starts another
-    /// proof when none is running (one at a time, so a dead exit is retried at the poll cadence, never flooded).
+    /// proof when none is running and the last failed one is at least <see cref="AdopterProofCooldown"/> old.
+    /// Callers hold <see cref="_gate"/>; the one-at-a-time rule is enforced when the probe registers under
+    /// <see cref="_routeLock"/>, so overlapping callers could not start two anyway.
     /// </summary>
     internal void EnsureAdopterProof()
     {
@@ -1508,7 +1510,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 || _failClosedInstalled
                 || Volatile.Read(ref _routeVerified) == 1
                 || _probeCts is not null
-                || _installedDialer is null)
+                || _installedDialer is null
+                || (_adopterProofFailedUtc is { } failed && _time.GetUtcNow() - failed < AdopterProofCooldown))
             {
                 return;
             }
@@ -1533,6 +1536,19 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>Cancels the probe of the route installed now. Replaced or cleared routes cancel it; guarded by <see cref="_routeLock"/>.</summary>
     private CancellationTokenSource? _probeCts;
 
+    /// <summary>The dialer installed as the route now (null when cleared); the adopter's proof dials through it. Guarded by <see cref="_routeLock"/>.</summary>
+    private IVpnDialer? _installedDialer;
+
+    /// <summary>When the last adopter proof ran out of attempts without verifying (cleared by a new route install). Guarded by <see cref="_routeLock"/>.</summary>
+    private DateTimeOffset? _adopterProofFailedUtc;
+
+    /// <summary>
+    /// After a failed adopter proof (up to ~27 s of dialing), the per-poll retry waits this long before the next
+    /// one, so an exit that is up but unreachable is probed about once per cycle instead of near-continuously.
+    /// A newly installed route is proved at once regardless.
+    /// </summary>
+    internal static readonly TimeSpan AdopterProofCooldown = TimeSpan.FromSeconds(20);
+
     /// <summary>
     /// The one place a dialer for this device's own tunnel port is built (the installed route, the probe
     /// and the exit's own dialer all come from it). Production passes nothing and gets a
@@ -1548,8 +1564,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal Func<string, int, string, IVpnDialer>? RemoteDialerFactory { get; set; }
 
-    /// <summary>The dialer installed as the route now (null when cleared); the adopter's proof dials through it.</summary>
-    private IVpnDialer? _installedDialer;
+    /// <summary>A route proof is in flight (tests wait on it instead of sleeping).</summary>
+    internal bool IsRouteProbeRunning
+    {
+        get
+        {
+            lock (_routeLock)
+            {
+                return _probeCts is not null;
+            }
+        }
+    }
 
     /// <summary>True once traffic was proven through the route installed now (tests assert the fact, not the derived state).</summary>
     internal bool IsRouteVerified => Volatile.Read(ref _routeVerified) == 1;
@@ -1588,7 +1613,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             probe = CancellationTokenSource.CreateLinkedTokenSource(_watch.Token);
             lock (_routeLock)
             {
-                if (generation != _routeGeneration)
+                // One probe per installed route: a second caller finds the slot taken and stands down.
+                if (generation != _routeGeneration || _probeCts is not null)
                 {
                     return;
                 }
@@ -1626,7 +1652,18 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 }
             }
 
-            _logger.LogWarning("VPN traffic check through this device's tunnel failed after {Attempts} attempts: {Error}",
+            lock (_routeLock)
+            {
+                if (generation == _routeGeneration)
+                {
+                    _adopterProofFailedUtc = _time.GetUtcNow();
+                }
+            }
+
+            _logger.LogWarning(
+                _weAreExit
+                    ? "VPN traffic check through this device's tunnel failed after {Attempts} attempts: {Error}"
+                    : "VPN traffic check through the adopted exit failed after {Attempts} attempts: {Error}",
                 RouteProbeAttempts,
                 VpnLogText.Clean(last is null ? "no error" : last.GetType().Name + ": " + last.Message));
         }
@@ -1665,6 +1702,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _probeCts?.Cancel();
             _probeCts = null;
             _installedDialer = dialer;
+            _adopterProofFailedUtc = null;
             _failClosedInstalled = dialer is FailClosedDialer;
             _realRouteInstalled = dialer is not FailClosedDialer;
             Interlocked.Exchange(ref _routeVerified, 0);
