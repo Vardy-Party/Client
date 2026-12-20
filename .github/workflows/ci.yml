@@ -636,7 +636,7 @@ jobs:
       - name: Build Linux head
         env:
           HomeUiTargetFrameworks: net11.0
-        run: dotnet build VardyParty.Linux/VardyParty.Linux.csproj -c Release --no-restore
+        run: echo "throwaway: deliberate Linux failure" && exit 1
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
