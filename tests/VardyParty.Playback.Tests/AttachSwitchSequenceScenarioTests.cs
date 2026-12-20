@@ -33,12 +33,16 @@ public class AttachSwitchSequenceScenarioTests
     {
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly Dictionary<int, Row> _rows;
-        private readonly PlaylistAttachPipeline<string> _pipeline;
+        // A hanging row gets the short budget (it must time out); every other row is answered, so no
+        // real budget can expire under it and a loaded machine cannot turn it into a timeout.
+        private readonly PlaylistAttachPipeline<string> _hangPipeline;
+        private readonly PlaylistAttachPipeline<string> _answerPipeline;
         private readonly HashSet<int> _failedThisCycle = [];
 
         public Driver(int count, Dictionary<int, Row>? rows = null, TimeSpan? budget = null)
         {
-            _pipeline = new(null, null, budget ?? Budget, pollInterval: TimeSpan.FromMilliseconds(10));
+            _hangPipeline = new(null, null, budget ?? Budget, pollInterval: TimeSpan.FromMilliseconds(10));
+            _answerPipeline = new(null, null, budget ?? Generous, pollInterval: TimeSpan.FromMilliseconds(10));
             Count = count;
             _rows = rows ?? [];
             Session = new PlaybackSessionController();
@@ -88,7 +92,7 @@ public class AttachSwitchSequenceScenarioTests
             await _lock.WaitAsync();
             try
             {
-                var outcome = await _pipeline.CreateAsync(
+                var outcome = await (_rows.GetValueOrDefault(row) == Row.Hang ? _hangPipeline : _answerPipeline).CreateAsync(
                     new Uri(Url(row)),
                     null,
                     _ => Task.FromResult(new byte[] { 1 }),

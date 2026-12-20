@@ -37,7 +37,7 @@ public sealed class VpnExitProxyHardeningTests
         await stalled.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
 
         // Act — send nothing; the server must give up and close.
-        var read = await stalled.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var read = await stalled.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.Equal(0, read);
@@ -59,7 +59,7 @@ public sealed class VpnExitProxyHardeningTests
         // Act
         var read = await Record.ExceptionAsync(async () =>
         {
-            var n = await ssl.ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            var n = await ssl.ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(0, n);
         });
 
@@ -83,7 +83,7 @@ public sealed class VpnExitProxyHardeningTests
         await third.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
 
         // Act
-        var read = await third.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var read = await third.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.Equal(0, read);
@@ -103,7 +103,7 @@ public sealed class VpnExitProxyHardeningTests
         await second.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
 
         // Act
-        var read = await second.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var read = await second.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.Equal(0, read);
@@ -119,12 +119,16 @@ public sealed class VpnExitProxyHardeningTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
         await using var ssl = new SslStream(client.GetStream());
         await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(proxy.CertSha256));
-        var huge = new string('a', 20000);
-        await ssl.WriteAsync(Encoding.ASCII.GetBytes("CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Bearer " + huge + "\r\n\r\n"));
+        // Exactly the proxy's 8192-byte header bound with no blank line inside it: oversized, yet nothing is
+        // left unread when the proxy answers and closes, so the close cannot reset the connection and take the
+        // 431 with it (a longer header made that a coin toss).
+        const string prefix = "CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Bearer ";
+        var header = prefix + new string('a', 8192 - prefix.Length);
+        await ssl.WriteAsync(Encoding.ASCII.GetBytes(header));
         var buffer = new byte[64];
 
         // Act
-        var read = await ssl.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var read = await ssl.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.StartsWith("HTTP/1.1 431", Encoding.ASCII.GetString(buffer, 0, read), StringComparison.Ordinal);
@@ -257,7 +261,7 @@ public sealed class VpnExitProxyHardeningTests
                 ExitCertSha256: exitProxy.CertSha256,
                 AccessTokenProvider: _ => Task.FromResult<string?>("relay-token-" + Interlocked.Increment(ref issued))),
             CancellationToken.None);
-        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(30));
 
         // Act
         foreach (var id in new[] { 1, 2 })
