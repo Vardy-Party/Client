@@ -238,7 +238,7 @@ public class PlaylistAttachPipelineTests
 
         // Act
         var pending = Create(
-            Pipeline(store.Object, OneCookie),
+            Pipeline(store.Object, OneCookie, budget: Generous),
             create: (_, _) => new TaskCompletionSource<string>().Task,
             cancellationToken: cts.Token);
         cts.CancelAfter(40);
@@ -270,11 +270,14 @@ public class PlaylistAttachPipelineTests
     {
         // Arrange
         var store = RecordingStore();
-        var pipeline = Pipeline(store.Object, OneCookie);
+        // The hang must time out, so it gets the short budget; the create after it must be answered, so it gets
+        // the generous one. Both share the cookie store the hang touched.
+        var hangingPipeline = Pipeline(store.Object, OneCookie);
+        var answeringPipeline = Pipeline(store.Object, OneCookie, budget: Generous);
 
         // Act
-        var hung = await Create(pipeline, create: (_, _) => new TaskCompletionSource<string>().Task);
-        var next = await Create(pipeline);
+        var hung = await Create(hangingPipeline, create: (_, _) => new TaskCompletionSource<string>().Task);
+        var next = await Create(answeringPipeline);
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.TimedOut, hung.Status);
