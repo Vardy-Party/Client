@@ -136,8 +136,11 @@ public class StreamResolutionPlayerUnavailableTests
     [Fact]
     public void PlayerUnavailable_IsNotAStreamVerdict()
     {
-        // Arrange / Act
-        var result = PlaybackResult.PlayerUnavailable(UnavailableDetail);
+        // Arrange
+        const string detail = UnavailableDetail;
+
+        // Act
+        var result = PlaybackResult.PlayerUnavailable(detail);
 
         // Assert: not a local-service or CDN problem, not the viewer leaving, not recoverable.
         Assert.False(result.Success);

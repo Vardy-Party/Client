@@ -129,6 +129,9 @@ public class StreamResolutionOrchestrator(
     /// <summary>Status line while LocalService refuses calls for a Client that wants VPN and has no exit.</summary>
     internal const string VpnRefusedStatus = "VPN is on but has no exit. Turn Use VPN off or fix the exit";
 
+    /// <summary>Status line when the video engine cannot run (a player result, not a stream verdict).</summary>
+    internal const string PlayerUnavailableStatus = "Video player unavailable";
+
 
     private int _totalStreams;
 
@@ -877,12 +880,6 @@ public class StreamResolutionOrchestrator(
     }
 
     /// <summary>
-    /// Stops candidate testing the moment the viewer leaves the player (user close or the player window
-    /// going away) or the video player turns out to be unavailable. Returns the continuation so callers and tests can await it deterministically.
-    /// </summary>
-    internal const string PlayerUnavailableStatus = "Video player unavailable";
-
-    /// <summary>
     /// The player result says the engine itself cannot run: end the session with a clear message.
     /// </summary>
     private void ApplyPlayerUnavailable(StreamResolutionOutcome outcome, PlaybackResult playbackResult)
@@ -894,6 +891,11 @@ public class StreamResolutionOrchestrator(
         PublishProgress();
     }
 
+    /// <summary>
+    /// Stops candidate testing the moment the viewer leaves the player (user close or the player window
+    /// going away) or the video player turns out to be unavailable. Returns the continuation so callers
+    /// and tests can await it deterministically.
+    /// </summary>
     internal static Task CancelEnumerationWhenViewerLeaves(Task<PlaybackResult?> playbackTask, CancellationTokenSource enumerationCts) =>
         playbackTask.ContinueWith(
             t =>

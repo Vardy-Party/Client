@@ -74,7 +74,6 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     private readonly ISwitchBackProbe? _switchBackProbe;
     private readonly DelegatingMediaEngine _engine = new();
     private readonly PlaybackPoolCommandActions _pool;
-    private readonly SemaphoreSlim _ensureLock = new(1, 1);
     private readonly IDisposable _indexSubscription;
     private VlcSession? _current;
     private int _nextVlcGeneration;
@@ -84,8 +83,10 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     private Func<Task>? _onNextStreamRequested;
     private bool _isBuffering;
     private float _bufferCachePercent;
-    private LibVlcInitGate<VlcSession>? _initGate;
-    private int _initGateGeneration;
+    private readonly LibVlcInitSlot<VlcSession> _initSlot;
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private CancellationTokenSource? _playInitCts;
+    private volatile bool _disposed;
     private string? _initUnavailableDetail;
     private string? _refererUrl;
     private IReadOnlyDictionary<string, string>? _requestHeaders;
@@ -173,6 +174,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             resolveFresh,
             AttachPoolUrl,
             ApplyPlaybackCommand);
+        _initSlot = new LibVlcInitSlot<VlcSession>(CreateInitGate, vlc => vlc.Abandoned);
         _engine.EngineEvent += (_, engineEvent) => DispatchEngine(engineEvent);
         _engine.MetricsHandler = GetCurrentMetrics;
         _engine.AttachHandler = AttachLibVlcAsync;
@@ -491,6 +493,8 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     public void StopPlayback()
     {
         _logger.LogInformation("[LinuxVideoPlayerService] Close requested (t={Timestamp:HH:mm:ss.fff})", DateTime.UtcNow);
+        // Close ends a pending "waiting for libvlc to start" at once (the init keeps running).
+        Interlocked.Exchange(ref _playInitCts, null)?.Cancel();
         _switchBack?.Stop();
         StopPictureTick();
         StopMetricsLoop();
@@ -759,13 +763,15 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     }
 
     /// <summary>
-    /// Lazy libvlc bring-up; returns null (never throws) when libvlc is unavailable. The work is
-    /// single-flight (<see cref="LibVlcInitGate{T}"/>): a slow first start (cold plugin scan on the
-    /// snap's FUSE mount) is waited out up to <see cref="InitHardCap"/> instead of being cut off at
-    /// 15 s and disabling playback for the run. A previously abandoned (wedged) pair is left behind
-    /// and a fresh gate is built. <see cref="_initUnavailableDetail"/> says why null was returned.
+    /// Lazy libvlc bring-up; returns null (never throws) when libvlc is unavailable or the wait was
+    /// cancelled. The work is single-flight (<see cref="LibVlcInitGate{T}"/>): a slow first start
+    /// (cold plugin scan on the snap's FUSE mount) is waited out up to <see cref="InitHardCap"/>
+    /// instead of being cut off at 15 s and disabling playback for the run. A pair that was
+    /// abandoned as wedged is replaced by a fresh init (<see cref="LibVlcInitSlot{T}"/>).
+    /// <see cref="_initUnavailableDetail"/> says why null was returned, unless
+    /// <paramref name="cancellationToken"/> fired (the viewer left; the init keeps running).
     /// </summary>
-    private async Task<VlcSession?> EnsureSessionAsync()
+    private async Task<VlcSession?> EnsureSessionAsync(CancellationToken cancellationToken, bool warmUp = false)
     {
         var existing = _current;
         if (existing is { Abandoned: false })
@@ -773,58 +779,43 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             return existing;
         }
 
-        await _ensureLock.WaitAsync();
-        try
+        var result = await _initSlot.WaitAsync(
+            InitSlowAfter,
+            InitHardCap,
+            (stage, elapsed) => _logger.LogWarning(
+                "[LinuxVideoPlayerService] LibVLC is still initialising after {ElapsedSeconds:0}s (in: {Stage}). A first start can scan every libvlc plugin; waiting up to {CapSeconds:0}s",
+                elapsed.TotalSeconds, stage, InitHardCap.TotalSeconds),
+            cancellationToken).ConfigureAwait(false);
+
+        // Not an error to report when only warming up: the user may never play on this machine.
+        var failureLevel = warmUp ? Microsoft.Extensions.Logging.LogLevel.Information : Microsoft.Extensions.Logging.LogLevel.Error;
+        switch (result.Status)
         {
-            existing = _current;
-            if (existing is { Abandoned: false })
-            {
-                return existing;
-            }
-
-            if (_initGate is null || (existing is { Abandoned: true } && existing.Generation == _initGateGeneration))
-            {
-                _initGate = CreateInitGate();
-            }
-
-            var result = await _initGate.WaitAsync(
-                InitSlowAfter,
-                InitHardCap,
-                (stage, elapsed) => _logger.LogWarning(
-                    "[LinuxVideoPlayerService] LibVLC is still initialising after {ElapsedSeconds:0}s (in: {Stage}). A first start can scan every libvlc plugin; waiting up to {CapSeconds:0}s",
-                    elapsed.TotalSeconds, stage, InitHardCap.TotalSeconds));
-
-            switch (result.Status)
-            {
-                case LibVlcInitStatus.Ready:
-                    _initUnavailableDetail = null;
-                    return result.Value;
-                case LibVlcInitStatus.Failed:
-                    _initUnavailableDetail =
-                        $"libvlc could not be initialized ({result.Detail}). Install VLC (libvlc) and try again.";
-                    _logger.LogError(
-                        "[LinuxVideoPlayerService] Failed to initialize LibVLC (in: {Stage}): {Detail} — is the system libvlc installed (e.g. apt install vlc)?",
-                        result.Stage, result.Detail);
-                    return null;
-                default:
-                    _initUnavailableDetail =
-                        $"libvlc did not finish starting within {InitHardCap.TotalSeconds:0}s (stuck in: {result.Stage}). Restart the app; if this keeps happening, report it.";
-                    _logger.LogError(
-                        "[LinuxVideoPlayerService] LibVLC initialisation did not complete within {CapSeconds:0}s (stuck in: {Stage}) — video playback is unavailable until it finishes",
-                        InitHardCap.TotalSeconds, result.Stage);
-                    return null;
-            }
-        }
-        finally
-        {
-            _ensureLock.Release();
+            case LibVlcInitStatus.Ready:
+                _initUnavailableDetail = null;
+                return result.Value;
+            case LibVlcInitStatus.Cancelled:
+                return null;
+            case LibVlcInitStatus.Failed:
+                _initUnavailableDetail =
+                    $"libvlc could not be initialized ({result.Detail}). Install VLC (libvlc) and try again.";
+                _logger.Log(failureLevel,
+                    "[LinuxVideoPlayerService] Failed to initialize LibVLC (in: {Stage}): {Detail} — is the system libvlc installed (e.g. apt install vlc)?",
+                    result.Stage, result.Detail);
+                return null;
+            default:
+                _initUnavailableDetail =
+                    $"libvlc did not finish starting within {InitHardCap.TotalSeconds:0}s (stuck in: {result.Stage}). Restart the app; if this keeps happening, report it.";
+                _logger.Log(failureLevel,
+                    "[LinuxVideoPlayerService] LibVLC initialisation did not complete within {CapSeconds:0}s (stuck in: {Stage}) — video playback is unavailable until it finishes",
+                    InitHardCap.TotalSeconds, result.Stage);
+                return null;
         }
     }
 
     private LibVlcInitGate<VlcSession> CreateInitGate()
     {
-        var generation = ++_nextVlcGeneration;
-        _initGateGeneration = generation;
+        var generation = Interlocked.Increment(ref _nextVlcGeneration);
         return new LibVlcInitGate<VlcSession>(step =>
         {
             step("Core.Initialize (loading libvlc)");
@@ -836,6 +827,14 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             var player = new MediaPlayer(libVlc);
             ConfigureAudioOutput(player);
             var vlc = new VlcSession { Generation = generation, LibVlc = libVlc, Player = player };
+            if (_disposed)
+            {
+                // App shutdown while the init was still running: nobody will ever use this pair.
+                player.Dispose();
+                libVlc.Dispose();
+                throw new ObjectDisposedException(nameof(LinuxVideoPlayerService));
+            }
+
             AttachLibVlcDiagnostics(vlc);
             vlc.Player.Playing += OnPlaying;
             vlc.Player.Buffering += OnBuffering;
@@ -851,7 +850,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     /// <summary>
     /// Starts libvlc bring-up in the background right after the app is up, so the first-run plugin
     /// scan is finished (or well under way) before the first stream opens. Never throws; a failure
-    /// is reported when playback is first requested.
+    /// is logged at Information here and reported when playback is first requested.
     /// </summary>
     public void WarmUp()
     {
@@ -859,7 +858,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         {
             try
             {
-                await EnsureSessionAsync().ConfigureAwait(false);
+                await EnsureSessionAsync(_lifetimeCts.Token, warmUp: true).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -889,8 +888,31 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         _playbackHomeTeam = homeTeam;
         _playbackAwayTeam = awayTeam;
 
-        if (await EnsureSessionAsync() == null)
+        // Close, Next-away or app exit cancels this wait; the init itself keeps running.
+        var playInit = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        Interlocked.Exchange(ref _playInitCts, playInit)?.Cancel();
+        VlcSession? session;
+        bool waitCancelled;
+        try
         {
+            session = await EnsureSessionAsync(playInit.Token);
+            waitCancelled = playInit.IsCancellationRequested;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _playInitCts, null, playInit);
+            playInit.Dispose();
+        }
+
+        if (session == null)
+        {
+            if (waitCancelled)
+            {
+                // The viewer left while libvlc was still starting: not an engine verdict.
+                LastPlaybackResult = PlaybackResult.Completed(PlaybackCloseReasons.UserClosed);
+                return LastPlaybackResult;
+            }
+
             return PlaybackResult.PlayerUnavailable(
                 _initUnavailableDetail ?? "libvlc could not be initialized. Install VLC (libvlc) and try again.");
         }
@@ -1137,7 +1159,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         // IUiSoundPlayer.YieldDevice, which visibility handlers may call on UI.
         await Task.Delay(UiSoundHandoffSettle, cancellationToken);
 
-        var vlc = await EnsureSessionAsync();
+        var vlc = await EnsureSessionAsync(cancellationToken);
         if (vlc == null)
         {
             PlaybackVisibilityChanged?.Invoke(this, false);
@@ -1689,6 +1711,8 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     public void Dispose()
     {
         _logger.LogInformation("[LinuxVideoPlayerService] Disposing");
+        _disposed = true;
+        _lifetimeCts.Cancel();
         _indexSubscription.Dispose();
         StopMetricsLoop();
         _hlsProxy?.Dispose();

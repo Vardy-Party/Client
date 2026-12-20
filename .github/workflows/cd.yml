@@ -1315,27 +1315,6 @@ jobs:
                 - -usr/share/doc
                 - -usr/share/man
 
-            # The snap unpacks stage-packages without running dpkg triggers, so libvlc's plugin
-            # cache (plugins.dat) is never generated, and the snap is read-only so libvlc cannot
-            # write one at run time. Without it every start scans all ~375 plugins through the
-            # snap's FUSE-mounted squashfs: about 10 s cold even on an idle WSL box
-            # (Vardy-Party/Client#252). Generate it here, in the final layout.
-            vlc-plugin-cache:
-              after: [app]
-              plugin: nil
-              build-packages:
-                - libvlc-bin
-              override-prime: |
-                craftctl default
-                if [ "$CRAFT_ARCH_TRIPLET_BUILD_ON" != "$CRAFT_ARCH_TRIPLET_BUILD_FOR" ]; then
-                  echo "Cross build: skipping libvlc plugins.dat"
-                  exit 0
-                fi
-                LIBDIR="$CRAFT_PRIME/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR"
-                LD_LIBRARY_PATH="$LIBDIR:$CRAFT_PRIME/usr/lib:$CRAFT_PRIME/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR" \
-                  "/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_ON/vlc/vlc-cache-gen" "$LIBDIR/vlc/plugins"
-                test -s "$LIBDIR/vlc/plugins/plugins.dat"
-
           apps:
             vardyparty:
               command: bin/vardyparty-wrapper
@@ -1633,27 +1612,6 @@ jobs:
               prime:
                 - -usr/share/doc
                 - -usr/share/man
-
-            # The snap unpacks stage-packages without running dpkg triggers, so libvlc's plugin
-            # cache (plugins.dat) is never generated, and the snap is read-only so libvlc cannot
-            # write one at run time. Without it every start scans all ~375 plugins through the
-            # snap's FUSE-mounted squashfs: about 10 s cold even on an idle WSL box
-            # (Vardy-Party/Client#252). Generate it here, in the final layout.
-            vlc-plugin-cache:
-              after: [app]
-              plugin: nil
-              build-packages:
-                - libvlc-bin
-              override-prime: |
-                craftctl default
-                if [ "$CRAFT_ARCH_TRIPLET_BUILD_ON" != "$CRAFT_ARCH_TRIPLET_BUILD_FOR" ]; then
-                  echo "Cross build: skipping libvlc plugins.dat"
-                  exit 0
-                fi
-                LIBDIR="$CRAFT_PRIME/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR"
-                LD_LIBRARY_PATH="$LIBDIR:$CRAFT_PRIME/usr/lib:$CRAFT_PRIME/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR" \
-                  "/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_ON/vlc/vlc-cache-gen" "$LIBDIR/vlc/plugins"
-                test -s "$LIBDIR/vlc/plugins/plugins.dat"
 
           apps:
             vardyparty:

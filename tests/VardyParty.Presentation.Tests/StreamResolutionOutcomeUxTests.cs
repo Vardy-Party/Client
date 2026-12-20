@@ -1,4 +1,6 @@
+using AutoFixture;
 using VardyParty.Kernel;
+using VardyParty.TestSupport;
 using VardyParty.Presentation;
 using Xunit;
 
@@ -12,6 +14,8 @@ namespace VardyParty.Presentation.Tests;
 /// </summary>
 public class StreamResolutionOutcomeUxTests
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     [Fact]
     public void Plan_UserClosed_ClearsSelectionWithoutBanner()
     {
@@ -24,12 +28,18 @@ public class StreamResolutionOutcomeUxTests
     [Fact]
     public void Plan_PlayerUnavailable_ShowsThePlayersOwnMessage()
     {
-        var plan = StreamResolutionOutcomeUx.Plan(new StreamResolutionOutcome
-        {
-            PlayerUnavailable = true,
-            PlaybackResult = PlaybackResult.PlayerUnavailable("libvlc did not finish starting within 120s"),
-        });
+        // Arrange
+        var outcome = _fixture.Build<StreamResolutionOutcome>()
+            .With(o => o.PlayerUnavailable, true)
+            .With(o => o.PlaybackResult, PlaybackResult.PlayerUnavailable("libvlc did not finish starting within 120s"))
+            .Without(o => o.RemoteComputeError)
+            .Without(o => o.UserClosed)
+            .Create();
 
+        // Act
+        var plan = StreamResolutionOutcomeUx.Plan(outcome);
+
+        // Assert
         Assert.True(plan.ClearSelection);
         Assert.Contains("libvlc did not finish starting", plan.ErrorMessage);
     }
@@ -37,8 +47,18 @@ public class StreamResolutionOutcomeUxTests
     [Fact]
     public void Plan_PlayerUnavailableWithoutAMessage_FallsBackToTheGenericBanner()
     {
-        var plan = StreamResolutionOutcomeUx.Plan(new StreamResolutionOutcome { PlayerUnavailable = true });
+        // Arrange
+        var outcome = _fixture.Build<StreamResolutionOutcome>()
+            .With(o => o.PlayerUnavailable, true)
+            .Without(o => o.PlaybackResult)
+            .Without(o => o.RemoteComputeError)
+            .Without(o => o.UserClosed)
+            .Create();
 
+        // Act
+        var plan = StreamResolutionOutcomeUx.Plan(outcome);
+
+        // Assert
         Assert.True(plan.ClearSelection);
         Assert.Equal(StreamResolutionOutcomeUx.PlayerUnavailableMessage, plan.ErrorMessage);
     }

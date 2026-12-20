@@ -26,7 +26,7 @@ public class LibVlcInitGateTests
 
         public FakeDelays(Clock clock) => _clock = clock;
 
-        public Task Delay(TimeSpan span)
+        public Task Delay(TimeSpan span, CancellationToken ct = default)
         {
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (Pending) Pending.Add((span, tcs));
@@ -57,7 +57,10 @@ public class LibVlcInitGateTests
         }
     }
 
-    private sealed class Session;
+    private sealed class Session
+    {
+        public bool Abandoned { get; set; }
+    }
 
     [Fact]
     public async Task WaitAsync_FastInit_ReturnsReady()
@@ -230,5 +233,104 @@ public class LibVlcInitGateTests
         // Assert
         Assert.Equal(1, starts);
         Assert.Same(results[0].Value, results[1].Value);
+    }
+
+    [Fact]
+    public async Task WaitAsync_CancelledWhileWaiting_ReturnsCancelledAndTheInitKeepsRunning()
+    {
+        // Arrange
+        var clock = new Clock();
+        var delays = new FakeDelays(clock);
+        var release = new ManualResetEventSlim();
+        var entered = new ManualResetEventSlim();
+        var starts = 0;
+        var gate = new LibVlcInitGate<Session>(_ =>
+        {
+            Interlocked.Increment(ref starts);
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return new Session();
+        }, delays.Delay, () => clock.Now);
+        using var cts = new CancellationTokenSource();
+
+        // Act
+        var cancelledWait = gate.WaitAsync(SlowAfter, HardCap, null, cts.Token);
+        entered.Wait(TimeSpan.FromSeconds(30));
+        await delays.WaitForPendingAsync(1);
+        cts.Cancel();
+        var cancelled = await cancelledWait;
+        release.Set();
+        var later = await gate.WaitAsync(SlowAfter, HardCap);
+
+        // Assert: the viewer leaving is not an engine verdict, and nothing started a second init.
+        Assert.Equal(LibVlcInitStatus.Cancelled, cancelled.Status);
+        Assert.Null(cancelled.Value);
+        Assert.Equal(LibVlcInitStatus.Ready, later.Status);
+        Assert.Equal(1, starts);
+    }
+
+    [Fact]
+    public async Task Slot_SessionAbandonedAfterReady_NextWaitStartsAFreshInit()
+    {
+        // Arrange: the P0 from review cycle 1. The abandoned pair must not be handed back.
+        var created = new List<Session>();
+        var slot = new LibVlcInitSlot<Session>(
+            () => new LibVlcInitGate<Session>(_ =>
+            {
+                var session = new Session();
+                lock (created) created.Add(session);
+                return session;
+            }),
+            session => session.Abandoned);
+        var first = await slot.WaitAsync(SlowAfter, HardCap);
+        first.Value!.Abandoned = true;
+
+        // Act
+        var second = await slot.WaitAsync(SlowAfter, HardCap);
+
+        // Assert
+        Assert.Equal(LibVlcInitStatus.Ready, second.Status);
+        Assert.NotSame(first.Value, second.Value);
+        Assert.False(second.Value!.Abandoned);
+        Assert.Equal(2, slot.GatesCreated);
+    }
+
+    [Fact]
+    public async Task Slot_SessionStillAlive_IsReusedWithoutANewInit()
+    {
+        // Arrange
+        var slot = new LibVlcInitSlot<Session>(
+            () => new LibVlcInitGate<Session>(_ => new Session()),
+            session => session.Abandoned);
+        var first = await slot.WaitAsync(SlowAfter, HardCap);
+
+        // Act
+        var second = await slot.WaitAsync(SlowAfter, HardCap);
+
+        // Assert
+        Assert.Same(first.Value, second.Value);
+        Assert.Equal(1, slot.GatesCreated);
+    }
+
+    [Fact]
+    public async Task Slot_ConcurrentWaitersOnAnAbandonedSession_StartOneFreshInitBetweenThem()
+    {
+        // Arrange
+        var slot = new LibVlcInitSlot<Session>(
+            () => new LibVlcInitGate<Session>(_ => new Session()),
+            session => session.Abandoned);
+        var first = await slot.WaitAsync(SlowAfter, HardCap);
+        first.Value!.Abandoned = true;
+
+        // Act
+        var results = await Task.WhenAll(
+            slot.WaitAsync(SlowAfter, HardCap),
+            slot.WaitAsync(SlowAfter, HardCap),
+            slot.WaitAsync(SlowAfter, HardCap));
+
+        // Assert
+        Assert.All(results, r => Assert.Same(results[0].Value, r.Value));
+        Assert.NotSame(first.Value, results[0].Value);
+        Assert.Equal(2, slot.GatesCreated);
     }
 }
