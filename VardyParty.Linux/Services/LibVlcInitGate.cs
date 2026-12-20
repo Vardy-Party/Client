@@ -223,3 +223,27 @@ public sealed class LibVlcInitSlot<T> where T : class
         }
     }
 }
+
+/// <summary>
+/// Cancelling a source that another thread may already have disposed (Close racing the end of a
+/// play) must be a no-op, never an exception on the UI thread.
+/// </summary>
+public static class CancellationSourceSafeCancel
+{
+    /// <summary>Cancels <paramref name="source"/>; null or already disposed is fine. True if it threw nothing.</summary>
+    public static bool TryCancelSafe(this CancellationTokenSource? source)
+    {
+        if (source is null)
+            return true;
+
+        try
+        {
+            source.Cancel();
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+}

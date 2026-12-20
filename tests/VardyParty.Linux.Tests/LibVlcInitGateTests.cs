@@ -333,4 +333,34 @@ public class LibVlcInitGateTests
         Assert.NotSame(first.Value, results[0].Value);
         Assert.Equal(2, slot.GatesCreated);
     }
+
+    [Fact]
+    public void TryCancelSafe_SourceAlreadyDisposed_DoesNotThrow()
+    {
+        // Arrange: Close lands after PlayVideoAsync's finally disposed the source.
+        var source = new CancellationTokenSource();
+        source.Dispose();
+
+        // Act
+        var thrown = Record.Exception(() => source.TryCancelSafe());
+
+        // Assert
+        Assert.Null(thrown);
+    }
+
+    [Fact]
+    public void TryCancelSafe_LiveSource_IsCancelled_AndNullIsANoOp()
+    {
+        // Arrange
+        using var source = new CancellationTokenSource();
+
+        // Act
+        var cancelled = source.TryCancelSafe();
+        var nothing = ((CancellationTokenSource?)null).TryCancelSafe();
+
+        // Assert
+        Assert.True(cancelled);
+        Assert.True(source.IsCancellationRequested);
+        Assert.True(nothing);
+    }
 }

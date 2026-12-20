@@ -86,6 +86,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     private readonly LibVlcInitSlot<VlcSession> _initSlot;
     private readonly CancellationTokenSource _lifetimeCts = new();
     private CancellationTokenSource? _playInitCts;
+    private int _closeCount;
     private volatile bool _disposed;
     private string? _initUnavailableDetail;
     private string? _refererUrl;
@@ -494,7 +495,8 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     {
         _logger.LogInformation("[LinuxVideoPlayerService] Close requested (t={Timestamp:HH:mm:ss.fff})", DateTime.UtcNow);
         // Close ends a pending "waiting for libvlc to start" at once (the init keeps running).
-        Interlocked.Exchange(ref _playInitCts, null)?.Cancel();
+        Interlocked.Increment(ref _closeCount);
+        Interlocked.Exchange(ref _playInitCts, null).TryCancelSafe();
         _switchBack?.Stop();
         StopPictureTick();
         StopMetricsLoop();
@@ -889,30 +891,35 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         _playbackAwayTeam = awayTeam;
 
         // Close, Next-away or app exit cancels this wait; the init itself keeps running.
+        var closesAtStart = Volatile.Read(ref _closeCount);
         var playInit = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
-        Interlocked.Exchange(ref _playInitCts, playInit)?.Cancel();
+        Interlocked.Exchange(ref _playInitCts, playInit).TryCancelSafe();
         VlcSession? session;
         bool waitCancelled;
         try
         {
             session = await EnsureSessionAsync(playInit.Token);
-            waitCancelled = playInit.IsCancellationRequested;
         }
         finally
         {
+            // Out of the field first: after this StopPlayback can no longer reach (and cancel) the source
+            // we are about to dispose; one that took it earlier is still caught by the close counter.
             Interlocked.CompareExchange(ref _playInitCts, null, playInit);
+            // Close at the same instant libvlc became ready still wins: no playback after Close.
+            waitCancelled = playInit.IsCancellationRequested || Volatile.Read(ref _closeCount) != closesAtStart;
             playInit.Dispose();
+        }
+
+        if (waitCancelled)
+        {
+            // The viewer left while libvlc was still starting (or just as it became ready): not an
+            // engine verdict, and nothing may start playing after Close.
+            LastPlaybackResult = PlaybackResult.Completed(PlaybackCloseReasons.UserClosed);
+            return LastPlaybackResult;
         }
 
         if (session == null)
         {
-            if (waitCancelled)
-            {
-                // The viewer left while libvlc was still starting: not an engine verdict.
-                LastPlaybackResult = PlaybackResult.Completed(PlaybackCloseReasons.UserClosed);
-                return LastPlaybackResult;
-            }
-
             return PlaybackResult.PlayerUnavailable(
                 _initUnavailableDetail ?? "libvlc could not be initialized. Install VLC (libvlc) and try again.");
         }
@@ -1712,7 +1719,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     {
         _logger.LogInformation("[LinuxVideoPlayerService] Disposing");
         _disposed = true;
-        _lifetimeCts.Cancel();
+        _lifetimeCts.TryCancelSafe();
         _indexSubscription.Dispose();
         StopMetricsLoop();
         _hlsProxy?.Dispose();
