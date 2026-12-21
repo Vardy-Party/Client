@@ -353,11 +353,21 @@ public sealed class VpnCoordinatorScenarioTests
         private int _dials;
         private readonly TaskCompletionSource _attemptsMade = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public OwnRoute(IFixture fixture, Exception? failure = null)
+        public OwnRoute(IFixture fixture, Exception? failure = null, int failFirst = 0)
         {
             Fixture = fixture;
             Failure = failure;
+            FailFirst = failFirst;
         }
+
+        /// <summary>With a failure set: only the first this-many dials fail, later ones connect (0 = every dial fails).</summary>
+        private int FailFirst { get; }
+
+        /// <summary>While set, a dial waits for it before connecting (a proof held open).</summary>
+        public TaskCompletionSource? Hold { get; set; }
+
+        /// <summary>Completes when the first dial starts.</summary>
+        public TaskCompletionSource DialStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private IFixture Fixture { get; }
 
@@ -375,14 +385,21 @@ public sealed class VpnCoordinatorScenarioTests
             dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
                 .Returns(() =>
                 {
-                    if (Interlocked.Increment(ref _dials) >= VpnCoordinator.RouteProbeAttempts && Failure is not null)
+                    var n = Interlocked.Increment(ref _dials);
+                    DialStarted.TrySetResult();
+                    if (n >= VpnCoordinator.RouteProbeAttempts && Failure is not null)
                     {
                         _attemptsMade.TrySetResult();
                     }
 
-                    return Failure is null
-                        ? Task.FromResult<Stream>(new MemoryStream())
-                        : Task.FromException<Stream>(Failure);
+                    if (Hold is { } hold)
+                    {
+                        return hold.Task.ContinueWith<Stream>(_ => new MemoryStream(), TaskScheduler.Default);
+                    }
+
+                    return Failure is not null && (FailFirst == 0 || n <= FailFirst)
+                        ? Task.FromException<Stream>(Failure)
+                        : Task.FromResult<Stream>(new MemoryStream());
                 });
             return dialer.Object;
         };
@@ -1804,6 +1821,190 @@ public sealed class VpnCoordinatorScenarioTests
         // Assert
         rig.Tunnel.Verify(t => t.StopAsync(), Times.AtLeastOnce);
         rig.Exit.Verify(e => e.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task Adopter_WhenTheOwnersExitDropsAndReturns_ProvesTheNewRouteItselfAndIsConnectedWithoutAnyAppTrafficOrToggle()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, canSupply: false);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => route.Factory(0);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        var dialsAfterFirstAdopt = route.Dials;
+
+        // Act — the owner's tunnel drops (claim kept, exit not ready), then it returns with a new session.
+        rig.Service.Current = OtherDeviceExit() with { TunnelToken = null, ExitReady = false };
+        await rig.Sut.RefreshAsync();
+        var whileLost = rig.Sut.ConnectionState;
+        var blockedWhileLost = rig.Transport.CurrentDialer is FailClosedDialer;
+        rig.Service.Current = OtherDeviceExit("their-next-token");
+        await rig.Sut.RefreshAsync();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, whileLost);
+        Assert.True(blockedWhileLost);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.True(rig.Sut.IsRouteVerified);
+        Assert.True(route.Dials > dialsAfterFirstAdopt);
+    }
+
+    [Fact]
+    public async Task Adopter_WhenTheReturnedExitCannotBeReachedAtFirst_StaysBlockedNotConnected_ThenTheReinstalledRouteIsProved()
+    {
+        // Arrange — the first route probe has to fail all its attempts; a later poll tries again and succeeds.
+        var failing = new OwnRoute(_fixture, new IOException("connection refused"));
+        var working = new OwnRoute(_fixture);
+        var dialers = new Queue<OwnRoute>([failing, working]);
+        using var rig = new Rig(_fixture, canSupply: false);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => (dialers.Count > 1 ? dialers.Dequeue() : dialers.Peek()).Factory(0);
+        rig.Service.Current = OtherDeviceExit();
+
+        // Act
+        await rig.Sut.SetEnabledAsync(true);
+        await failing.AttemptsMade;
+        var afterFailedProof = rig.Sut.ConnectionState;
+        var verifiedAfterFailure = rig.Sut.IsRouteVerified;
+        rig.Service.Current = OtherDeviceExit() with { TunnelToken = null, ExitReady = false };
+        await rig.Sut.RefreshAsync();
+        rig.Service.Current = OtherDeviceExit("their-next-token");
+        await rig.Sut.RefreshAsync();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, afterFailedProof);
+        Assert.False(verifiedAfterFailure);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+    }
+
+    [Fact]
+    public async Task Adopter_WithAVerifiedRoute_DoesNotProveAgainAtEveryPoll()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, canSupply: false);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => route.Factory(0);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        var dials = route.Dials;
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(dials, route.Dials);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+    }
+
+    [Fact]
+    public async Task OwnerExit_IsStillProvedByItsOwnProbeAndNeverByTheAdopterProof()
+    {
+        // Arrange
+        var own = new OwnRoute(_fixture);
+        var remote = new OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: own.Factory);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => remote.Factory(0);
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.True(own.Dials >= 1);
+        Assert.Equal(0, remote.Dials);
+    }
+
+    [Fact]
+    public async Task Adopter_WhenTheFirstProofFailsOnAnUnchangedExit_APlainPollAfterTheCooldownProvesItWithoutAnyDropOrReinstall()
+    {
+        // Arrange — the exit never changes; the first proof fails all its attempts, later dials connect.
+        var route = new OwnRoute(_fixture, new IOException("connection refused"), failFirst: VpnCoordinator.RouteProbeAttempts);
+        using var rig = new Rig(_fixture, canSupply: false);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => route.Factory(0);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+        await route.AttemptsMade;
+        await WaitUntilAsync(() => !rig.Sut.IsRouteProbeRunning);
+        var afterFailedProof = rig.Sut.ConnectionState;
+
+        // Act
+        rig.Time.Advance(VpnCoordinator.AdopterProofCooldown + TimeSpan.FromSeconds(1));
+        await rig.Sut.RefreshAsync();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, afterFailedProof);
+        Assert.True(rig.Sut.IsRouteVerified);
+        Assert.Equal(VpnCoordinator.RouteProbeAttempts + 1, route.Dials);
+    }
+
+    [Fact]
+    public async Task Adopter_AfterAFailedProof_PollsInsideTheCooldownDoNotDialAgain()
+    {
+        // Arrange
+        var route = new OwnRoute(_fixture, new IOException("connection refused"));
+        using var rig = new Rig(_fixture, canSupply: false);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => route.Factory(0);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+        await route.AttemptsMade;
+        await WaitUntilAsync(() => !rig.Sut.IsRouteProbeRunning);
+        var dialsAfterFirstProof = route.Dials;
+
+        // Act
+        rig.Time.Advance(VpnCoordinator.AdopterProofCooldown - TimeSpan.FromSeconds(1));
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+        var dialsInsideTheCooldown = route.Dials;
+        rig.Time.Advance(TimeSpan.FromSeconds(2));
+        await rig.Sut.RefreshAsync();
+        await route.AttemptsMade;
+        await WaitUntilAsync(() => route.Dials > dialsAfterFirstProof);
+
+        // Assert
+        Assert.Equal(dialsAfterFirstProof, dialsInsideTheCooldown);
+        Assert.True(route.Dials > dialsAfterFirstProof);
+    }
+
+    [Fact]
+    public async Task Adopter_WhileAProofIsStillRunning_PollsNeverStartAnotherOne()
+    {
+        // Arrange — the first proof's dial is held open.
+        var route = new OwnRoute(_fixture) { Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var rig = new Rig(_fixture, canSupply: false);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => route.Factory(0);
+        rig.Service.Current = OtherDeviceExit();
+        await rig.Sut.SetEnabledAsync(true);
+        await route.DialStarted.Task;
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+        var dialsWhileHeld = route.Dials;
+        route.Hold.SetResult();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(1, dialsWhileHeld);
+        Assert.Equal(1, route.Dials);
+        Assert.True(rig.Sut.IsRouteVerified);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var until = DateTime.UtcNow.AddSeconds(30);
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < until, "The condition was never reached.");
+            await Task.Yield();
+        }
     }
 
     [Fact]
