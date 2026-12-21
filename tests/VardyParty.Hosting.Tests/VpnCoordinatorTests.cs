@@ -4456,6 +4456,100 @@ public sealed class VpnCoordinatorTests
         sut.Dispose();
     }
 
+    // ---------- Client#261 review: the diagnostics hold ends on the viewer's next action or a real state change ----------
+
+    private static readonly VpnSnapshot HoldReadySnapshot =
+        new(true, true, true, "First Possum", "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin);
+
+    private static VpnSelfTestReport HoldPass() =>
+        new(true, true, null, null, "203.0.113.50", "Testville", null, null, [new VpnSelfTestHop("egress.probe", true, "203.0.113.50")]);
+
+    private static VpnSelfTestReport HoldFailure() =>
+        new(false, true, "egress.probe", "egress-unverified: no IP echo came back", null, null, null, null,
+            [new VpnSelfTestHop("egress.probe", false, "egress-unverified: no IP echo came back")]);
+
+    private async Task<(VpnCoordinator Sut, Mock<IVpnDirectory> Directory, FakeTimeProvider Time)> HeldResultAsync(VpnSelfTestReport report)
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 21, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(time, new CapturingLogger(), HoldReadySnapshot);
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(report);
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status.StartsWith("VPN self-test for First Possum", StringComparison.Ordinal), DefaultCap);
+        await sut.RefreshAsync();
+        Assert.StartsWith("VPN self-test for First Possum", sut.Status, StringComparison.Ordinal); // held against the poll
+        return (sut, directory, time);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HeldDiagnosticsLine_EndsWhenUseVpnIsToggled_PassOrFail(bool pass)
+    {
+        // Arrange
+        var (sut, _, _) = await HeldResultAsync(pass ? HoldPass() : HoldFailure());
+
+        // Act
+        await sut.SetEnabledAsync(true);
+        await sut.RefreshAsync();
+
+        // Assert — well inside the 10 minutes, the next poll paints the nominal line.
+        Assert.DoesNotContain("VPN self-test", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task HeldDiagnosticsLine_IsReplacedByANewRun()
+    {
+        // Arrange
+        var (sut, directory, _) = await HeldResultAsync(HoldPass());
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(HoldFailure());
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status.Contains(" failed at egress.probe", StringComparison.Ordinal), DefaultCap);
+
+        // Assert
+        Assert.DoesNotContain("egress via VPN is OK", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task HeldDiagnosticsLine_EndsOnARealStateChange_AndTheReturnIsPaintedNotStale()
+    {
+        // Arrange
+        var (sut, directory, _) = await HeldResultAsync(HoldPass());
+
+        // Act — the exit loses its token (a real state change), then comes back, all inside the 10 minutes.
+        sut.SetEnabledState(false, "VPN exit is not available.");
+        var duringDrop = sut.Status;
+        sut.SetEnabledState(true, "VPN is on. Exit is First Possum.");
+        var afterReturn = sut.Status;
+
+        // Assert
+        Assert.Equal("VPN exit is not available.", duringDrop);
+        Assert.Equal("VPN is on. Exit is First Possum.", afterReturn);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task QuietHealthProbe_ThatFindsNothingWrong_NeverArmsTheHold()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 21, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(time, new CapturingLogger(), HoldReadySnapshot);
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(HoldPass());
+
+        // Act
+        sut.ScheduleSelfTestDiagnostics(quiet: true);
+        await WaitForSelfTestToSettleAsync(directory);
+        var afterProbe = sut.Status;
+        sut.SetEnabledState(true, "VPN is on. Exit is First Possum.");
+
+        // Assert — the quiet probe left the row alone and the next poll text is painted at once.
+        Assert.DoesNotContain("VPN self-test", afterProbe, StringComparison.Ordinal);
+        Assert.Equal("VPN is on. Exit is First Possum.", sut.Status);
+        sut.Dispose();
+    }
     [Fact]
     public async Task RunDiagnostics_WhenDiagnoseIsPressedWhileARunIsFinishing_StartsAnotherRunAndNeverSaysItDidNotFinish()
     {

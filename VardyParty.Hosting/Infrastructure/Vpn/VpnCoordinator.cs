@@ -364,7 +364,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>The last <see cref="_diagnosticsRequestId"/> a run has already served.</summary>
     private int _diagnosticsServedId;
     /// <summary>A diagnostics timeout / no-answer line stays on the status row against nominal polls until then.</summary>
-    private DateTimeOffset _diagnosticResultHeldUntilUtc = DateTimeOffset.MinValue;
+    /// <summary>
+    /// A diagnostics result line held against nominal polls: the text and when the hold ends. One reference, swapped
+    /// atomically (the UI, the self-test and the poll run on different threads). Active only while <see cref="Status"/>
+    /// still equals the text, so any other status (a real state change) ends it.
+    /// </summary>
+    private sealed record DiagnosticHold(string Text, long UntilTicks);
+
+    private DiagnosticHold? _diagnosticHold;
     /// <summary>Last directory snapshot this process read (for diagnostic wording only).</summary>
     internal VpnSnapshot? _lastSnapshot;
     /// <summary>
@@ -821,7 +828,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
     {
         // The viewer acted: a held diagnostics line has been read and must not outlive the switch.
-        _diagnosticResultHeldUntilUtc = DateTimeOffset.MinValue;
+        Volatile.Write(ref _diagnosticHold, null);
         return _profileSupply.SetEnabledAsync(enabled, cancellationToken);
     }
 
@@ -856,6 +863,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         // A press that arrives after that run has served its id starts one
         // more run from finally (it must not be cleared here).
         Interlocked.Increment(ref _diagnosticsRequestId);
+        Volatile.Write(ref _diagnosticHold, null); // a new run replaces the held line
         SetStatus("Running VPN diagnostics…");
         ScheduleSelfTestDiagnostics();
         return Task.CompletedTask;
@@ -1939,8 +1947,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         // CONNECT faults and self-test / diagnostics lines own the status
         // row. Healthy directory polls must not paint "Exit is …" over them
         // before the user can read the hop (5s poll was wiping it).
-        if ((IsHeldDiagnosticStatus(Status) || _time.GetUtcNow() < _diagnosticResultHeldUntilUtc)
-            && IsNominalConnectedStatus(status))
+        if (Enabled != enabled)
+        {
+            // The enabled flag moved (exit dropped or came back): a real state change ends the hold.
+            Volatile.Write(ref _diagnosticHold, null);
+        }
+
+        if (IsHeldDiagnosticStatus(Status) && IsNominalConnectedStatus(status))
         {
             var enabledMoved = Enabled != enabled;
             SetEnabledFlag(enabled, status);
@@ -1972,8 +1985,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     private bool IsHeldDiagnosticStatus(string status) =>
         status.StartsWith("VPN CONNECT failed", StringComparison.Ordinal)
-        || VpnSelfTestStatus.IsFailureLine(status)
+        || DiagnosticHoldActive(status)
         || (IsRunningDiagnosticsStatus(status) && Volatile.Read(ref _selfTestInFlight) != 0);
+
+    /// <summary>A diagnostics result (pass or fail) is on the row and its hold has not ended or been cleared.</summary>
+    private bool DiagnosticHoldActive(string status) =>
+        Volatile.Read(ref _diagnosticHold) is { } hold
+        && _time.GetUtcNow().UtcTicks < hold.UntilTicks
+        && string.Equals(status, hold.Text, StringComparison.Ordinal);
 
     private static bool IsRunningDiagnosticsStatus(string status) =>
         status.StartsWith("Running VPN diagnostics", StringComparison.Ordinal);
@@ -2437,7 +2456,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 var service = VpnSelfTestStatus.Format(report);
                 // Local conf is this device's supply fault — block until fixed.
                 Interlocked.Exchange(ref _connectFaultSticky, 1);
-                SetStatus(
+                SetDiagnosticResult(
                     "VPN self-test failed at conf.local: " + localConfError
                     + (report.Ok ? "" : " | service: " + service));
                 return;
@@ -2491,7 +2510,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             // A result the viewer asked for stays readable (held against the nominal poll) until their next action.
-            if (loud)
+            if (loud || latch)
             {
                 SetDiagnosticResult(text);
             }
@@ -2568,13 +2587,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     /// <summary>
     /// A diagnostics run that produced no hop report (timed out, no answer,
-    /// could not run). The line is held against nominal "VPN is on…" polls for
-    /// <see cref="DiagnosticResultHold"/> so it can be read, then yields.
+    /// could not run), or a result the viewer asked for. The line is held against nominal "VPN is on…" polls for at most
+    /// <see cref="DiagnosticResultHold"/> so it can be read. The hold ends early when the status changes, the enabled flag
+    /// moves, Use VPN is toggled, or a new run starts.
     /// </summary>
     private void SetDiagnosticResult(string text)
     {
-        _diagnosticResultHeldUntilUtc = _time.GetUtcNow() + DiagnosticResultHold;
         SetStatus(text);
+        Volatile.Write(ref _diagnosticHold, new DiagnosticHold(text, (_time.GetUtcNow() + DiagnosticResultHold).UtcTicks));
     }
 
     private string SelfTestTimeoutStatus()

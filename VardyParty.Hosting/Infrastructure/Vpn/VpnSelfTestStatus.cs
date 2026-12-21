@@ -55,27 +55,26 @@ public static class VpnSelfTestStatus
             detail = friendly;
             via = "";
         }
+        else if (string.Equals(hop, "egress.probe", StringComparison.Ordinal))
+        {
+            // Raw egress detail can carry an address (the exit's or this host's): the line never shows one.
+            detail = VpnRefusalText.RedactAddresses(detail);
+        }
 
         return subject is null
             ? "VPN self-test failed at " + hop + ": " + detail + via
             : ForPrefix + subject + " failed at " + hop + ": " + detail + via;
     }
 
-    /// <summary>True for any line this class writes that reports a failure.</summary>
-    public static bool IsFailureLine(string status) =>
-        status.StartsWith("VPN self-test failed", StringComparison.Ordinal)
-        || (status.StartsWith(ForPrefix, StringComparison.Ordinal) && status.Contains(" failed at ", StringComparison.Ordinal));
-
-    /// <summary>True for any line this class writes (pass or fail).</summary>
-    public static bool IsResultLine(string status) =>
-        status.StartsWith("VPN self-test", StringComparison.Ordinal);
-
     private static string? Subject(string? profileName, string? endpoint)
     {
         var name = string.IsNullOrWhiteSpace(profileName)
             ? null
             : Regex.Replace(profileName.Trim(), "mullvad", "VPN", RegexOptions.IgnoreCase);
-        var host = string.IsNullOrWhiteSpace(endpoint) ? null : endpoint.Trim();
+        // The relay host can name the provider too (*.relays.mullvad.net): same scrub as the name.
+        var host = string.IsNullOrWhiteSpace(endpoint)
+            ? null
+            : Regex.Replace(endpoint.Trim(), "mullvad", "VPN", RegexOptions.IgnoreCase);
         return (name, host) switch
         {
             (null, null) => null,

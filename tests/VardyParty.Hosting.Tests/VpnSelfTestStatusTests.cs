@@ -238,17 +238,43 @@ public sealed class VpnSelfTestStatusTests
     }
 
     [Fact]
-    public void IsFailureLine_TrueForNamedAndUnnamedFailures_FalseForPasses()
+    public void Format_TheProvidersNotAnExitRefusal_UsesItsOwnTextAndNeverShowsTheAddress()
     {
         // Arrange
-        var named = VpnSelfTestStatus.Format(Failed("exit.ready", "x", viaVpn: false), "First Possum", null);
-        var unnamed = VpnSelfTestStatus.Format(Failed("exit.ready", "x", viaVpn: false));
-        var passed = VpnSelfTestStatus.Format(_fixture.Build<VpnSelfTestReport>().With(r => r.Ok, true).Create(), "First Possum", null);
+        var report = Failed("egress.probe", "egress IP 192.0.2.5 is not leaving through the VPN exit");
 
         // Act
-        var results = new[] { named, unnamed, passed }.Select(VpnSelfTestStatus.IsFailureLine).ToArray();
+        var text = VpnSelfTestStatus.Format(report, "First Possum", null);
 
         // Assert
-        Assert.Equal([true, true, false], results);
+        Assert.Contains(VardyParty.Kernel.VpnRefusalText.EgressNotAnExitText, text, StringComparison.Ordinal);
+        Assert.DoesNotContain("192.0.2.5", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Format_AnUnrecognisedEgressDetailCarryingAnAddress_RedactsTheAddress()
+    {
+        // Arrange
+        var report = Failed("egress.probe", "odd failure from 198.51.100.7 and 2001:db8::1");
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "First Possum", null);
+
+        // Assert
+        Assert.DoesNotContain("198.51.100.7", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("2001:db8", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Format_AProviderNameInTheEndpointHost_IsScrubbedLikeTheName()
+    {
+        // Arrange
+        var report = Failed("exit.ready", "x", viaVpn: false);
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "Possum", "relay.mullvad.net:51820");
+
+        // Assert
+        Assert.DoesNotContain("mullvad", text, StringComparison.OrdinalIgnoreCase);
     }
 }

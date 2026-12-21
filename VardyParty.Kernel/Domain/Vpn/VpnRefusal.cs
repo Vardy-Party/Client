@@ -68,7 +68,7 @@ public static class VpnRefusalText
         "Refused: the VPN provider says the address traffic leaves from is not one of its exits.";
 
     public const string EgressGenericText =
-        "The VPN exit is up, but its network could not be verified. Turning Use VPN off will not fix this; try again shortly.";
+        "The VPN exit is up, but local-service refused it because its network could not be verified. Turning Use VPN off will not fix this.";
 
     /// <summary>
     /// The refusal for a 503 body's <c>error</c>, with its optional <c>reason</c> and <c>detail</c>.
@@ -137,7 +137,7 @@ public static class VpnRefusalText
                 return (VpnRefusalKind.EgressRefused, EgressSameNetworkText);
             }
 
-            if (detail.Contains("not a VPN exit", StringComparison.OrdinalIgnoreCase))
+            if (IsNotAnExit(detail))
             {
                 return (VpnRefusalKind.EgressRefused, EgressNotAnExitText);
             }
@@ -161,9 +161,25 @@ public static class VpnRefusalText
         var recognised = LeadingCode(detail) is not null
                          || detail.Contains("equals this host's direct IP", StringComparison.OrdinalIgnoreCase)
                          || detail.Contains("own country and network", StringComparison.OrdinalIgnoreCase)
-                         || detail.Contains("not a VPN exit", StringComparison.OrdinalIgnoreCase);
+                         || IsNotAnExit(detail);
         return recognised ? text : null;
     }
+
+    /// <summary>
+    /// The provider says the address is not one of its exits. The strings local-service really sends: the self-test probe
+    /// writes <c>egress IP &lt;ip&gt; is not leaving through the VPN exit</c>; the guard's own default is
+    /// <c>egress IP is not a VPN exit</c>.
+    /// </summary>
+    private static bool IsNotAnExit(string detail) =>
+        detail.Contains("is not leaving through the VPN exit", StringComparison.OrdinalIgnoreCase)
+        || detail.Contains("is not a VPN exit", StringComparison.OrdinalIgnoreCase);
+
+    private static readonly System.Text.RegularExpressions.Regex Addresses = new(
+        @"(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>Replaces every IPv4 / IPv6 address in <paramref name="text"/> with "an address": a refusal line never shows one.</summary>
+    public static string RedactAddresses(string text) => Addresses.Replace(text, "an address");
 
     private static string? LeadingCode(string? detail)
     {
