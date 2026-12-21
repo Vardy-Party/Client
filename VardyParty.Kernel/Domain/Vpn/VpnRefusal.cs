@@ -175,7 +175,7 @@ public static class VpnRefusalText
         || detail.Contains("is not a VPN exit", StringComparison.OrdinalIgnoreCase);
 
     private static readonly System.Text.RegularExpressions.Regex Addresses = new(
-        @"(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}",
+        @"(?:[0-9a-fA-F]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F]{0,4})|(?:\d{1,3}\.){3}\d{1,3}",
         System.Text.RegularExpressions.RegexOptions.Compiled);
 
     /// <summary>Replaces every IPv4 / IPv6 address in <paramref name="text"/> with "an address": a refusal line never shows one.</summary>

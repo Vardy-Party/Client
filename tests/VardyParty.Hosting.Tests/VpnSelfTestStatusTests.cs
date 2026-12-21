@@ -255,7 +255,7 @@ public sealed class VpnSelfTestStatusTests
     public void Format_AnUnrecognisedEgressDetailCarryingAnAddress_RedactsTheAddress()
     {
         // Arrange
-        var report = Failed("egress.probe", "odd failure from 198.51.100.7 and 2001:db8::1");
+        var report = Failed("egress.probe", "odd failure from 198.51.100.7, 2001:db8::1 and ::ffff:192.0.2.1");
 
         // Act
         var text = VpnSelfTestStatus.Format(report, "First Possum", null);
@@ -263,6 +263,8 @@ public sealed class VpnSelfTestStatusTests
         // Assert
         Assert.DoesNotContain("198.51.100.7", text, StringComparison.Ordinal);
         Assert.DoesNotContain("2001:db8", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("192.0.2", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("ffff", text, StringComparison.Ordinal);
     }
 
     [Fact]
