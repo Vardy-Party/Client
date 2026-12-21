@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using AutoFixture;
 using VardyParty.Hosting;
+using VardyParty.Kernel;
 using VardyParty.TestSupport;
 using Xunit;
 
@@ -126,5 +128,127 @@ public sealed class VpnSelfTestStatusTests
         {
             Assert.DoesNotContain("proxy was open", text, StringComparison.Ordinal);
         }
+    }
+
+    // ---------- Client#261: name the profile, own text for the egress guard's refusals ----------
+
+    private VpnSelfTestReport Failed(string hop, string error, bool viaVpn = true) =>
+        _fixture.Build<VpnSelfTestReport>()
+            .With(r => r.Ok, false)
+            .With(r => r.ViaVpn, viaVpn)
+            .With(r => r.FailedHop, hop)
+            .With(r => r.Error, error)
+            .With(r => r.Ip, (string?)null)
+            .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)[new VpnSelfTestHop(hop, false, error)])
+            .Create();
+
+    [Fact]
+    public void Format_WithAProfileName_NamesItFirstWithItsEndpoint()
+    {
+        // Arrange
+        var report = Failed("tunnel.connected", "this client's VPN tunnel websocket is not connected", viaVpn: false);
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "First Possum", "192.0.2.10:51820");
+
+        // Assert
+        Assert.StartsWith("VPN self-test for First Possum (192.0.2.10:51820) failed at tunnel.connected:", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Format_OkWithAProfileName_NamesItFirst()
+    {
+        // Arrange
+        var report = _fixture.Build<VpnSelfTestReport>()
+            .With(r => r.Ok, true)
+            .With(r => r.ViaVpn, true)
+            .With(r => r.Ip, "203.0.113.50")
+            .With(r => r.City, "Testville")
+            .With(r => r.Region, (string?)null)
+            .With(r => r.Country, (string?)null)
+            .Create();
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "First Possum", null);
+
+        // Assert
+        Assert.Equal("VPN self-test for First Possum: local-service egress via VPN is OK (203.0.113.50, Testville).", text);
+    }
+
+    [Fact]
+    public void Format_WithNoProfileKnown_KeepsTheUnnamedWording()
+    {
+        // Arrange
+        var report = Failed("exit.ready", "exit owner has not marked the tunnel ready", viaVpn: false);
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, null, null);
+
+        // Assert
+        Assert.Equal("VPN self-test failed at exit.ready: exit owner has not marked the tunnel ready", text);
+    }
+
+    [Fact]
+    public void Format_NeverPrintsTheProviderNameFromAProfileName()
+    {
+        // Arrange
+        var report = Failed("exit.ready", "not ready", viaVpn: false);
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "Mullvad Test Eel", null);
+
+        // Assert
+        Assert.DoesNotContain("mullvad", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("VPN Test Eel", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("egress-unverified: no IP echo came back through the VPN proxy: timeout", VpnRefusalText.EgressUnverifiedText)]
+    [InlineData("egress-baseline-unavailable: this host's direct egress is unknown", VpnRefusalText.EgressBaselineUnavailableText)]
+    [InlineData("egress-network-unknown: this host's own ASN is unknown", VpnRefusalText.EgressNetworkUnknownText)]
+    [InlineData("egress-exit-network-unknown: no network (ASN) is known", VpnRefusalText.EgressExitNetworkUnknownText)]
+    [InlineData("egress-provider-unavailable: the provider exit assertion did not succeed (timeout)", VpnRefusalText.EgressProviderUnavailableText)]
+    [InlineData("egress IP through the VPN equals this host's direct IP 192.0.2.9", VpnRefusalText.EgressSameAddressText)]
+    [InlineData("egress through the VPN is in this host's own country and network (Testland, AS64500)", VpnRefusalText.EgressSameNetworkText)]
+    public void Format_EveryEgressGuardRefusal_SaysWhatItMeansAndKeepsTheRawCodeOutOfTheLine(string detail, string expected)
+    {
+        // Arrange
+        var report = Failed("egress.probe", detail);
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "First Possum", null);
+
+        // Assert
+        Assert.Contains(expected, text, StringComparison.Ordinal);
+        Assert.DoesNotContain("egress-", text, StringComparison.Ordinal);
+        Assert.StartsWith("VPN self-test for First Possum failed at egress.probe:", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Format_AnEgressDetailTheGuardDoesNotWrite_IsShownAsItIs()
+    {
+        // Arrange
+        var report = Failed("egress.probe", "connection reset by peer");
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report);
+
+        // Assert
+        Assert.Equal("VPN self-test failed at egress.probe: connection reset by peer (proxy was open)", text);
+    }
+
+    [Fact]
+    public void IsFailureLine_TrueForNamedAndUnnamedFailures_FalseForPasses()
+    {
+        // Arrange
+        var named = VpnSelfTestStatus.Format(Failed("exit.ready", "x", viaVpn: false), "First Possum", null);
+        var unnamed = VpnSelfTestStatus.Format(Failed("exit.ready", "x", viaVpn: false));
+        var passed = VpnSelfTestStatus.Format(_fixture.Build<VpnSelfTestReport>().With(r => r.Ok, true).Create(), "First Possum", null);
+
+        // Act
+        var results = new[] { named, unnamed, passed }.Select(VpnSelfTestStatus.IsFailureLine).ToArray();
+
+        // Assert
+        Assert.Equal([true, true, false], results);
     }
 }

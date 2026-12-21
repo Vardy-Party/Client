@@ -392,8 +392,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>How long one self-test may run before diagnostics report a timeout.</summary>
     public static readonly TimeSpan SelfTestBudget = TimeSpan.FromSeconds(25);
 
-    /// <summary>How long a diagnostics timeout / no-answer line is held against nominal status polls.</summary>
-    public static readonly TimeSpan DiagnosticResultHold = TimeSpan.FromMinutes(1);
+    /// <summary>
+    /// How long a diagnostics result line (pass, fail, timeout or no answer) is held against nominal status polls. It also
+    /// ends at the next user action (Use VPN toggled, diagnostics run again) or a real change of state, so it stays
+    /// readable until then instead of being repainted by the 5 s "VPN is on" poll.
+    /// </summary>
+    public static readonly TimeSpan DiagnosticResultHold = TimeSpan.FromMinutes(10);
 
     /// <summary>
     /// Test hook: raised at the start of a diagnostics <c>finally</c>, after
@@ -814,8 +818,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// local-service and adopts the exit another device runs, or reports why
     /// there is none. The 5s poll only adopts and watches; supply happens here.
     /// </summary>
-    public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
-        _profileSupply.SetEnabledAsync(enabled, cancellationToken);
+    public Task SetEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        // The viewer acted: a held diagnostics line has been read and must not outlive the switch.
+        _diagnosticResultHeldUntilUtc = DateTimeOffset.MinValue;
+        return _profileSupply.SetEnabledAsync(enabled, cancellationToken);
+    }
 
     public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
         _profileSupply.SupplyProfileAsync(conf, cancellationToken);
@@ -1964,7 +1972,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     private bool IsHeldDiagnosticStatus(string status) =>
         status.StartsWith("VPN CONNECT failed", StringComparison.Ordinal)
-        || status.StartsWith("VPN self-test failed", StringComparison.Ordinal)
+        || VpnSelfTestStatus.IsFailureLine(status)
         || (IsRunningDiagnosticsStatus(status) && Volatile.Read(ref _selfTestInFlight) != 0);
 
     private static bool IsRunningDiagnosticsStatus(string status) =>
@@ -2451,12 +2459,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 return;
             }
 
-            var text = VpnSelfTestStatus.Format(report);
+            // Name the profile first: a report from another laptop or profile must not be mistaken for this one.
+            var profileName = WireGuardConfDiagnostics.DescribeDeviceName(localConf)
+                              ?? (string.IsNullOrWhiteSpace(_lastSnapshot?.ExitDevice) ? null : _lastSnapshot!.ExitDevice);
             var endpoint = WireGuardConfDiagnostics.DescribeEndpoint(localConf);
-            if (report.Ok && !string.IsNullOrWhiteSpace(endpoint))
-            {
-                text += " Conf Endpoint " + endpoint + ".";
-            }
+            var text = VpnSelfTestStatus.Format(report, profileName, endpoint);
 
             if (tunnelPathFailed && !latch)
             {
@@ -2477,7 +2484,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 Interlocked.Exchange(ref _connectFaultSticky, 1);
             }
 
-            SetStatus(text);
+            if (!report.Ok)
+            {
+                // The line says what it means; the service's own code and detail stay in the log.
+                _logger.LogInformation("VPN self-test failed at {Hop}: {Detail}", report.FailedHop, report.Error);
+            }
+
+            // A result the viewer asked for stays readable (held against the nominal poll) until their next action.
+            if (loud)
+            {
+                SetDiagnosticResult(text);
+            }
+            else
+            {
+                SetStatus(text);
+            }
         }
         catch (OperationCanceledException) when (budget.IsCancellationRequested && !_watch.IsCancellationRequested)
         {
