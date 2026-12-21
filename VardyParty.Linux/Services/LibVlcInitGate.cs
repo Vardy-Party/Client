@@ -72,6 +72,18 @@ public sealed class LibVlcInitGate<T> where T : class
     /// <summary>Last step the create delegate reported (for the "stuck in ..." message).</summary>
     public string Stage => _stage;
 
+    /// <summary>
+    /// Completes once the init work has finished one way or the other (never faults, completes at
+    /// once if it was never started). Lets a test wait for the native work deterministically instead
+    /// of polling the wall clock.
+    /// </summary>
+    internal Task SettledAsync()
+    {
+        Task<T>? task;
+        lock (_gate) task = _task;
+        return task is null ? Task.CompletedTask : Task.WhenAny(task);
+    }
+
     /// <summary>True once the work has been started (it may still be running).</summary>
     public bool Started
     {
@@ -207,6 +219,14 @@ public sealed class LibVlcInitSlot<T> where T : class
         }
 
         return result;
+    }
+
+    /// <summary>Completes once the current gate's native work has finished (see <see cref="LibVlcInitGate{T}.SettledAsync"/>).</summary>
+    internal Task SettledAsync()
+    {
+        LibVlcInitGate<T>? gate;
+        lock (_lock) gate = _gate;
+        return gate?.SettledAsync() ?? Task.CompletedTask;
     }
 
     private LibVlcInitGate<T> Current(LibVlcInitGate<T>? replace)

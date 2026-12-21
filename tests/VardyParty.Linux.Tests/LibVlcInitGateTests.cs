@@ -6,7 +6,9 @@ namespace VardyParty.Linux.Tests;
 /// <summary>
 /// Vardy-Party/Client#252: the first libvlc start on the Linux snap scans every plugin and can
 /// take longer than the old 15 s cut-off, which then disabled playback for the whole run.
-/// Time is driven by the test (fake delay + fake clock), so nothing here sleeps.
+/// Time is driven by the test (fake delay + fake clock) and every wait is on a signal (the gate asking
+/// for a delay, the native work settling), never on the wall clock, so a loaded runner cannot flip a
+/// result (Client#264).
 /// </summary>
 public class LibVlcInitGateTests
 {
@@ -23,6 +25,7 @@ public class LibVlcInitGateTests
     {
         private readonly Clock _clock;
         public readonly List<(TimeSpan Span, TaskCompletionSource Done)> Pending = [];
+        private readonly SemaphoreSlim _added = new(0);
 
         public FakeDelays(Clock clock) => _clock = clock;
 
@@ -30,6 +33,7 @@ public class LibVlcInitGateTests
         {
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (Pending) Pending.Add((span, tcs));
+            _added.Release();
             return tcs.Task;
         }
 
@@ -42,18 +46,22 @@ public class LibVlcInitGateTests
             await Task.Yield();
         }
 
+        /// <summary>
+        /// Waits (on a signal, not on the clock) until the gate has asked for <paramref name="count"/> delays.
+        /// The 30 s is only a hang guard for a broken test; no assertion depends on it.
+        /// </summary>
         public async Task WaitForPendingAsync(int count)
         {
-            for (var i = 0; i < 2000; i++)
+            while (true)
             {
                 lock (Pending)
                 {
                     if (Pending.Count >= count) return;
                 }
-                await Task.Delay(1);
-            }
 
-            throw new TimeoutException($"expected {count} pending delays");
+                if (!await _added.WaitAsync(TimeSpan.FromSeconds(30)))
+                    throw new TimeoutException($"expected {count} pending delays");
+            }
         }
     }
 
@@ -170,13 +178,8 @@ public class LibVlcInitGateTests
 
         // Act: the native init completes late; the user clicks again.
         release.Set();
-        var spin = 0;
-        LibVlcInitResult<Session> again;
-        do
-        {
-            again = await gate.WaitAsync(SlowAfter, HardCap);
-        }
-        while (again.Status == LibVlcInitStatus.TimedOut && ++spin < 2000);
+        await gate.SettledAsync();                  // wait for the native work itself, not the clock
+        var again = await gate.WaitAsync(SlowAfter, HardCap);
 
         // Assert
         Assert.Equal(LibVlcInitStatus.Ready, again.Status);
@@ -207,6 +210,60 @@ public class LibVlcInitGateTests
         Assert.Equal("Core.Initialize (loading libvlc)", first.Stage);
         Assert.Equal(LibVlcInitStatus.Failed, second.Status);
         Assert.Equal(1, starts);
+    }
+
+    [Fact]
+    public async Task SettledAsync_GateNeverStarted_CompletesAtOnce()
+    {
+        // Arrange
+        var gate = new LibVlcInitGate<Session>(_ => new Session());
+
+        // Act
+        var settled = gate.SettledAsync();
+        var winner = await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(30)));
+
+        // Assert
+        Assert.Same(settled, winner);
+        Assert.True(settled.IsCompletedSuccessfully);
+        Assert.False(gate.Started);
+    }
+
+    [Fact]
+    public async Task SettledAsync_CreateThrows_DoesNotThrow_AndALaterWaitStillReportsFailed()
+    {
+        // Arrange
+        var clock = new Clock();
+        var delays = new FakeDelays(clock);
+        var gate = new LibVlcInitGate<Session>(
+            _ => throw new DllNotFoundException("libvlc.so.5 not found"), delays.Delay, () => clock.Now);
+        var first = await gate.WaitAsync(SlowAfter, HardCap);
+
+        // Act
+        var settled = gate.SettledAsync();
+        await settled;
+        var later = await gate.WaitAsync(SlowAfter, HardCap);
+
+        // Assert
+        Assert.Equal(LibVlcInitStatus.Failed, first.Status);
+        Assert.True(settled.IsCompletedSuccessfully);
+        Assert.Equal(LibVlcInitStatus.Failed, later.Status);
+        Assert.Contains("libvlc.so.5", later.Detail);
+    }
+
+    [Fact]
+    public async Task SettledAsync_EmptySlot_CompletesAtOnce()
+    {
+        // Arrange
+        var slot = new LibVlcInitSlot<Session>(() => new LibVlcInitGate<Session>(_ => new Session()), s => s.Abandoned);
+
+        // Act
+        var settled = slot.SettledAsync();
+        var winner = await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(30)));
+
+        // Assert
+        Assert.Same(settled, winner);
+        Assert.True(settled.IsCompletedSuccessfully);
+        Assert.Equal(0, slot.GatesCreated);
     }
 
     [Fact]
@@ -362,5 +419,51 @@ public class LibVlcInitGateTests
         Assert.True(cancelled);
         Assert.True(source.IsCancellationRequested);
         Assert.True(nothing);
+    }
+
+    [Fact]
+    public async Task Scenario_SlowFirstStartTimesOut_ThenRecovers_ThenAnAbandonedPairIsReplaced()
+    {
+        // Arrange: the Client#252 field story end to end, on fake time and signals only. The first
+        // start is slower than the hard cap, finishes late, the pair is later abandoned as wedged.
+        var clock = new Clock();
+        var delays = new FakeDelays(clock);
+        var firstEntered = new ManualResetEventSlim();
+        var releaseFirst = new ManualResetEventSlim();
+        var creates = 0;
+        var slot = new LibVlcInitSlot<Session>(
+            () => new LibVlcInitGate<Session>(_ =>
+            {
+                if (Interlocked.Increment(ref creates) == 1)
+                {
+                    firstEntered.Set();
+                    releaseFirst.Wait(TimeSpan.FromSeconds(30));
+                }
+
+                return new Session();
+            }, delays.Delay, () => clock.Now),
+            session => session.Abandoned);
+
+        // Act
+        var firstWait = slot.WaitAsync(SlowAfter, HardCap);
+        Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(30)));
+        await delays.WaitForPendingAsync(1);
+        await delays.FireAsync(0);                   // 15 s: still starting
+        await delays.WaitForPendingAsync(2);
+        await delays.FireAsync(1);                   // hard cap reached
+        var timedOut = await firstWait;
+        releaseFirst.Set();
+        await slot.SettledAsync();                   // the late start finishes
+        var recovered = await slot.WaitAsync(SlowAfter, HardCap);
+        recovered.Value!.Abandoned = true;           // a later libvlc op wedges and is abandoned
+        var replaced = await slot.WaitAsync(SlowAfter, HardCap);
+
+        // Assert
+        Assert.Equal(LibVlcInitStatus.TimedOut, timedOut.Status);
+        Assert.Equal(LibVlcInitStatus.Ready, recovered.Status);
+        Assert.Equal(LibVlcInitStatus.Ready, replaced.Status);
+        Assert.NotSame(recovered.Value, replaced.Value);
+        Assert.Equal(2, creates);
+        Assert.Equal(2, slot.GatesCreated);
     }
 }
