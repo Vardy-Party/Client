@@ -1,3 +1,4 @@
+using System;
 using AutoFixture;
 using VardyParty.Kernel;
 using VardyParty.TestSupport;
@@ -104,6 +105,35 @@ public class StreamResolutionOutcomeUxTests
         Assert.True(plan.ClearSelection);
         Assert.Equal(StreamResolutionOutcomeUx.VpnNoExitMessage, plan.ErrorMessage);
         Assert.NotEqual(StreamResolutionOutcomeUx.LocalServiceUnavailableMessage, plan.ErrorMessage);
+    }
+
+    [Fact]
+    public void Plan_VpnRefusedWithAServiceText_ShowsThatTextNotTheNoExitText()
+    {
+        // Arrange
+        var outcome = new StreamResolutionOutcome { VpnRefused = true, VpnRefusalText = VpnRefusalText.EgressUnverifiedText };
+
+        // Act
+        var plan = StreamResolutionOutcomeUx.Plan(outcome);
+
+        // Assert
+        Assert.True(plan.ClearSelection);
+        Assert.Equal(VpnRefusalText.EgressUnverifiedText, plan.ErrorMessage);
+        Assert.NotEqual(StreamResolutionOutcomeUx.VpnNoExitMessage, plan.ErrorMessage);
+    }
+
+    [Fact]
+    public void Plan_VpnRefusedWithoutAText_WaitsForTheExitInsteadOfTellingTheViewerToTurnVpnOff()
+    {
+        // Arrange
+        var outcome = new StreamResolutionOutcome { VpnRefused = true };
+
+        // Act
+        var plan = StreamResolutionOutcomeUx.Plan(outcome);
+
+        // Assert
+        Assert.Equal(VpnRefusalText.ExitOfflineText, plan.ErrorMessage);
+        Assert.DoesNotContain("Turn Use VPN off", plan.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

@@ -763,6 +763,7 @@ public class StreamResolver(
                 // counted as tested. The orchestrator stops the walk at the first one.
                 enriched.Status = StreamResolutionStatus.Deferred;
                 enriched.DeferReason = StreamDeferReason.VpnRefused;
+                enriched.VpnRefusalText = ex.VpnRefusal?.Text;
                 enriched.ErrorMessage = ex.Message;
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);

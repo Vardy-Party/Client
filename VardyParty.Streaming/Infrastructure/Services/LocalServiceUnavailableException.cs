@@ -78,6 +78,9 @@ public sealed class LocalServiceUnavailableException(
     /// </summary>
     public bool FromFinishedHarvest { get; init; }
 
+    /// <summary>For <see cref="LocalServiceUnavailableReason.VpnRefused"/>: the refusal with its viewer wording.</summary>
+    public VpnRefusal? VpnRefusal { get; init; }
+
     /// <summary>
     /// MP-disabled and auth rejections do not clear up in seconds. Nor does an
     /// unreachable CDN: that row waits for the minutes-long recheck instead.

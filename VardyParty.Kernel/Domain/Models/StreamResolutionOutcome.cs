@@ -25,6 +25,9 @@ public class StreamResolutionOutcome
     /// </summary>
     public bool VpnRefused { get; set; }
 
+    /// <summary>Viewer wording for the refusal behind <see cref="VpnRefused"/>; null means the generic text.</summary>
+    public string? VpnRefusalText { get; set; }
+
     /// <summary>
     /// The video engine cannot run on this machine (<see cref="PlaybackResult.IsPlayerUnavailable"/>).
     /// No row was reported or dropped and candidate testing was stopped; the viewer-facing text

@@ -76,6 +76,9 @@ public class EnrichedStream
     /// </summary>
     public StreamDeferReason DeferReason { get; set; }
 
+    /// <summary>On a row deferred for <see cref="StreamDeferReason.VpnRefused"/>: viewer wording for LocalService's refusal.</summary>
+    public string? VpnRefusalText { get; set; }
+
     /// <summary>
     /// True on a <see cref="StreamResolutionStatus.Failed"/> row whose page LocalService
     /// loaded cleanly and found no player and no stream chips (<c>/mp</c> reason
