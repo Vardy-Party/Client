@@ -43,6 +43,13 @@ needs_ci() {
   local f
   while IFS= read -r f; do
     case "${f}" in
+      # Mirror of ci.yml's carve-outs. GitHub applies the LAST matching pattern; case
+      # applies the FIRST, so the build-affecting re-includes come before the skip.
+      .github/workflows/ci.yml|.github/workflows/cd.yml|.github/workflows/release.yml) return 0 ;;
+      .github/workflows/increment-build-version.yml|.github/workflows/bump-display-version.yml) return 0 ;;
+      scripts/merge-appsettings-secrets.sh|scripts/install-msix.ps1) return 0 ;;
+      scripts/sync-application-version.sh|scripts/dispatch-cd-for-release.sh) return 0 ;;
+      .github/workflows/*|scripts/*) continue ;;
       *.sln|*.slnx|*.csproj|*.cs|*.xaml|*.axaml|*.resx|*.yml|*.yaml) return 0 ;;
       Directory.Build.props|Directory.Build.targets|Directory.Packages.props|Directory.WireProxy.targets) return 0 ;;
       Tools/wireproxy-android/*|AndroidManifest.xml|*/AndroidManifest.xml|*.plist) return 0 ;;
