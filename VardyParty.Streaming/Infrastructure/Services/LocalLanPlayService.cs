@@ -1393,12 +1393,12 @@ public class LocalLanPlayService(
                         path, baseUrl, streamUrl);
                     harvest.Fail(V2DisabledException());
                 }
-                else if (LocalServicePlayFailure.TryDescribeVpnRefusal((int)response.StatusCode, body, out var vpnRefusal))
+                else if (LocalServicePlayFailure.TryParseVpnRefusal((int)response.StatusCode, body, out var vpnRefusalInfo, out var vpnRefusal))
                 {
                     logger.LogWarning(
                         "[LocalLanPlay] POST {Path} refused for {StreamUrl}: LocalService says \"{Refusal}\" (this Client wants VPN). Deferred, not dead",
                         path, streamUrl, vpnRefusal);
-                    harvest.Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusal));
+                    harvest.Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusalInfo));
                 }
                 else
                 {
@@ -1643,14 +1643,14 @@ public class LocalLanPlayService(
                     throw new LocalServiceUnavailableException(
                         LocalServiceUnavailableReason.Unauthorized, "GET /play rejected with 403 Forbidden");
                 }
-                else if (LocalServicePlayFailure.TryDescribeVpnRefusal((int)response.StatusCode, json, out var vpnRefusal))
+                else if (LocalServicePlayFailure.TryParseVpnRefusal((int)response.StatusCode, json, out var vpnRefusalInfo, out var vpnRefusal))
                 {
                     // This Client wants VPN and LocalService has no live exit for it. Not a verdict on
                     // the stream and not a service fault: defer, never fail, never count as tested.
                     logger.LogWarning(
                         "[LocalLanPlay] GET /play refused for {StreamUrl}: LocalService says \"{Refusal}\" (this Client wants VPN). Deferred, not dead",
                         streamUrl, vpnRefusal);
-                    throw LocalServicePlayFailure.VpnRefusedFailure(vpnRefusal);
+                    throw LocalServicePlayFailure.VpnRefusedFailure(vpnRefusalInfo);
                 }
                 else if (LocalServicePlayFailure.TryDescribeCdnUnreachable((int)response.StatusCode, json, out var cdnReason))
                 {
