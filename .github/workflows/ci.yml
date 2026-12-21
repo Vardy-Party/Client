@@ -20,6 +20,9 @@ env:
 # Feature branches no longer bump ApplicationVersion (Client#235), so Version.props
 # is not in the allowlist. Job-level skip still covers leftover
 # ci/increment-application-version-* / "ci: auto-increment" PRs.
+# Housekeeping-only changes under .github/workflows/** or scripts/** start no CI.
+# Workflows and scripts that build, package or release the app still do (re-included
+# at the end of `paths`; table in .github/CI-CD-SETUP.md, Client#242).
 # scripts/update-open-prs-from-main.sh mirrors this `paths` list in needs_ci();
 # keep the two in step. That job also starts this workflow with workflow_dispatch
 # on heads it updated (GITHUB_TOKEN pushes start no pull_request run).
@@ -49,6 +52,20 @@ on:
       - "VardyParty.Linux/appsettings.json"
       - "VardyParty/Resources/**"
       - "tests/**"
+      # Housekeeping workflows and scripts start no CI (Client#242): carve them out of
+      # the allowlist above. GitHub applies the LAST matching pattern, so the negations
+      # come first and the build-affecting files are re-included after them.
+      - "!.github/workflows/**"
+      - "!scripts/**"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/cd.yml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/increment-build-version.yml"
+      - ".github/workflows/bump-display-version.yml"
+      - "scripts/merge-appsettings-secrets.sh"
+      - "scripts/install-msix.ps1"
+      - "scripts/sync-application-version.sh"
+      - "scripts/dispatch-cd-for-release.sh"
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -359,8 +376,9 @@ jobs:
     # Workload installs are pinned to 11.0.100.1 so a later set cannot
     # float to a newer Xcode than the image has.
     runs-on: xcode-27
-    # Apple builds are not released yet: a failure here is informational.
-    continue-on-error: true
+    # Apple builds are not released yet. No job-level continue-on-error: it still
+    # draws the job red. Instead every step below is continue-on-error and a final
+    # step warns, so a failure shows as a warning on a green check.
     needs:
       - resolve-flags
       - test
@@ -368,12 +386,20 @@ jobs:
     if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
     steps:
       - uses: actions/checkout@v7
+        id: checkout
+        continue-on-error: true
       - name: Select Xcode 27.2
+        id: select-xcode
+        if: ${{ steps.checkout.outcome == 'success' }}
+        continue-on-error: true
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app
           xcodebuild -version
           xcodebuild -version | grep -q '^Xcode 27.2'
       - name: Setup .NET 11
+        id: setup-dotnet
+        if: ${{ steps.select-xcode.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
@@ -381,14 +407,23 @@ jobs:
         env:
           NUGET_AUTH_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
       - name: Install MAUI workloads
+        id: install-workloads
+        if: ${{ steps.setup-dotnet.outcome == 'success' }}
+        continue-on-error: true
         run: |
           dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
           dotnet workload install ios --version 11.0.100.1 --ignore-failed-sources
       - name: Restore core dependencies
+        id: restore-core
+        if: ${{ steps.install-workloads.outcome == 'success' }}
+        continue-on-error: true
         run: |
           dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
           dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
       - name: Restore app dependencies
+        id: restore-app
+        if: ${{ steps.restore-core.outcome == 'success' }}
+        continue-on-error: true
         run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }} --ignore-failed-sources -p:TargetFramework=net11.0-ios -r iossimulator-arm64
       # Same re-restore dance as the Android job: the head restore's global
       # TargetFramework/RID poison the assets of every project that keeps
@@ -397,13 +432,22 @@ jobs:
       # keeps TargetFramework (cross-targeting protocol), so the head restore
       # left it with ios-only assets while the build consumes it as net11.0.
       - name: Restore domain libraries without iOS TFM/RID
+        id: restore-domain
+        if: ${{ steps.restore-app.outcome == 'success' }}
+        continue-on-error: true
         run: |
           dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
           dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
           dotnet restore VardyParty.HomeUi/VardyParty.HomeUi.csproj --ignore-failed-sources
       - name: Build iOS app
+        id: build
+        if: ${{ steps.restore-domain.outcome == 'success' }}
+        continue-on-error: true
         run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-ios -r iossimulator-arm64 --no-restore
       - name: Upload artifact
+        id: upload
+        if: ${{ steps.build.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: build-ios
@@ -436,17 +480,21 @@ jobs:
             !VardyParty.Hosting/bin/
             !VardyParty.Hosting/obj/
           retention-days: 5
+      # Final verdict. The risky steps above are step-level continue-on-error, so
+      # the job itself concludes success (no red check) while this step surfaces
+      # any failure as a visible warning annotation.
       - name: Warn that Build iOS is non-blocking
-        if: ${{ failure() }}
-        run: echo "::warning title=Build iOS failed (non-blocking)::Build iOS failed, but Apple builds are not released yet, so this does not fail the workflow."
+        if: ${{ always() && contains(steps.*.outcome, 'failure') }}
         shell: bash
+        run: echo "::warning title=Build iOS failed (non-blocking)::Build iOS failed, but Apple builds are not released yet, so the check stays green. Open the failed step in this job's log."
 
   build-macos:
     name: Build macOS
     # Same Xcode 27.2 and workload-set pin as Build iOS. xcode-27 is arm64-only.
     runs-on: xcode-27
-    # Apple builds are not released yet: a failure here is informational.
-    continue-on-error: true
+    # Apple builds are not released yet. No job-level continue-on-error: it still
+    # draws the job red. Instead every step below is continue-on-error and a final
+    # step warns, so a failure shows as a warning on a green check.
     needs:
       - resolve-flags
       - test
@@ -454,12 +502,20 @@ jobs:
     if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
     steps:
       - uses: actions/checkout@v7
+        id: checkout
+        continue-on-error: true
       - name: Select Xcode 27.2
+        id: select-xcode
+        if: ${{ steps.checkout.outcome == 'success' }}
+        continue-on-error: true
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app
           xcodebuild -version
           xcodebuild -version | grep -q '^Xcode 27.2'
       - name: Setup .NET 11
+        id: setup-dotnet
+        if: ${{ steps.select-xcode.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
@@ -467,14 +523,23 @@ jobs:
         env:
           NUGET_AUTH_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
       - name: Install MAUI workloads
+        id: install-workloads
+        if: ${{ steps.setup-dotnet.outcome == 'success' }}
+        continue-on-error: true
         run: |
           dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
           dotnet workload install maccatalyst --version 11.0.100.1 --ignore-failed-sources
       - name: Restore core dependencies
+        id: restore-core
+        if: ${{ steps.install-workloads.outcome == 'success' }}
+        continue-on-error: true
         run: |
           dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
           dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
       - name: Restore app dependencies
+        id: restore-app
+        if: ${{ steps.restore-core.outcome == 'success' }}
+        continue-on-error: true
         run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }} --ignore-failed-sources -p:TargetFramework=net11.0-maccatalyst -r maccatalyst-arm64
       # Same re-restore dance as the Android/iOS jobs (see the iOS job note):
       # projects that keep TargetFramework negotiation — HomeUi above all —
@@ -482,13 +547,22 @@ jobs:
       # the build must run --no-restore so the implicit restore cannot poison
       # them again.
       - name: Restore domain libraries without macCatalyst TFM/RID
+        id: restore-domain
+        if: ${{ steps.restore-app.outcome == 'success' }}
+        continue-on-error: true
         run: |
           dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
           dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
           dotnet restore VardyParty.HomeUi/VardyParty.HomeUi.csproj --ignore-failed-sources
       - name: Build macOS app
+        id: build
+        if: ${{ steps.restore-domain.outcome == 'success' }}
+        continue-on-error: true
         run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-maccatalyst -r maccatalyst-arm64 --no-restore
       - name: Upload artifact
+        id: upload
+        if: ${{ steps.build.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: build-macos
@@ -521,10 +595,13 @@ jobs:
             !VardyParty.Hosting/bin/
             !VardyParty.Hosting/obj/
           retention-days: 5
+      # Final verdict. The risky steps above are step-level continue-on-error, so
+      # the job itself concludes success (no red check) while this step surfaces
+      # any failure as a visible warning annotation.
       - name: Warn that Build macOS is non-blocking
-        if: ${{ failure() }}
-        run: echo "::warning title=Build macOS failed (non-blocking)::Build macOS failed, but Apple builds are not released yet, so this does not fail the workflow."
+        if: ${{ always() && contains(steps.*.outcome, 'failure') }}
         shell: bash
+        run: echo "::warning title=Build macOS failed (non-blocking)::Build macOS failed, but Apple builds are not released yet, so the check stays green. Open the failed step in this job's log."
 
   # Linux head (VardyParty.Linux): the shared MAUI XAML homepage
   # (VardyParty.HomeUi) drawn by Avalonia on the .NET 11 SDK. See
@@ -637,14 +714,11 @@ jobs:
     if: "${{ always() && !((github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'github-actions[bot]' || startsWith(github.head_ref, 'ci/increment-application-version-') || startsWith(github.event.pull_request.title, 'ci: auto-increment'))) || (github.event_name == 'merge_group' && startsWith(github.head_ref, 'ci/increment-application-version-')) || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'ci: auto-increment') || startsWith(github.event.head_commit.message, 'ci: bump')))) }}"
     steps:
       # Apple builds (iOS, macOS) are not released yet, so they never gate CI.
-      # Their jobs are continue-on-error. In observed (not documented) GitHub
-      # behaviour a job that fails this way reports 'success' to its dependents,
-      # so the in-job failure() step is what warns for a real failure and this
-      # step is expected to catch an Apple job that was skipped or cancelled.
-      # If that observation is wrong nothing breaks: this step would also warn
-      # on a failed Apple job. It stays quiet when the test job did not succeed
-      # (the gate below is red and a second pair of Apple warnings would only
-      # add noise).
+      # Apple builds (iOS, macOS) are not released yet, so they never gate CI. Their
+      # jobs end `success` by design (step-level continue-on-error); the last step of
+      # each job warns about a real failure. This step therefore only reports an Apple
+      # job that was skipped or cancelled. It stays quiet when the test job did not
+      # succeed (the gate below is red and the warnings would only add noise).
       - name: Warn about non-blocking Apple builds
         if: ${{ needs.test.result == 'success' }}
         env:
