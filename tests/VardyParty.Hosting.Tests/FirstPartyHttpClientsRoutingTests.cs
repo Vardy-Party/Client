@@ -15,6 +15,7 @@ using Moq;
 using Xunit;
 using VardyParty.TestSupport;
 using VardyParty.Auth;
+using VardyParty.Catalog;
 using VardyParty.Hosting;
 using VardyParty.Playback;
 using VardyParty.Ports;
@@ -39,6 +40,12 @@ public class FirstPartyHttpClientsRoutingTests
         typeof(IStreamHealthService).Name,
         typeof(IRemoteComputeController).Name,
         LocalServiceUpdateService.HttpClientName,
+    };
+
+    /// <summary>Token-less public metadata clients: VPN while a verified exit exists, direct otherwise.</summary>
+    public static TheoryData<string> TokenlessMetadataClients => new()
+    {
+        typeof(IBbcFixturesService).Name,
     };
 
     public static TheoryData<string> FailClosedStreamClients => new()
@@ -216,11 +223,127 @@ public class FirstPartyHttpClientsRoutingTests
         dialer.Verify(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [MemberData(nameof(TokenlessMetadataClients))]
+    public void TokenlessMetadataClient_UsesThePolicyAndNotTheFailClosedHandler(string clientName)
+    {
+        // Arrange
+        var factory = CreateHandlerFactory(out _);
+
+        // Act
+        var chain = Chain(factory.CreateHandler(clientName));
+
+        // Assert
+        Assert.Contains(chain, handler => handler is FirstPartyApiRoutingHandler);
+        Assert.DoesNotContain(chain, handler => handler is VpnSwitchableHttpMessageHandler);
+    }
+
+    [Theory]
+    [MemberData(nameof(TokenlessMetadataClients))]
+    public void TokenlessMetadataClient_WithNoVerifiedExit_SendsATokenlessRequestDirect(string clientName)
+    {
+        // Arrange
+        var factory = CreateHandlerFactory(out _);
+        var policy = Chain(factory.CreateHandler(clientName)).OfType<FirstPartyApiRoutingHandler>().Single();
+
+        // Act
+        var viaVpn = policy.UsesVpn(Request(token: null));
+
+        // Assert (the VPN is off in this container: no verified exit)
+        Assert.False(viaVpn);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Send_BusinessRule_TokenlessMetadataWithNoVerifiedExit_GoesDirectAndNeverDials(bool failClosedInstalled)
+    {
+        // Arrange
+        var fixture = AutoMoqFixture.Create();
+        var dialer = fixture.GetMock<IVpnDialer>();
+        var direct = new RecordingHandler();
+        using var sut = CreateHandler(
+            failClosedInstalled ? FailClosedDialer.Instance : dialer.Object,
+            direct,
+            vpnUp: () => false,
+            requiresToken: false);
+        using var http = new HttpClient(sut);
+
+        // Act
+        using var response = await http.SendAsync(Request(token: null));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, direct.Sent);
+        dialer.Verify(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Send_BusinessRule_TokenlessMetadataWithAVerifiedExit_NeverGoesDirect()
+    {
+        // Arrange
+        var fixture = AutoMoqFixture.Create();
+        var sentinel = new IOException("sentinel dial");
+        var dialer = fixture.GetMock<IVpnDialer>();
+        dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(sentinel);
+        var direct = new RecordingHandler();
+        using var sut = CreateHandler(dialer.Object, direct, vpnUp: () => true, requiresToken: false);
+        using var http = new HttpClient(sut);
+
+        // Act
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => http.SendAsync(Request(token: null)));
+
+        // Assert
+        Assert.Same(sentinel, failure.InnerException);
+        Assert.Equal(0, direct.Sent);
+        dialer.Verify(d => d.DialAsync("api.example.test", 443, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Send_WhenARequiresTokenFalseClientHasTheVpnUp_GoesThroughTheVpnWithoutABearer()
+    {
+        // Arrange
+        var fixture = AutoMoqFixture.Create();
+        var dialer = fixture.GetMock<IVpnDialer>();
+        dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("sentinel dial"));
+        var direct = new RecordingHandler();
+        using var sut = CreateHandler(dialer.Object, direct, vpnUp: () => true, requiresToken: false);
+        using var http = new HttpClient(sut);
+
+        // Act
+        await Assert.ThrowsAsync<HttpRequestException>(() => http.SendAsync(Request(token: null)));
+
+        // Assert
+        dialer.Verify(d => d.DialAsync("api.example.test", 443, It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal(0, direct.Sent);
+    }
+
+    [Fact]
+    public async Task Send_WhenATokenIssuingClientIsNotTokenRequired_StillGoesDirect()
+    {
+        // Arrange
+        var fixture = AutoMoqFixture.Create();
+        var dialer = fixture.GetMock<IVpnDialer>();
+        var direct = new RecordingHandler();
+        using var sut = CreateHandler(dialer.Object, direct, vpnUp: () => true, issuesTokens: true, requiresToken: false);
+        using var http = new HttpClient(sut);
+
+        // Act
+        using var response = await http.SendAsync(Request(token: null));
+
+        // Assert
+        Assert.Equal(1, direct.Sent);
+        dialer.Verify(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     private static FirstPartyApiRoutingHandler CreateHandler(
         IVpnDialer dialer,
         HttpMessageHandler direct,
         Func<bool> vpnUp,
-        bool issuesTokens = false)
+        bool issuesTokens = false,
+        bool requiresToken = true)
     {
         var transport = new VpnClientTransport();
         transport.Use(dialer);
@@ -228,7 +351,8 @@ public class FirstPartyHttpClientsRoutingTests
             DualStackSocketsHttpHandler.CreateSwitchable(vpnTransport: transport),
             direct,
             vpnUp,
-            issuesTokens);
+            issuesTokens,
+            requiresToken);
     }
 
     private static HttpRequestMessage Request(string? token)

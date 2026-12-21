@@ -207,6 +207,12 @@ public class EnrichedGameService(
 
             fetched = true;
         }
+        catch (BbcFixturesUnavailableException ex)
+        {
+            // An outage (no live exit and BBC refusing this address, or no network), not a bug: keep the cached
+            // fixtures, say so once per poll, and skip the stack.
+            logger.LogWarning("[Enriched] Background BBC fetch failed: {Reason}; keeping the cached fixtures", ex.Message);
+        }
         catch (Exception ex)
         {
             logger.LogError(ex, "[Enriched] Background BBC fetch failed");

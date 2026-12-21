@@ -91,7 +91,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         // First-party API-host clients (Auth0 sign-in, games API, stream-health reports, remote
         // compute, LocalService update catalogue) all take FirstPartyApiRoutingHandler.Create: through
         // the VPN when it is verified up and the request has a token, direct otherwise, never the
-        // fail-closed dialer. Stream, probe and playback clients below keep CreateHandler (fail-closed).
+        // fail-closed dialer. The BBC fixtures client below is the one token-less client on the policy
+        // (requiresToken: false, Client#232). Stream, probe and playback clients keep CreateHandler (fail-closed).
         services.AddHttpClient(Auth0HttpClients.Name)
             .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, issuesTokens: true));
 
@@ -108,8 +109,11 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddSingleton<ILocalLanDnsNotifier, LocalLanDnsNotifier>();
         services.TryAddSingleton<ILocalServiceRediscovery, LocalServiceRediscovery>();
 
+        // BBC scores are public metadata with no streaming-site IP-block reason to need the VPN and no token to carry:
+        // through the VPN while a verified exit exists, over the ordinary gateway while there is none (never blocked by
+        // the fail-closed dialer). Client#232; see docs/MULLVAD_VPN_PLAN.md.
         services.AddHttpClient<IBbcFixturesService, BbcFixturesService>()
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));
+            .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, requiresToken: false));
 
         services.AddHttpClient<IStreamHealthService, StreamHealthService>()
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()

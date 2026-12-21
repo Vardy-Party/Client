@@ -191,6 +191,79 @@ public class BbcFixturesServiceTests
         Assert.Equal("home.svg", fixture.HomeBadgeUrl);
     }
 
+    [Fact]
+    public async Task GetFixturesForDatesAsync_WhenEveryPageFails_ThrowsUnavailableInsteadOfAnEmptySchedule()
+    {
+        // Arrange
+        var service = CreateService(new StatusHttpHandler(_ => HttpStatusCode.ServiceUnavailable));
+        var dates = new List<DateOnly> { new(2026, 6, 12), new(2026, 6, 13) };
+
+        // Act
+        var ex = await Assert.ThrowsAsync<BbcFixturesUnavailableException>(() => service.GetFixturesForDatesAsync(dates));
+
+        // Assert
+        Assert.Contains("2", ex.Message);
+    }
+
+    [Fact]
+    public async Task GetFixturesForDatesAsync_WhenOnlySomePagesFail_ReturnsTheFixturesFromThePagesThatWorked()
+    {
+        // Arrange
+        var good = _fixture.Create<BbcFixture>() with { Home = "Home United", Away = "Away City" };
+        var service = CreateService(
+            new StatusHttpHandler(url => url.EndsWith("2026-06-12", StringComparison.Ordinal)
+                ? HttpStatusCode.OK
+                : HttpStatusCode.BadGateway),
+            [good]);
+        var dates = new List<DateOnly> { new(2026, 6, 12), new(2026, 6, 13) };
+
+        // Act
+        var result = await service.GetFixturesForDatesAsync(dates);
+
+        // Assert
+        Assert.Single(result);
+        Assert.Equal("Home United", result[0].Home);
+    }
+
+    [Fact]
+    public async Task GetFixturesForDatesAsync_WhenAPageWorksAndIsEmpty_ReturnsAnEmptyScheduleWithoutThrowing()
+    {
+        // Arrange
+        var service = CreateService(new StatusHttpHandler(_ => HttpStatusCode.OK));
+
+        // Act
+        var result = await service.GetFixturesForDatesAsync([new DateOnly(2026, 6, 12)]);
+
+        // Assert
+        Assert.Empty(result);
+    }
+
+    private BbcFixturesService CreateService(HttpMessageHandler handler, List<BbcFixture>? parsed = null)
+    {
+        var parser = _fixture.GetMock<IBbcHtmlParser>();
+        parser.Setup(x => x.ParseHtml(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns<string, CancellationToken>((_, _) => parsed ?? []);
+        var settings = _fixture.Build<BbcFixturesSettings>()
+            .With(s => s.CallTimeoutSeconds, 5)
+            .With(s => s.MaxRetries, 0)
+            .With(s => s.RefreshSchedule, 300)
+            .Create();
+        return new BbcFixturesService(
+            new HttpClient(handler),
+            Options.Create(settings),
+            NullLogger<BbcFixturesService>.Instance,
+            parser.Object);
+    }
+
+    private sealed class StatusHttpHandler(Func<string, HttpStatusCode> status) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var code = status(request.RequestUri?.ToString() ?? string.Empty);
+            return Task.FromResult(new HttpResponseMessage(code) { Content = new StringContent("<html></html>") });
+        }
+    }
+
     private sealed class StubHttpHandler(List<string> requestedUrls) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

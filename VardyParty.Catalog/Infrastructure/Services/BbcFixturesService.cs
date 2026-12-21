@@ -38,14 +38,25 @@ public class BbcFixturesService(
 
         // IO-bound fetches can overlap; CPU-bound parses are serialized via ParseGate inside GetFixturesAsync.
         var fetchTasks = dates
-            .Select(date => GetFixturesAsync(date, cancellationToken))
+            .Select(date => FetchPageAsync(date, cancellationToken))
             .ToArray();
 
         var results = await Task.WhenAll(fetchTasks);
-        return MergeFixtures(results);
+
+        // A window where every page failed is an outage, not an empty schedule: say so, so the caller keeps
+        // the fixtures it already has on screen instead of replacing them with nothing.
+        if (results.All(static r => r.Failed))
+        {
+            throw new BbcFixturesUnavailableException(dates.Length);
+        }
+
+        return MergeFixtures(results.Select(static r => r.Fixtures));
     }
 
-    public async Task<List<BbcFixture>> GetFixturesAsync(DateOnly fixturePageDate, CancellationToken cancellationToken = default)
+    public async Task<List<BbcFixture>> GetFixturesAsync(DateOnly fixturePageDate, CancellationToken cancellationToken = default) =>
+        (await FetchPageAsync(fixturePageDate, cancellationToken)).Fixtures;
+
+    private async Task<(List<BbcFixture> Fixtures, bool Failed)> FetchPageAsync(DateOnly fixturePageDate, CancellationToken cancellationToken)
     {
         var url = $"{FixturesUrl}/{fixturePageDate:yyyy-MM-dd}";
 
@@ -72,7 +83,7 @@ public class BbcFixturesService(
                 await ParseGate.WaitAsync(cancellationToken);
                 try
                 {
-                    return await Task.Run(() => bbcHtmlParser.ParseHtml(html, cancellationToken), cancellationToken);
+                    return (await Task.Run(() => bbcHtmlParser.ParseHtml(html, cancellationToken), cancellationToken), false);
                 }
                 finally
                 {
@@ -86,7 +97,7 @@ public class BbcFixturesService(
             catch (OperationCanceledException)
             {
                 logger.LogWarning("[BBC] Operation cancelled / timed out for {Date}", fixturePageDate);
-                return [];
+                return ([], true);
             }
             catch (Exception ex) when (attempt <= _maxRetries)
             {
@@ -105,7 +116,7 @@ public class BbcFixturesService(
             catch (Exception ex)
             {
                 logger.LogError(ex, "BBC fixtures fetch failed after {Attempt} attempts", attempt);
-                return [];
+                return ([], true);
             }
         }
     }
@@ -141,3 +152,7 @@ public class BbcFixturesService(
         return false;
     }
 }
+
+/// <summary>Every page of the BBC fixtures window failed to load (network or VPN outage), as opposed to an empty schedule.</summary>
+public sealed class BbcFixturesUnavailableException(int pages)
+    : Exception("All " + pages + " BBC fixtures page(s) failed to load.");
