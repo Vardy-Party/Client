@@ -1984,4 +1984,5 @@ public sealed class VpnCoordinatorScenarioTests
             Assert.True(DateTime.UtcNow < until, "The condition was never reached.");
             await Task.Yield();
         }
-    }}
+    }
+}
