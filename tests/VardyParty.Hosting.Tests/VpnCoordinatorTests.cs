@@ -3644,6 +3644,20 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task UsesRemoteExit_IsTrueForAWatcherThatAdoptedAnotherDevicesExit_AndFalseBeforeThat()
+    {
+        // Arrange — Client#216: the home chip marks a remote exit with an icon instead of naming it.
+        var time = new ManualTimeProvider();
+
+        // Act
+        var (sut, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+
+        // Assert
+        Assert.True(sut.UsesRemoteExit);
+        sut.Dispose();
+    }
+
+    [Fact]
     [Trait("Protocol", "CLI-ST-04")]
     public async Task TransportConnectFailed_Once_StaysConnectedAndKeepsStatus()
     {

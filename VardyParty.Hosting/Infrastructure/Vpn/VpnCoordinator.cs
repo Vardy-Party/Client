@@ -483,6 +483,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>Other devices relaying through this device's exit; zero when this device is not the exit.</summary>
     public int ExitClientCount => _weAreExit ? _exit.PeerCount : 0;
 
+    public bool UsesRemoteExit => !_weAreExit && _hasAdoptedExit;
+
     private void OnExitPeersChanged() => _publisher.Raise();
 
     public bool CanSupply => _supply.CanSupply;

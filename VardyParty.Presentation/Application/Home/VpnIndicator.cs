@@ -46,29 +46,48 @@ public enum VpnIndicatorKind
 /// Each look also differs by glyph and wording, not colour alone, so it stays
 /// legible on a TV across the room and for colour-blind viewers.
 /// </summary>
-public sealed record VpnIndicator(VpnIndicatorKind Kind, string Glyph, string Text)
+public sealed record VpnIndicator(
+    VpnIndicatorKind Kind,
+    string Glyph,
+    string Text,
+    string LongText = "",
+    bool UsesRemoteExit = false)
 {
+    /// <summary>The longest chip label, in characters, so it never squeezes the header title (Client#216).</summary>
+    public const int ChipMaxLength = 18;
+
     /// <summary>Drawn while <see cref="VpnConnectionState.Connected"/>.</summary>
     public static VpnIndicator Connected { get; } =
-        new(VpnIndicatorKind.Connected, "✓", "VPN connected");
+        new(VpnIndicatorKind.Connected, "✓", "VPN on", "VPN connected");
 
     /// <summary>Drawn while <see cref="VpnConnectionState.Reconnecting"/>.</summary>
     public static VpnIndicator NotConnected { get; } =
-        new(VpnIndicatorKind.NotConnected, "⚠", "VPN not connected · reconnecting");
+        new(VpnIndicatorKind.NotConnected, "⚠", "VPN waiting", "VPN not connected · reconnecting");
 
     /// <summary>Drawn while <see cref="VpnConnectionState.Off"/>.</summary>
     public static VpnIndicator Off { get; } =
-        new(VpnIndicatorKind.Off, "○", "VPN off");
+        new(VpnIndicatorKind.Off, "○", "VPN off", "VPN off");
 
     /// <summary>
     /// The connected chip with how many other devices are using this device's exit
-    /// ("VPN connected · shared with 1 other device"). Any other look, or no other device,
-    /// is returned unchanged: only a connected exit can be shared.
+    /// ("VPN on · +1"; the long text says "shared with 1 other device"). Any other look, or no other
+    /// device, is returned unchanged: only a connected exit can be shared.
     /// </summary>
     public VpnIndicator WithSharedClients(int otherDevices) =>
         IsConnected && otherDevices > 0
-            ? this with { Text = Text + " · shared with " + (otherDevices == 1 ? "1 other device" : otherDevices + " other devices") }
+            ? this with
+            {
+                Text = Text + " · +" + otherDevices,
+                LongText = LongText + " · shared with " + (otherDevices == 1 ? "1 other device" : otherDevices + " other devices"),
+            }
             : this;
+
+    /// <summary>
+    /// The same chip marked as using another device's VPN exit (the view draws a remote-exit icon in its own
+    /// column). Never for the off look: nothing is in use then.
+    /// </summary>
+    public VpnIndicator WithRemoteExit(bool usesRemoteExit) =>
+        Kind == VpnIndicatorKind.Off || UsesRemoteExit == usesRemoteExit ? this : this with { UsesRemoteExit = usesRemoteExit };
 
     /// <summary>True only for <see cref="VpnIndicatorKind.Connected"/>.</summary>
     public bool IsConnected => Kind == VpnIndicatorKind.Connected;
@@ -89,48 +108,45 @@ public sealed record VpnIndicator(VpnIndicatorKind Kind, string Glyph, string Te
 
     /// <summary>
     /// Like <see cref="From(VpnConnectionState)"/>, with the WireGuard stage in the not-connected
-    /// text (e.g. "VPN not connected · handshake initiated"). Connected and off never change:
-    /// connected is still only drawn for <see cref="VpnConnectionState.Connected"/>.
+    /// chip ("VPN connecting", "VPN handshake", ...; the long text keeps the stage words). Connected and
+    /// off never change: connected is still only drawn for <see cref="VpnConnectionState.Connected"/>.
+    /// A stage that is another device's exit sets <see cref="UsesRemoteExit"/>; its name is never shown.
     /// </summary>
-    public static VpnIndicator From(VpnConnectionState state, VpnPhaseStatus phase) => state switch
+    public static VpnIndicator From(VpnConnectionState state, VpnPhaseStatus phase)
     {
-        VpnConnectionState.Connected => Connected,
-        VpnConnectionState.Off => Off,
-        _ => DescribePhase(phase) is { } text
-            ? new VpnIndicator(VpnIndicatorKind.NotConnected, "⚠", "VPN not connected · " + text)
-            : NotConnected,
+        var remote = !string.IsNullOrWhiteSpace(phase.ExitDevice);
+        return state switch
+        {
+            VpnConnectionState.Connected => Connected,
+            VpnConnectionState.Off => Off,
+            _ => (ChipText(phase), DescribePhase(phase)) is ({ } chip, { } text)
+                ? new VpnIndicator(VpnIndicatorKind.NotConnected, "⚠", chip, "VPN not connected · " + text, remote)
+                : NotConnected.WithRemoteExit(remote),
+        };
+    }
+
+    /// <summary>The short chip label for a WireGuard stage; null when there is nothing more specific than waiting.</summary>
+    public static string? ChipText(VpnPhaseStatus phase) => phase.Phase switch
+    {
+        VpnPhase.Failed => "VPN failed",
+        VpnPhase.LoadingConfig => "VPN setting up",
+        VpnPhase.BringingTunnelUp => "VPN connecting",
+        VpnPhase.HandshakeInitiated or VpnPhase.HandshakeComplete => "VPN handshake",
+        VpnPhase.VerifyingTraffic => "VPN verifying",
+        _ => null,
     };
 
-    /// <summary>Short words for a WireGuard stage; null when there is nothing more specific than reconnecting.</summary>
-    public static string? DescribePhase(VpnPhaseStatus phase)
+    /// <summary>
+    /// Words for a WireGuard stage, for the long text (accessibility / tooltip); null when there is nothing more
+    /// specific than reconnecting. Never names the exit device: that name (a WireGuard key or device label)
+    /// means nothing to the viewer.
+    /// </summary>
+    public static string? DescribePhase(VpnPhaseStatus phase) => phase.Phase switch
     {
-        var text = phase.Phase switch
-        {
-            VpnPhase.Failed => "failed at " + (StageText(phase.FailedAt) ?? "verifying traffic")
-                               + (ShortReason(phase.Reason) is { } reason ? ": " + reason : ""),
-            _ => StageText(phase.Phase),
-        };
-
-        // Another device is the exit: say whose stage this is ("Good Eel exit: handshake complete").
-        if (text is not null && ShortDevice(phase.ExitDevice) is { } device)
-        {
-            return device + " exit: " + text;
-        }
-
-        return text;
-    }
-
-    private static string? ShortDevice(string? device)
-    {
-        if (string.IsNullOrWhiteSpace(device))
-        {
-            return null;
-        }
-
-        var text = System.Text.RegularExpressions.Regex.Replace(device.Trim(), "mullvad", "VPN",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        return text.Length <= 24 ? text : text[..23].TrimEnd() + "…";
-    }
+        VpnPhase.Failed => "failed at " + (StageText(phase.FailedAt) ?? "verifying traffic")
+                           + (ShortReason(phase.Reason) is { } reason ? ": " + reason : ""),
+        _ => StageText(phase.Phase),
+    };
 
     private static string? StageText(VpnPhase phase) => phase switch
     {

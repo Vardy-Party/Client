@@ -100,6 +100,12 @@ public interface IVpnCoordinator
     bool WantsVpn => Enabled;
 
     /// <summary>
+    /// This device routes through another device's exit (it adopted one). False when this device is the exit,
+    /// and while nothing is adopted. The home chip marks it with a remote-exit icon.
+    /// </summary>
+    bool UsesRemoteExit => false;
+
+    /// <summary>
     /// How many other devices are relaying through this device's VPN exit right now. Zero when
     /// this device is not the exit. Raised with <see cref="Changed"/>.
     /// </summary>
