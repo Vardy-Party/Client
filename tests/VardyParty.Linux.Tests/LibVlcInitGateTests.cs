@@ -213,6 +213,60 @@ public class LibVlcInitGateTests
     }
 
     [Fact]
+    public async Task SettledAsync_GateNeverStarted_CompletesAtOnce()
+    {
+        // Arrange
+        var gate = new LibVlcInitGate<Session>(_ => new Session());
+
+        // Act
+        var settled = gate.SettledAsync();
+        var winner = await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(30)));
+
+        // Assert
+        Assert.Same(settled, winner);
+        Assert.True(settled.IsCompletedSuccessfully);
+        Assert.False(gate.Started);
+    }
+
+    [Fact]
+    public async Task SettledAsync_CreateThrows_DoesNotThrow_AndALaterWaitStillReportsFailed()
+    {
+        // Arrange
+        var clock = new Clock();
+        var delays = new FakeDelays(clock);
+        var gate = new LibVlcInitGate<Session>(
+            _ => throw new DllNotFoundException("libvlc.so.5 not found"), delays.Delay, () => clock.Now);
+        var first = await gate.WaitAsync(SlowAfter, HardCap);
+
+        // Act
+        var settled = gate.SettledAsync();
+        await settled;
+        var later = await gate.WaitAsync(SlowAfter, HardCap);
+
+        // Assert
+        Assert.Equal(LibVlcInitStatus.Failed, first.Status);
+        Assert.True(settled.IsCompletedSuccessfully);
+        Assert.Equal(LibVlcInitStatus.Failed, later.Status);
+        Assert.Contains("libvlc.so.5", later.Detail);
+    }
+
+    [Fact]
+    public async Task SettledAsync_EmptySlot_CompletesAtOnce()
+    {
+        // Arrange
+        var slot = new LibVlcInitSlot<Session>(() => new LibVlcInitGate<Session>(_ => new Session()), s => s.Abandoned);
+
+        // Act
+        var settled = slot.SettledAsync();
+        var winner = await Task.WhenAny(settled, Task.Delay(TimeSpan.FromSeconds(30)));
+
+        // Assert
+        Assert.Same(settled, winner);
+        Assert.True(settled.IsCompletedSuccessfully);
+        Assert.Equal(0, slot.GatesCreated);
+    }
+
+    [Fact]
     public async Task WaitAsync_ConcurrentCallers_ShareOneInit()
     {
         // Arrange
@@ -392,7 +446,7 @@ public class LibVlcInitGateTests
 
         // Act
         var firstWait = slot.WaitAsync(SlowAfter, HardCap);
-        firstEntered.Wait(TimeSpan.FromSeconds(30));
+        Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(30)));
         await delays.WaitForPendingAsync(1);
         await delays.FireAsync(0);                   // 15 s: still starting
         await delays.WaitForPendingAsync(2);
