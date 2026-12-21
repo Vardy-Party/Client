@@ -27,21 +27,22 @@ public static class LocalServicePlayFailure
     public static bool IsCdnUnreachable(int statusCode, string? body) =>
         TryDescribeCdnUnreachable(statusCode, body, out _);
 
-    /// <summary>The 503 error texts LocalService uses when it refuses a call for a Client that wants VPN.</summary>
-    private static readonly string[] VpnRefusalErrors =
-    [
-        "vpn exit is offline",
-        "no vpn profile on this local-service",
-        "vpn egress not verified",
-    ];
-
     /// <summary>
     /// LocalService refused the call (HTTP 503 with one of its VPN error texts) because this Client
     /// wants VPN and the service has no live, verified exit for it. That is the service's state, not
     /// a verdict on the stream: the row is deferred, never failed, tested or dropped.
     /// </summary>
-    public static bool TryDescribeVpnRefusal(int statusCode, string? body, out string reason)
+    public static bool TryDescribeVpnRefusal(int statusCode, string? body, out string reason) =>
+        TryParseVpnRefusal(statusCode, body, out _, out reason);
+
+    /// <summary>
+    /// As <see cref="TryDescribeVpnRefusal(int, string?, out string)"/>, with the refusal itself: its kind and the
+    /// viewer wording (<see cref="VpnRefusalText"/>). The body's <c>reason</c> and <c>detail</c> (the egress guard's
+    /// code and line) pick the wording; <paramref name="reason"/> is the raw text for the log.
+    /// </summary>
+    public static bool TryParseVpnRefusal(int statusCode, string? body, out VpnRefusal refusal, out string reason)
     {
+        refusal = null!;
         reason = string.Empty;
         if (statusCode != 503 || string.IsNullOrWhiteSpace(body))
             return false;
@@ -56,7 +57,7 @@ public static class LocalServicePlayFailure
             if (error is null)
                 return false;
 
-            return TryMatchVpnRefusalError(error, out reason);
+            return TryMatchVpnRefusalError(error, GetString(doc.RootElement, "reason"), GetString(doc.RootElement, "detail"), out refusal, out reason);
         }
         catch (JsonException)
         {
@@ -69,21 +70,27 @@ public static class LocalServicePlayFailure
     public static LocalServiceUnavailableException VpnRefusedFailure(string refusal) =>
         new(LocalServiceUnavailableReason.VpnRefused, $"VPN is on but LocalService has no exit ({refusal})");
 
+    /// <summary>As <see cref="VpnRefusedFailure(string)"/>, carrying the refusal so the viewer sees its own wording.</summary>
+    public static LocalServiceUnavailableException VpnRefusedFailure(VpnRefusal refusal) =>
+        new(LocalServiceUnavailableReason.VpnRefused, $"VPN is on but LocalService has no exit ({refusal.Code})")
+        {
+            VpnRefusal = refusal,
+        };
+
     /// <summary>The same refusal as <see cref="TryDescribeVpnRefusal"/>, from a bare error line (an NDJSON <c>error</c> on <c>/mp</c>).</summary>
-    public static bool TryMatchVpnRefusalError(string? error, out string reason)
+    public static bool TryMatchVpnRefusalError(string? error, out string reason) =>
+        TryMatchVpnRefusalError(error, null, null, out _, out reason);
+
+    /// <summary>As <see cref="TryMatchVpnRefusalError(string?, out string)"/>, with the refusal and the optional reason / detail the service sent.</summary>
+    public static bool TryMatchVpnRefusalError(string? error, string? reasonCode, string? detail, out VpnRefusal refusal, out string reason)
     {
         reason = string.Empty;
-        var text = error?.Trim();
-        foreach (var known in VpnRefusalErrors)
-        {
-            if (string.Equals(text, known, StringComparison.OrdinalIgnoreCase))
-            {
-                reason = known;
-                return true;
-            }
-        }
+        refusal = VpnRefusalText.Describe(error, reasonCode, detail)!;
+        if (refusal is null)
+            return false;
 
-        return false;
+        reason = refusal.Code;
+        return true;
     }
 
     /// <summary>As <see cref="IsCdnUnreachable"/>, with a short reason for logs and the deferred row.</summary>

@@ -45,7 +45,7 @@ public static class StreamResolutionOutcomeUx
 
     /// <summary>Banner when Use VPN is on but LocalService has no live exit yet (the service itself is fine).</summary>
     public const string VpnNoExitMessage =
-        "VPN is on but no exit is available yet. Try again in a moment.";
+        VpnRefusalText.ExitOfflineText;
 
     /// <summary>Banner when the video engine cannot run (the player result normally carries its own detail).</summary>
     public const string PlayerUnavailableMessage =
@@ -79,7 +79,9 @@ public static class StreamResolutionOutcomeUx
 
         if (outcome.VpnRefused)
         {
-            return new StreamResolutionOutcomePlan(ClearSelection: true, VpnNoExitMessage);
+            return new StreamResolutionOutcomePlan(
+                ClearSelection: true,
+                string.IsNullOrWhiteSpace(outcome.VpnRefusalText) ? VpnNoExitMessage : outcome.VpnRefusalText);
         }
 
         if (outcome.LocalServiceUnavailable)
