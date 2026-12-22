@@ -154,6 +154,61 @@ public sealed class VpnProfileSwitchTests
         Assert.Equal(Conf("First Possum"), await rig.Profiles.LoadAsync());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhenAnotherDeviceClaimsDuringThePreviousProfilesRestart_NothingGoesDirect(bool otherIsReady)
+    {
+        // Arrange
+        var rig = NewRig();
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        rig.OnTunnelStart = conf =>
+        {
+            FailFor("Famed Toucan")(conf);
+            rig.Service.RunByAnotherDevice("Lounge TV", "192.0.2.90", Port);
+            if (!otherIsReady)
+                rig.Service.DropReady();
+        };
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+        var rightAfter = rig.Transport.CurrentDialer;
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.NotNull(rightAfter);
+        Assert.DoesNotContain(null, routes);
+        Assert.True(rig.Transport.IsActive);
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.Equal("Lounge TV", rig.Service.Device);
+    }
+
+    [Fact]
+    public async Task WhenTheFirstSwitchAttemptsClaimIsRefused_NothingGoesDirect()
+    {
+        // Arrange
+        var rig = NewRig();
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        rig.OnTunnelStart = _ =>
+        {
+            rig.Service.RunByAnotherDevice("Lounge TV", "192.0.2.90", Port);
+            rig.Service.RefuseNextStore = true;
+        };
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.DoesNotContain(null, routes);
+        Assert.True(rig.Transport.IsActive);
+        Assert.Equal("Lounge TV", rig.Service.Device);
+    }
+
     [Fact]
     public async Task AfterAFailedSwitch_TurningUseVpnOff_GoesDirectAgain()
     {
@@ -365,6 +420,8 @@ public sealed class VpnProfileSwitchTests
 
         public bool RefuseSignIn { get; set; }
 
+        public bool RefuseNextStore { get; set; }
+
         public void DropReady() => ExitReady = false;
 
         public void RunByAnotherDevice(string device, string host, int port)
@@ -387,8 +444,8 @@ public sealed class VpnProfileSwitchTests
             {
                 case "PUT /vpn/profile":
                     var takeover = json!.RootElement.GetProperty("takeover").GetBoolean();
-                    if (ExitReady && !takeover)
-                        return Reply(HttpStatusCode.Conflict, new { error = "exit in use", exitDevice = Device });
+                    if (RefuseNextStore || ((Enabled || ExitReady) && !takeover))
+                        return Reply(HttpStatusCode.Conflict, new { error = "exit profile is in use", exitDevice = Device });
                     StoredConf = json.RootElement.GetProperty("conf").GetString();
                     Device = StoredConf!.Split('\n')[0]["# Device: ".Length..].Trim();
                     LastStoreTakeover = takeover;

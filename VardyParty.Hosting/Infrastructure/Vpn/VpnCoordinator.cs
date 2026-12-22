@@ -1836,7 +1836,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _adopterProofFailedUtc = null;
             _failClosedInstalled = dialer is FailClosedDialer;
             _realRouteInstalled = dialer is not FailClosedDialer;
-            _switchBlockHeld &= _failClosedInstalled;
             Interlocked.Exchange(ref _routeVerified, 0);
             // Failures against the previous route say nothing about the new one.
             ResetConnectFailures();
@@ -1849,7 +1848,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     /// <summary>
     /// Client#268: set while this device swaps its running exit to another profile, and kept if that goes wrong,
-    /// until a real route is installed or Use VPN is turned off. No teardown on the way may leave traffic direct.
+    /// until the exit claim has settled or Use VPN is turned off. Routing through the local tunnel is not enough:
+    /// the attach can still lose the claim and tear it down. No teardown may leave traffic direct meanwhile.
     /// </summary>
     internal volatile bool _switchBlockHeld;
 
