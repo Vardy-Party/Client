@@ -242,15 +242,41 @@ public class CdnReachabilityPolicyTests
         Assert.Equal("192.0.2.10", onItself);
         Assert.Equal("192.0.2.10", viaInner);
         Assert.Equal("192.0.2.20", viaAggregate);
-
-        // Both families of a dual-stack failure are named, once each
-        var v4 = new SocketException();
-        v4.Data[CdnReachabilityPolicy.ConnectAddressDataKey] = "192.0.2.30";
-        var v6 = new SocketException();
-        v6.Data[CdnReachabilityPolicy.ConnectAddressDataKey] = "2001:db8::30";
-        var dual = new AggregateException(v6, v4, new SocketException { Data = { [CdnReachabilityPolicy.ConnectAddressDataKey] = "192.0.2.30" } });
-        Assert.Equal("2001:db8::30, 192.0.2.30", CdnReachabilityPolicy.ConnectAddressOf(dual));
         Assert.Null(none);
         Assert.Null(nothing);
     }
-}
+
+    private static SocketException Tagged(string address)
+    {
+        var e = new SocketException();
+        e.Data[CdnReachabilityPolicy.ConnectAddressDataKey] = address;
+        return e;
+    }
+
+    [Fact]
+    public void ConnectAddressOf_ADualStackFailure_NamesEachDistinctAddressOnce()
+    {
+        // Arrange
+        var dual = new AggregateException(Tagged("2001:db8::30"), Tagged("192.0.2.30"), Tagged("192.0.2.30"));
+
+        // Act
+        var named = CdnReachabilityPolicy.ConnectAddressOf(dual);
+
+        // Assert
+        Assert.Equal("2001:db8::30, 192.0.2.30", named);
+    }
+
+    [Fact]
+    public void ConnectAddressOf_MoreDistinctAddressesThanTheCap_NamesOnlyTheFirstFour()
+    {
+        // Arrange
+        var many = new AggregateException(
+            Tagged("192.0.2.1"), Tagged("192.0.2.2"), Tagged("192.0.2.3"), Tagged("192.0.2.4"), Tagged("192.0.2.5"));
+
+        // Act
+        var named = CdnReachabilityPolicy.ConnectAddressOf(many);
+
+        // Assert
+        Assert.Equal(CdnReachabilityPolicy.MaxLoggedConnectAddresses, named!.Split(", ").Length);
+        Assert.Equal("192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4", named);
+    }}

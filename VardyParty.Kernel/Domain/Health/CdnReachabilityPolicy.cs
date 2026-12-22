@@ -236,6 +236,7 @@ public static class CdnReachabilityPolicy
             }
         }
     }
+
     /// <summary>True when the text names a connect, reset, timeout or TLS failure (and not DNS).</summary>
     public static bool MentionsConnectFailure(string? text) =>
         !MentionsHostNotResolved(text) && ContainsAny(text, ConnectMarkers);
