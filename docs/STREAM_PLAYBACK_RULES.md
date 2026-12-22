@@ -747,6 +747,19 @@ On the Android TV on 31 Oct 2026 a premium261 feed played sound with no picture 
 - `StreamResolutionOrchestrator` never reports a Deferred row and never waits on it for first play; it is re-queued after 5s and 15s. Rows still deferred set `StreamResolutionOutcome.DeferredStreamCount`; with no healthy stream the outcome is `LocalServiceUnavailable`, not "no working streams".
 - Healthy rows are reported `working` (was `unknown`).
 
+### Why a row is `Deferred` because of the local service
+
+None of these is a verdict on the stream: the row is never `Failed`, never reported and never counted as tested.
+
+| `StreamDeferReason` | When | Asked again |
+|---------------------|------|-------------|
+| `LocalService` | The service did not answer (restarting, timed out, refused connection, 5xx) | Yes: 2s and 5s in the resolver, then the orchestrator re-queue |
+| `ServiceNotReady` | It answered a retryable 503 (browser still installing), or `/health` says `browserReady=false`, in which case `/play` is not sent | Yes: after the service's `Retry-After`, bounded to 1-30s (5s when it sends none); the status line says the service is starting |
+| `VpnRefused` | It has no live VPN exit for a Client that wants VPN | No: the walk stops at the first one |
+| `LocalServiceRefused` | It said no for good (V2 disabled or not registered, Client not authorised) | No |
+
+`browserReady` is remembered per endpoint and dropped when that endpoint's health call fails; an older service that does not send it is treated as before.
+
 ### `/mp` harvest (`LocalLanPlayService`, `V2HarvestSession`)
 
 - Only "the service answered and found no playlist" is a verdict (`null`): a 2xx with no URL, NDJSON `error` with a 4xx (e.g. 404 "M3U8 not captured from MP page."), or a plain 4xx other than 401/403.
