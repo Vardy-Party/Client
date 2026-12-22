@@ -1356,6 +1356,7 @@ public sealed class HomeViewModelTests : IDisposable
         // Unless a test says otherwise, the viewer wants VPN exactly when it is enabled (the interface default).
         vpn.SetupGet(v => v.WantsVpn).Returns(enabled);
         vpn.SetupGet(v => v.Status).Returns("");
+        vpn.SetupGet(v => v.UsesRemoteExit).Returns(false);
         return vpn;
     }
 
@@ -1391,8 +1392,28 @@ public sealed class HomeViewModelTests : IDisposable
         var text = sut.VpnIndicatorText;
 
         // Assert
-        Assert.Equal("VPN connected · shared with 2 other devices", text);
+        Assert.Equal("VPN on · +2", text);
+        Assert.Equal("VPN connected · shared with 2 other devices", sut.VpnIndicatorLongText);
         Assert.True(sut.VpnIndicatorIsConnected);
+        Assert.False(sut.VpnIndicatorUsesRemoteExit);
+    }
+
+    [Fact]
+    public void VpnIndicator_WhenThisDeviceUsesAnotherDevicesExit_MarksItWithTheRemoteExitIconNotAName()
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Connected, enabled: true);
+        vpn.SetupGet(v => v.UsesRemoteExit).Returns(true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        var uses = sut.VpnIndicatorUsesRemoteExit;
+        var text = sut.VpnIndicatorText;
+
+        // Assert
+        Assert.True(uses);
+        Assert.Equal("VPN on", text);
+        Assert.True(text.Length <= VpnIndicator.ChipMaxLength);
     }
 
     [Theory]
@@ -1416,6 +1437,8 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.Equal(VpnIndicator.From(state, vpn.Object.PhaseStatus), indicator);
         Assert.Equal(VpnIndicator.From(state).Kind, indicator.Kind);
         Assert.Equal(indicator.Text, sut.VpnIndicatorText);
+        Assert.Equal(indicator.LongText, sut.VpnIndicatorLongText);
+        Assert.True(sut.VpnIndicatorText.Length <= VpnIndicator.ChipMaxLength);
         Assert.Equal(indicator.Glyph, sut.VpnIndicatorGlyph);
     }
 
@@ -1978,7 +2001,8 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.True(sut.ShowVpnIndicator);
         Assert.False(sut.VpnIndicatorIsConnected);
         Assert.True(sut.VpnIndicatorIsNotConnected);
-        Assert.Contains("loading WireGuard config", sut.VpnIndicatorText, StringComparison.Ordinal);
+        Assert.Equal("VPN setting up", sut.VpnIndicatorText);
+        Assert.Contains("loading WireGuard config", sut.VpnIndicatorLongText, StringComparison.Ordinal);
         vpn.FinishOn();
         await vpn.Finished.Task;
     }
