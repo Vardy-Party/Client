@@ -200,31 +200,42 @@ public static class CdnReachabilityPolicy
     /// </summary>
     public const string ConnectAddressDataKey = "VardyParty.ConnectAddress";
 
-    /// <summary>The node address recorded by the connect layer anywhere in the exception chain, or null.</summary>
+    /// <summary>
+    /// The node addresses recorded by the connect layer anywhere in the exception chain, distinct, in the order met, joined by
+    /// ", " (at most <see cref="MaxLoggedConnectAddresses"/>), or null. A dual-stack failure holds one branch per family and the
+    /// branch that failed first is not necessarily the blocking node, so all of them are named.
+    /// </summary>
     public static string? ConnectAddressOf(Exception? exception)
     {
-        for (var e = exception; e != null; e = e.InnerException)
+        var found = new List<string>();
+        CollectConnectAddresses(exception, found, 0);
+        return found.Count == 0 ? null : string.Join(", ", found);
+    }
+
+    /// <summary>How many distinct node addresses one log line names.</summary>
+    public const int MaxLoggedConnectAddresses = 4;
+
+    private static void CollectConnectAddresses(Exception? exception, List<string> found, int depth)
+    {
+        for (var e = exception; e != null && depth < 16; e = e.InnerException, depth++)
         {
-            if (e.Data.Contains(ConnectAddressDataKey) && e.Data[ConnectAddressDataKey] is string address)
+            if (e.Data.Contains(ConnectAddressDataKey)
+                && e.Data[ConnectAddressDataKey] is string address
+                && found.Count < MaxLoggedConnectAddresses
+                && !found.Contains(address))
             {
-                return address;
+                found.Add(address);
             }
 
             if (e is AggregateException aggregate)
             {
                 foreach (var inner in aggregate.InnerExceptions)
                 {
-                    if (ConnectAddressOf(inner) is { } found)
-                    {
-                        return found;
-                    }
+                    CollectConnectAddresses(inner, found, depth + 1);
                 }
             }
         }
-
-        return null;
     }
-
     /// <summary>True when the text names a connect, reset, timeout or TLS failure (and not DNS).</summary>
     public static bool MentionsConnectFailure(string? text) =>
         !MentionsHostNotResolved(text) && ContainsAny(text, ConnectMarkers);

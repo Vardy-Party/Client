@@ -666,8 +666,42 @@ public class DualStackSocketsHttpHandlerTests
             (_, _, _) => Task.FromException<Stream>(new SocketException((int)SocketError.TimedOut)),
             TimeSpan.FromMilliseconds(10)));
 
-        // Assert
+        // Assert — a dual-stack failure names both nodes that were tried
         var named = VardyParty.Kernel.CdnReachabilityPolicy.ConnectAddressOf(failure);
-        Assert.Contains(named, new[] { ipv6.ToString(), ipv4.ToString() });
+        Assert.Contains(ipv6.ToString(), named, StringComparison.Ordinal);
+        Assert.Contains(ipv4.ToString(), named, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConnectAsync_WhenTheBudgetEndsBetweenAddresses_TheCancellationNamesTheLastAddressTried()
+    {
+        // Arrange — three A records; the first two time out and the budget is gone before the third
+        var first = new IPAddress([192, 0, 2, 141]);
+        var second = new IPAddress([192, 0, 2, 142]);
+        var third = new IPAddress([192, 0, 2, 143]);
+        var plan = DualStackSocketsHttpHandler.PlanConnect([first, second, third]);
+        using var cts = new CancellationTokenSource();
+        var tried = new List<IPAddress>();
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => DualStackSocketsHttpHandler.ConnectAsync(
+            plan,
+            443,
+            (address, _, _) =>
+            {
+                tried.Add(address);
+                if (address.Equals(second))
+                {
+                    cts.Cancel();
+                }
+
+                return Task.FromException<Stream>(new SocketException((int)SocketError.TimedOut));
+            },
+            cancellationToken: cts.Token));
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(failure);
+        Assert.Equal([first, second], tried);
+        Assert.Equal("192.0.2.142", VardyParty.Kernel.CdnReachabilityPolicy.ConnectAddressOf(failure));
     }
 }

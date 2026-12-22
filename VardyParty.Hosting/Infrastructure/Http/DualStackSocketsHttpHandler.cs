@@ -283,9 +283,23 @@ public static class DualStackSocketsHttpHandler
         CancellationToken cancellationToken)
     {
         Exception? last = null;
+        IPAddress? lastAttempted = null;
         foreach (var address in addresses)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                // The budget ran out between two addresses: what leaves here is the failure of the last one tried, so it
+                // names that node rather than "unknown" (Client#217).
+                var cancelled = new OperationCanceledException(cancellationToken);
+                if (lastAttempted is not null)
+                {
+                    cancelled.Data[VardyParty.Kernel.CdnReachabilityPolicy.ConnectAddressDataKey] = lastAttempted.ToString();
+                }
+
+                throw cancelled;
+            }
+
+            lastAttempted = address;
             try
             {
                 return await connect(address, port, cancellationToken).ConfigureAwait(false);
