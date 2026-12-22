@@ -597,7 +597,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 }
             }
 
-            return VpnStageDisplay.Update(state, phase).WithSharedClients(vpn.ExitClientCount);
+            var chip = VpnStageDisplay.Update(state, phase).WithSharedClients(vpn.ExitClientCount);
+            // Another device is the exit: the stage says so while coming up, the coordinator says so once connected.
+            return chip.WithRemoteExit(chip.UsesRemoteExit || vpn.UsesRemoteExit);
         }
     }
 
@@ -611,7 +613,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public string VpnIndicatorGlyph => VpnIndicatorState.Glyph;
 
+    /// <summary>The short chip label (18 characters or fewer). The long wording is <see cref="VpnIndicatorLongText"/>.</summary>
     public string VpnIndicatorText => VpnIndicatorState.Text;
+
+    /// <summary>Accessibility / tooltip wording for the chip; the header never draws it.</summary>
+    public string VpnIndicatorLongText => VpnIndicatorState.LongText;
+
+    /// <summary>Another device is the VPN exit: the chip shows a remote-exit icon (never the device name).</summary>
+    public bool VpnIndicatorUsesRemoteExit => VpnIndicatorState.UsesRemoteExit;
 
     public bool VpnIndicatorIsConnected => VpnIndicatorState.IsConnected;
 
@@ -1020,6 +1029,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         Raise(nameof(ShowVpnIndicator));
         Raise(nameof(VpnIndicatorGlyph));
         Raise(nameof(VpnIndicatorText));
+        Raise(nameof(VpnIndicatorLongText));
+        Raise(nameof(VpnIndicatorUsesRemoteExit));
         Raise(nameof(VpnIndicatorIsConnected));
         Raise(nameof(VpnIndicatorIsNotConnected));
         ScheduleVpnStageStep();
