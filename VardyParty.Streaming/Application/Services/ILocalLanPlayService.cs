@@ -57,6 +57,21 @@ public interface ILocalLanPlayService
         return GetServiceBaseUrlAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Another caller (the VPN calls) got no HTTP answer at all from <paramref name="baseUrl"/>: refused, reset, timed out,
+    /// no route. It counts toward the same consecutive-failure rule the play calls use, so a service that moved (new URL) is
+    /// rediscovered after a few failures instead of when the cached endpoint expires. Never call it for a TLS or certificate
+    /// pin refusal or any HTTP status: those are answers (Client#215). Default: ignored.
+    /// </summary>
+    void ReportTransportFailure(string baseUrl, Exception? exception)
+    {
+    }
+
+    /// <summary>The service answered an HTTP request (any status): the endpoint is alive, the failure count restarts. Default: ignored.</summary>
+    void ReportServiceResponded()
+    {
+    }
+
     Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default);
 
     /// <summary>True when this device is paired to a remote compute host.</summary>
