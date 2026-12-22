@@ -643,7 +643,7 @@ namespace VardyParty.Platforms.Android
                             catch (Exception ex) { LogIgnored("LogPlaybackHeaders", ex); }
 
                             var dohEnabled = true;
-                            var vpnEnabled = false;
+                            var vpnWanted = false;
                             try
                             {
                                 var dnsPrefs = VardyParty.AppServiceProvider.ServiceProvider
@@ -654,12 +654,12 @@ namespace VardyParty.Platforms.Android
                                 var vpn = VardyParty.AppServiceProvider.ServiceProvider
                                     ?.GetService(typeof(VardyParty.Ports.IVpnCoordinator))
                                     as VardyParty.Ports.IVpnCoordinator;
-                                vpnEnabled = vpn?.Enabled == true;
+                                vpnWanted = vpn?.WantsVpn == true;
                             }
                             catch (Exception ex) { LogIgnored("LoadDnsOverHttpsPreference", ex); }
 
                             var customFactory = new UnwrappingDataSourceFactory(
-                                ManagedHttpDataSourceFactory.CreateForPlayback(headers, dohEnabled, vpnEnabled),
+                                ManagedHttpDataSourceFactory.CreateForPlayback(headers, dohEnabled, vpnWanted),
                                 _transferMeter,
                                 DownloadOutcomeReporter(CurrentAttachGeneration),
                                 CreatePlaylistReloadSession(m3u8Url));
@@ -694,7 +694,7 @@ namespace VardyParty.Platforms.Android
                             var vpn = VardyParty.AppServiceProvider.ServiceProvider
                                 ?.GetService(typeof(VardyParty.Ports.IVpnCoordinator))
                                 as VardyParty.Ports.IVpnCoordinator;
-                            if (vpn?.Enabled == true)
+                            if (!VardyParty.Kernel.PlaybackSourcePolicy.AllowsPlatformFallback(vpn?.WantsVpn == true))
                                 throw;
 
                             LogIgnored("HeaderInjectingFactory", ex);
