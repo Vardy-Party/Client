@@ -180,7 +180,7 @@ namespace VardyParty.Platforms.Android
             var epoch = ++_matchToastEpoch;
 
             var game = matchEvent.Game;
-            _matchToastPrefix.Text = $"{MatchEventPresenter.Kind(matchEvent)} · {game.DisplayLeague}";
+            _matchToastPrefix.Text = $"{MatchEventPresenter.AttributionLabel(matchEvent)} · {game.DisplayLeague}";
             _matchToastText.Text = MatchEventPresenter.Scoreline(matchEvent);
             ApplyMatchToastTextWidths();
 

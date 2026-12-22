@@ -185,7 +185,7 @@ namespace VardyParty.Platforms.Windows
                 var epoch = ++matchToastEpoch;
                 var game = matchEvent.Game;
 
-                matchToastPrefix.Text = $"{MatchEventPresenter.Kind(matchEvent)} · {game.DisplayLeague}";
+                matchToastPrefix.Text = $"{MatchEventPresenter.AttributionLabel(matchEvent)} · {game.DisplayLeague}";
                 matchToastText.Text = MatchEventPresenter.Scoreline(matchEvent);
                 ApplyMatchToastTextWidths();
 

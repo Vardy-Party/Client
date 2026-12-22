@@ -10,9 +10,9 @@ public sealed class MatchEventPresenterTests
     [Fact]
     public void Headline_Goal_ShowsScoreline()
     {
-        var matchEvent = Event(MatchEventKind.Goal, homeScore: 2, awayScore: 1);
+        var matchEvent = Event(MatchEventKind.Goal, homeScore: 2, awayScore: 1) with { ScoringSide = GoalSide.Home, MinuteLabel = "34'" };
 
-        Assert.Equal("GOAL — Jablonec 2–1 Rangers", MatchEventPresenter.Headline(matchEvent));
+        Assert.Equal("GOAL! Jablonec scored (34') — Jablonec 2–1 Rangers", MatchEventPresenter.Headline(matchEvent));
     }
 
     [Fact]
@@ -20,7 +20,7 @@ public sealed class MatchEventPresenterTests
     {
         var matchEvent = PenaltyGoalEvent(regulationHome: 2, regulationAway: 2, penHome: 1, penAway: 1);
 
-        Assert.Equal("PENALTY — Jablonec 2–2 Rangers (pens 1–1)", MatchEventPresenter.Headline(matchEvent));
+        Assert.Equal("PENALTY! Rangers scored — Jablonec 2–2 Rangers (pens 1–1)", MatchEventPresenter.Headline(matchEvent));
     }
 
     [Fact]
@@ -175,6 +175,93 @@ public sealed class MatchEventPresenterTests
             IsInProgress = true,
         };
         return new MatchEvent(kind, game, homeScore, awayScore);
+    }
+
+    private static MatchEvent GoalBy(GoalSide side, string? minute = null, string home = "Jablonec", string away = "Rangers") =>
+        new(
+            MatchEventKind.Goal,
+            new Game { Home = home, Away = away, HomeScore = 1, AwayScore = 0, IsInProgress = true },
+            1,
+            0,
+            side,
+            MinuteLabel: minute);
+
+    [Theory]
+    [InlineData(GoalSide.Home, "34'", "GOAL · Jablonec 34'")]
+    [InlineData(GoalSide.Away, "45+2'", "GOAL · Rangers 45+2'")]
+    [InlineData(GoalSide.Home, "90+3'", "GOAL · Jablonec 90+3'")]
+    [InlineData(GoalSide.Away, null, "GOAL · Rangers")]
+    [InlineData(GoalSide.Home, "", "GOAL · Jablonec")]
+    [InlineData(GoalSide.Both, "60'", "GOAL · both teams")]
+    public void AttributionLabel_Goal_NamesTheScoringSideAndTheMinuteWhenKnown(GoalSide side, string? minute, string expected)
+    {
+        // Arrange
+        var matchEvent = GoalBy(side, minute);
+
+        // Act
+        var label = MatchEventPresenter.AttributionLabel(matchEvent);
+
+        // Assert
+        Assert.Equal(expected, label);
+        Assert.DoesNotContain("null", label, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("0'", label, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(MatchEventKind.ExtraTime, "EXTRA TIME")]
+    [InlineData(MatchEventKind.Penalties, "PENALTIES")]
+    [InlineData(MatchEventKind.FullTime, "FULL TIME")]
+    public void AttributionLabel_OtherEvents_AreJustTheKind(MatchEventKind kind, string expected)
+    {
+        Assert.Equal(expected, MatchEventPresenter.AttributionLabel(Event(kind)));
+    }
+
+    [Fact]
+    public void AttributionLabel_ALongTeamName_IsEllipsizedSoItFitsTheBanner()
+    {
+        // Arrange
+        var matchEvent = GoalBy(GoalSide.Home, "12'", home: "Fictional Athletic Association of the Northern Valley");
+
+        // Act
+        var label = MatchEventPresenter.AttributionLabel(matchEvent);
+
+        // Assert
+        Assert.Equal("GOAL · Fictional Athletic As… 12'", label);
+        Assert.Equal(MatchEventPresenter.MaxTeamNameLength, MatchEventPresenter.ScoringTeam(matchEvent)!.Length);
+    }
+
+    [Fact]
+    public void Headline_AwayGoalWithoutAMinute_NamesTheAwayTeamAndOmitsTheMinuteCleanly()
+    {
+        var headline = MatchEventPresenter.Headline(GoalBy(GoalSide.Away));
+
+        Assert.Equal("GOAL! Rangers scored — Jablonec 1–0 Rangers", headline);
+    }
+
+    [Theory]
+    [InlineData(34, null, "34'")]
+    [InlineData(4502, null, "45+2'")]
+    [InlineData(9003, null, "90+3'")]
+    [InlineData(4500, null, "45'")]
+    [InlineData(null, "34'", "34'")]
+    [InlineData(null, "45+2'", "45+2'")]
+    [InlineData(null, "90+3", "90+3'")]
+    [InlineData(0, null, null)]
+    [InlineData(null, null, null)]
+    [InlineData(null, "HT", null)]
+    [InlineData(null, "Live", null)]
+    [InlineData(null, "0'", null)]
+    [InlineData(-3, "FT", null)]
+    public void GoalMinute_IsTheChipMinute_OrNullWhenUnknown(int? minute, string? status, string? expected)
+    {
+        // Arrange
+        var game = new Game { Minute = minute, StatusText = status ?? string.Empty };
+
+        // Act
+        var label = MatchEventPresenter.GoalMinute(game);
+
+        // Assert
+        Assert.Equal(expected, label);
     }
 
     private static MatchEvent PenaltyGoalEvent(

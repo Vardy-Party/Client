@@ -39,7 +39,8 @@ public sealed record MatchEvent(
     int HomeScore,
     int AwayScore,
     GoalSide? ScoringSide = null,
-    bool IsPenaltyGoal = false);
+    bool IsPenaltyGoal = false,
+    string? MinuteLabel = null);
 
 /// <summary>
 /// Pure detector for match events, generalizing the old score-only
@@ -99,7 +100,9 @@ public sealed class MatchEventDetector
                     var side = homeScored && awayScored
                         ? GoalSide.Both
                         : homeScored ? GoalSide.Home : GoalSide.Away;
-                    events.Add(new MatchEvent(MatchEventKind.Goal, game, home, away, side));
+                    // The minute is read now, when the goal is seen, not when the toast is drawn.
+                    events.Add(new MatchEvent(MatchEventKind.Goal, game, home, away, side,
+                        MinuteLabel: MatchEventPresenter.GoalMinute(game)));
                 }
 
                 // Pen shoot-out goals: BBC often leaves IsFinished/FT on while

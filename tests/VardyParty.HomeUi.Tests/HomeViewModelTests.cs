@@ -707,7 +707,9 @@ public sealed class HomeViewModelTests : IDisposable
         var matchEvent = Assert.Single(delivered);
         Assert.Equal(MatchEventKind.Goal, matchEvent.Kind);
         Assert.NotNull(_sut.Toast.Current);
-        Assert.Equal("GOAL — Home United 1–0 Away City", _sut.Toast.Current!.Headline);
+        // The scoring team and the minute the goal was seen at (23), from score change to alert text.
+        Assert.Equal("GOAL! Home United scored (23') — Home United 1–0 Away City", _sut.Toast.Current!.Headline);
+        Assert.Equal("GOAL · Home United 23'", _sut.Toast.Current.KindLabel);
         Assert.Equal("League Alpha", _sut.Toast.Current.LeagueName);
     }
 

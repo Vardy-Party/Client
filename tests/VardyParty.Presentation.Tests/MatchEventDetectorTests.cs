@@ -540,4 +540,123 @@ public class MatchEventDetectorTests
         Assert.Equal(MatchEventKind.Goal, goal.Kind);
         Assert.Equal(GoalSide.Both, goal.ScoringSide);
     }
+
+    // ---- Client#233: which team scored, and the minute ------------------------------------------------
+
+    [Fact]
+    public void Observe_HomeGoal_NamesTheHomeTeamAndTheMinute_FromScoreChangeToAlertText()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+        var next = LiveGame("Jablonec", "Rangers", 1, 0);
+        next.Minute = 34;
+
+        // Act
+        var goal = Assert.Single(sut.Observe([next]));
+
+        // Assert
+        Assert.Equal(GoalSide.Home, goal.ScoringSide);
+        Assert.Equal("34'", goal.MinuteLabel);
+        Assert.Equal("GOAL · Jablonec 34'", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL! Jablonec scored (34') — Jablonec 1–0 Rangers", MatchEventPresenter.Headline(goal));
+    }
+
+    [Fact]
+    public void Observe_AwayGoalInStoppageTime_NamesTheAwayTeamAndTheStoppageMinute()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Jablonec", "Rangers", 1, 1)]);
+        var next = LiveGame("Jablonec", "Rangers", 1, 2);
+        next.Minute = 4502;
+
+        // Act
+        var goal = Assert.Single(sut.Observe([next]));
+
+        // Assert
+        Assert.Equal("GOAL · Rangers 45+2'", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL! Rangers scored (45+2') — Jablonec 1–2 Rangers", MatchEventPresenter.Headline(goal));
+    }
+
+    [Fact]
+    public void Observe_GoalWithNoMinuteKnown_OmitsTheMinuteCleanly()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+
+        // Act
+        var goal = Assert.Single(sut.Observe([LiveGame("Jablonec", "Rangers", 0, 1)]));
+
+        // Assert
+        Assert.Null(goal.MinuteLabel);
+        Assert.Equal("GOAL · Rangers", MatchEventPresenter.AttributionLabel(goal));
+        Assert.DoesNotContain("null", MatchEventPresenter.Headline(goal), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("0'", MatchEventPresenter.Headline(goal), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Observe_TwoGoalsByOneSideInOnePoll_IsOneLineForThatTeam_NoDuplicates()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+        var next = LiveGame("Jablonec", "Rangers", 2, 0);
+        next.Minute = 61;
+
+        // Act
+        var events = sut.Observe([next]);
+
+        // Assert
+        var goal = Assert.Single(events);
+        Assert.Equal("GOAL · Jablonec 61'", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL! Jablonec scored (61') — Jablonec 2–0 Rangers", MatchEventPresenter.Headline(goal));
+    }
+
+    [Fact]
+    public void Observe_BothSidesScoreInOnePoll_NamesNeitherTeamAsTheScorer()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+
+        // Act
+        var goal = Assert.Single(sut.Observe([LiveGame("Jablonec", "Rangers", 1, 1)]));
+
+        // Assert
+        Assert.Equal("GOAL · both teams", MatchEventPresenter.AttributionLabel(goal));
+        Assert.StartsWith("GOAL! Both teams scored", MatchEventPresenter.Headline(goal), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Observe_ADisallowedGoal_ScoreGoingDown_AnnouncesNoTeam()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Jablonec", "Rangers", 1, 0)]);
+
+        // Act
+        var afterVar = sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+
+        // Assert
+        Assert.Empty(afterVar);
+    }
+
+    [Fact]
+    public void Observe_AGoalAfterADisallowedOne_IsAnnouncedForTheTeamThatScoredThen()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Jablonec", "Rangers", 1, 0)]);
+        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+        var next = LiveGame("Jablonec", "Rangers", 0, 1);
+        next.Minute = 70;
+
+        // Act
+        var goal = Assert.Single(sut.Observe([next]));
+
+        // Assert
+        Assert.Equal("GOAL · Rangers 70'", MatchEventPresenter.AttributionLabel(goal));
+    }
 }
