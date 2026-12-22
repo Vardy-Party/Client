@@ -93,6 +93,49 @@ public static class LocalServicePlayFailure
         return true;
     }
 
+    /// <summary>The wait used when a not-ready answer carries no <c>Retry-After</c>.</summary>
+    public static readonly TimeSpan DefaultNotReadyWait = TimeSpan.FromSeconds(5);
+
+    /// <summary>The longest wait honoured from a <c>Retry-After</c> header.</summary>
+    public static readonly TimeSpan MaxNotReadyWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// LocalService is starting: HTTP 503 whose body says <c>retryable</c> or <c>browserReady=false</c>, or that carries
+    /// a <c>Retry-After</c>. Checked after the VPN refusals (which are never retried in place). The wait is the header
+    /// when present, within 1 to 30 seconds, else <see cref="DefaultNotReadyWait"/>.
+    /// </summary>
+    public static bool TryDescribeNotReady(int statusCode, string? body, TimeSpan? retryAfterHeader, out TimeSpan wait)
+    {
+        wait = DefaultNotReadyWait;
+        if (statusCode != 503)
+            return false;
+
+        var flagged = false;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    flagged = (root.TryGetProperty("retryable", out var retryable) && retryable.ValueKind == JsonValueKind.True)
+                        || (root.TryGetProperty("browserReady", out var ready) && ready.ValueKind == JsonValueKind.False);
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        if (!flagged && retryAfterHeader is null)
+            return false;
+
+        if (retryAfterHeader is { } header)
+            wait = header < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : header > MaxNotReadyWait ? MaxNotReadyWait : header;
+        return true;
+    }
+
     /// <summary>As <see cref="IsCdnUnreachable"/>, with a short reason for logs and the deferred row.</summary>
     public static bool TryDescribeCdnUnreachable(int statusCode, string? body, out string reason)
     {
