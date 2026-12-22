@@ -118,8 +118,10 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         ILocalServiceTrust? localServiceTrust = null,
         ILocalServiceRediscovery? rediscovery = null,
         IVpnProfileInput? vpnProfileInput = null,
-        IVpnProfileValidator? vpnProfileValidator = null)
+        IVpnProfileValidator? vpnProfileValidator = null,
+        TimeProvider? time = null)
     {
+        _exitRetry = new VpnExitRetry(time ?? TimeProvider.System);
         _vpnProfileInput = vpnProfileInput;
         _vpnProfileValidator = vpnProfileValidator;
         _localServiceTrust = localServiceTrust;
@@ -168,6 +170,37 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     /// <summary>Raised on the UI thread when the user picks a match.</summary>
     public event Action<Game>? GamePicked;
+
+    private readonly VpnExitRetry _exitRetry;
+
+    /// <summary>
+    /// Heads call this with every delivered search outcome. A search refused only because the VPN exit was not up yet
+    /// is picked again by itself when the exit connects (<see cref="VpnExitRetry"/>). Safe from any thread.
+    /// </summary>
+    public void NoteSearchOutcome(Game game, StreamResolutionOutcome outcome)
+    {
+        if (_vpn is not null)
+        {
+            _exitRetry.Arm(game, outcome, _vpn.ConnectionState);
+        }
+    }
+
+    private void SearchAgainIfTheExitConnected()
+    {
+        if (_vpn is null || _resolvingGame is not null
+            || _exitRetry.TakeWhenExitConnects(_vpn.ConnectionState, _vpn.WantsVpn) is not { } game)
+        {
+            return;
+        }
+
+        _logger.LogInformation("VPN exit connected: searching again for the game that was waiting for it");
+        // A game that has left the board (finished, or its league hidden) is not opened.
+        var card = EnumerateCards().FirstOrDefault(c => HomePlaybackIntent.SameGame(c.Game, game));
+        if (card is not null)
+        {
+            OnCardPicked(card);
+        }
+    }
 
     /// <summary>Raised when the user taps "Sign out" in the settings menu (head-handled).</summary>
     public event Action? SignOutRequested;
@@ -301,6 +334,12 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>Feed the latest games dictionary. Safe to call from any thread.</summary>
     public void UpdateGames(IDictionary<string, List<Game>>? gamesByLeague)
     {
+        // Sign-out and an expired session empty the board; nothing may then open by itself.
+        if (gamesByLeague is null || gamesByLeague.Count == 0)
+        {
+            _exitRetry.Disarm();
+        }
+
         _lastGames = gamesByLeague;
         Rebuild();
     }
@@ -1016,6 +1055,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(DnsOverHttpsFallbackEnabled));
                 Raise(nameof(DnsOverHttpsOpacity));
                 RefreshUnreachableBannerForVpn();
+                SearchAgainIfTheExitConnected();
             });
         }
 
@@ -1158,6 +1198,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     public void RequestSignOut()
     {
         _sounds.Play(UiSound.Select);
+        _exitRetry.Disarm();
         SignOutRequested?.Invoke();
     }
 
@@ -1432,6 +1473,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 {
                     card.IsResolving = false;
                 }
+
+                // The exit may have connected while the finished search still held its card.
+                SearchAgainIfTheExitConnected();
             }
 
             if (apply != null)
@@ -2038,6 +2082,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     {
         _sounds.Play(UiSound.Select);
 
+        // Whatever was waiting for the VPN exit, the viewer has moved on.
+        _exitRetry.Disarm();
         _resolvingGame = card.Game;
         foreach (var other in EnumerateCards())
         {

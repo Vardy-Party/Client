@@ -37,11 +37,21 @@ public static class AdaptiveSourceRoutePolicy
     public const string VpnActiveReason = "vpn-active";
     public const string VpnOffReason = "vpn-off";
     public const string NoVpnTransportReason = "no-vpn-transport";
+    public const string VpnWantedReason = "vpn-wanted";
 
     /// <param name="vpnRouteActive">
     /// <c>true</c> when the VPN transport routes playback traffic; <c>false</c> when it is off or not connected;
     /// <c>null</c> when this build has no VPN transport at all.
     /// </param>
+    /// <param name="vpnWanted">
+    /// The viewer wants VPN. With no route up the engine's own stack would leave direct, so the managed client
+    /// (which refuses such a request) carries the source.
+    /// </param>
+    public static AdaptiveSourceRouteDecision Choose(bool? vpnRouteActive, bool vpnWanted)
+        => vpnWanted && vpnRouteActive != true
+            ? new AdaptiveSourceRouteDecision(AdaptiveSourceRoute.ManagedClient, VpnWantedReason)
+            : Choose(vpnRouteActive);
+
     public static AdaptiveSourceRouteDecision Choose(bool? vpnRouteActive)
         => vpnRouteActive switch
         {
