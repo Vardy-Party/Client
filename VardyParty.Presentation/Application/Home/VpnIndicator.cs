@@ -87,7 +87,21 @@ public sealed record VpnIndicator(
     /// column). Never for the off look: nothing is in use then.
     /// </summary>
     public VpnIndicator WithRemoteExit(bool usesRemoteExit) =>
-        Kind == VpnIndicatorKind.Off || UsesRemoteExit == usesRemoteExit ? this : this with { UsesRemoteExit = usesRemoteExit };
+        Kind == VpnIndicatorKind.Off || UsesRemoteExit == usesRemoteExit
+            ? this
+            : this with
+            {
+                UsesRemoteExit = usesRemoteExit,
+                LongText = usesRemoteExit
+                    ? LongText + RemoteExitLongText
+                    : LongText.Replace(RemoteExitLongText, string.Empty, StringComparison.Ordinal),
+            };
+
+    /// <summary>
+    /// Said in the long text (screen reader, tooltip) when the exit is another device: the chip itself only shows
+    /// an icon, and the long text is what the chip's accessibility description is bound to.
+    /// </summary>
+    public const string RemoteExitLongText = " · using another device's VPN exit";
 
     /// <summary>True only for <see cref="VpnIndicatorKind.Connected"/>.</summary>
     public bool IsConnected => Kind == VpnIndicatorKind.Connected;
@@ -120,7 +134,7 @@ public sealed record VpnIndicator(
             VpnConnectionState.Connected => Connected,
             VpnConnectionState.Off => Off,
             _ => (ChipText(phase), DescribePhase(phase)) is ({ } chip, { } text)
-                ? new VpnIndicator(VpnIndicatorKind.NotConnected, "⚠", chip, "VPN not connected · " + text, remote)
+                ? new VpnIndicator(VpnIndicatorKind.NotConnected, "⚠", chip, "VPN not connected · " + text).WithRemoteExit(remote)
                 : NotConnected.WithRemoteExit(remote),
         };
     }

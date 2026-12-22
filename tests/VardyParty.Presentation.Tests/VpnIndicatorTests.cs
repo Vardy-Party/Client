@@ -263,4 +263,26 @@ public class VpnIndicatorTests
         Assert.True(connectedRemote.UsesRemoteExit);
         Assert.False(off.UsesRemoteExit);
     }
+
+    [Fact]
+    public void WithRemoteExit_SaysSoInTheLongTextForScreenReaders_AndTakesItBackOff()
+    {
+        // Arrange
+        var phase = new VpnPhaseStatus(VpnPhase.BringingTunnelUp, ExitDevice: "Some Device");
+
+        // Act
+        var connected = VpnIndicator.Connected.WithRemoteExit(true);
+        var shared = VpnIndicator.Connected.WithSharedClients(2).WithRemoteExit(true);
+        var staged = VpnIndicator.From(VpnConnectionState.Reconnecting, phase);
+        var back = connected.WithRemoteExit(false);
+        var off = VpnIndicator.Off.WithRemoteExit(true);
+
+        // Assert
+        Assert.EndsWith(VpnIndicator.RemoteExitLongText, connected.LongText, StringComparison.Ordinal);
+        Assert.Contains("another device's VPN exit", shared.LongText, StringComparison.Ordinal);
+        Assert.EndsWith(VpnIndicator.RemoteExitLongText, staged.LongText, StringComparison.Ordinal);
+        Assert.DoesNotContain("Some Device", staged.LongText, StringComparison.Ordinal);
+        Assert.Equal(VpnIndicator.Connected.LongText, back.LongText);
+        Assert.Equal(VpnIndicator.Off.LongText, off.LongText);
+    }
 }

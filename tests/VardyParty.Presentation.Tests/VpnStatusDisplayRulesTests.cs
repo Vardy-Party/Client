@@ -41,7 +41,7 @@ public class VpnStatusDisplayRulesTests
         var indicator = VpnIndicator.From(VpnConnectionState.Reconnecting, new VpnPhaseStatus(phase, ExitDevice: "Good Eel"));
 
         // Assert
-        Assert.Equal(expected, indicator.LongText);
+        Assert.Equal(expected + VpnIndicator.RemoteExitLongText, indicator.LongText);
         Assert.True(indicator.UsesRemoteExit);
         Assert.DoesNotContain("Good Eel", indicator.Text + indicator.LongText, StringComparison.Ordinal);
     }
@@ -57,7 +57,7 @@ public class VpnStatusDisplayRulesTests
 
         // Assert
         Assert.Equal("VPN failed", indicator.Text);
-        Assert.Equal("VPN not connected · failed at handshake initiated: no handshake reply", indicator.LongText);
+        Assert.Equal("VPN not connected · failed at handshake initiated: no handshake reply" + VpnIndicator.RemoteExitLongText, indicator.LongText);
         Assert.True(indicator.UsesRemoteExit);
     }
 

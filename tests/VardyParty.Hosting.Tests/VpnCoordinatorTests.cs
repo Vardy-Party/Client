@@ -3658,6 +3658,32 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task UsesRemoteExit_IsFalseWhenNothingWasAdopted_WhenThisDeviceIsTheExit_AndAfterClearExit()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var (adopter, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        var (owner, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        var (cleared, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        var (idle, _) = await NewHangingWatcherAsync(time, new CapturingLogger(), new VpnSnapshot(false, false, false, null, null, null, null, null));
+
+        // Act
+        adopter._hasAdoptedExit = false;
+        owner._weAreExit = true;
+        cleared.ClearExit();
+
+        // Assert
+        Assert.False(adopter.UsesRemoteExit);
+        Assert.False(owner.UsesRemoteExit);
+        Assert.False(cleared.UsesRemoteExit);
+        Assert.False(idle.UsesRemoteExit);
+        adopter.Dispose();
+        owner.Dispose();
+        cleared.Dispose();
+        idle.Dispose();
+    }
+
+    [Fact]
     [Trait("Protocol", "CLI-ST-04")]
     public async Task TransportConnectFailed_Once_StaysConnectedAndKeepsStatus()
     {
