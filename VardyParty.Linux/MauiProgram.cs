@@ -31,6 +31,11 @@ public static class MauiProgram
             if (outcome == LinuxSingleInstanceOutcome.AlreadyRunning)
             {
                 Console.Error.WriteLine(refusal);
+                // A start from a launcher has no terminal to show that: add a desktop notification (best effort).
+                LinuxRefusedStartNotice.TryShow(
+                    !Console.IsErrorRedirected,
+                    Environment.GetEnvironmentVariable("DISPLAY"),
+                    Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
                 Environment.Exit(LinuxSingleInstanceGuard.SecondInstanceExitCode);
             }
         }
