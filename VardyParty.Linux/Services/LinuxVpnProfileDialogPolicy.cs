@@ -14,11 +14,28 @@ public readonly record struct LinuxVpnProfileDecision(bool Accept, string Note);
 /// </summary>
 public static class LinuxVpnProfileDialogPolicy
 {
-    /// <summary>The hint under the dialog title; it must match <see cref="IsSubmitKey"/>.</summary>
-    public const string Hint = "Choose a WireGuard file or QR image, or paste the profile text. Ctrl+Enter uses it.";
+    /// <summary>The shortcut as the user reads it; the hint is built from it and <see cref="IsSubmitKey"/> accepts exactly it.</summary>
+    public const string SubmitShortcutLabel = "Ctrl+Enter";
 
-    /// <summary>True for Ctrl+Enter (Return or keypad Enter): submit. Plain Enter is a new line in the box.</summary>
-    public static bool IsSubmitKey(bool isEnter, bool control) => isEnter && control;
+    /// <summary>The hint under the dialog title.</summary>
+    public const string Hint = "Choose a WireGuard file or QR image, or paste the profile text. " + SubmitShortcutLabel + " uses it.";
+
+    /// <summary>
+    /// True for Ctrl+Enter: submit. <paramref name="isEnterKey"/> is Return or the keypad Enter (Avalonia's
+    /// <c>Key.Enter</c> is the alias of both). Shift and Alt do not stop it; Meta (Super) does, and plain Enter
+    /// is a new line in the box.
+    /// </summary>
+    public static bool IsSubmitKey(bool isEnterKey, bool control, bool shift = false, bool alt = false, bool meta = false) =>
+        isEnterKey && control && !meta;
+
+    /// <summary>
+    /// The shortcut's decision: like <see cref="Decide"/>, except that empty or blank text is ignored (the dialog stays
+    /// open, no note) so a stray Ctrl+Enter cannot dismiss it; only the Use button gives the empty "no profile" answer.
+    /// </summary>
+    public static LinuxVpnProfileDecision DecideFromShortcut(string? text, IVpnProfileValidator? validator) =>
+        string.IsNullOrWhiteSpace(text)
+            ? new LinuxVpnProfileDecision(false, string.Empty)
+            : Decide(text, validator);
 
     /// <summary>
     /// Accept the text, or refuse it with the validator's reason (the text stays in the box). Empty text is
