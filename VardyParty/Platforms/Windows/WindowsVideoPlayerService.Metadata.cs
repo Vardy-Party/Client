@@ -258,7 +258,8 @@ namespace VardyParty.Platforms.Windows
             // off the engine keeps its own stack and the seeded cookies.
             var contentType = string.Empty;
             var vpnTransport = _services.GetService(typeof(VardyParty.Hosting.IVpnClientTransport)) as VardyParty.Hosting.IVpnClientTransport;
-            var route = AdaptiveSourceRoutePolicy.Choose(vpnTransport?.IsActive);
+            var vpnWanted = (_services.GetService(typeof(VardyParty.Ports.IVpnCoordinator)) as VardyParty.Ports.IVpnCoordinator)?.WantsVpn == true;
+            var route = AdaptiveSourceRoutePolicy.Choose(vpnTransport?.IsActive, vpnWanted);
             var logContextOrUnknown = logContext ?? AttachLogContext.Unknown(0);
             _logger.LogInformation("{Message}", AttachLogMessages.Route(logContextOrUnknown, route));
             var fetcher = route.IsManaged
