@@ -40,6 +40,40 @@ public sealed class HomeViewWordingTests
         Assert.Contains(expected, xaml, StringComparison.Ordinal);
     }
 
+    // ---------- Client#216: the VPN chip can never squeeze the title ----------
+
+    [Fact]
+    public void HeaderGrid_GivesLogoAndTitleTheirNaturalWidth_AndTheRightSideTheRest()
+    {
+        // Arrange
+        var expected = "ColumnDefinitions=\"Auto,Auto,*\" Margin=\"0,0,0,18\"";
+
+        // Act
+        var xaml = HomeViewXaml();
+
+        // Assert
+        Assert.Contains(expected, xaml, StringComparison.Ordinal);
+        Assert.Contains("ColumnDefinitions=\"*,Auto,Auto\"", xaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VpnChipLabel_IsOneLineWithTailTruncation_AndTheIconHasItsOwnColumn()
+    {
+        // Arrange
+        var xaml = HomeViewXaml();
+
+        // Act
+        var label = Regex.Match(xaml, "<Label Grid.Column=\"1\"\\s+Text=\"\\{Binding VpnIndicatorText\\}\"[^>]*>", RegexOptions.Singleline).Value;
+        var icon = Regex.Match(xaml, "<Label Grid.Column=\"2\"\\s+Text=\"↔\"[^>]*>", RegexOptions.Singleline).Value;
+
+        // Assert
+        Assert.Contains("MaxLines=\"1\"", label, StringComparison.Ordinal);
+        Assert.Contains("LineBreakMode=\"TailTruncation\"", label, StringComparison.Ordinal);
+        Assert.Contains("VpnIndicatorUsesRemoteExit", icon, StringComparison.Ordinal);
+        Assert.Contains("ColumnDefinitions=\"Auto,*,Auto\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("SemanticProperties.Description=\"{Binding VpnIndicatorLongText}\"", xaml, StringComparison.Ordinal);
+    }
+
     [Fact]
     [Trait("Protocol", "CLI-UI-01")]
     public void NoLabel_SaysLocalDevice_OrNamesTheVpnProvider()

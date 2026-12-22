@@ -127,7 +127,7 @@ public class StreamResolutionOrchestrator(
     private int _streamsTested;
 
     /// <summary>Status line while LocalService refuses calls for a Client that wants VPN and has no exit.</summary>
-    internal const string VpnRefusedStatus = "VPN is on but has no exit. Turn Use VPN off or fix the exit";
+    internal const string VpnRefusedStatus = VpnRefusalText.ExitOfflineText;
 
     /// <summary>Status line when the video engine cannot run (a player result, not a stream verdict).</summary>
     internal const string PlayerUnavailableStatus = "Video player unavailable";
@@ -367,6 +367,7 @@ public class StreamResolutionOrchestrator(
         var confirmedEmpty = new List<StreamModel>();
         // LocalService refused a row because this Client wants VPN and the service has no live exit.
         var vpnRefusedSeen = false;
+        string? vpnRefusalText = null;
 
         try
         {
@@ -443,7 +444,8 @@ public class StreamResolutionOrchestrator(
                 if (vpnRefused)
                 {
                     vpnRefusedSeen = true;
-                    _status = VpnRefusedStatus;
+                    vpnRefusalText = enrichedStream.VpnRefusalText ?? vpnRefusalText;
+                    _status = vpnRefusalText ?? VpnRefusedStatus;
                     PublishProgress();
                 }
 
@@ -845,7 +847,8 @@ public class StreamResolutionOrchestrator(
                 // LocalService refused every ask because this Client wants VPN and the service has no
                 // live exit. Say so (its own outcome, not "local service unavailable": the service is fine);
                 // no row was tested, failed or dropped.
-                _status = VpnRefusedStatus;
+                _status = vpnRefusalText ?? VpnRefusedStatus;
+                outcome.VpnRefusalText = vpnRefusalText;
                 outcome.VpnRefused = true;
             }
             else if (outcome.DeferredStreamCount > 0)

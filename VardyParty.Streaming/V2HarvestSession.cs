@@ -394,11 +394,11 @@ public sealed class V2HarvestSession
                     // the seed answers with a miss so V1/FB can continue.
                     Complete(failed: true);
                 }
-                else if (ev.StatusCode == 503 && LocalServicePlayFailure.TryMatchVpnRefusalError(ev.Error, out var vpnRefusal))
+                else if (ev.StatusCode == 503 && LocalServicePlayFailure.TryMatchVpnRefusalError(ev.Error, ev.Reason, null, out var vpnRefusalInfo, out _))
                 {
                     // LocalService refused for a Client that wants VPN while it has no live exit:
                     // the service's state, not a verdict on the page.
-                    Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusal));
+                    Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusalInfo));
                 }
                 else if (ev.StatusCode is >= 500)
                 {

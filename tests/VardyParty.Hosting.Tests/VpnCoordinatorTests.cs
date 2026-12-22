@@ -3385,10 +3385,10 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await sut.RefreshAsync();
-        await WaitForAsync(() => sut.Status.Contains("self-test failed at exit.ready", StringComparison.Ordinal), DefaultCap);
+        await WaitForAsync(() => sut.Status.Contains(" failed at exit.ready", StringComparison.Ordinal), DefaultCap);
 
         // Assert
-        Assert.Contains("self-test failed at exit.ready", sut.Status, StringComparison.Ordinal);
+        Assert.Contains(" failed at exit.ready", sut.Status, StringComparison.Ordinal);
         Assert.Contains("exit owner has not marked the tunnel ready", sut.Status, StringComparison.Ordinal);
         directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -3449,10 +3449,10 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await sut.SupplyProfileAsync(conf);
-        await WaitForAsync(() => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal), DefaultCap);
+        await WaitForAsync(() => sut.Status.Contains(" failed at egress.probe", StringComparison.Ordinal), DefaultCap);
 
         // Assert
-        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+        Assert.Contains(" failed at egress.probe", sut.Status, StringComparison.Ordinal);
         Assert.Contains("proxy was open", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain("PrivateKey", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain(privateKey, sut.Status, StringComparison.Ordinal);
@@ -3498,10 +3498,10 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await sut.SupplyProfileAsync(conf);
-        await WaitForAsync(() => sut.Status.Contains("self-test failed at conf.local", StringComparison.Ordinal), DefaultCap);
+        await WaitForAsync(() => sut.Status.Contains(" failed at conf.local", StringComparison.Ordinal), DefaultCap);
 
         // Assert
-        Assert.Contains("self-test failed at conf.local", sut.Status, StringComparison.Ordinal);
+        Assert.Contains(" failed at conf.local", sut.Status, StringComparison.Ordinal);
         Assert.Contains("no [Peer] section", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain(privateKey, sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain("PrivateKey = " + privateKey, sut.Status, StringComparison.Ordinal);
@@ -3614,11 +3614,11 @@ public sealed class VpnCoordinatorTests
         // result (async race with the interim "VPN CONNECT failed … diagnosing…" line).
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         await WaitForAsync(
-            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal)
+            () => sut.Status.Contains(" failed at egress.probe", StringComparison.Ordinal)
                 || sut.Status.Contains("VPN CONNECT failed", StringComparison.Ordinal),
             DefaultCap);
         await WaitForAsync(
-            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
+            () => sut.Status.Contains(" failed at egress.probe", StringComparison.Ordinal),
             DefaultCap);
         directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
 
@@ -3626,11 +3626,11 @@ public sealed class VpnCoordinatorTests
         await sut.RefreshAsync();
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         Assert.DoesNotContain("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
-        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+        Assert.Contains(" failed at egress.probe", sut.Status, StringComparison.Ordinal);
 
         // A second healthy poll still leaves the diagnostic readable.
         await sut.RefreshAsync();
-        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+        Assert.Contains(" failed at egress.probe", sut.Status, StringComparison.Ordinal);
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
 
         // A later successful dial clears the sticky fault and releases held Status.
@@ -3641,6 +3641,46 @@ public sealed class VpnCoordinatorTests
         Assert.DoesNotContain("self-test failed", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain("VPN CONNECT failed", sut.Status, StringComparison.Ordinal);
         Assert.StartsWith("VPN is on", sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UsesRemoteExit_IsTrueForAWatcherThatAdoptedAnotherDevicesExit_AndFalseBeforeThat()
+    {
+        // Arrange — Client#216: the home chip marks a remote exit with an icon instead of naming it.
+        var time = new ManualTimeProvider();
+
+        // Act
+        var (sut, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+
+        // Assert
+        Assert.True(sut.UsesRemoteExit);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task UsesRemoteExit_IsFalseWhenNothingWasAdopted_WhenThisDeviceIsTheExit_AndAfterClearExit()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var (adopter, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        var (owner, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        var (cleared, _, _) = await NewConnectedWatcherAsync(time, OkSelfTest());
+        var (idle, _) = await NewHangingWatcherAsync(time, new CapturingLogger(), new VpnSnapshot(false, false, false, null, null, null, null, null));
+
+        // Act
+        adopter._hasAdoptedExit = false;
+        owner._weAreExit = true;
+        cleared.ClearExit();
+
+        // Assert
+        Assert.False(adopter.UsesRemoteExit);
+        Assert.False(owner.UsesRemoteExit);
+        Assert.False(cleared.UsesRemoteExit);
+        Assert.False(idle.UsesRemoteExit);
+        adopter.Dispose();
+        owner.Dispose();
+        cleared.Dispose();
+        idle.Dispose();
     }
 
     [Fact]
@@ -3755,7 +3795,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         await WaitForAsync(() => sut.ConnectionState == VpnConnectionState.Reconnecting, DefaultCap);
         await WaitForAsync(
-            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
+            () => sut.Status.Contains(" failed at egress.probe", StringComparison.Ordinal),
             DefaultCap);
         sut.Dispose();
     }
@@ -4080,12 +4120,12 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.RunDiagnosticsAsync();
         await WaitForAsync(
-            () => sut.Status.Contains("self-test failed at egress.probe", StringComparison.Ordinal),
+            () => sut.Status.Contains(" failed at egress.probe", StringComparison.Ordinal),
             DefaultCap);
         await sut.RefreshAsync();
 
         // Assert — CONNECT/proxy path failure keeps Reconnecting + held status.
-        Assert.Contains("self-test failed at egress.probe", sut.Status, StringComparison.Ordinal);
+        Assert.Contains(" failed at egress.probe", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
     }
@@ -4151,9 +4191,10 @@ public sealed class VpnCoordinatorTests
             DefaultCap);
         await sut.RefreshAsync();
 
-        // Assert — OK diagnostic yields to Exit poll; chip stays Connected; no throttle wording.
-        Assert.Contains("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
-        Assert.DoesNotContain("VPN self-test", sut.Status, StringComparison.Ordinal);
+        // Assert — Client#261: the OK diagnostic stays readable against the Exit poll (it used to be wiped within 5 s);
+        // chip stays Connected; no throttle wording.
+        Assert.Contains("egress via VPN is OK", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("failed", sut.Status, StringComparison.OrdinalIgnoreCase);
         sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
     }
@@ -4399,6 +4440,156 @@ public sealed class VpnCoordinatorTests
         sut.Dispose();
     }
 
+    [Fact]
+    public async Task RunDiagnostics_WhenTheReportComesBack_NamesTheProfileAndHoldsTheResultAgainstThePollUntilTheHoldEnds()
+    {
+        // Arrange — Client#261: the result names the profile, and the 5 s "VPN is on" poll must not wipe it.
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 21, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, "First Possum", "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSelfTestReport(true, true, null, null, "203.0.113.50", "Testville", null, null,
+                [new VpnSelfTestHop("egress.probe", true, "203.0.113.50")]));
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status.StartsWith("VPN self-test for First Possum", StringComparison.Ordinal), DefaultCap);
+        var result = sut.Status;
+        await sut.RefreshAsync();
+        time.Advance(TimeSpan.FromMinutes(5));
+        await sut.RefreshAsync();
+        var afterFiveMinutes = sut.Status;
+        time.Advance(VpnCoordinator.DiagnosticResultHold);
+        await sut.RefreshAsync();
+
+        // Assert — held for minutes (not the old 5 s), then a nominal poll takes the row back.
+        Assert.Contains("egress via VPN is OK", result, StringComparison.Ordinal);
+        Assert.Equal(result, afterFiveMinutes);
+        Assert.DoesNotContain("VPN self-test", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task RunDiagnostics_WhenTheEgressGuardRefusesTheExit_SaysTheExitIsUpButUnverified_AndNeverBlamesUseVpn()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 21, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, "First Possum", "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSelfTestReport(false, true, "egress.probe",
+                "egress-unverified: no IP echo came back through the VPN proxy: timeout", null, null, null, null,
+                [new VpnSelfTestHop("egress.probe", false, "egress-unverified: no IP echo came back")]));
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status.StartsWith("VPN self-test for First Possum", StringComparison.Ordinal), DefaultCap);
+
+        // Assert
+        Assert.Contains(VardyParty.Kernel.VpnRefusalText.EgressUnverifiedText, sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("egress-unverified", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("turn Use VPN off", sut.Status, StringComparison.OrdinalIgnoreCase);
+        sut.Dispose();
+    }
+
+    // ---------- Client#261 review: the diagnostics hold ends on the viewer's next action or a real state change ----------
+
+    private static readonly VpnSnapshot HoldReadySnapshot =
+        new(true, true, true, "First Possum", "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin);
+
+    private static VpnSelfTestReport HoldPass() =>
+        new(true, true, null, null, "203.0.113.50", "Testville", null, null, [new VpnSelfTestHop("egress.probe", true, "203.0.113.50")]);
+
+    private static VpnSelfTestReport HoldFailure() =>
+        new(false, true, "egress.probe", "egress-unverified: no IP echo came back", null, null, null, null,
+            [new VpnSelfTestHop("egress.probe", false, "egress-unverified: no IP echo came back")]);
+
+    private async Task<(VpnCoordinator Sut, Mock<IVpnDirectory> Directory, FakeTimeProvider Time)> HeldResultAsync(VpnSelfTestReport report)
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 21, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(time, new CapturingLogger(), HoldReadySnapshot);
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(report);
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status.StartsWith("VPN self-test for First Possum", StringComparison.Ordinal), DefaultCap);
+        await sut.RefreshAsync();
+        Assert.StartsWith("VPN self-test for First Possum", sut.Status, StringComparison.Ordinal); // held against the poll
+        return (sut, directory, time);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HeldDiagnosticsLine_EndsWhenUseVpnIsToggled_PassOrFail(bool pass)
+    {
+        // Arrange
+        var (sut, _, _) = await HeldResultAsync(pass ? HoldPass() : HoldFailure());
+
+        // Act
+        await sut.SetEnabledAsync(true);
+        await sut.RefreshAsync();
+
+        // Assert — well inside the 10 minutes, the next poll paints the nominal line.
+        Assert.DoesNotContain("VPN self-test", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task HeldDiagnosticsLine_IsReplacedByANewRun()
+    {
+        // Arrange
+        var (sut, directory, _) = await HeldResultAsync(HoldPass());
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(HoldFailure());
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(() => sut.Status.Contains(" failed at egress.probe", StringComparison.Ordinal), DefaultCap);
+
+        // Assert
+        Assert.DoesNotContain("egress via VPN is OK", sut.Status, StringComparison.Ordinal);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task HeldDiagnosticsLine_EndsOnARealStateChange_AndTheReturnIsPaintedNotStale()
+    {
+        // Arrange
+        var (sut, directory, _) = await HeldResultAsync(HoldPass());
+
+        // Act — the exit loses its token (a real state change), then comes back, all inside the 10 minutes.
+        sut.SetEnabledState(false, "VPN exit is not available.");
+        var duringDrop = sut.Status;
+        sut.SetEnabledState(true, "VPN is on. Exit is First Possum.");
+        var afterReturn = sut.Status;
+
+        // Assert
+        Assert.Equal("VPN exit is not available.", duringDrop);
+        Assert.Equal("VPN is on. Exit is First Possum.", afterReturn);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task QuietHealthProbe_ThatFindsNothingWrong_NeverArmsTheHold()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 21, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(time, new CapturingLogger(), HoldReadySnapshot);
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(HoldPass());
+
+        // Act
+        sut.ScheduleSelfTestDiagnostics(quiet: true);
+        await WaitForSelfTestToSettleAsync(directory);
+        var afterProbe = sut.Status;
+        sut.SetEnabledState(true, "VPN is on. Exit is First Possum.");
+
+        // Assert — the quiet probe left the row alone and the next poll text is painted at once.
+        Assert.DoesNotContain("VPN self-test", afterProbe, StringComparison.Ordinal);
+        Assert.Equal("VPN is on. Exit is First Possum.", sut.Status);
+        sut.Dispose();
+    }
     [Fact]
     public async Task RunDiagnostics_WhenDiagnoseIsPressedWhileARunIsFinishing_StartsAnotherRunAndNeverSaysItDidNotFinish()
     {
