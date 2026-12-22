@@ -677,4 +677,5 @@ public class MatchEventDetectorTests
         // Assert
         Assert.Equal("34'", goal.MinuteLabel);
         Assert.Equal("GOAL 34' · Northvale", MatchEventPresenter.AttributionLabel(goal));
-    }}
+    }
+}

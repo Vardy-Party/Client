@@ -98,4 +98,5 @@ public class GameMinuteTests
 
         // Assert
         Assert.Equal(expected, label);
-    }}
+    }
+}
