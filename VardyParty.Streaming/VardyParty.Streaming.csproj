@@ -24,6 +24,7 @@
 
 	<ItemGroup>
 		<InternalsVisibleTo Include="VardyParty.Streaming.Tests" />
+		<InternalsVisibleTo Include="VardyParty.Hosting.Tests" />
 	</ItemGroup>
 
 	<ItemGroup>
