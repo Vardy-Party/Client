@@ -121,6 +121,20 @@ public sealed class VpnExitProxy : IAsyncDisposable
     private static readonly TimeSpan DialTimeout = TimeSpan.FromSeconds(15);
     private const int MaxHeaderBytes = 8192;
 
+    /// <summary>How much of a refused request the proxy reads and discards before closing (see <see cref="CloseGracefullyAsync"/>).</summary>
+    private const int MaxDrainBytes = 64 * 1024;
+
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(1);
+
+    private long _drainedBytes;
+    private Exception? _lastDrainFailure;
+
+    /// <summary>Bytes read and discarded by <see cref="CloseGracefullyAsync"/> so far (a test hook: proves the drain reads).</summary>
+    internal long DrainedBytes => Interlocked.Read(ref _drainedBytes);
+
+    /// <summary>The last failure the drain swallowed, or null (a test hook; this class has no logger).</summary>
+    internal Exception? LastDrainFailure => Volatile.Read(ref _lastDrainFailure);
+
     private readonly TcpListener _listener;
     private readonly IVpnDialer _dialer;
     private readonly IVpnProxyAuthenticator _authenticator;
@@ -285,6 +299,9 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 if (headerTooLarge)
                 {
                     await WriteAsync(ssl, "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n").ConfigureAwait(false);
+                    // Nothing more is asked of the unauthenticated budget: free the permit before the drain holds the socket.
+                    ReleaseUnauthenticated();
+                    await CloseGracefullyAsync(ssl).ConfigureAwait(false);
                     return;
                 }
 
@@ -295,6 +312,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 if (!TryConnectTarget(header, out var host, out var port) || !authorized)
                 {
                     await WriteAsync(ssl, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").ConfigureAwait(false);
+                    await CloseGracefullyAsync(ssl).ConfigureAwait(false);
                     return;
                 }
 
@@ -308,6 +326,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 catch (Exception)
                 {
                     await WriteAsync(ssl, "HTTP/1.1 502 Bad Gateway\r\n\r\n").ConfigureAwait(false);
+                    await CloseGracefullyAsync(ssl).ConfigureAwait(false);
                     return;
                 }
 
@@ -429,6 +448,43 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
         var text = Encoding.ASCII.GetString(buffer, 0, size);
         return (text, size >= buffer.Length);
+    }
+
+    /// <summary>
+    /// Answers are written and the connection closed with the rest of a long request header possibly still unread. A plain
+    /// close then resets the connection and can take the answer (the 431) with it (#255). So: send the TLS close, then read
+    /// and throw away what the client still sends for a moment (bounded in bytes and time), then close.
+    /// </summary>
+    private async Task CloseGracefullyAsync(SslStream ssl)
+    {
+        try
+        {
+            using var drain = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            drain.CancelAfter(DrainTimeout);
+            await ssl.ShutdownAsync().ConfigureAwait(false);
+            var buffer = new byte[4096];
+            var drained = 0;
+            while (drained < MaxDrainBytes)
+            {
+                var read = await ssl.ReadAsync(buffer, drain.Token).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                drained += read;
+                Interlocked.Add(ref _drainedBytes, read);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The drain budget ran out (or the proxy is stopping): expected.
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or System.Security.Authentication.AuthenticationException)
+        {
+            // Best effort: the client may already be gone. Kept for tests; there is no logger in this class.
+            Volatile.Write(ref _lastDrainFailure, ex);
+        }
     }
 
     private static Task WriteAsync(Stream stream, string text)
