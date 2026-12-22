@@ -194,7 +194,7 @@ public class StreamHealthChecker(
             // Connect timeout / refused / reset / TLS: CDN unreachable (deferred,
             // rechecked). DNS: HostNotResolved (dead). The caller cancelling is no verdict.
             var status = CdnReachabilityPolicy.ClassifyTransportFailure(ex, ct) ?? StreamHealthStatus.ManifestUnreachable;
-            logger.LogWarning(ex, "[StreamHealthChecker] Manifest fetch for {Url} failed: {Status}", url, status);
+            logger.LogWarning(ex, "[StreamHealthChecker] Manifest fetch for {Url} (node {Node}) failed: {Status}", url, CdnReachabilityPolicy.ConnectAddressOf(ex) ?? "unknown", status);
             return status;
         }
 
@@ -368,7 +368,7 @@ public class StreamHealthChecker(
             // Could not connect (timeout, refused, reset, TLS): CDN unreachable,
             // deferred. DNS: HostNotResolved, dead. Anything else stays dead.
             var status = SegmentFailureStatus(ex, ct);
-            logger.LogWarning(ex, "Segment exception for {Url}: {Status}", url, status);
+            logger.LogWarning(ex, "Segment exception for {Url} (node {Node}): {Status}", url, CdnReachabilityPolicy.ConnectAddressOf(ex) ?? "unknown", status);
             return status;
         }
 
@@ -424,7 +424,7 @@ public class StreamHealthChecker(
         catch (Exception ex)
         {
             var status = SegmentFailureStatus(ex, ct);
-            logger.LogWarning(ex, "Segment byte probe exception for {Url}: {Status}", url, status);
+            logger.LogWarning(ex, "Segment byte probe exception for {Url} (node {Node}): {Status}", url, CdnReachabilityPolicy.ConnectAddressOf(ex) ?? "unknown", status);
             return status;
         }
     }
