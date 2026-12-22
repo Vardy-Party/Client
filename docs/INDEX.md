@@ -12,7 +12,7 @@ superseded phase plans were removed.
 | [architecture/README.md](architecture/README.md) | Architecture folder pointer |
 | [STREAM_PLAYBACK_RULES.md](STREAM_PLAYBACK_RULES.md) | Playback session / `IMediaEngine` contract, recovery and switch rules, Windows attach budgets and VPN route rule |
 | [STREAM_HEALTH_PROTOCOL.md](STREAM_HEALTH_PROTOCOL.md) | Stream health checking |
-| [MULLVAD_VPN_PLAN.md](MULLVAD_VPN_PLAN.md) | Mullvad profile on the local-service, TV tunnel, Auth0, DNS, Use VPN default, exit-device load limits, `VpnCoordinator` collaborators |
+| [VPN_PLAN.md](VPN_PLAN.md) | Mullvad profile on the local-service, TV tunnel, Auth0, DNS, Use VPN default, exit-device load limits, `VpnCoordinator` collaborators |
 | [HOW_WE_TEST_SOURCE_CHANGES.md](HOW_WE_TEST_SOURCE_CHANGES.md) | Reproduce, test, measure and prove a source change (harnesses, running LocalService and the clients from source, `[PlayDiag]`, A/B sampling) |
 
 ## Build & run
