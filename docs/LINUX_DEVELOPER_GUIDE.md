@@ -120,6 +120,25 @@ VARDYPARTY_LINUX_SAMPLE_DATA=1 VardyParty.Linux/bin/Release/net11.0/VardyPartyLi
 From Windows, `scripts/launch-linux-app.ps1` builds and launches the Linux
 head inside WSLg.
 
+### One instance per config folder
+
+Every Linux Client in one user account shares `~/.config/VardyParty`
+(`vpn-use-preferences.json`, `local-service-pin.json`, tokens, logs). The first
+instance holds a lock on `~/.config/VardyParty/instance.lock` (the OS drops it
+when the process ends, even after a crash). A second one in the same folder
+prints why on stderr and exits with code 3 instead of overwriting the first
+one's settings.
+
+To run a second, separate instance (for example to test the VPN exit and an
+adopter on one machine), give it its own config home:
+
+```bash
+XDG_CONFIG_HOME=/tmp/vardyparty-second VardyParty.Linux/bin/Release/net11.0/VardyPartyLinux
+```
+
+It then has its own preferences, pin, tokens and logs under that folder, so you
+sign in again there.
+
 ## 7. Reproduce the CI smoke test
 
 CI starts the app under a virtual display and expects it to stay up for 20s
