@@ -2362,6 +2362,134 @@ public class StreamResolutionOrchestratorTests
             .With(g => g.BBCLeague, string.Empty)
             .Create();
 
+    [Fact]
+    public void ServiceRefusedAndNothingWorks_StopsOnlyForRefusalsThatAskingAgainCannotChange()
+    {
+        // Arrange
+        var refused = new[] { DeferredStream(StreamDeferReason.LocalServiceRefused), DeferredStream(StreamDeferReason.VpnRefused) };
+
+        // Act
+        var stops = StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks(refused, 0);
+
+        // Assert
+        Assert.True(stops);
+    }
+
+    [Theory]
+    [InlineData(StreamDeferReason.LocalService, 0)]      // restarting / timed out / 5xx: retryable, keep asking
+    [InlineData(StreamDeferReason.CdnUnreachable, 0)]    // the CDN recheck owns it
+    [InlineData(StreamDeferReason.None, 0)]
+    [InlineData(StreamDeferReason.LocalServiceRefused, 1)] // something plays
+    [InlineData(StreamDeferReason.VpnRefused, 2)]
+    public void ServiceRefusedAndNothingWorks_KeepsAsking_WhenTheAnswerCanChangeOrSomethingPlays(StreamDeferReason reason, int working)
+    {
+        // Arrange
+        var answers = new[] { DeferredStream(reason) };
+
+        // Act
+        var stops = StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks(answers, working);
+
+        // Assert
+        Assert.False(stops);
+    }
+
+    [Fact]
+    public void ServiceRefusedAndNothingWorks_KeepsAsking_WhenOneAnswerInTheRoundIsNotARefusal()
+    {
+        // Arrange — one page refused, another page failed a stream (so the service does answer)
+        var answers = new[]
+        {
+            DeferredStream(StreamDeferReason.LocalServiceRefused),
+            FailedStream("https://streams.example.test/a.html", "Channel A"),
+        };
+
+        // Act
+        var stops = StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks(answers, 0);
+
+        // Assert
+        Assert.False(stops);
+        Assert.False(StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks([], 0));
+    }
+
+    [Theory]
+    [InlineData(StreamDeferReason.LocalServiceRefused, false, true)]
+    [InlineData(StreamDeferReason.VpnRefused, false, true)]
+    [InlineData(StreamDeferReason.LocalServiceRefused, true, true)]
+    [InlineData(StreamDeferReason.LocalService, false, false)]
+    public async Task StartAsync_WhenTheServiceAnswers_StopsAskingOnlyForNonRetryableRefusals(
+        StreamDeferReason reason, bool v2Page, bool stops)
+    {
+        // Arrange — every ask gets the same answer; the first pass makes a bounded number of asks.
+        var game = RemoteGame();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 18, 0, 0, DateTimeKind.Utc);
+        var answer = DeferredStream(reason);
+        if (v2Page)
+            answer.Stream.ResolutionStrategy = "v2"; // the priority v2/MP ask runs for these pages
+        var asks = 0;
+        using var safety = new CancellationTokenSource();
+        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService());
+        _fixture.GetMock<ILocalLanPlayService>().SetupGet(x => x.UsesRemoteCompute).Returns(false);
+        _fixture.GetMock<ILocalLanPlayService>()
+            .Setup(x => x.IsAvailableAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(new List<StreamSelectionCandidate>
+            {
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, answer.Stream).Create()
+            });
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(),
+                It.IsAny<int>(),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<Action<int>?>()))
+            .Returns(() =>
+            {
+                if (Interlocked.Increment(ref asks) >= 30)
+                    safety.Cancel(); // only if the search would poll without end
+                return Yield(answer);
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddHours(1);
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = (_, _) => Task.CompletedTask;
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object, safety.Token)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert — a refusal ends with a small bounded number of asks and LocalServiceUnavailable;
+        // a retryable answer keeps asking (the safety token is what ends it).
+        Assert.Equal(!stops, safety.IsCancellationRequested);
+        if (stops)
+        {
+            Assert.InRange(asks, 1, 8);
+            Assert.True(reason == StreamDeferReason.VpnRefused ? outcome.VpnRefused : outcome.LocalServiceUnavailable);
+        }
+        else
+        {
+            Assert.True(asks >= 30);
+        }
+    }
+    private EnrichedStream DeferredStream(StreamDeferReason reason)
+    {
+        var stream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/" + reason + ".html")
+            .With(s => s.Channel, "Channel " + reason)
+            .Create();
+        return _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, stream)
+            .With(e => e.Status, StreamResolutionStatus.Deferred)
+            .With(e => e.DeferReason, reason)
+            .With(e => e.Referer, stream.Url)
+            .Create();
+    }
+
     private EnrichedStream FailedStream(string pageUrl, string channel)
     {
         var stream = _fixture.Build<StreamModel>()
