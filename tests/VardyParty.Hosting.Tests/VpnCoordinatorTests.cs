@@ -4200,6 +4200,70 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task RunDiagnosticsAsync_ARefusalThatMerelyContains429_IsAVpnFault()
+    {
+        // Arrange — Client#291: a fictional ASN holding 429 is not a throttled probe.
+        var directory = _fixture.GetMock<IVpnDirectory>();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("access-token");
+        directory.SetupGet(d => d.ServiceBaseUrl).Returns("http://192.0.2.30:5080/");
+        directory.SetupGet(d => d.ConnectionId).Returns("conn-1");
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(_fixture.Build<VpnSelfTestReport>()
+                .With(r => r.Ok, false)
+                .With(r => r.ViaVpn, true)
+                .With(r => r.FailedHop, "egress.probe")
+                .With(r => r.Error, "egress-same-network: exit AS429 is in this host's own country and network")
+                .With(r => r.Ip, (string?)null)
+                .With(r => r.Hops, (IReadOnlyList<VpnSelfTestHop>)
+                [
+                    new VpnSelfTestHop("proxy.open", true, "http://127.0.0.1:50478"),
+                    new VpnSelfTestHop("egress.probe", false, "egress-same-network: exit AS429 is in this host's own country and network")
+                ])
+                .Create());
+        var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
+        carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>())).Returns(true);
+        var profileStore = new InMemoryVpnProfileStore();
+        await profileStore.SaveAsync(
+            """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE=
+            Address = 10.64.0.1/32
+            DNS = 10.64.0.1
+
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBEE=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 192.0.2.10:51820
+            """,
+            CancellationToken.None);
+        using var sut = new VpnCoordinator(
+            directory.Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            carrier.Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new FixedVpnSupplyGate(false, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            profileStore: profileStore,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
+        await sut.SetEnabledAsync(true);
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+        await WaitForAsync(
+            () => sut.Status.Contains("failed at egress.probe", StringComparison.Ordinal),
+            DefaultCap);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
+    }
+
+    [Fact]
     public async Task RunDiagnosticsAsync_WhenVpnWanted_RunsSelfTestOntoStatus()
     {
         // Arrange

@@ -38,9 +38,7 @@ public static class VpnSelfTestStatus
         // surface third-party throttling as a VPN fault.
         if (string.Equals(hop, "egress.probe", StringComparison.Ordinal)
             && report.ViaVpn
-            && (detail.Contains("429", StringComparison.Ordinal)
-                || detail.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
-                || detail.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase)))
+            && IsRateLimited(detail))
         {
             return subject is null
                 ? "VPN self-test: local-service egress via VPN is OK."
@@ -65,6 +63,21 @@ public static class VpnSelfTestStatus
             ? "VPN self-test failed at " + hop + ": " + detail + via
             : ForPrefix + subject + " failed at " + hop + ": " + detail + via;
     }
+
+    /// <summary>
+    /// Client#291: true only for a geo-IP host throttling the probe. 429 must appear as an HTTP status, not as any
+    /// three digits (an ASN or an address can hold them), and a refusal from the egress guard is never throttling.
+    /// </summary>
+    internal static bool IsRateLimited(string? error) =>
+        !string.IsNullOrWhiteSpace(error)
+        && VpnRefusalText.DescribeEgressDetail(error) is null
+        && (Http429.IsMatch(error)
+            || error.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase));
+
+    private static readonly Regex Http429 = new(
+        @"\b(returned|HTTP|status)[\s:]*429\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static string? Subject(string? profileName, string? endpoint)
     {
