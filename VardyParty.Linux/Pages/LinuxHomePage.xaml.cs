@@ -1150,6 +1150,7 @@ public partial class LinuxHomePage : ContentPage
                 }
 
                 _resolutionExhausted = true;
+                _viewModel.NoteSearchOutcome(game, outcome);
 
                 var plan = StreamResolutionOutcomeUx.Plan(outcome);
                 if (plan.ClearSelection)
