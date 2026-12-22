@@ -97,6 +97,7 @@ jobs:
 
   test:
     name: Run Unit Tests
+    concurrency: { group: demo-cancel-247, cancel-in-progress: true }
     runs-on: ubuntu-latest
     needs: resolve-flags
     if: ${{ needs.resolve-flags.outputs.skip_unittests != 'true' }}
@@ -258,6 +259,7 @@ jobs:
 
   wireproxy-android:
     name: Android wireproxy pins
+    concurrency: { group: demo-cancel-247, cancel-in-progress: true }
     # The Android libwireproxy.so for every ABI (arm64 pure Go, armeabi-v7a
     # with the patched Go runtime, x86_64 cgo) is built on ubuntu-latest, the
     # host cd.yml package-android releases from, and checked against the
