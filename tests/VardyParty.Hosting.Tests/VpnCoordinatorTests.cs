@@ -4441,6 +4441,77 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task RunDiagnostics_WhileAResultIsHeld_APollDoesNotStartAnotherRun_AndAfterTheHoldItDoes()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, null, "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, null, "192.0.2.10:51820", null, null, null));
+        await sut.RefreshAsync();
+        await sut.RunDiagnosticsAsync();
+        time.Advance(VpnCoordinator.SelfTestBudget);
+        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", DefaultCap);
+        var runsBeforeHold = directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync));
+
+        // Act — a started run reaches RunSelfTestAsync within a few awaits; give it a bounded moment before counting
+        await sut.RefreshAsync();
+        await sut.RefreshAsync();
+        await Task.Delay(300);
+        var runsDuringHold = directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync));
+        var statusDuringHold = sut.Status;
+        time.Advance(VpnCoordinator.DiagnosticResultHold);
+        await sut.RefreshAsync();
+        var startedAfterHold = false;
+        try
+        {
+            await WaitForAsync(
+                () => directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync)) > runsBeforeHold,
+                DefaultCap);
+            startedAfterHold = true;
+        }
+        catch (Exception)
+        {
+            startedAfterHold = false;
+        }
+
+        // Assert — the held line is not replaced, and no extra run starts, while the hold lasts; after it, one does
+        Assert.Equal(runsBeforeHold, runsDuringHold);
+        Assert.Equal("VPN diagnostics timed out.", statusDuringHold);
+        Assert.True(startedAfterHold);
+        sut.Dispose();
+    }
+
+    [Fact]
+    public async Task RunDiagnostics_WhileAResultIsHeld_AQuietConnectFailureProbeStillRuns()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 18, 0, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, null, "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        await sut.RefreshAsync();
+        await sut.RunDiagnosticsAsync();
+        time.Advance(VpnCoordinator.SelfTestBudget);
+        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", DefaultCap);
+        var runsBefore = directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync));
+
+        // Act
+        sut.ScheduleSelfTestDiagnostics(quiet: true);
+        await WaitForAsync(
+            () => directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync)) > runsBefore,
+            DefaultCap);
+
+        // Assert
+        Assert.True(directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync)) > runsBefore);
+        sut.Dispose();
+    }
+
+    [Fact]
     public async Task RunDiagnostics_WhenTheReportComesBack_NamesTheProfileAndHoldsTheResultAgainstThePollUntilTheHoldEnds()
     {
         // Arrange — Client#261: the result names the profile, and the 5 s "VPN is on" poll must not wipe it.
@@ -5436,15 +5507,12 @@ public sealed class VpnCoordinatorTests
             },
             DefaultCap);
 
-        // The crash handler installs the fail-closed route, which announces Changed, before it sets the
-        // "reconnecting" status, so a listener can read a Changed announcement that still says Connected just
-        // ahead of Reconnecting (production ordering, tracked in #255 item 4). Only that one leading Connected
-        // directly followed by Reconnecting is tolerated; a Connected anywhere later, or Connected alone, fails.
-        var afterTheCrash = log.TransitionsSinceMark();
-        if (afterTheCrash is [VpnConnectionState.Connected, VpnConnectionState.Reconnecting, ..])
-        {
-            afterTheCrash = afterTheCrash.Skip(1).ToList();
-        }
+        // The tunnel stage monitor (started while the profile was supplied) announces stage moves on its own
+        // thread, so a Connected announcement can still arrive just after Mark() and before the crash is handled
+        // (found by tracing the stack of the extra Connected: MonitorTunnelStagesAsync -> SetTunnelStage; not the
+        // crash path, so not a production ordering fault, #255 item 4). The crash itself starts at the first
+        // Reconnecting: from there on, exactly Reconnecting then Connected is announced and nothing else.
+        var afterTheCrash = log.TransitionsSinceMark().SkipWhile(s => s != VpnConnectionState.Reconnecting).ToList();
 
         // Assert
         Assert.Equal(2, starts);
