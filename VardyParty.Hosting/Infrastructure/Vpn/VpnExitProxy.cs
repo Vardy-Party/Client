@@ -126,6 +126,15 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(1);
 
+    private long _drainedBytes;
+    private Exception? _lastDrainFailure;
+
+    /// <summary>Bytes read and discarded by <see cref="CloseGracefullyAsync"/> so far (a test hook: proves the drain reads).</summary>
+    internal long DrainedBytes => Interlocked.Read(ref _drainedBytes);
+
+    /// <summary>The last failure the drain swallowed, or null (a test hook; this class has no logger).</summary>
+    internal Exception? LastDrainFailure => Volatile.Read(ref _lastDrainFailure);
+
     private readonly TcpListener _listener;
     private readonly IVpnDialer _dialer;
     private readonly IVpnProxyAuthenticator _authenticator;
@@ -290,6 +299,8 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 if (headerTooLarge)
                 {
                     await WriteAsync(ssl, "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n").ConfigureAwait(false);
+                    // Nothing more is asked of the unauthenticated budget: free the permit before the drain holds the socket.
+                    ReleaseUnauthenticated();
                     await CloseGracefullyAsync(ssl).ConfigureAwait(false);
                     return;
                 }
@@ -462,11 +473,17 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 }
 
                 drained += read;
+                Interlocked.Add(ref _drainedBytes, read);
             }
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or System.Security.Authentication.AuthenticationException)
+        catch (OperationCanceledException)
         {
-            // Best effort: the client may already be gone.
+            // The drain budget ran out (or the proxy is stopping): expected.
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or System.Security.Authentication.AuthenticationException)
+        {
+            // Best effort: the client may already be gone. Kept for tests; there is no logger in this class.
+            Volatile.Write(ref _lastDrainFailure, ex);
         }
     }
 

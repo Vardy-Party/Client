@@ -201,8 +201,9 @@ public class EnrichedGameServiceTests
         {
             // Act: let at least two API polls complete while BBC is in flight.
             svc.StartBackgroundPolling();
-            // Wait for the second API poll itself, not for elapsed time: a loaded runner can run fewer polls in a fixed delay.
-            for (var i = 0; i < 300 && System.Linq.Enumerable.Count(api.Invocations, inv => inv.Method.Name == nameof(IGamesCatalogApi.GetAllGamesAsync)) < 2; i++)
+            // Wait for the THIRD API poll: the loop is sequential, so a third call means the second poll's result has been
+            // handled (published or held) and the emptiness assertion below can catch a leak from it.
+            for (var i = 0; i < 300 && System.Linq.Enumerable.Count(api.Invocations, inv => inv.Method.Name == nameof(IGamesCatalogApi.GetAllGamesAsync)) < 3; i++)
             {
                 await Task.Delay(100);
             }

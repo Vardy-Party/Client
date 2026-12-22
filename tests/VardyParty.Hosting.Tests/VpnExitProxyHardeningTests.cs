@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using AutoFixture;
 using VardyParty.TestSupport;
 using System.Collections.Concurrent;
@@ -57,8 +57,8 @@ public sealed class VpnExitProxyHardeningTests
         await ssl.WriteAsync(Encoding.ASCII.GetBytes("CONNECT a:443 HTTP/1.1\r\n"));
 
         // Act — the proxy gives up on the stalled header; the client sees the connection end. The pre-auth budget has
-        // cancelled the proxy's TLS read, so the stream cannot be closed cleanly: a clean end of stream and a
-        // connection reset are both "closed" (a reset under load is the proxy's plain close, #255 item 2).
+        // cancelled the proxy's TLS read, so the TLS stream is not closed cleanly: an end of stream and an IOException
+        // are both "closed". (Nothing is left unread on this path; why a reset showed up under load was not established.)
         var read = await Record.ExceptionAsync(async () =>
         {
             var n = await ssl.ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
@@ -156,6 +156,33 @@ public sealed class VpnExitProxyHardeningTests
         // Assert
         Assert.StartsWith("HTTP/1.1 431", Encoding.ASCII.GetString(buffer, 0, read), StringComparison.Ordinal);
         Assert.Equal(0, authenticator.Calls);
+    }
+
+    [Fact]
+    public async Task ExitProxy_After431_ReadsAndDiscardsTheRestOfTheHeader_WithoutSwallowingAFailure()
+    {
+        // Arrange — 20000 bytes: about 11800 are still unread when the proxy stops at its 8192-byte bound
+        var authenticator = new CountingAuthenticator(true);
+        await using var proxy = VpnExitProxy.Start(IPAddress.Loopback, 0, authenticator, new EchoDialer());
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
+        await using var ssl = new SslStream(client.GetStream());
+        await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(proxy.CertSha256));
+        const string prefix = "CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Bearer ";
+        await ssl.WriteAsync(Encoding.ASCII.GetBytes(prefix + new string('a', 20000 - prefix.Length)));
+
+        // Act — read the 431, then wait for the proxy to finish with the connection
+        var buffer = new byte[64];
+        await ssl.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (proxy.DrainedBytes < 11000 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        // Assert — the bytes after the bound were read and thrown away, and the drain did not fail quietly
+        Assert.True(proxy.DrainedBytes >= 11000, $"drained {proxy.DrainedBytes}");
+        Assert.Null(proxy.LastDrainFailure);
     }
 
     [Fact]
