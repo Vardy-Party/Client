@@ -329,6 +329,122 @@ public sealed class VpnProfileSwitchTests
         Assert.Equal("VPN is on. Exit is Famed Toucan.", rig.Sut.Status);
     }
 
+    // ---- the line under Use VPN names the new exit at once ----
+
+    [Fact]
+    public async Task AfterASwitch_TheStatusNamesTheNewProfilesRelay_WithoutTogglingUseVpn()
+    {
+        // Arrange — both profiles share a device name, as profiles made from one key do.
+        var rig = NewRig();
+        rig.Service.SelfTestPlace = () => "Gothenburg";
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.71"));
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.72"));
+        await Until(() => rig.Sut.Status.Contains("192.0.2.72", StringComparison.Ordinal));
+
+        // Assert
+        Assert.Contains("Gothenburg", rig.Sut.Status);
+        Assert.DoesNotContain("192.0.2.71", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ASelfTestStartedBeforeTheSwitch_DoesNotPutTheOldExitBack()
+    {
+        // Arrange — the old exit's self-test is still waiting when the other profile is picked.
+        var rig = NewRig();
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.71"));
+        var release = new TaskCompletionSource();
+        rig.Service.SelfTestGate = release.Task;
+        await rig.Sut.RunDiagnosticsAsync();
+        await Until(() => rig.Service.SelfTests > 0);
+        var lines = new List<string>();
+        rig.Sut.Changed += () => { lock (lines) lines.Add(rig.Sut.Status); };
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.72"));
+
+        // Act
+        release.SetResult();
+        await Until(() => rig.Sut.Status.Contains("192.0.2.72", StringComparison.Ordinal));
+
+        // Assert
+        lock (lines)
+            Assert.DoesNotContain(lines, line => line.Contains("192.0.2.71", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TheVideoInfoExit_IsRereadWhenTheProfileChanges()
+    {
+        // Arrange
+        var rig = NewRig();
+        var relayList = _fixture.GetMock<IHttpClientFactory>();
+        relayList.Setup(f => f.CreateClient(VpnExitDescriber.HttpName)).Returns(() => new HttpClient(rig.Service, disposeHandler: false));
+        using var describer = new VpnExitDescriber(
+            relayList.Object,
+            rig.Sut,
+            rig.Profiles,
+            NullLogger<VpnExitDescriber>.Instance);
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.71"));
+        await describer.EnsureFreshAsync(); // the panel was opened once
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.72"));
+        await Until(() => describer.Current?.EndpointHost == "192.0.2.72");
+
+        // Assert
+        Assert.Equal("192.0.2.72", describer.Current!.EndpointHost);
+    }
+
+    // Jon's two cases: nothing to attach to, and a service that will not take the profile.
+
+    [Fact]
+    public async Task WithNoLocalService_PickingAnotherProfile_MovesTheTunnel()
+    {
+        // Arrange
+        var rig = NewRig();
+        rig.Service.Unreachable = true;
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+
+        // Assert
+        Assert.Equal([Conf("First Possum"), Conf("Famed Toucan")], rig.TunnelStarts);
+        Assert.Equal(Conf("Famed Toucan"), await rig.Profiles.LoadAsync(CancellationToken.None));
+        Assert.Equal("VPN is on (this device).", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task WithAServiceThatRefusesTheProfile_PickingAnotherProfile_StillMovesTheTunnel()
+    {
+        // Arrange
+        var rig = NewRig();
+        rig.Service.RefuseProfile = true;
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+
+        // Assert
+        Assert.Equal([Conf("First Possum"), Conf("Famed Toucan")], rig.TunnelStarts);
+        Assert.Equal(Conf("Famed Toucan"), await rig.Profiles.LoadAsync(CancellationToken.None));
+        Assert.True(rig.Sut.Enabled);
+    }
+
+    private static string RelayConf(string relay) =>
+        "# Device: Good Possum\n[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32])
+        + "\nAddress = 10.64.0.2/32\nDNS = 10.64.0.1\n\n[Peer]\nPublicKey = " + Convert.ToBase64String(new byte[32])
+        + "\nAllowedIPs = 0.0.0.0/0\nEndpoint = " + relay + ":51820\n";
+
+    private static async Task Until(Func<bool> condition)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition())
+        {
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), "the condition was not met");
+            await Task.Delay(10);
+        }
+    }
+
     private static Action<string> FailFor(string name) => conf =>
     {
         if (conf == Conf(name))
@@ -422,6 +538,14 @@ public sealed class VpnProfileSwitchTests
 
         public bool RefuseNextStore { get; set; }
 
+        public bool RefuseProfile { get; set; }
+
+        public Func<string>? SelfTestPlace { get; set; }
+
+        public Task SelfTestGate { get; set; } = Task.CompletedTask;
+
+        public int SelfTests { get; private set; }
+
         public void DropReady() => ExitReady = false;
 
         public void RunByAnotherDevice(string device, string host, int port)
@@ -438,10 +562,19 @@ public sealed class VpnProfileSwitchTests
                 return Reply(HttpStatusCode.Unauthorized, new { error = "unauthorized" });
 
             var path = request.RequestUri!.AbsolutePath;
+            if (path == "/vpn/self-test")
+            {
+                SelfTests++;
+                await SelfTestGate.WaitAsync(cancellationToken);
+                return Reply(HttpStatusCode.OK, new { ok = true, viaVpn = true, ip = "192.0.2.200", city = SelfTestPlace?.Invoke() ?? "Gothenburg", hops = Array.Empty<object>() });
+            }
+
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             using var json = string.IsNullOrEmpty(body) ? null : JsonDocument.Parse(body);
             switch (request.Method.Method + " " + path)
             {
+                case "PUT /vpn/profile" when RefuseProfile:
+                    return Reply(HttpStatusCode.Forbidden, new { error = "VPN profile can only be stored by the local-service account." });
                 case "PUT /vpn/profile":
                     var takeover = json!.RootElement.GetProperty("takeover").GetBoolean();
                     if (RefuseNextStore || ((Enabled || ExitReady) && !takeover))

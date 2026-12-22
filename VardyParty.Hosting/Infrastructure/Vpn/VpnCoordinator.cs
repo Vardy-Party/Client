@@ -2418,6 +2418,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             !quiet
             || Volatile.Read(ref _diagnosticsRequestId) > Volatile.Read(ref _diagnosticsServedId);
         using var budget = new CancellationTokenSource(SelfTestBudget, _time);
+        var stale = false;
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(_watch.Token, budget.Token);
@@ -2508,6 +2509,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 return;
             }
 
+            // Client#268: the profile was switched while this run was in flight. Its answer is about the old exit, so
+            // it must not put the old name back on the row; ask again about the new one.
+            if (!string.IsNullOrWhiteSpace(localConf) && !string.IsNullOrWhiteSpace(_conf)
+                && !VpnProfileSupply.SameProfile(localConf, _conf))
+            {
+                _logger.LogInformation("VPN self-test result dropped: the profile changed while it ran");
+                stale = true;
+                return;
+            }
+
             // Name the profile first: a report from another laptop or profile must not be mistaken for this one.
             var profileName = WireGuardConfDiagnostics.DescribeDeviceName(localConf)
                               ?? (string.IsNullOrWhiteSpace(_lastSnapshot?.ExitDevice) ? null : _lastSnapshot!.ExitDevice);
@@ -2590,6 +2601,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             DiagnosticsRunEnding?.Invoke();
+            if (stale)
+            {
+                // Counted as a new request, after this run was marked served: the block below starts it.
+                Interlocked.Increment(ref _diagnosticsRequestId);
+            }
 
             Interlocked.Exchange(ref _selfTestInFlight, 0);
             if (!_watch.IsCancellationRequested

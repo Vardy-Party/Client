@@ -298,6 +298,12 @@ internal sealed class VpnProfileSupply
                 enabled.ExitDevice ?? storedSnapshot.ExitDevice,
                 enabled.ServerLabel ?? storedSnapshot.ServerLabel);
             _c.SetStatus(VpnCoordinator.ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
+            if (switchingFrom is not null && WireGuardConfDiagnostics.Validate(conf) is null)
+            {
+                // Profiles made from one key share a device name, so "Exit is …" can read the same after a switch:
+                // check the new exit, whose line names its relay and place.
+                _c.ScheduleSelfTestDiagnostics();
+            }
         }
         catch (VpnExitInUseException ex)
         {
@@ -440,7 +446,7 @@ internal sealed class VpnProfileSupply
         "The new WireGuard profile was not applied: the local service did not answer. The current exit keeps running; try again.";
 
     /// <summary>The same WireGuard text, whatever its line endings. Never logged.</summary>
-    private static bool SameProfile(string left, string right) =>
+    internal static bool SameProfile(string left, string right) =>
         string.Equals(
             left.Replace("\r\n", "\n").Trim(),
             right.Replace("\r\n", "\n").Trim(),
