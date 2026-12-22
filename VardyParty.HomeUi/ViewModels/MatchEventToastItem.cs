@@ -49,7 +49,7 @@ public sealed class MatchEventToastItem
     public MatchEvent Event { get; }
     public string Headline { get; }
 
-    /// <summary>"GOAL · Home United 34'" etc. - shown on the attribution line, not before the home badge.</summary>
+    /// <summary>"GOAL 34' · Home United" etc. - shown on the attribution line, not before the home badge.</summary>
     public string KindLabel { get; }
 
     /// <summary>"Home 2–1 Away" - sits between the home and away badges.</summary>
