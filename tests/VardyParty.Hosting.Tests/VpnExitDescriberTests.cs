@@ -77,10 +77,10 @@ public sealed class VpnExitDescriberTests
     {
         // Arrange
         using var document = JsonDocument.Parse(RelayListJson);
-        var relays = MullvadRelayList.Parse(document.RootElement);
+        var relays = WireGuardRelayList.Parse(document.RootElement);
 
         // Act
-        var relay = MullvadRelayList.Find(relays, key, host);
+        var relay = WireGuardRelayList.Find(relays, key, host);
 
         // Assert
         Assert.NotNull(relay);

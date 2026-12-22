@@ -80,7 +80,7 @@ dotnet run --project VardyParty.LocalService/VardyParty.LocalService.csproj -c R
 
 **Android / TV.** `pwsh ./package-android.ps1 -Api production`, then `adb install -r` (keeps app data). Run `adb install` in the foreground and wait for `Success`: an install left running in the background and finishing late force-stops the app.
 
-**Test the no-profile case** (Use VPN must stay direct): stop LocalService, rename `vpn-profile.dat` to `vpn-profile.dat.bak`, restart LocalService, relaunch the client, check Use VPN is off and traffic direct, then stop LocalService, rename the file back and restart. The default rules are in [MULLVAD_VPN_PLAN.md](MULLVAD_VPN_PLAN.md#use-vpn-default).
+**Test the no-profile case** (Use VPN must stay direct): stop LocalService, rename `vpn-profile.dat` to `vpn-profile.dat.bak`, restart LocalService, relaunch the client, check Use VPN is off and traffic direct, then stop LocalService, rename the file back and restart. The default rules are in [VPN_PLAN.md](VPN_PLAN.md#use-vpn-default).
 
 ## 4. Measure it (when the cause is not known)
 
