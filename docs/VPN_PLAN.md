@@ -385,6 +385,9 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
   /play, /v2 or /mp is `LocalServiceUnavailableReason.VpnRefused`: Deferred, never a stream verdict,
   never marks a row dead, never counted as tested, and the walk stops at the first refusal. The session ends with its own outcome
   (`VpnRefused`, banner "VPN is on but no exit is available yet. Try again in a moment."), not "local service
-  unavailable": the service is healthy. Nothing re-runs by itself when the exit connects; the viewer retries.
+  unavailable": the service is healthy. When the refusal was only "vpn exit is offline", the same game is picked again by itself, once, when the exit
+  connects within 2 minutes (`VpnExitRetry`, Client#210); picking anything else or turning Use VPN off drops it.
+- Media playback follows the wish, not the live state: while Use VPN is on the player never uses the platform's own
+  data source, even with no exit up (`PlaybackSourcePolicy`).
 - Startup logs one "VPN startup decision" line (choice, can-supply, has-profile, will-start and why);
   a wanted-but-no-exit state older than 10 s logs a warning (at most one a minute).
