@@ -1329,6 +1329,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _useVpn = enabled;
         _useVpnChoice = enabled;
+        _switchBlockHeld &= enabled;
         _directory.SetUseVpn(enabled);
         try
         {
@@ -1835,6 +1836,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _adopterProofFailedUtc = null;
             _failClosedInstalled = dialer is FailClosedDialer;
             _realRouteInstalled = dialer is not FailClosedDialer;
+            _switchBlockHeld &= _failClosedInstalled;
             Interlocked.Exchange(ref _routeVerified, 0);
             // Failures against the previous route say nothing about the new one.
             ResetConnectFailures();
@@ -1845,8 +1847,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         return generation;
     }
 
+    /// <summary>
+    /// Client#268: set while this device swaps its running exit to another profile, and kept if that goes wrong,
+    /// until a real route is installed or Use VPN is turned off. No teardown on the way may leave traffic direct.
+    /// </summary>
+    internal volatile bool _switchBlockHeld;
+
     private void ClearRoute()
     {
+        if (_switchBlockHeld && _useVpn)
+        {
+            UseRoute(FailClosedDialer.Instance);
+            return;
+        }
+
         lock (_routeLock)
         {
             // A probe still in flight for the route being cleared must not verify whatever comes next.
@@ -2607,7 +2621,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <see cref="DiagnosticResultHold"/> so it can be read. The hold ends early when the status changes, the enabled flag
     /// moves, Use VPN is toggled, or a new run starts.
     /// </summary>
-    private void SetDiagnosticResult(string text)
+    internal void SetDiagnosticResult(string text)
     {
         SetStatus(text);
         Volatile.Write(ref _diagnosticHold, new DiagnosticHold(text, (_time.GetUtcNow() + DiagnosticResultHold).UtcTicks));

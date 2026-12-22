@@ -90,33 +90,128 @@ public sealed class VpnProfileSwitchTests
         // Arrange
         var rig = NewRig();
         await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
-        var routedWhileRestarting = new List<bool>();
-        rig.OnTunnelStart = () => routedWhileRestarting.Add(rig.Transport.IsActive);
+        var atTunnelStart = new List<IVpnDialer?>();
+        var routes = new List<IVpnDialer?>();
+        rig.OnTunnelStart = _ => atTunnelStart.Add(rig.Transport.CurrentDialer);
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
 
         // Act
         await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
 
         // Assert
-        Assert.Equal([true], routedWhileRestarting);
+        Assert.IsType<FailClosedDialer>(Assert.Single(atTunnelStart));
+        Assert.DoesNotContain(null, routes);
         Assert.True(rig.Transport.IsActive);
     }
 
     [Fact]
-    public async Task WhenTheNewProfileWillNotStart_TheOldClaimIsReleased_AndTheOldProfileStaysSaved()
+    public async Task WhenTheNewProfileWillNotStart_ThePreviousOneRestarts_NeverDirect_AndAPollKeepsSayingSo()
     {
         // Arrange
         var rig = NewRig();
         await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
-        rig.OnTunnelStart = () => throw new InvalidOperationException("tunnel failed to start");
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        rig.OnTunnelStart = FailFor("Famed Toucan");
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.DoesNotContain(null, routes);
+        Assert.Equal(1, rig.Service.Releases);
+        Assert.True(rig.Sut.Enabled);
+        Assert.Equal("First Possum", rig.Service.Device);
+        Assert.True(rig.Service.ExitReady);
+        Assert.Equal(Conf("First Possum"), await rig.Profiles.LoadAsync());
+        Assert.Contains("was not applied", rig.Sut.Status, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhenNeitherProfileStarts_TrafficStaysBlockedThroughLaterPolls(bool standalone)
+    {
+        // Arrange
+        var rig = NewRig();
+        rig.Service.Unreachable = standalone;
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        rig.OnTunnelStart = _ => throw new InvalidOperationException("tunnel failed to start");
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.DoesNotContain(null, routes);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+        Assert.False(rig.Sut.Enabled);
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.Equal(Conf("First Possum"), await rig.Profiles.LoadAsync());
+    }
+
+    [Fact]
+    public async Task AfterAFailedSwitch_TurningUseVpnOff_GoesDirectAgain()
+    {
+        // Arrange
+        var rig = NewRig();
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+        rig.OnTunnelStart = _ => throw new InvalidOperationException("tunnel failed to start");
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.False(rig.Transport.IsActive);
+    }
+
+    [Fact]
+    public async Task WithOurClaimNotReady_AFailedSwitch_KeepsThePreviousProfileSaved()
+    {
+        // Arrange
+        var rig = NewRig();
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+        rig.Service.DropReady();
+        var savedWhenStarting = new List<string?>();
+        rig.OnTunnelStart = conf =>
+        {
+            if (conf != Conf("Famed Toucan"))
+                return;
+            savedWhenStarting.Add(rig.Profiles.LoadAsync().GetAwaiter().GetResult());
+            FailFor("Famed Toucan")(conf);
+        };
 
         // Act
         await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
 
         // Assert
-        Assert.False(rig.Sut.Enabled);
-        Assert.False(rig.Service.Enabled);
-        Assert.Equal(1, rig.Service.Releases);
+        Assert.Equal([Conf("First Possum")], savedWhenStarting);
         Assert.Equal(Conf("First Possum"), await rig.Profiles.LoadAsync());
+        Assert.Equal("First Possum", rig.Service.Device);
+        Assert.True(rig.Sut.Enabled);
+    }
+
+    [Fact]
+    public async Task WhenAnotherDeviceIsTakingTheClaim_NothingIsChanged()
+    {
+        // Arrange
+        var rig = NewRig();
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+        rig.Service.RunByAnotherDevice("Lounge TV", "192.0.2.90", Port);
+        rig.Service.DropReady();
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+
+        // Assert
+        Assert.Single(rig.TunnelStarts);
+        Assert.Equal(Conf("First Possum"), await rig.Profiles.LoadAsync());
+        Assert.Contains("another device", rig.Sut.Status, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -129,12 +224,32 @@ public sealed class VpnProfileSwitchTests
 
         // Act
         await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+        rig.Service.Unreachable = false;
+        await rig.Sut.RefreshAsync();
 
         // Assert
         Assert.Single(rig.TunnelStarts);
         Assert.Equal("First Possum", rig.Service.Device);
-        Assert.Contains("was not applied", rig.Sut.Status, StringComparison.Ordinal);
+        Assert.Contains("did not answer", rig.Sut.Status, StringComparison.Ordinal);
         Assert.True(rig.Sut.Enabled);
+    }
+
+    [Fact]
+    public async Task WhenTheSignInIsRefused_TheMessageSaysSo_AndSurvivesAPoll()
+    {
+        // Arrange
+        var rig = NewRig();
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+        rig.Service.RefuseSignIn = true;
+        await rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
+        rig.Service.RefuseSignIn = false;
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Single(rig.TunnelStarts);
+        Assert.Contains("signed in", rig.Sut.Status, StringComparison.Ordinal);
     }
 
     // ---- e2e: coordinator -> real VpnHttpDirectory -> a local-service that holds the claim ----
@@ -158,6 +273,12 @@ public sealed class VpnProfileSwitchTests
         Assert.Equal(2, rig.TunnelStarts.Count);
         Assert.Equal("VPN is on. Exit is Famed Toucan.", rig.Sut.Status);
     }
+
+    private static Action<string> FailFor(string name) => conf =>
+    {
+        if (conf == Conf(name))
+            throw new InvalidOperationException("tunnel failed to start");
+    };
 
     private static string Conf(string name) => "# Device: " + name + "\n[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
 
@@ -194,7 +315,7 @@ public sealed class VpnProfileSwitchTests
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns((string conf, int _, CancellationToken _) =>
             {
-                rig.OnTunnelStart?.Invoke();
+                rig.OnTunnelStart?.Invoke(conf);
                 rig.TunnelStarts.Add(conf);
                 return Task.CompletedTask;
             });
@@ -213,7 +334,7 @@ public sealed class VpnProfileSwitchTests
 
         public List<string> TunnelStarts { get; } = [];
 
-        public Action? OnTunnelStart { get; set; }
+        public Action<string>? OnTunnelStart { get; set; }
     }
 
     /// <summary>The claim rules of local-service's VPN API: a live claim is only replaced with takeover.</summary>
@@ -241,6 +362,10 @@ public sealed class VpnProfileSwitchTests
 
         public bool Unreachable { get; set; }
 
+        public bool RefuseSignIn { get; set; }
+
+        public void DropReady() => ExitReady = false;
+
         public void RunByAnotherDevice(string device, string host, int port)
         {
             (Device, _listenHost, _listenPort, Enabled, ExitReady, Token) = (device, host, port, true, true, "other-token");
@@ -249,7 +374,10 @@ public sealed class VpnProfileSwitchTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (Unreachable)
-                throw new HttpRequestException("refused");
+                throw new HttpRequestException("refused", new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused));
+
+            if (RefuseSignIn)
+                return Reply(HttpStatusCode.Unauthorized, new { error = "unauthorized" });
 
             var path = request.RequestUri!.AbsolutePath;
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
