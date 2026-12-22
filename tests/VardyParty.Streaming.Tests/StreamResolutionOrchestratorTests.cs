@@ -2362,6 +2362,92 @@ public class StreamResolutionOrchestratorTests
             .With(g => g.BBCLeague, string.Empty)
             .Create();
 
+    [Fact]
+    public void ServiceRefusedAndNothingWorks_OnlyForServiceDeferralsWithNothingPlayable()
+    {
+        // Arrange
+        var refused = new[] { DeferredStream(StreamDeferReason.LocalService), DeferredStream(StreamDeferReason.VpnRefused) };
+        var cdn = new[] { DeferredStream(StreamDeferReason.CdnUnreachable) };
+        var mixed = new[] { DeferredStream(StreamDeferReason.LocalService), FailedStream("https://streams.example.test/a.html", "Channel A") };
+
+        // Act
+        var results = new[]
+        {
+            StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks(refused, 0),
+            StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks(refused, 1),
+            StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks(cdn, 0),
+            StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks(mixed, 0),
+            StreamResolutionOrchestrator.ServiceRefusedAndNothingWorks([], 0),
+        };
+
+        // Assert
+        Assert.Equal([true, false, false, false, false], results);
+    }
+
+    [Fact]
+    public async Task StartAsync_WhenTheServiceKeepsRefusing_StopsAskingAndEndsWithLocalServiceUnavailable()
+    {
+        // Arrange — every ask is answered "the service refused" (e.g. v2 plugin not registered).
+        var game = RemoteGame();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 18, 0, 0, DateTimeKind.Utc);
+        var refused = DeferredStream(StreamDeferReason.LocalService);
+        var asks = 0;
+        using var safety = new CancellationTokenSource();
+        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService());
+        _fixture.GetMock<ILocalLanPlayService>().SetupGet(x => x.UsesRemoteCompute).Returns(false);
+        _fixture.GetMock<ILocalLanPlayService>()
+            .Setup(x => x.IsAvailableAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(new List<StreamSelectionCandidate>
+            {
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, refused.Stream).Create()
+            });
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(),
+                It.IsAny<int>(),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<Action<int>?>()))
+            .Returns(() =>
+            {
+                if (Interlocked.Increment(ref asks) >= 30)
+                    safety.Cancel(); // only if the search would poll without end
+                return Yield(refused);
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddHours(1);
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = (_, _) => Task.CompletedTask;
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object, safety.Token)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert — a small bounded number of asks (first pass, two re-queue passes, one sweep round), then it ends.
+        Assert.False(safety.IsCancellationRequested);
+        Assert.InRange(asks, 1, 8);
+        Assert.True(outcome.LocalServiceUnavailable);
+    }
+
+    private EnrichedStream DeferredStream(StreamDeferReason reason)
+    {
+        var stream = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://streams.example.test/" + reason + ".html")
+            .With(s => s.Channel, "Channel " + reason)
+            .Create();
+        return _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, stream)
+            .With(e => e.Status, StreamResolutionStatus.Deferred)
+            .With(e => e.DeferReason, reason)
+            .With(e => e.Referer, stream.Url)
+            .Create();
+    }
     private EnrichedStream FailedStream(string pageUrl, string channel)
     {
         var stream = _fixture.Build<StreamModel>()

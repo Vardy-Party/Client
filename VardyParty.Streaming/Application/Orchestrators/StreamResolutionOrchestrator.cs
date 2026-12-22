@@ -2196,6 +2196,7 @@ public class StreamResolutionOrchestrator(
 
                     using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     var acquired = false;
+                    var priorityVerdicts = new List<EnrichedStream>();
                     try
                     {
                         await probeGate.WaitAsync(pageCts.Token).ConfigureAwait(false);
@@ -2209,6 +2210,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            priorityVerdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
@@ -2229,6 +2231,14 @@ public class StreamResolutionOrchestrator(
                         if (acquired)
                             probeGate.Release();
                     }
+
+                    if (ServiceRefusedAndNothingWorks(priorityVerdicts, workingCount()))
+                    {
+                        logger.LogWarning(
+                            "[StreamResolution] Priority v2/MP ask stopped: the local service refused {Page} and nothing plays; not asking again",
+                            SweepPageLabel(page));
+                        return;
+                    }
                 }
             }
         }
@@ -2236,6 +2246,21 @@ public class StreamResolutionOrchestrator(
         {
         }
     }
+
+    /// <summary>
+    /// A page answer that says only "the local service refused" (a deferral that is not the CDN):
+    /// plugin not registered, no VPN exit, no profile. Asking again at the sweep interval cannot
+    /// change it, so with nothing playable the live asks stop and the first pass' own bounded
+    /// retries give the outcome (the "Finding streams" dialog then closes with its reason).
+    /// </summary>
+    internal static bool ServiceRefusedAndNothingWorks(IReadOnlyCollection<EnrichedStream> verdicts, int working) =>
+        working == 0
+        && verdicts.Count > 0
+        && verdicts.All(v => v is
+        {
+            Status: StreamResolutionStatus.Deferred,
+            DeferReason: StreamDeferReason.LocalService or StreamDeferReason.VpnRefused,
+        });
 
     /// <summary>
     /// One catalog page at a time through the local service. The games API list
@@ -2424,6 +2449,14 @@ public class StreamResolutionOrchestrator(
                             verdicts.Count(v => v.Status == StreamResolutionStatus.Failed),
                             verdicts.Count(v => v.Status == StreamResolutionStatus.Deferred));
                         ApplySweepSwitching(playbackLock, verdicts);
+                    }
+
+                    if (ServiceRefusedAndNothingWorks(verdicts, workingCount()))
+                    {
+                        logger.LogWarning(
+                            "[StreamResolution] Local-service sweep stopped: the local service refused {Page} and nothing plays; not asking again",
+                            SweepPageLabel(page));
+                        return;
                     }
                 }
             }
