@@ -34,6 +34,13 @@ public enum StreamDeferReason
     VpnRefused,
 
     /// <summary>
+    /// The local service is up but not ready: it answered a retryable 503 (its browser is still installing)
+    /// or <c>/health</c> says <c>browserReady=false</c>. Nothing is known about the row; it is asked again
+    /// after the service's <c>Retry-After</c>, never failed, reported or dropped.
+    /// </summary>
+    ServiceNotReady,
+
+    /// <summary>
     /// The local service answered and said no, and asking again cannot change it: the v2 plugin is
     /// not registered / disabled, or the Client is not authorised. Never a verdict on the stream.
     /// Unlike <see cref="LocalService"/> (restarting, timed out, 5xx) it is not retryable, which is
