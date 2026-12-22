@@ -768,6 +768,16 @@ public class StreamResolver(
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);
             }
+            catch (LocalServiceUnavailableException ex) when (ex.Reason == LocalServiceUnavailableReason.NotReady)
+            {
+                // The service is starting (browser installing). Nothing is known about the stream: never
+                // Failed, never reported; the orchestrator says so and asks again.
+                enriched.Status = StreamResolutionStatus.Deferred;
+                enriched.DeferReason = StreamDeferReason.ServiceNotReady;
+                enriched.ErrorMessage = ex.Message;
+                logger.LogInformation("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
+                return new ResolveOutcome(enriched, []);
+            }
             catch (LocalServiceUnavailableException ex)
             {
                 // The service didn't answer, so we know nothing about this
@@ -1111,7 +1121,7 @@ public class StreamResolver(
                     "[StreamResolver] Local service unavailable for {Channel} ({Reason}); retry {Attempt}/{Max} in {Delay}s",
                     stream.Channel, ex.Reason, attempt + 1, InfrastructureRetryDelays.Length,
                     InfrastructureRetryDelays[attempt].TotalSeconds);
-                await DelayAsync(InfrastructureRetryDelays[attempt], cancellationToken).ConfigureAwait(false);
+                await DelayAsync(ex.RetryAfter ?? InfrastructureRetryDelays[attempt], cancellationToken).ConfigureAwait(false);
             }
         }
     }

@@ -875,7 +875,18 @@ public class LocalLanPlayService(
     {
         _cachedCapabilities = ParseCapabilities(root);
         _cachedServiceVersion = ParseServiceVersion(root) ?? _cachedServiceVersion;
+        // Additive field: an older service omits it, which reads as "no opinion" (null), never as not ready.
+        BrowserReady = root.TryGetProperty("browserReady", out var ready)
+            && ready.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? ready.ValueKind == JsonValueKind.True
+                : null;
     }
+
+    /// <summary>
+    /// <c>browserReady</c> from the last <c>/health</c>: false while the service is still installing its browser,
+    /// null when the service does not say (older builds) or has not been asked yet.
+    /// </summary>
+    public bool? BrowserReady { get; private set; }
 
     private static string[] ParseCapabilities(JsonElement root)
     {
@@ -1400,6 +1411,14 @@ public class LocalLanPlayService(
                         path, streamUrl, vpnRefusal);
                     harvest.Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusalInfo));
                 }
+                else if (LocalServicePlayFailure.TryDescribeNotReady(
+                             (int)response.StatusCode, body, RetryAfterOf(response), out var notReadyWait))
+                {
+                    logger.LogInformation(
+                        "[LocalLanPlay] POST {Path} returned 503 not ready for {StreamUrl}; retry after {Seconds}s. Deferred, not dead",
+                        path, streamUrl, notReadyWait.TotalSeconds);
+                    harvest.Fail(NotReadyException(notReadyWait));
+                }
                 else
                 {
                     logger.LogWarning(
@@ -1562,6 +1581,17 @@ public class LocalLanPlayService(
         !string.IsNullOrEmpty(body)
         && body.Contains("scrape disabled", StringComparison.OrdinalIgnoreCase);
 
+    private static TimeSpan? RetryAfterOf(HttpResponseMessage response) =>
+        response.Headers.RetryAfter is { } header
+            ? header.Delta ?? (header.Date is { } date ? date - DateTimeOffset.UtcNow : null)
+            : null;
+
+    private static LocalServiceUnavailableException NotReadyException(TimeSpan wait) =>
+        new(LocalServiceUnavailableReason.NotReady, "Local service is starting (its browser is still installing)")
+        {
+            RetryAfter = wait,
+        };
+
     private static LocalServiceUnavailableException V2DisabledException() =>
         new(LocalServiceUnavailableReason.V2Disabled, "V2/MP scrape disabled on the local service");
 
@@ -1603,6 +1633,18 @@ public class LocalLanPlayService(
         if (!string.IsNullOrWhiteSpace(playerStreamName))
         {
             url += $"?stream={Uri.EscapeDataString(playerStreamName.Trim())}";
+        }
+
+        // /health said the browser is still installing: do not send a scrape that can only be refused.
+        // Look again first (it may be ready now); older services never say, so this never fires for them.
+        if (BrowserReady == false)
+        {
+            await CheckHealthAsync(baseUrl, cancellationToken).ConfigureAwait(false);
+            if (BrowserReady == false)
+            {
+                logger.LogInformation("[LocalLanPlay] /health says the browser is not ready; not asking /play for {StreamUrl} yet", streamUrl);
+                throw NotReadyException(LocalServicePlayFailure.DefaultNotReadyWait);
+            }
         }
 
         try
@@ -1651,6 +1693,16 @@ public class LocalLanPlayService(
                         "[LocalLanPlay] GET /play refused for {StreamUrl}: LocalService says \"{Refusal}\" (this Client wants VPN). Deferred, not dead",
                         streamUrl, vpnRefusal);
                     throw LocalServicePlayFailure.VpnRefusedFailure(vpnRefusalInfo);
+                }
+                else if (LocalServicePlayFailure.TryDescribeNotReady(
+                             (int)response.StatusCode, json, RetryAfterOf(response), out var notReadyWait))
+                {
+                    // The service is starting (its browser is still installing). Not a verdict on the stream:
+                    // defer it, and ask again after the delay the service named.
+                    logger.LogInformation(
+                        "[LocalLanPlay] GET /play returned 503 not ready for {StreamUrl}; retry after {Seconds}s. Deferred, not dead",
+                        streamUrl, notReadyWait.TotalSeconds);
+                    throw NotReadyException(notReadyWait);
                 }
                 else if (LocalServicePlayFailure.TryDescribeCdnUnreachable((int)response.StatusCode, json, out var cdnReason))
                 {

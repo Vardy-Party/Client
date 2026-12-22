@@ -129,6 +129,9 @@ public class StreamResolutionOrchestrator(
     /// <summary>Status line while LocalService refuses calls for a Client that wants VPN and has no exit.</summary>
     internal const string VpnRefusedStatus = VpnRefusalText.ExitOfflineText;
 
+    /// <summary>The local service is up but still installing its browser (Client#248): not "unavailable", no stream failed.</summary>
+    internal const string ServiceStartingStatus = "Local service is starting: its browser is still installing. Try again in a minute.";
+
     /// <summary>Status line when the video engine cannot run (a player result, not a stream verdict).</summary>
     internal const string PlayerUnavailableStatus = "Video player unavailable";
 
@@ -367,6 +370,8 @@ public class StreamResolutionOrchestrator(
         var confirmedEmpty = new List<StreamModel>();
         // LocalService refused a row because this Client wants VPN and the service has no live exit.
         var vpnRefusedSeen = false;
+        // LocalService is starting (its browser is still installing): rows wait, none is tested or failed.
+        var serviceNotReadySeen = false;
         string? vpnRefusalText = null;
 
         try
@@ -402,8 +407,14 @@ public class StreamResolutionOrchestrator(
                     DeferReason: StreamDeferReason.VpnRefused,
                 };
 
+                var notReady = enrichedStream is
+                {
+                    Status: StreamResolutionStatus.Deferred,
+                    DeferReason: StreamDeferReason.ServiceNotReady,
+                };
+
                 // A refusal says nothing about the stream, so it is never "tested".
-                if (!requeued && !vpnRefused)
+                if (!requeued && !vpnRefused && !notReady)
                 {
                     streamCount++;
                     _streamsTested++;
@@ -439,6 +450,13 @@ public class StreamResolutionOrchestrator(
                         else
                             deferred.Add(enrichedStream.Stream);
                         break;
+                }
+
+                if (notReady)
+                {
+                    serviceNotReadySeen = true;
+                    _status = ServiceStartingStatus;
+                    PublishProgress();
                 }
 
                 if (vpnRefused)
@@ -850,6 +868,12 @@ public class StreamResolutionOrchestrator(
                 _status = vpnRefusalText ?? VpnRefusedStatus;
                 outcome.VpnRefusalText = vpnRefusalText;
                 outcome.VpnRefused = true;
+            }
+            else if (serviceNotReadySeen && outcome.DeferredStreamCount > 0)
+            {
+                // The service is up but still installing its browser: say so, not "unavailable".
+                _status = ServiceStartingStatus;
+                outcome.LocalServiceUnavailable = true;
             }
             else if (outcome.DeferredStreamCount > 0)
             {

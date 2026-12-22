@@ -31,7 +31,14 @@ public enum StreamDeferReason
     /// The service is fine and so is the stream: nothing is known about the row. Never a
     /// verdict, never counted as tested, never reported or dropped; the walk stops at the first.
     /// </summary>
-    VpnRefused
+    VpnRefused,
+
+    /// <summary>
+    /// The local service is up but not ready: it answered a retryable 503 (its browser is still installing)
+    /// or <c>/health</c> says <c>browserReady=false</c>. Nothing is known about the row; it is asked again
+    /// after the service's <c>Retry-After</c>, never failed, reported or dropped.
+    /// </summary>
+    ServiceNotReady
 }
 
 /// <summary>
