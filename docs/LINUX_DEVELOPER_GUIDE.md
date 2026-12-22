@@ -127,7 +127,12 @@ Every Linux Client in one user account shares `~/.config/VardyParty`
 instance holds a lock on `~/.config/VardyParty/instance.lock` (the OS drops it
 when the process ends, even after a crash). A second one in the same folder
 prints why on stderr and exits with code 3 instead of overwriting the first
-one's settings.
+one's settings. The pid of the running instance is written to `instance.pid` next to the lock.
+
+The guard does nothing (the Client starts anyway) when it cannot tell: a read-only
+or unwritable config folder, a filesystem without `flock`, an empty or relative
+config path (`HOME` unset), or `DOTNET_SYSTEM_IO_DISABLEFILELOCKING=1`. Only a real
+lock conflict refuses a start.
 
 To run a second, separate instance (for example to test the VPN exit and an
 adopter on one machine), give it its own config home:

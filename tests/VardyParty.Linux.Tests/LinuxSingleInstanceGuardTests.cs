@@ -45,6 +45,163 @@ public sealed class LinuxSingleInstanceGuardTests : IDisposable
             Assert.NotNull(guard);
             Assert.Null(message);
             Assert.True(File.Exists(Path.Combine(dir, LinuxSingleInstanceGuard.LockFileName)));
+            Assert.Equal(
+                Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                File.ReadAllText(Path.Combine(dir, LinuxSingleInstanceGuard.PidFileName)));
+        }
+    }
+
+    [Fact]
+    public void TryAcquire_ARefusedSecondInstance_NamesTheRunningProcessAndTheCommand()
+    {
+        // Arrange
+        var dir = ConfigDir("named");
+        LinuxSingleInstanceGuard.TryAcquire(dir, out var first, out _);
+        using var firstGuard = first;
+
+        // Act
+        var outcome = LinuxSingleInstanceGuard.TryAcquire(dir, out _, out var message, commandName: "vardyparty");
+
+        // Assert
+        Assert.Equal(LinuxSingleInstanceOutcome.AlreadyRunning, outcome);
+        Assert.Contains($"(process {Environment.ProcessId})", message, StringComparison.Ordinal);
+        Assert.EndsWith("XDG_CONFIG_HOME=/some/other/folder vardyparty", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TryAcquire_WhenThePidFileIsStale_TheRefusalDoesNotNameADeadProcess()
+    {
+        // Arrange
+        var dir = ConfigDir("stale");
+        LinuxSingleInstanceGuard.TryAcquire(dir, out var first, out _);
+        using var firstGuard = first;
+        File.WriteAllText(Path.Combine(dir, LinuxSingleInstanceGuard.PidFileName), "2147483646");
+
+        // Act
+        var outcome = LinuxSingleInstanceGuard.TryAcquire(dir, out _, out var message);
+
+        // Assert
+        Assert.Equal(LinuxSingleInstanceOutcome.AlreadyRunning, outcome);
+        Assert.DoesNotContain("(process", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TryAcquire_WhenAnOldLockFileIsLeftBehindByACrash_TheNextInstanceStarts()
+    {
+        // Arrange — the file exists with a dead pid next to it, but nobody holds the lock
+        var dir = ConfigDir("crashed");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, LinuxSingleInstanceGuard.LockFileName), "leftover");
+        File.WriteAllText(Path.Combine(dir, LinuxSingleInstanceGuard.PidFileName), "2147483646");
+
+        // Act
+        var outcome = LinuxSingleInstanceGuard.TryAcquire(dir, out var guard, out var message);
+
+        // Assert
+        using (guard)
+        {
+            Assert.Equal(LinuxSingleInstanceOutcome.Acquired, outcome);
+            Assert.Null(message);
+        }
+    }
+
+    [Fact]
+    public void TryAcquire_WhenTheLockCannotBeOpenedForAnotherReason_StartsAnyway()
+    {
+        // Arrange — a DIRECTORY where the lock file should be: the open fails, but it is not contention
+        var dir = ConfigDir("not-contention");
+        Directory.CreateDirectory(Path.Combine(dir, LinuxSingleInstanceGuard.LockFileName));
+
+        // Act
+        var outcome = LinuxSingleInstanceGuard.TryAcquire(dir, out var guard, out var message);
+
+        // Assert
+        Assert.Equal(LinuxSingleInstanceOutcome.Unavailable, outcome);
+        Assert.Null(guard);
+        Assert.Null(message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("VardyParty")]
+    [InlineData("relative/VardyParty")]
+    public void TryAcquire_WhenTheConfigPathIsEmptyOrRelative_DoesNothing(string path)
+    {
+        // Arrange — HOME unset gives a relative path; a lock in the working directory would guard nothing
+
+        // Act
+        var outcome = LinuxSingleInstanceGuard.TryAcquire(path, out var guard, out var message);
+
+        // Assert
+        Assert.Equal(LinuxSingleInstanceOutcome.Unavailable, outcome);
+        Assert.Null(guard);
+        Assert.Null(message);
+        Assert.False(File.Exists(Path.Combine(path, LinuxSingleInstanceGuard.LockFileName)));
+    }
+
+    [Theory]
+    [InlineData(32, true)]
+    [InlineData(11, true)]
+    [InlineData(5, false)]
+    [InlineData(30, false)]
+    [InlineData(24, false)]
+    public void IsContention_IsAnExplicitMatchOnTheLockContentionCodesOnly(int hresult, bool expected)
+    {
+        // Arrange
+        var exception = new IOException("x", hresult);
+
+        // Act
+        var result = LinuxSingleInstanceGuard.IsContention(exception);
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void TryAcquire_WhenAnotherProcessHoldsTheFlock_IsRefused()
+    {
+        // Arrange — a real second process holding the lock the way another Client would (Linux only: needs flock(1))
+        var dir = ConfigDir("two-process");
+        Directory.CreateDirectory(dir);
+        var lockPath = Path.Combine(dir, LinuxSingleInstanceGuard.LockFileName);
+        System.Diagnostics.Process? holder = null;
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                holder = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("flock", $"-n \"{lockPath}\" sleep 30")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                });
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                holder = null;
+            }
+        }
+
+        if (holder is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Thread.Sleep(500);
+
+            // Act
+            var outcome = LinuxSingleInstanceGuard.TryAcquire(dir, out var guard, out var message);
+
+            // Assert
+            guard?.Dispose();
+            Assert.Equal(LinuxSingleInstanceOutcome.AlreadyRunning, outcome);
+            Assert.Contains(dir, message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            holder.Kill();
+            holder.Dispose();
         }
     }
 

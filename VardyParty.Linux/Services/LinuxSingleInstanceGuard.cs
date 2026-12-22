@@ -23,6 +23,10 @@ public enum LinuxSingleInstanceOutcome
 /// service-pin mismatches and replaced another instance's exit. The first instance holds an exclusive lock on a file in that
 /// directory (released by the OS when the process ends, even if it crashes); a second instance in the same directory is
 /// refused with a message saying how to run an isolated one (<c>XDG_CONFIG_HOME</c>). Avalonia-free so it is unit tested.
+///
+/// <para>Limits: the guard does nothing (starts anyway) on a filesystem without flock, with a relative or empty config path
+/// (HOME unset), when the folder cannot be written, and with <c>DOTNET_SYSTEM_IO_DISABLEFILELOCKING=1</c>. Only an explicit
+/// lock-contention failure refuses a start; every other failure is <see cref="LinuxSingleInstanceOutcome.Unavailable"/>.</para>
 /// </summary>
 public sealed class LinuxSingleInstanceGuard : IDisposable
 {
@@ -32,7 +36,13 @@ public sealed class LinuxSingleInstanceGuard : IDisposable
     /// <summary>Process exit code of a refused second instance.</summary>
     public const int SecondInstanceExitCode = 3;
 
-    private const int SharingViolation = 32;
+    /// <summary>The pid file next to the lock; read without any lock, so the refused instance can name the holder.</summary>
+    public const string PidFileName = "instance.pid";
+
+    private const int WindowsSharingViolation = 32;
+
+    // errno EWOULDBLOCK / EAGAIN on Linux: what .NET reports for a failed non-blocking flock on a FileShare.None open.
+    private const int UnixWouldBlock = 11;
 
     private FileStream? _lock;
 
@@ -42,10 +52,16 @@ public sealed class LinuxSingleInstanceGuard : IDisposable
     /// Take the guard for <paramref name="configDirectory"/> (the "VardyParty" folder under the user's config home, created
     /// if missing). <paramref name="message"/> is the text to show when the outcome is <see cref="LinuxSingleInstanceOutcome.AlreadyRunning"/>.
     /// </summary>
-    public static LinuxSingleInstanceOutcome TryAcquire(string configDirectory, out LinuxSingleInstanceGuard? guard, out string? message)
+    public static LinuxSingleInstanceOutcome TryAcquire(string configDirectory, out LinuxSingleInstanceGuard? guard, out string? message, string? commandName = null)
     {
         guard = null;
         message = null;
+        if (string.IsNullOrWhiteSpace(configDirectory) || !Path.IsPathRooted(configDirectory))
+        {
+            // HOME unset gives a relative path: a lock there would land in the working directory and guard nothing.
+            return LinuxSingleInstanceOutcome.Unavailable;
+        }
+
         string path;
         try
         {
@@ -60,38 +76,41 @@ public sealed class LinuxSingleInstanceGuard : IDisposable
         try
         {
             var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            WritePid(stream);
             guard = new LinuxSingleInstanceGuard(stream);
+            WritePid(configDirectory);
             return LinuxSingleInstanceOutcome.Acquired;
         }
-        catch (IOException ex)
+        catch (IOException ex) when (IsContention(ex))
         {
-            // Exclusive open refused. A sharing violation (Windows reports it as HRESULT 32; on Linux the file can still be read
-            // while the lock is held) means someone else holds it; any other failure is not a second instance and the Client
-            // must still start.
-            var readable = TryReadHolder(path, out var holderPid);
-            if (!readable && (ex.HResult & 0xFFFF) != SharingViolation)
-            {
-                return LinuxSingleInstanceOutcome.Unavailable;
-            }
-
-            message = RefusalMessage(configDirectory, holderPid);
+            message = RefusalMessage(configDirectory, ReadHolderPid(configDirectory), commandName ?? DefaultCommandName());
             return LinuxSingleInstanceOutcome.AlreadyRunning;
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            // Not lock contention (read-only file system, too many open files, permissions): not a second instance, so the
+            // Client must still start.
             return LinuxSingleInstanceOutcome.Unavailable;
         }
     }
 
+    /// <summary>
+    /// True only for the failure of an exclusive open because another handle holds the lock: a sharing violation on Windows
+    /// (HRESULT 32) or EWOULDBLOCK (errno 11) from the failed non-blocking flock on Unix.
+    /// </summary>
+    public static bool IsContention(IOException exception)
+    {
+        var code = exception.HResult & 0xFFFF;
+        return code == WindowsSharingViolation || code == UnixWouldBlock;
+    }
+
     /// <summary>The text shown to the user when a second instance is refused.</summary>
-    public static string RefusalMessage(string configDirectory, int? holderPid)
+    public static string RefusalMessage(string configDirectory, int? holderPid, string commandName = "vardyparty")
     {
         var who = holderPid is { } pid ? $" (process {pid})" : string.Empty;
         return "Vardy Party is already running" + who + " with the config folder " + configDirectory + ". "
             + "Two instances in one folder overwrite each other's VPN, service and sign-in settings, so this one will not start. "
             + "Switch to the running window, or close it first. To run a second, separate instance for testing, give it its own "
-            + "config home: XDG_CONFIG_HOME=/some/other/folder VardyPartyLinux";
+            + "config home: XDG_CONFIG_HOME=/some/other/folder " + commandName;
     }
 
     /// <summary>Release the lock (the OS does it too when the process ends).</summary>
@@ -101,38 +120,49 @@ public sealed class LinuxSingleInstanceGuard : IDisposable
         _lock = null;
     }
 
-    private static void WritePid(FileStream stream)
+    private static string DefaultCommandName()
+    {
+        var snap = Environment.GetEnvironmentVariable("SNAP_NAME");
+        if (!string.IsNullOrWhiteSpace(snap))
+        {
+            return snap;
+        }
+
+        var name = Path.GetFileName(Environment.ProcessPath);
+        return string.IsNullOrWhiteSpace(name) ? "vardyparty" : name;
+    }
+
+    // The pid lives in its own file, never in the locked one: on Unix .NET takes a shared flock for a reader too, which
+    // conflicts with the holder's exclusive lock and made the pid unreadable.
+    private static void WritePid(string configDirectory)
     {
         try
         {
-            stream.SetLength(0);
-            var bytes = Encoding.ASCII.GetBytes(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            stream.Write(bytes, 0, bytes.Length);
-            stream.Flush();
+            File.WriteAllText(Path.Combine(configDirectory, PidFileName), Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // The pid is only for the message.
         }
     }
 
-    private static bool TryReadHolder(string path, out int? pid)
+    // Only a pid whose process still exists is named; a stale pid file (crash, pid reuse aside) is left out.
+    private static int? ReadHolderPid(string configDirectory)
     {
-        pid = null;
         try
         {
-            using var reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var text = new StreamReader(reader, Encoding.ASCII);
-            if (int.TryParse(text.ReadToEnd().Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var value) && value > 0)
+            var text = File.ReadAllText(Path.Combine(configDirectory, PidFileName)).Trim();
+            if (int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var pid) && pid > 0)
             {
-                pid = value;
+                using var process = System.Diagnostics.Process.GetProcessById(pid);
+                return process.HasExited ? null : pid;
             }
-
-            return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
-            return false;
+            // No pid file, or no such process.
         }
+
+        return null;
     }
 }
