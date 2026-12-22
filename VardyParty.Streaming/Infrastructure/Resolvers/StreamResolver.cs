@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using VardyParty.Kernel;
 using VardyParty.LocalService.Abstractions;
@@ -776,6 +776,16 @@ public class StreamResolver(
                 enriched.DeferReason = StreamDeferReason.ServiceNotReady;
                 enriched.ErrorMessage = ex.Message;
                 logger.LogInformation("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
+                return new ResolveOutcome(enriched, []);
+            }
+            catch (LocalServiceUnavailableException ex) when (ex.Reason is LocalServiceUnavailableReason.V2Disabled or LocalServiceUnavailableReason.Unauthorized)
+            {
+                // The service answered and refused for a reason that asking again cannot change.
+                // Nothing is known about the stream: never Failed, never reported.
+                enriched.Status = StreamResolutionStatus.Deferred;
+                enriched.DeferReason = StreamDeferReason.LocalServiceRefused;
+                enriched.ErrorMessage = $"Local service unavailable ({ex.Reason}): {ex.Message}";
+                logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);
             }
             catch (LocalServiceUnavailableException ex)

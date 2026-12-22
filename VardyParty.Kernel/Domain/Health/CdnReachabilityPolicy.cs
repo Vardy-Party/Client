@@ -1,4 +1,4 @@
-using System.Net.Http;
+﻿using System.Net.Http;
 using System.Net.Sockets;
 using System.Security.Authentication;
 
@@ -13,7 +13,7 @@ public enum StreamDeferReason
     /// <summary>Not deferred.</summary>
     None,
 
-    /// <summary>The local service did not answer (unreachable, timed out, failed itself).</summary>
+    /// <summary>The local service did not answer (unreachable, timed out, failed itself). Retryable: asking again can succeed.</summary>
     LocalService,
 
     /// <summary>
@@ -38,7 +38,15 @@ public enum StreamDeferReason
     /// or <c>/health</c> says <c>browserReady=false</c>. Nothing is known about the row; it is asked again
     /// after the service's <c>Retry-After</c>, never failed, reported or dropped.
     /// </summary>
-    ServiceNotReady
+    ServiceNotReady,
+
+    /// <summary>
+    /// The local service answered and said no, and asking again cannot change it: the v2 plugin is
+    /// not registered / disabled, or the Client is not authorised. Never a verdict on the stream.
+    /// Unlike <see cref="LocalService"/> (restarting, timed out, 5xx) it is not retryable, which is
+    /// what lets the live asks stop instead of polling to the end of the match.
+    /// </summary>
+    LocalServiceRefused,
 }
 
 /// <summary>

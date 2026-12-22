@@ -263,6 +263,35 @@ public class FreshResolveInfrastructureRulesTests
         Assert.Empty(_delays);
     }
 
+    [Theory]
+    [InlineData(LocalServiceUnavailableReason.V2Disabled, StreamDeferReason.LocalServiceRefused)]
+    [InlineData(LocalServiceUnavailableReason.Unauthorized, StreamDeferReason.LocalServiceRefused)]
+    [InlineData(LocalServiceUnavailableReason.CallTimeout, StreamDeferReason.LocalService)]
+    [InlineData(LocalServiceUnavailableReason.ConnectionFailed, StreamDeferReason.LocalService)]
+    [InlineData(LocalServiceUnavailableReason.ServiceError, StreamDeferReason.LocalService)]
+    [InlineData(LocalServiceUnavailableReason.EndpointUnknown, StreamDeferReason.LocalService)]
+    public async Task Resolver_ClassifiesTheDeferral_RefusalsCannotBeRetriedButOutagesCan(
+        LocalServiceUnavailableReason reason, StreamDeferReason expected)
+    {
+        // Arrange
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.Setup(s => s.ResolveM3U8UrlAsync(PageUrl, It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new LocalServiceUnavailableException(reason, "answer"));
+        var resolver = _fixture.Create<StreamResolver>();
+        resolver.DelayAsync = (_, _) => Task.CompletedTask;
+
+        // Act
+        var rows = new List<EnrichedStream>();
+        await foreach (var row in resolver.ResolveStreamsIncrementallyAsync([_stream]))
+            rows.Add(row);
+
+        // Assert
+        var only = Assert.Single(rows);
+        Assert.Equal(StreamResolutionStatus.Deferred, only.Status);
+        Assert.Equal(expected, only.DeferReason);
+    }
+
     [Fact]
     public void Policy_RetriesOnlyRetryableFailures_ForTheConfiguredAttempts()
     {

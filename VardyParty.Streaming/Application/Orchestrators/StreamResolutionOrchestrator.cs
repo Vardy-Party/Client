@@ -2212,6 +2212,8 @@ public class StreamResolutionOrchestrator(
                     continue;
                 }
 
+                var roundAnswers = new List<EnrichedStream>();
+                var roundIncomplete = false;
                 foreach (var page in pages)
                 {
                     if (firstPassDone.IsCompleted
@@ -2223,6 +2225,8 @@ public class StreamResolutionOrchestrator(
 
                     using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     var acquired = false;
+                    var priorityVerdicts = new List<EnrichedStream>();
+                    var priorityCompleted = false;
                     try
                     {
                         await probeGate.WaitAsync(pageCts.Token).ConfigureAwait(false);
@@ -2236,6 +2240,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            priorityVerdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
@@ -2246,6 +2251,8 @@ public class StreamResolutionOrchestrator(
                                 SweepRowLabel(enriched));
                             onHealthy(enriched);
                         }
+
+                        priorityCompleted = true;
                     }
                     catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                     {
@@ -2256,6 +2263,23 @@ public class StreamResolutionOrchestrator(
                         if (acquired)
                             probeGate.Release();
                     }
+
+                    // Only a page whose answer came in whole counts toward the round; a page that threw
+                    // part way is an unknown, so it keeps the asks going.
+                    if (priorityCompleted)
+                        roundAnswers.AddRange(priorityVerdicts);
+                    else
+                        roundIncomplete = true;
+                }
+
+                // The decision is over the whole round, not the first refused page.
+                if (!roundIncomplete
+                    && !cancellationToken.IsCancellationRequested
+                    && ServiceRefusedAndNothingWorks(roundAnswers, workingCount()))
+                {
+                    logger.LogWarning(
+                        "[StreamResolution] Priority v2/MP ask stopped: the local service refused every page and nothing plays; not asking again");
+                    return;
                 }
             }
         }
@@ -2263,6 +2287,25 @@ public class StreamResolutionOrchestrator(
         {
         }
     }
+
+    /// <summary>
+    /// A round of answers that all say "the local service refused and asking again cannot change
+    /// that": the v2 plugin disabled / not registered, not authorised (<see cref="StreamDeferReason.LocalServiceRefused"/>),
+    /// or no VPN exit (<see cref="StreamDeferReason.VpnRefused"/>). A restarting service, a timeout or a 5xx is
+    /// <see cref="StreamDeferReason.LocalService"/>: retryable, so it never stops the asks. With nothing playable the
+    /// live asks stop and the first pass' own bounded retries give the outcome (the "Finding streams" dialog then
+    /// closes with its reason). Stopping is for this run of the search only: the next play session asks again,
+    /// which is how a VPN exit that comes back is picked up (VPN-refused is the one case that can clear on its own,
+    /// and a new search is the cheap, bounded way to notice).
+    /// </summary>
+    internal static bool ServiceRefusedAndNothingWorks(IReadOnlyCollection<EnrichedStream> verdicts, int working) =>
+        working == 0
+        && verdicts.Count > 0
+        && verdicts.All(v => v is
+        {
+            Status: StreamResolutionStatus.Deferred,
+            DeferReason: StreamDeferReason.LocalServiceRefused or StreamDeferReason.VpnRefused,
+        });
 
     /// <summary>
     /// One catalog page at a time through the local service. The games API list
@@ -2370,6 +2413,8 @@ public class StreamResolutionOrchestrator(
                     pages.Count,
                     workingCount());
 
+                var roundAnswers = new List<EnrichedStream>();
+                var roundIncomplete = false;
                 foreach (var page in pages)
                 {
                     if (PlaybackSessionEnded(playback()) || cancellationToken.IsCancellationRequested || !GameStillOpen(game))
@@ -2452,6 +2497,22 @@ public class StreamResolutionOrchestrator(
                             verdicts.Count(v => v.Status == StreamResolutionStatus.Deferred));
                         ApplySweepSwitching(playbackLock, verdicts);
                     }
+
+                    // Only a page whose answer came in whole counts toward the round (see the priority ask).
+                    if (completed)
+                        roundAnswers.AddRange(verdicts);
+                    else
+                        roundIncomplete = true;
+                }
+
+                // The decision is over the whole round, not the first refused page.
+                if (!roundIncomplete
+                    && !cancellationToken.IsCancellationRequested
+                    && ServiceRefusedAndNothingWorks(roundAnswers, workingCount()))
+                {
+                    logger.LogWarning(
+                        "[StreamResolution] Local-service sweep stopped: the local service refused every page and nothing plays; not asking again");
+                    return;
                 }
             }
         }
