@@ -54,7 +54,13 @@ public enum LocalServiceUnavailableReason
     /// (<see cref="LocalServicePlayFailure.TryDescribeVpnRefusal"/>). The service and the stream
     /// are both fine; nothing about the row is known, so it is deferred, not dead, not tested.
     /// </summary>
-    VpnRefused
+    VpnRefused,
+
+    /// <summary>
+    /// The service answered a retryable 503 (<c>Retry-After</c>, <c>retryable</c> or <c>browserReady=false</c>):
+    /// it is starting (its browser is still installing). Retried after the header delay, then deferred.
+    /// </summary>
+    NotReady
 }
 
 /// <summary>
@@ -77,6 +83,9 @@ public sealed class LocalServiceUnavailableException(
     /// row is Deferred and the orchestrator's re-queue asks again later.
     /// </summary>
     public bool FromFinishedHarvest { get; init; }
+
+    /// <summary>For <see cref="LocalServiceUnavailableReason.NotReady"/>: how long the service asked us to wait.</summary>
+    public TimeSpan? RetryAfter { get; init; }
 
     /// <summary>For <see cref="LocalServiceUnavailableReason.VpnRefused"/>: the refusal with its viewer wording.</summary>
     public VpnRefusal? VpnRefusal { get; init; }
