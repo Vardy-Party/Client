@@ -40,19 +40,15 @@ public class ServiceNotReadyTests
     // ---- unit: the parser --------------------------------------------------------------------------
 
     [Theory]
-    [InlineData(503, RetryableBody, 7, true, 7)]
-    [InlineData(503, RetryableBody, null, true, 5)]
-    [InlineData(503, """{"error":"x","retryable":true}""", null, true, 5)]
-    [InlineData(503, """{"error":"x","browserReady":false}""", null, true, 5)]
-    [InlineData(503, "not json", 3, true, 3)]
-    [InlineData(503, RetryableBody, 600, true, 30)]
-    [InlineData(503, RetryableBody, 0, true, 1)]
-    [InlineData(503, """{"error":"vpn exit is offline"}""", null, false, 5)]
-    [InlineData(503, """{"error":"x","retryable":false}""", null, false, 5)]
-    [InlineData(500, RetryableBody, 7, false, 5)]
-    [InlineData(200, RetryableBody, 7, false, 5)]
-    public void TryDescribeNotReady_RecognisesOnlyARetryable503_AndBoundsTheWait(
-        int status, string body, int? retryAfterSeconds, bool expected, int expectedSeconds)
+    [InlineData(503, RetryableBody, 7, 7)]
+    [InlineData(503, RetryableBody, null, 5)]
+    [InlineData(503, """{"error":"x","retryable":true}""", null, 5)]
+    [InlineData(503, """{"error":"x","browserReady":false}""", null, 5)]
+    [InlineData(503, "not json", 3, 3)]
+    [InlineData(503, RetryableBody, 600, 30)]
+    [InlineData(503, RetryableBody, 0, 1)]
+    public void TryDescribeNotReady_ForARetryable503_IsNotReady_WithABoundedWait(
+        int status, string body, int? retryAfterSeconds, int expectedSeconds)
     {
         // Arrange
         TimeSpan? header = retryAfterSeconds is { } s ? TimeSpan.FromSeconds(s) : null;
@@ -61,9 +57,25 @@ public class ServiceNotReadyTests
         var result = LocalServicePlayFailure.TryDescribeNotReady(status, body, header, out var wait);
 
         // Assert
-        Assert.Equal(expected, result);
-        if (expected)
-            Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), wait);
+        Assert.True(result);
+        Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), wait);
+    }
+
+    [Theory]
+    [InlineData(503, """{"error":"vpn exit is offline"}""", null)]
+    [InlineData(503, """{"error":"x","retryable":false}""", null)]
+    [InlineData(500, RetryableBody, 7)]
+    [InlineData(200, RetryableBody, 7)]
+    public void TryDescribeNotReady_ForAnythingElse_IsNotNotReady(int status, string body, int? retryAfterSeconds)
+    {
+        // Arrange
+        TimeSpan? header = retryAfterSeconds is { } s ? TimeSpan.FromSeconds(s) : null;
+
+        // Act
+        var result = LocalServicePlayFailure.TryDescribeNotReady(status, body, header, out _);
+
+        // Assert
+        Assert.False(result);
     }
 
     // ---- business rule: the service answers ---------------------------------------------------------
@@ -122,7 +134,7 @@ public class ServiceNotReadyTests
                 : """{"capabilities":[],"browserReady":false}"""));
         });
         Assert.True(await service.IsAvailableAsync());
-        Assert.False(service.BrowserReady);
+        Assert.False(service.BrowserReadyFor(Endpoint));
 
         // Act
         var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => service.ResolveM3U8UrlAsync(Page));
@@ -134,7 +146,7 @@ public class ServiceNotReadyTests
         Assert.Equal(LocalServiceUnavailableReason.NotReady, ex.Reason);
         Assert.Equal(0, playsWhileStarting);
         Assert.Equal("https://cdn.example.test/live.m3u8", resolved?.Url);
-        Assert.True(service.BrowserReady);
+        Assert.True(service.BrowserReadyFor(Endpoint));
     }
 
     [Theory]
@@ -160,7 +172,7 @@ public class ServiceNotReadyTests
         var resolved = await service.ResolveM3U8UrlAsync(Page);
 
         // Assert
-        Assert.Null(service.BrowserReady);
+        Assert.Null(service.BrowserReadyFor(Endpoint));
         Assert.Equal(1, plays);
         Assert.NotNull(resolved);
     }
@@ -178,6 +190,71 @@ public class ServiceNotReadyTests
 
         // Assert
         Assert.Null(resolved);
+    }
+
+    [Fact]
+    public async Task OneServiceStillInstalling_DoesNotGatePlayOnAnother()
+    {
+        // Arrange
+        const string other = "http://10.0.0.9:5070";
+        var playHosts = new List<string>();
+        var service = CreateService((request, _) =>
+        {
+            if (IsPlay(request))
+            {
+                playHosts.Add(request.RequestUri!.Host);
+                return Task.FromResult(Json(HttpStatusCode.OK, """{"url":"https://cdn.example.test/live.m3u8"}"""));
+            }
+
+            return Task.FromResult(Json(HttpStatusCode.OK, request.RequestUri!.Host == "10.0.0.4"
+                ? """{"capabilities":[],"browserReady":false}"""
+                : """{"capabilities":[]}"""));
+        });
+        await service.IsAvailableAsync();
+        service.EndpointsForTests.Remember(other, DateTimeOffset.UtcNow);
+
+        // Act
+        var resolved = await service.ResolveM3U8UrlAsync(Page);
+
+        // Assert
+        Assert.NotNull(resolved);
+        Assert.Equal("10.0.0.9", Assert.Single(playHosts));
+        Assert.False(service.BrowserReadyFor(Endpoint));
+        Assert.Null(service.BrowserReadyFor(other));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HealthRecheckThatFails_DropsTheOldNotReadyAnswer(bool noResponse)
+    {
+        // Arrange
+        var healthFails = false;
+        var plays = 0;
+        var service = CreateService((request, _) =>
+        {
+            if (IsPlay(request))
+            {
+                plays++;
+                return Task.FromResult(Json(HttpStatusCode.OK, """{"url":"https://cdn.example.test/live.m3u8"}"""));
+            }
+
+            if (!healthFails)
+                return Task.FromResult(Json(HttpStatusCode.OK, """{"capabilities":[],"browserReady":false}"""));
+            if (noResponse)
+                throw new HttpRequestException("refused");
+            return Task.FromResult(Json(HttpStatusCode.InternalServerError, "{}"));
+        });
+        await service.IsAvailableAsync();
+        healthFails = true;
+
+        // Act
+        var resolved = await service.ResolveM3U8UrlAsync(Page);
+
+        // Assert — nothing is known any more, so /play is asked and speaks for itself
+        Assert.Null(service.BrowserReadyFor(Endpoint));
+        Assert.Equal(1, plays);
+        Assert.NotNull(resolved);
     }
 
     // ---- business rule: the resolver and the orchestrator ------------------------------------------
@@ -258,6 +335,59 @@ public class ServiceNotReadyTests
         Assert.True(outcome.LocalServiceUnavailable);
         Assert.False(outcome.NoWorkingStreams);
         Assert.Equal(1, outcome.DeferredStreamCount);
+        Assert.Empty(reports);
+    }
+
+    // ---- e2e: a 503 from the service through the real client and resolver to the status line ---------
+
+    [Fact]
+    public async Task ServiceAnswers503NotReady_ThroughResolverAndOrchestrator_SaysStarting_AndJudgesNothing()
+    {
+        // Arrange
+        var game = _fixture.Create<Game>();
+        var stream = CreateStream();
+        var plays = 0;
+        var service = CreateService((request, _) =>
+        {
+            if (!IsPlay(request))
+                return Task.FromResult(Json(HttpStatusCode.OK, """{"capabilities":[]}"""));
+            Interlocked.Increment(ref plays);
+            return Task.FromResult(NotReadyResponse(retryAfter: 9));
+        });
+        _fixture.Inject<ILocalLanPlayService>(service);
+        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
+        var delays = new System.Collections.Concurrent.ConcurrentQueue<TimeSpan>();
+        var resolver = _fixture.Create<StreamResolver>();
+        resolver.DelayAsync = (d, _) =>
+        {
+            delays.Enqueue(d);
+            return Task.CompletedTask;
+        };
+        _fixture.Inject<IStreamResolver>(resolver);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([_fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, stream).Create()]);
+        var reports = new List<StreamHealthReport>();
+        _fixture.GetMock<IStreamHealthService>()
+            .Setup(s => s.ReportHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<StreamHealthReport>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, string, StreamHealthReport, CancellationToken>((_, _, _, r, _) => reports.Add(r))
+            .Returns(Task.CompletedTask);
+        var statuses = new List<string>();
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.ProgressUpdated.Subscribe(new StatusCapture(statuses));
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object);
+
+        // Assert
+        Assert.True(plays > 0);
+        Assert.NotEmpty(delays);
+        Assert.All(delays, d => Assert.Equal(TimeSpan.FromSeconds(9), d));
+        Assert.Equal(StreamResolutionOrchestrator.ServiceStartingStatus, statuses[^1]);
+        Assert.True(outcome.LocalServiceUnavailable);
+        Assert.False(outcome.NoWorkingStreams);
         Assert.Empty(reports);
     }
 

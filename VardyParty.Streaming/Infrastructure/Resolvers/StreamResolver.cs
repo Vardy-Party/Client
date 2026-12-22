@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using VardyParty.Kernel;
 using VardyParty.LocalService.Abstractions;
@@ -1127,11 +1127,12 @@ public class StreamResolver(
             // MP disabled / auth rejected won't clear in seconds: defer at once.
             catch (LocalServiceUnavailableException ex) when (attempt < InfrastructureRetryDelays.Length && ex.IsRetryable)
             {
+                // The service's own Retry-After wins over the fixed step; log the wait that is actually made.
+                var delay = ex.RetryAfter ?? InfrastructureRetryDelays[attempt];
                 logger.LogInformation(
                     "[StreamResolver] Local service unavailable for {Channel} ({Reason}); retry {Attempt}/{Max} in {Delay}s",
-                    stream.Channel, ex.Reason, attempt + 1, InfrastructureRetryDelays.Length,
-                    InfrastructureRetryDelays[attempt].TotalSeconds);
-                await DelayAsync(ex.RetryAfter ?? InfrastructureRetryDelays[attempt], cancellationToken).ConfigureAwait(false);
+                    stream.Channel, ex.Reason, attempt + 1, InfrastructureRetryDelays.Length, delay.TotalSeconds);
+                await DelayAsync(delay, cancellationToken).ConfigureAwait(false);
             }
         }
     }
