@@ -383,6 +383,9 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
 - A saved On with its own stored profile does not need LocalService (Client#294): after two polls in which
   nothing answers, or its certificate is refused, this device starts its own tunnel (standalone) and attaches
   when the service is back. A restart also takes back its own unready claim at once, without the 30 s grace.
+- When LocalService refuses to store the profile (403, Client#298), this device keeps its own tunnel, and a
+  search the service refuses says the service's reason. A search refused outright ends after its two
+  retries without sweeping every catalog page again.
 - The header (`X-Vardy-Vpn`), the chip and the Menu switch all follow the choice: wants VPN and no exit
   is `Reconnecting`, never `Off`.
 - A 503 `vpn exit is offline`, `no vpn profile on this local-service` or `vpn egress not verified` on

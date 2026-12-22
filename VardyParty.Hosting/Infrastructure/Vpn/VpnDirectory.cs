@@ -80,6 +80,12 @@ public sealed record VpnSelfTestReport(
 /// <summary>
 /// LocalService refused store/enable because another Client already holds the live WireGuard exit.
 /// </summary>
+/// <summary>
+/// LocalService would not store the VPN profile (403 on <c>PUT /vpn/profile</c>). <see cref="Exception.Message"/> is
+/// the service's own reason, which says what to do, so it is shown to the viewer (Client#298).
+/// </summary>
+public sealed class VpnProfileRefusedException(string reason) : InvalidOperationException(reason);
+
 public sealed class VpnExitInUseException : InvalidOperationException
 {
     public string? ExitDevice { get; }
@@ -552,6 +558,13 @@ public sealed class VpnHttpDirectory(
                         && TryReadExitInUse(text, out var exitDevice))
                     {
                         throw new VpnExitInUseException(exitDevice);
+                    }
+
+                    if (response.StatusCode == System.Net.HttpStatusCode.Forbidden
+                        && method == HttpMethod.Put
+                        && path == "/vpn/profile")
+                    {
+                        throw new VpnProfileRefusedException(ErrorMessage(text, response.StatusCode));
                     }
 
                     throw new InvalidOperationException(ErrorMessage(text, response.StatusCode));

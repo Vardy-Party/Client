@@ -37,6 +37,24 @@ public sealed class LocalServiceBackClearsTests
         Assert.True(clears);
     }
 
+    [Theory]
+    [InlineData(
+        "Local service unavailable. Ensure VardyParty Local Service is running on your LAN.",
+        "Ensure VardyParty Local Service is running on your LAN.")]
+    [InlineData("The local-service certificate changed.", "The local-service certificate changed.")]
+    public void ARefusedPick_SaysTheServiceIsUnavailableOnce(string warning, string reason)
+    {
+        // Arrange
+        // (inline data)
+
+        // Act
+        var line = StreamResolutionOutcomeUx.PickRefused(warning);
+
+        // Assert
+        Assert.Equal($"{StreamResolutionOutcomeUx.PickRefusedMessage} {reason}", line);
+        Assert.True(StreamResolutionOutcomeUx.ClearsWhenLocalServiceIsBack(line));
+    }
+
     [Fact]
     public void AnyOtherError_Stays()
     {

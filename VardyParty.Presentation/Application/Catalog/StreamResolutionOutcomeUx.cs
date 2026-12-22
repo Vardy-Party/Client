@@ -48,6 +48,17 @@ public static class StreamResolutionOutcomeUx
         "Can't search for streams while the local service is unavailable.";
 
     /// <summary>
+    /// The line for a refused pick: what cannot happen, then the warning's own reason, without saying
+    /// "local service unavailable" a second time.
+    /// </summary>
+    public static string PickRefused(string warning)
+    {
+        const string Opening = "Local service unavailable.";
+        var reason = warning.StartsWith(Opening, StringComparison.Ordinal) ? warning[Opening.Length..].Trim() : warning.Trim();
+        return reason.Length == 0 ? PickRefusedMessage : $"{PickRefusedMessage} {reason}";
+    }
+
+    /// <summary>
     /// Whether the error line is about the local service being away, so it is taken down as soon as the service
     /// is found again (Client#294).
     /// </summary>

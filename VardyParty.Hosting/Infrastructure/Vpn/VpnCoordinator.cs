@@ -287,6 +287,25 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>The last attach refusal that was logged, so a repeated refusal is logged once, not on every retry.</summary>
     internal string? _lastAttachFailure;
 
+    /// <summary>Why LocalService last refused to store the profile, until an attach succeeds or Use VPN goes off.</summary>
+    internal string? _profileRefusal;
+
+    public string? ProfileRefusalText =>
+        _profileRefusal is { } reason ? VardyParty.Kernel.VpnRefusalText.ProfileRefused(reason) : null;
+
+    internal void NoteProfileRefusal(Exception ex)
+    {
+        if (ex is VpnProfileRefusedException)
+        {
+            _profileRefusal = ex.Message;
+        }
+    }
+
+    internal string OwnTunnelOnlyStatus() =>
+        ProfileRefusalText is { } refused
+            ? "VPN is on (this device). " + refused
+            : "VPN is on (this device). Reconnecting to local-service (retrying).";
+
     /// <inheritdoc />
     public bool LocalServiceReachable => !_localServiceUnreachable;
     internal volatile int _activeLocalTunnelPort;
@@ -1329,6 +1348,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _useVpn = enabled;
         _useVpnChoice = enabled;
         _blockHeld &= enabled;
+        if (!enabled)
+        {
+            _profileRefusal = null;
+        }
         _directory.SetUseVpn(enabled);
         try
         {
@@ -1972,7 +1995,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
 
         // Another device's exit adopted after a failed start is a real route: the block is over.
-        if (enabled && _blockHeld && _transport.CurrentDialer is { } route && route is not FailClosedDialer)
+        if (enabled && _blockHeld && _transport?.CurrentDialer is { } route && route is not FailClosedDialer)
         {
             _blockHeld = false;
         }

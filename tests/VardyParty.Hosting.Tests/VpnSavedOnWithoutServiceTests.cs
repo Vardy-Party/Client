@@ -192,6 +192,39 @@ public sealed class VpnSavedOnWithoutServiceTests
         Assert.True(rig.Sut.Enabled);
     }
 
+    // ---- Client#298: the service refuses the profile ----
+
+    [Fact]
+    public async Task ARefusedProfile_KeepsTheOwnTunnelAndSaysWhy()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: true);
+        rig.Service.RefusesProfile = true;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.True(rig.Sut.Enabled);
+        Assert.Contains("can only be stored by the local-service account", rig.Sut.ProfileRefusalText);
+        Assert.Contains("refused the VPN profile", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ARefusalReason_IsForgottenWhenUseVpnGoesOff()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: true);
+        rig.Service.RefusesProfile = true;
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.Null(rig.Sut.ProfileRefusalText);
+    }
+
     private async Task<Rig> NewRig(bool savedOn, bool profile)
     {
         var service = new FakeService();
@@ -266,6 +299,8 @@ public sealed class VpnSavedOnWithoutServiceTests
 
         public bool StoredProfile { get; set; }
 
+        public bool RefusesProfile { get; set; }
+
         public bool ExitReady { get; private set; }
 
         public void ClaimedButNotReady(string host) =>
@@ -278,6 +313,15 @@ public sealed class VpnSavedOnWithoutServiceTests
 
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             using var json = string.IsNullOrEmpty(body) ? null : JsonDocument.Parse(body);
+            if (RefusesProfile && request.Method == HttpMethod.Put && request.RequestUri!.AbsolutePath == "/vpn/profile")
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent(
+                        "{\"error\":\"VPN profile can only be stored by the local-service account.\"}", Encoding.UTF8, "application/json"),
+                };
+            }
+
             switch (request.Method.Method + " " + request.RequestUri!.AbsolutePath)
             {
                 case "PUT /vpn/profile":

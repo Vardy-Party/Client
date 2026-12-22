@@ -160,6 +160,7 @@ internal sealed class VpnCarrierLifecycle
                         reclaimOwn).ConfigureAwait(false);
                     _c._nextDeferredAttachUtc = DateTimeOffset.MinValue;
                     _c._lastAttachFailure = null;
+                    _c._profileRefusal = null;
                     _c._attachedToLocalService = true;
                     _c._exitHost = binding.Host;
                     _c._exitPort = binding.Port;
@@ -179,7 +180,8 @@ internal sealed class VpnCarrierLifecycle
                         _c._logger.LogWarning("Deferred attach to local-service did not succeed; staying in standalone VPN mode: {Failure}", VpnLogText.Clean(failure));
                     }
 
-                    _c.SetStatus("VPN is on (this device). Reconnecting to local-service (retrying).");
+                    _c.NoteProfileRefusal(ex);
+                    _c.SetStatus(_c.OwnTunnelOnlyStatus());
                 }
 
                 return;
@@ -901,6 +903,7 @@ internal sealed class VpnCarrierLifecycle
         }
 
         var (binding, storedSnapshot, enabled) = attached;
+        _c._profileRefusal = null;
         _c.ClearStaleClaimClock();
         _c._weAreExit = true;
         _c._reportedExitStageKey = -1;
@@ -1019,7 +1022,12 @@ internal sealed class VpnCarrierLifecycle
         _c._exitCertSha256 = null;
         _c._nextDeferredAttachUtc = _c._time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
         _c._logger.LogWarning(ex, "VPN local-service exit attach failed; this device's tunnel stays up");
-        _c.SetEnabledState(true, "VPN is on (this device). Reconnecting to local-service (retrying).");
-        _c.ScheduleSelfTestDiagnostics();
+        _c.NoteProfileRefusal(ex);
+        _c.SetEnabledState(true, _c.OwnTunnelOnlyStatus());
+        // A service that refused the profile has nothing to test against, and its result would replace the reason.
+        if (_c._profileRefusal is null)
+        {
+            _c.ScheduleSelfTestDiagnostics();
+        }
     }
 }

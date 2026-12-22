@@ -687,7 +687,7 @@ public partial class HomeHostPage : ContentPage
         else if (!string.IsNullOrWhiteSpace(_lanWarning))
         {
             _logger.LogInformation("[HomeHost] Refusing stream resolution: local service unavailable ({Warning})", _lanWarning);
-            _serviceError = $"{StreamResolutionOutcomeUx.PickRefusedMessage} {_lanWarning}";
+            _serviceError = StreamResolutionOutcomeUx.PickRefused(_lanWarning);
             PushErrorBanner();
             _sounds.Play(UiSound.Error);
             return;

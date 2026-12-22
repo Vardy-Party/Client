@@ -34,6 +34,10 @@ public static class VpnRefusalText
     public const string NoProfileError = "no vpn profile on this local-service";
     public const string EgressNotVerifiedError = "vpn egress not verified";
 
+    /// <summary>The local service would not store the profile; <paramref name="reason"/> is its own sentence.</summary>
+    public static string ProfileRefused(string reason) =>
+        "This computer's local service refused the VPN profile: " + reason.Trim().TrimEnd('.') + ". Or turn Use VPN off.";
+
     public const string EgressUnverifiedReason = "egress-unverified";
     public const string EgressBaselineUnavailableReason = "egress-baseline-unavailable";
     public const string EgressNetworkUnknownReason = "egress-network-unknown";
