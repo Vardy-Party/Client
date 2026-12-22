@@ -292,6 +292,8 @@ public static class DualStackSocketsHttpHandler
             }
             catch (Exception ex)
             {
+                // Name the node the attempt was for: a connect that times out says only the host otherwise (Client#217).
+                ex.Data[VardyParty.Kernel.CdnReachabilityPolicy.ConnectAddressDataKey] = address.ToString();
                 last = ex;
             }
         }

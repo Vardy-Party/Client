@@ -218,4 +218,31 @@ public class CdnReachabilityPolicyTests
         Assert.True(withoutStart);
         Assert.True(nullGame);
     }
+
+    [Fact]
+    public void ConnectAddressOf_FindsTheAddressOnTheExceptionItsInnerOrAnAggregatedBranch()
+    {
+        // Arrange
+        var direct = new SocketException();
+        direct.Data[CdnReachabilityPolicy.ConnectAddressDataKey] = "192.0.2.10";
+        var wrapped = new HttpRequestException("connect", new OperationCanceledException("t", new IOException("x", direct)));
+        var branch = new IOException("v6");
+        var other = new SocketException();
+        other.Data[CdnReachabilityPolicy.ConnectAddressDataKey] = "192.0.2.20";
+        var aggregate = new AggregateException(branch, other);
+
+        // Act
+        var onItself = CdnReachabilityPolicy.ConnectAddressOf(direct);
+        var viaInner = CdnReachabilityPolicy.ConnectAddressOf(wrapped);
+        var viaAggregate = CdnReachabilityPolicy.ConnectAddressOf(aggregate);
+        var none = CdnReachabilityPolicy.ConnectAddressOf(new IOException("plain"));
+        var nothing = CdnReachabilityPolicy.ConnectAddressOf(null);
+
+        // Assert
+        Assert.Equal("192.0.2.10", onItself);
+        Assert.Equal("192.0.2.10", viaInner);
+        Assert.Equal("192.0.2.20", viaAggregate);
+        Assert.Null(none);
+        Assert.Null(nothing);
+    }
 }

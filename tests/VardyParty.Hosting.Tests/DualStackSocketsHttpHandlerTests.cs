@@ -629,4 +629,45 @@ public class DualStackSocketsHttpHandlerTests
 
         public IPAddress Address { get; }
     }
+
+    [Fact]
+    public async Task ConnectAsync_WhenTheOnlyNodeTimesOut_TheFailureNamesTheNodeAddress()
+    {
+        // Arrange — one A record whose connect never answers: the pool cancels it, the host alone says nothing
+        var node = new IPAddress([192, 0, 2, 133]);
+        var plan = DualStackSocketsHttpHandler.PlanConnect([node]);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => DualStackSocketsHttpHandler.ConnectAsync(
+            plan,
+            443,
+            (_, _, cancellationToken) => HangUntilCanceledAsync(cancellationToken),
+            cancellationToken: cts.Token));
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(failure);
+        Assert.Equal("192.0.2.133", VardyParty.Kernel.CdnReachabilityPolicy.ConnectAddressOf(failure));
+        Assert.Equal(VardyParty.Kernel.StreamHealthStatus.CdnUnreachable, VardyParty.Kernel.CdnReachabilityPolicy.ClassifyTransportFailure(failure));
+    }
+
+    [Fact]
+    public async Task ConnectAsync_WhenEveryNodeFails_TheFailureNamesAnAddressThatWasTried()
+    {
+        // Arrange
+        var ipv6 = IPAddress.Parse("2001:db8::1");
+        var ipv4 = new IPAddress([192, 0, 2, 134]);
+        var plan = DualStackSocketsHttpHandler.PlanConnect([ipv6, ipv4]);
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => DualStackSocketsHttpHandler.ConnectAsync(
+            plan,
+            443,
+            (_, _, _) => Task.FromException<Stream>(new SocketException((int)SocketError.TimedOut)),
+            TimeSpan.FromMilliseconds(10)));
+
+        // Assert
+        var named = VardyParty.Kernel.CdnReachabilityPolicy.ConnectAddressOf(failure);
+        Assert.Contains(named, new[] { ipv6.ToString(), ipv4.ToString() });
+    }
 }

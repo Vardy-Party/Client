@@ -193,6 +193,38 @@ public static class CdnReachabilityPolicy
     /// <summary>True when the text names a DNS failure (kept dead).</summary>
     public static bool MentionsHostNotResolved(string? text) => ContainsAny(text, DnsMarkers);
 
+    /// <summary>
+    /// Key under which the connect layer records, in <see cref="Exception.Data"/>, the node address it was connecting to when
+    /// the attempt failed (Client#217): a connect that waits ~10 s and is cancelled names only the host, and an IP block by one
+    /// CDN node is only recognisable with the address in the log.
+    /// </summary>
+    public const string ConnectAddressDataKey = "VardyParty.ConnectAddress";
+
+    /// <summary>The node address recorded by the connect layer anywhere in the exception chain, or null.</summary>
+    public static string? ConnectAddressOf(Exception? exception)
+    {
+        for (var e = exception; e != null; e = e.InnerException)
+        {
+            if (e.Data.Contains(ConnectAddressDataKey) && e.Data[ConnectAddressDataKey] is string address)
+            {
+                return address;
+            }
+
+            if (e is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                {
+                    if (ConnectAddressOf(inner) is { } found)
+                    {
+                        return found;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>True when the text names a connect, reset, timeout or TLS failure (and not DNS).</summary>
     public static bool MentionsConnectFailure(string? text) =>
         !MentionsHostNotResolved(text) && ContainsAny(text, ConnectMarkers);
