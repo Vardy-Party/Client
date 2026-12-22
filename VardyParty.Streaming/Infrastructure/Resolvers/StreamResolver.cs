@@ -768,6 +768,16 @@ public class StreamResolver(
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);
             }
+            catch (LocalServiceUnavailableException ex) when (ex.Reason == LocalServiceUnavailableReason.NotReady)
+            {
+                // The service is starting (browser installing). Nothing is known about the stream: never
+                // Failed, never reported; the orchestrator says so and asks again.
+                enriched.Status = StreamResolutionStatus.Deferred;
+                enriched.DeferReason = StreamDeferReason.ServiceNotReady;
+                enriched.ErrorMessage = ex.Message;
+                logger.LogInformation("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
+                return new ResolveOutcome(enriched, []);
+            }
             catch (LocalServiceUnavailableException ex) when (ex.Reason is LocalServiceUnavailableReason.V2Disabled or LocalServiceUnavailableReason.Unauthorized)
             {
                 // The service answered and refused for a reason that asking again cannot change.
@@ -1117,11 +1127,12 @@ public class StreamResolver(
             // MP disabled / auth rejected won't clear in seconds: defer at once.
             catch (LocalServiceUnavailableException ex) when (attempt < InfrastructureRetryDelays.Length && ex.IsRetryable)
             {
+                // The service's own Retry-After wins over the fixed step; log the wait that is actually made.
+                var delay = ex.RetryAfter ?? InfrastructureRetryDelays[attempt];
                 logger.LogInformation(
                     "[StreamResolver] Local service unavailable for {Channel} ({Reason}); retry {Attempt}/{Max} in {Delay}s",
-                    stream.Channel, ex.Reason, attempt + 1, InfrastructureRetryDelays.Length,
-                    InfrastructureRetryDelays[attempt].TotalSeconds);
-                await DelayAsync(InfrastructureRetryDelays[attempt], cancellationToken).ConfigureAwait(false);
+                    stream.Channel, ex.Reason, attempt + 1, InfrastructureRetryDelays.Length, delay.TotalSeconds);
+                await DelayAsync(delay, cancellationToken).ConfigureAwait(false);
             }
         }
     }
