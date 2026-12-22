@@ -28,13 +28,13 @@ public class PlaylistAttachPipelineTests
     private const string SecretValue = "top-secret-session-value";
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
-    private readonly List<string> _events = [];
+    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _events = new();
     private readonly List<string> _log = [];
 
     private Mock<IPlaylistCookieStore> RecordingStore()
     {
         var store = _fixture.GetMock<IPlaylistCookieStore>();
-        store.Setup(s => s.Set(It.IsAny<PlaybackCookieSeed>())).Callback<PlaybackCookieSeed>(s => _events.Add($"seed:{s.Name}"));
+        store.Setup(s => s.Set(It.IsAny<PlaybackCookieSeed>())).Callback<PlaybackCookieSeed>(s => _events.Enqueue($"seed:{s.Name}"));
         return store;
     }
 
@@ -56,8 +56,8 @@ public class PlaylistAttachPipelineTests
         => pipeline.CreateAsync(
             Manifest,
             headers,
-            fetch ?? (_ => { _events.Add("fetch"); return Task.FromResult(new byte[] { 1, 2, 3 }); }),
-            create ?? ((bytes, _) => { _events.Add("create"); return Task.FromResult($"source:{bytes.Length}"); }),
+            fetch ?? (_ => { _events.Enqueue("fetch"); return Task.FromResult(new byte[] { 1, 2, 3 }); }),
+            create ?? ((bytes, _) => { _events.Enqueue("create"); return Task.FromResult($"source:{bytes.Length}"); }),
             cancellationToken);
 
     [Fact]
