@@ -535,6 +535,7 @@ public sealed class VpnHttpDirectory(
             try
             {
                 using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                lan.ReportServiceResponded();
                 text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 {
@@ -561,12 +562,16 @@ public sealed class VpnHttpDirectory(
             {
                 // HttpClient reports its own timeout as a cancellation. Surface it
                 // as a network failure so callers do not mistake it for shutdown.
-                throw VpnLocalServiceReachability.MarkUnreachable(new HttpRequestException("local-service did not respond in time."));
+                var timedOut = VpnLocalServiceReachability.MarkUnreachable(new HttpRequestException("local-service did not respond in time."));
+                lan.ReportTransportFailure(baseUrl, timedOut);
+                throw timedOut;
             }
             catch (Exception ex) when (VpnLocalServiceReachability.IsTransportFailure(ex))
             {
                 // Nothing answered (refused, reset, no route). A TLS or pin refusal is not marked: that is an answer.
                 VpnLocalServiceReachability.MarkUnreachable(ex);
+                // Same failure count the play calls use: a few in a row and the endpoint is rediscovered (the service may have moved).
+                lan.ReportTransportFailure(baseUrl, ex);
                 throw;
             }
 
