@@ -14,8 +14,27 @@ namespace VardyParty.Linux;
 
 public static class MauiProgram
 {
+    // Held for the life of the process; the OS releases the lock when the process ends.
+    private static LinuxSingleInstanceGuard? s_instanceGuard;
+
     public static MauiApp CreateMauiApp()
     {
+        // Before anything of ours touches the shared config directory (Client#226): a second instance in the same
+        // XDG config home is refused, because both would overwrite each other's VPN, pin and sign-in files.
+        // Only the first call in a process takes the guard; a repeated call must not refuse its own process.
+        if (s_instanceGuard is null)
+        {
+            var outcome = LinuxSingleInstanceGuard.TryAcquire(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "VardyParty"),
+                out s_instanceGuard,
+                out var refusal);
+            if (outcome == LinuxSingleInstanceOutcome.AlreadyRunning)
+            {
+                Console.Error.WriteLine(refusal);
+                Environment.Exit(LinuxSingleInstanceGuard.SecondInstanceExitCode);
+            }
+        }
+
         // Before any view exists: WSLg software raster cannot afford idle
         // animation clocks (see LinuxRenderPolicy).
         VardyParty.Presentation.HomeIdleAnimationPolicy.ReduceMotion =
