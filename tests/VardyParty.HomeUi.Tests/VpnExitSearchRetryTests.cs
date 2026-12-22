@@ -32,7 +32,7 @@ public sealed class VpnExitSearchRetryTests
         using var sut = NewViewModel(vpn.Object);
         var picked = new List<Game>();
         sut.GamePicked += picked.Add;
-        var game = _fixture.Create<Game>();
+        var game = ShowOnBoard(sut);
         sut.NoteSearchOutcome(game, new StreamResolutionOutcome { VpnRefused = true });
 
         // Act
@@ -43,7 +43,7 @@ public sealed class VpnExitSearchRetryTests
         sut.FlushPendingApply();
 
         // Assert
-        Assert.Same(game, Assert.Single(picked));
+        Assert.Equal(game.Home, Assert.Single(picked).Home);
     }
 
     [Fact]
@@ -54,7 +54,7 @@ public sealed class VpnExitSearchRetryTests
         using var sut = NewViewModel(vpn.Object);
         var picked = new List<Game>();
         sut.GamePicked += picked.Add;
-        sut.NoteSearchOutcome(_fixture.Create<Game>(), new StreamResolutionOutcome { NoWorkingStreams = true });
+        sut.NoteSearchOutcome(ShowOnBoard(sut), new StreamResolutionOutcome { NoWorkingStreams = true });
 
         // Act
         vpn.SetupGet(v => v.ConnectionState).Returns(VpnConnectionState.Connected);
@@ -63,6 +63,92 @@ public sealed class VpnExitSearchRetryTests
 
         // Assert
         Assert.Empty(picked);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AfterSignOutOrAnExpiredSession_TheExitConnecting_OpensNothing(bool signOut)
+    {
+        // Arrange
+        var vpn = Coordinator(VpnConnectionState.Reconnecting);
+        using var sut = NewViewModel(vpn.Object);
+        var picked = new List<Game>();
+        sut.GamePicked += picked.Add;
+        sut.NoteSearchOutcome(ShowOnBoard(sut), new StreamResolutionOutcome { VpnRefused = true });
+        if (signOut)
+            sut.RequestSignOut();
+        else
+            sut.UpdateGames(new Dictionary<string, List<Game>>());
+
+        // Act
+        vpn.SetupGet(v => v.ConnectionState).Returns(VpnConnectionState.Connected);
+        vpn.Raise(v => v.Changed += null);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Empty(picked);
+    }
+
+    [Fact]
+    public void AGameThatHasLeftTheBoard_IsNotOpened()
+    {
+        // Arrange
+        var vpn = Coordinator(VpnConnectionState.Reconnecting);
+        using var sut = NewViewModel(vpn.Object);
+        var picked = new List<Game>();
+        sut.GamePicked += picked.Add;
+        ShowOnBoard(sut);
+        sut.NoteSearchOutcome(_fixture.Create<Game>(), new StreamResolutionOutcome { VpnRefused = true });
+
+        // Act
+        vpn.SetupGet(v => v.ConnectionState).Returns(VpnConnectionState.Connected);
+        vpn.Raise(v => v.Changed += null);
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Empty(picked);
+    }
+
+    [Fact]
+    public void WhenTheExitConnectsBeforeTheFinishedSearchReleasesItsCard_TheRetryIsNotLost()
+    {
+        // Arrange — the first pick holds its card until the head reports the search ended
+        var vpn = Coordinator(VpnConnectionState.Reconnecting);
+        using var sut = NewViewModel(vpn.Object);
+        var picked = new List<Game>();
+        sut.GamePicked += picked.Add;
+        var game = ShowOnBoard(sut);
+        sut.Rows[0].Cards[0].Pick();
+        sut.NoteSearchOutcome(game, new StreamResolutionOutcome { VpnRefused = true });
+        vpn.SetupGet(v => v.ConnectionState).Returns(VpnConnectionState.Connected);
+        vpn.Raise(v => v.Changed += null);
+        sut.FlushPendingApply();
+
+        // Act
+        sut.OnStreamResolutionEnded();
+        sut.FlushPendingApply();
+
+        // Assert
+        Assert.Equal(2, picked.Count);
+    }
+
+    private Game ShowOnBoard(HomeViewModel sut)
+    {
+        var game = _fixture.Build<Game>()
+            .With(g => g.BBCHome, "")
+            .With(g => g.BBCAway, "")
+            .With(g => g.League, "League Alpha")
+            .With(g => g.BBCLeague, "")
+            .With(g => g.IsFinished, false)
+            .With(g => g.IsInProgress, false)
+            .With(g => g.Start, DateTime.UtcNow.AddHours(2))
+            .With(g => g.HomeBadgeUrl, "")
+            .With(g => g.AwayBadgeUrl, "")
+            .Create();
+        sut.UpdateGames(new Dictionary<string, List<Game>> { ["League Alpha"] = [game] });
+        sut.FlushPendingApply();
+        return game;
     }
 
     // ---- e2e: a real coordinator that wants VPN, then its exit comes up and proves itself ----
@@ -94,7 +180,7 @@ public sealed class VpnExitSearchRetryTests
         using var sut = NewViewModel(coordinator);
         var picked = new List<Game>();
         sut.GamePicked += picked.Add;
-        var game = _fixture.Create<Game>();
+        var game = ShowOnBoard(sut);
         var before = coordinator.ConnectionState;
         sut.NoteSearchOutcome(game, new StreamResolutionOutcome { VpnRefused = true, VpnRefusalText = VpnRefusalText.ExitOfflineText });
 
@@ -109,7 +195,7 @@ public sealed class VpnExitSearchRetryTests
         // Assert
         Assert.NotEqual(VpnConnectionState.Connected, before);
         Assert.Equal(VpnConnectionState.Connected, coordinator.ConnectionState);
-        Assert.Same(game, Assert.Single(picked));
+        Assert.Equal(game.Home, Assert.Single(picked).Home);
     }
 
     private Mock<IVpnCoordinator> Coordinator(VpnConnectionState state)
@@ -124,6 +210,11 @@ public sealed class VpnExitSearchRetryTests
     private HomeViewModel NewViewModel(IVpnCoordinator vpn)
     {
         var filter = _fixture.GetMock<ILeagueFilterService>();
+        filter.Setup(f => f.IsLeagueVisible(It.IsAny<string?>())).Returns(true);
+        filter.Setup(f => f.FilterGames(It.IsAny<IEnumerable<Game>?>()))
+            .Returns((IEnumerable<Game>? games) => System.Linq.Enumerable.ToList(games ?? []));
+        filter.Setup(f => f.GetKnownLeagues(It.IsAny<IDictionary<string, List<Game>>?>()))
+            .Returns((IDictionary<string, List<Game>>? all) => all is null ? [] : new List<string>(all.Keys));
         var preferences = new InMemorySoundPreferencesStore();
         var sounds = new UiSoundService(new NullUiSoundPlayer(), preferences);
         var notifications = new MatchEventNotificationPolicy(preferences);

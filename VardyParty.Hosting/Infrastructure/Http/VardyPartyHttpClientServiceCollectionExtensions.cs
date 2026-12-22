@@ -88,6 +88,11 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
                 localServiceTrust: localServiceTrust,
                 cookieContainer: cookieContainer);
 
+        // Refuses, rather than sends direct, while the viewer wants VPN and no route is installed (Client#210).
+        static VpnWantedGuardHandler Guard(IServiceProvider sp) => new(
+            () => sp.GetService<IVpnCoordinator>(),
+            sp.GetRequiredService<IVpnClientTransport>());
+
         // First-party API-host clients (Auth0 sign-in, games API, stream-health reports, remote
         // compute, LocalService update catalogue) all take FirstPartyApiRoutingHandler.Create: through
         // the VPN when it is verified up and the request has a token, direct otherwise, never the
@@ -97,6 +102,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, issuesTokens: true));
 
         services.AddHttpClient(PlaybackHttpClients.Probe)
+            .AddHttpMessageHandler(Guard)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
             .ConfigureHttpClient(client => client.Timeout = PlaybackHttpClients.ProbeTimeout);
 
@@ -138,14 +144,17 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddTransient<IAuth0OAuthClient, Auth0OAuthClient>();
 
         services.AddHttpClient<IStreamHealthChecker, StreamHealthChecker>()
+            .AddHttpMessageHandler(Guard)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));
 
         services.AddHttpClient<IRacePlaylistProbe, RacePlaylistProbe>()
+            .AddHttpMessageHandler(Guard)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(5));
 
         // Option 2 switch-back playlist probe: one shared implementation for every platform.
         services.AddHttpClient<ISwitchBackProbe, HttpSwitchBackProbe>()
+            .AddHttpMessageHandler(Guard)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
             .ConfigureHttpClient(client => client.Timeout = HttpSwitchBackProbe.Timeout);
 
@@ -155,12 +164,14 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         // host's session cookie into AdaptiveMediaSource, which fetches variants itself.
         services.TryAddSingleton<PlaybackCookieJar>();
         services.AddHttpClient(PlaybackHttpClients.Media)
+            .AddHttpMessageHandler(Guard)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(
                 sp,
                 cookieContainer: sp.GetRequiredService<PlaybackCookieJar>().Container))
             .ConfigureHttpClient(client => client.Timeout = PlaybackHttpClients.MediaTimeout);
 
         services.AddHttpClient("StreamApi")
+            .AddHttpMessageHandler(Guard)
             .AddHttpMessageHandler<M3U8HttpHandler>()
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp, useCookies: true));
 

@@ -11,6 +11,9 @@ public static class PlaybackSourcePolicy
     public static bool RequiresManagedHttp(bool wantsVpn, bool dnsOverHttpsFallbackEnabled) =>
         wantsVpn || dnsOverHttpsFallbackEnabled;
 
+    /// <summary>A stream or probe request is refused when the viewer wants VPN and no route (or block) is installed.</summary>
+    public static bool MustRefuseDirect(bool wantsVpn, bool routeInstalled) => wantsVpn && !routeInstalled;
+
     /// <summary>Whether a failed managed attach may fall back to the platform's own data source.</summary>
     public static bool AllowsPlatformFallback(bool wantsVpn) => !wantsVpn;
 }

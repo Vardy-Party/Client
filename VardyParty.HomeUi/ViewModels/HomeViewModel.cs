@@ -194,14 +194,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _logger.LogInformation("VPN exit connected: searching again for the game that was waiting for it");
+        // A game that has left the board (finished, or its league hidden) is not opened.
         var card = EnumerateCards().FirstOrDefault(c => HomePlaybackIntent.SameGame(c.Game, game));
         if (card is not null)
         {
             OnCardPicked(card);
-        }
-        else
-        {
-            GamePicked?.Invoke(game);
         }
     }
 
@@ -337,6 +334,12 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>Feed the latest games dictionary. Safe to call from any thread.</summary>
     public void UpdateGames(IDictionary<string, List<Game>>? gamesByLeague)
     {
+        // Sign-out and an expired session empty the board; nothing may then open by itself.
+        if (gamesByLeague is null || gamesByLeague.Count == 0)
+        {
+            _exitRetry.Disarm();
+        }
+
         _lastGames = gamesByLeague;
         Rebuild();
     }
@@ -1195,6 +1198,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     public void RequestSignOut()
     {
         _sounds.Play(UiSound.Select);
+        _exitRetry.Disarm();
         SignOutRequested?.Invoke();
     }
 
@@ -1469,6 +1473,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 {
                     card.IsResolving = false;
                 }
+
+                // The exit may have connected while the finished search still held its card.
+                SearchAgainIfTheExitConnected();
             }
 
             if (apply != null)
