@@ -834,8 +834,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         return _profileSupply.SetEnabledAsync(enabled, cancellationToken);
     }
 
-    public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
-        _profileSupply.SupplyProfileAsync(conf, cancellationToken);
+    public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default)
+    {
+        // The viewer picked a profile: a held diagnostics line must not cover what happens next.
+        Volatile.Write(ref _diagnosticHold, null);
+        return _profileSupply.SupplyProfileAsync(conf, cancellationToken);
+    }
 
     public Task RefreshAsync(CancellationToken cancellationToken = default) =>
         _carrierLifecycle.RefreshAsync(cancellationToken);
