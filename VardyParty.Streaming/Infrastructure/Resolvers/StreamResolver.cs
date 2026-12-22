@@ -767,6 +767,16 @@ public class StreamResolver(
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);
             }
+            catch (LocalServiceUnavailableException ex) when (ex.Reason is LocalServiceUnavailableReason.V2Disabled or LocalServiceUnavailableReason.Unauthorized)
+            {
+                // The service answered and refused for a reason that asking again cannot change.
+                // Nothing is known about the stream: never Failed, never reported.
+                enriched.Status = StreamResolutionStatus.Deferred;
+                enriched.DeferReason = StreamDeferReason.LocalServiceRefused;
+                enriched.ErrorMessage = $"Local service unavailable ({ex.Reason}): {ex.Message}";
+                logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
+                return new ResolveOutcome(enriched, []);
+            }
             catch (LocalServiceUnavailableException ex)
             {
                 // The service didn't answer, so we know nothing about this

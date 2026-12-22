@@ -13,7 +13,7 @@ public enum StreamDeferReason
     /// <summary>Not deferred.</summary>
     None,
 
-    /// <summary>The local service did not answer (unreachable, timed out, failed itself).</summary>
+    /// <summary>The local service did not answer (unreachable, timed out, failed itself). Retryable: asking again can succeed.</summary>
     LocalService,
 
     /// <summary>
@@ -31,7 +31,15 @@ public enum StreamDeferReason
     /// The service is fine and so is the stream: nothing is known about the row. Never a
     /// verdict, never counted as tested, never reported or dropped; the walk stops at the first.
     /// </summary>
-    VpnRefused
+    VpnRefused,
+
+    /// <summary>
+    /// The local service answered and said no, and asking again cannot change it: the v2 plugin is
+    /// not registered / disabled, or the Client is not authorised. Never a verdict on the stream.
+    /// Unlike <see cref="LocalService"/> (restarting, timed out, 5xx) it is not retryable, which is
+    /// what lets the live asks stop instead of polling to the end of the match.
+    /// </summary>
+    LocalServiceRefused,
 }
 
 /// <summary>
