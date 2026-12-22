@@ -61,6 +61,26 @@ public sealed class VpnDirectoryEndpointRecoveryTests
         lan.Verify(l => l.ReportTransportFailure(OldUrl, It.IsAny<Exception?>()), Times.Once);
     }
 
+    [Fact]
+    public async Task GetAsync_WhenTheCallerCancels_CountsNeitherAFailureNorAnAnswer()
+    {
+        // Arrange — shutting down or a superseded request says nothing about whether the service is there
+        using var cts = new CancellationTokenSource();
+        var (sut, lan) = NewSutWithMockLan(_ =>
+        {
+            cts.Cancel();
+            throw new TaskCanceledException("canceled", null, cts.Token);
+        });
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sut.GetAsync(cts.Token));
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(error);
+        lan.Verify(l => l.ReportTransportFailure(It.IsAny<string>(), It.IsAny<Exception?>()), Times.Never);
+        lan.Verify(l => l.ReportServiceResponded(), Times.Never);
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.OK)]
     [InlineData(HttpStatusCode.Forbidden)]
@@ -165,11 +185,12 @@ public sealed class VpnDirectoryEndpointRecoveryTests
         var sut = NewSut(lan, request =>
         {
             requestedHosts.Add(request.RequestUri!.Host);
-            return request.RequestUri.Host == "192.0.2.77"
+            var answers = request.RequestUri.Host == "192.0.2.77" || (request.RequestUri.Host == "192.0.2.10" && !movedAway);
+            return answers
                 ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(SnapshotJson) })
                 : throw new HttpRequestException("refused", new SocketException(10061));
         });
-        var before = Record.Exception(() => sut.GetAsync(CancellationToken.None).GetAwaiter().GetResult());
+        var before = await sut.GetAsync(CancellationToken.None);
         movedAway = true;
 
         // Act — keep polling as the VPN coordinator does; no VPN off/on, no restart
@@ -191,7 +212,8 @@ public sealed class VpnDirectoryEndpointRecoveryTests
         // Assert — a few failed polls (the endpoint rule), then the new address answers
         Assert.NotNull(before);
         Assert.NotNull(recovered);
-        Assert.True(attempts <= LocalLanPlayService.ConnectionFailuresBeforeInvalidate + 1, $"took {attempts} polls");
+        Assert.Equal(LocalLanPlayService.ConnectionFailuresBeforeInvalidate + 1, attempts);
+        Assert.Equal("192.0.2.10", requestedHosts[0]);
         Assert.Equal(NewUrl, lan.EndpointsForTests.LastGood);
         Assert.Equal("192.0.2.77", requestedHosts[^1]);
     }
