@@ -1122,6 +1122,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal async Task TryStartSavedOnExitAsync(CancellationToken cancellationToken)
     {
+        _blockHeld = true;
+        UseRoute(FailClosedDialer.Instance);
         try
         {
             await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
@@ -1152,6 +1154,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (Enabled && _weAreExit)
         {
+            _blockHeld = false;
             _nextAutoStartUtc = DateTimeOffset.MinValue;
             return;
         }
@@ -1325,6 +1328,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _useVpn = enabled;
         _useVpnChoice = enabled;
+        _blockHeld &= enabled;
         _directory.SetUseVpn(enabled);
         try
         {
@@ -1841,8 +1845,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         return generation;
     }
 
+    /// <summary>
+    /// Client#293: set when a saved On starts this device's exit, until it is up or Use VPN is turned off.
+    /// A start that fails, and the polls in its retry pause, must leave traffic blocked, never direct.
+    /// </summary>
+    private volatile bool _blockHeld;
+
     private void ClearRoute()
     {
+        if (_blockHeld && _useVpn)
+        {
+            UseRoute(FailClosedDialer.Instance);
+            return;
+        }
+
         lock (_routeLock)
         {
             // A probe still in flight for the route being cleared must not verify whatever comes next.
@@ -1953,6 +1969,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         {
             // The enabled flag moved (exit dropped or came back): a real state change ends the hold.
             Volatile.Write(ref _diagnosticHold, null);
+        }
+
+        // Another device's exit adopted after a failed start is a real route: the block is over.
+        if (enabled && _blockHeld && _transport.CurrentDialer is { } route && route is not FailClosedDialer)
+        {
+            _blockHeld = false;
         }
 
         if (IsHeldDiagnosticStatus(Status) && IsNominalConnectedStatus(status))

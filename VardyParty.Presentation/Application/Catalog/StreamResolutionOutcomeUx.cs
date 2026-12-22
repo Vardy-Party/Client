@@ -43,6 +43,18 @@ public static class StreamResolutionOutcomeUx
     public const string LocalServiceUnavailableMessage =
         "Local service unavailable. Ensure VardyParty Local Service is running on your LAN.";
 
+    /// <summary>Answer to a pick made while the local service is known to be unavailable.</summary>
+    public const string PickRefusedMessage =
+        "Can't search for streams while the local service is unavailable.";
+
+    /// <summary>
+    /// Whether the error line is about the local service being away, so it is taken down as soon as the service
+    /// is found again (Client#294).
+    /// </summary>
+    public static bool ClearsWhenLocalServiceIsBack(string? serviceError) =>
+        serviceError == LocalServiceUnavailableMessage
+        || serviceError?.StartsWith(PickRefusedMessage, StringComparison.Ordinal) == true;
+
     /// <summary>Banner when Use VPN is on but LocalService has no live exit yet (the service itself is fine).</summary>
     public const string VpnNoExitMessage =
         VpnRefusalText.ExitOfflineText;

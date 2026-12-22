@@ -651,6 +651,12 @@ public partial class HomeHostPage : ContentPage
             warning = null;
         }
 
+        if (warning is null && StreamResolutionOutcomeUx.ClearsWhenLocalServiceIsBack(_serviceError))
+        {
+            _serviceError = null;
+            _viewModel.SetServiceError(null);
+        }
+
         if (warning is null && string.IsNullOrWhiteSpace(_lanWarning))
         {
             return;
@@ -681,7 +687,7 @@ public partial class HomeHostPage : ContentPage
         else if (!string.IsNullOrWhiteSpace(_lanWarning))
         {
             _logger.LogInformation("[HomeHost] Refusing stream resolution: local service unavailable ({Warning})", _lanWarning);
-            _serviceError = _lanWarning;
+            _serviceError = $"{StreamResolutionOutcomeUx.PickRefusedMessage} {_lanWarning}";
             PushErrorBanner();
             _sounds.Play(UiSound.Error);
             return;
