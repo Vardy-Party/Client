@@ -79,7 +79,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
                     return null;
                 }
 
-                var relay = _relays is null ? null : MullvadRelayList.Find(_relays, _peerPublicKey, _endpointHost);
+                var relay = _relays is null ? null : WireGuardRelayList.Find(_relays, _peerPublicKey, _endpointHost);
                 return new VpnExitDescription(
                     _deviceName,
                     _endpointHost,
@@ -203,7 +203,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
             response.EnsureSuccessStatusCode();
             await using var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var document = await JsonDocument.ParseAsync(body, cancellationToken: cancellationToken).ConfigureAwait(false);
-            var relays = MullvadRelayList.Parse(document.RootElement);
+            var relays = WireGuardRelayList.Parse(document.RootElement);
             lock (_gate)
             {
                 _relays = relays;

@@ -20,7 +20,7 @@ public sealed record MullvadRelay(string Hostname, string? City, string? Country
 /// PublicKey first (unique per relay), then by the Endpoint address, then by
 /// a relay hostname used as the Endpoint (<c>fr-mrs-wg-001.relays.mullvad.net</c>).
 /// </summary>
-public static class MullvadRelayList
+public static class WireGuardRelayList
 {
     public static IReadOnlyList<MullvadRelay> Parse(JsonElement root)
     {

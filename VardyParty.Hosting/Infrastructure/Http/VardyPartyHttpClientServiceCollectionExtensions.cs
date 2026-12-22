@@ -111,7 +111,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
 
         // BBC scores are public metadata with no streaming-site IP-block reason to need the VPN and no token to carry:
         // through the VPN while a verified exit exists, over the ordinary gateway while there is none (never blocked by
-        // the fail-closed dialer). Client#232; see docs/MULLVAD_VPN_PLAN.md.
+        // the fail-closed dialer). Client#232; see docs/VPN_PLAN.md.
         services.AddHttpClient<IBbcFixturesService, BbcFixturesService>()
             .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, requiresToken: false));
 
