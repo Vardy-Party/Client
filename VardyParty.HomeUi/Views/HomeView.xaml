@@ -69,11 +69,14 @@
 
             <!-- Brand + menu + service/LAN banner share the Auto row. -->
             <VerticalStackLayout Spacing="0">
-                <Grid ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,18">
+                <!-- Logo and title keep their natural width (Auto); the right side takes
+                     what is left (*), so a long VPN chip can never squeeze the title
+                     (Client#216). Within it the chip is the only part that shrinks. -->
+                <Grid ColumnDefinitions="Auto,Auto,*" Margin="0,0,0,18">
                     <views:BrandLogoView x:Name="BrandLogo"
                                          Margin="0,0,14,0"
                                          VerticalOptions="Center" />
-                    <VerticalStackLayout Grid.Column="1" Spacing="2" VerticalOptions="Center">
+                    <VerticalStackLayout Grid.Column="1" Spacing="2" VerticalOptions="Center" Margin="0,0,18,0">
                         <Label Text="Vardy Party"
                                FontSize="{Binding Layout.PageTitleFontSize}"
                                FontAttributes="Bold"
@@ -86,9 +89,10 @@
                                FontSize="{Binding Layout.PageSubtitleFontSize}"
                                TextColor="#8A93A6" />
                     </VerticalStackLayout>
-                    <HorizontalStackLayout Grid.Column="2"
-                                           Spacing="18"
-                                           VerticalOptions="Center">
+                    <Grid Grid.Column="2"
+                          ColumnDefinitions="*,Auto,Auto"
+                          ColumnSpacing="18"
+                          VerticalOptions="Center">
                         <!-- VPN chip (every head: Android/TV, Windows, Linux share
                              this view). Sits left of the clock + menu. Only shown
                              while Use VPN is on (HomeViewModel.ShowVpnIndicator);
@@ -101,14 +105,15 @@
                         <Border x:Name="VpnChip"
                                 VerticalOptions="Center"
                                 Padding="8,2"
-                                HorizontalOptions="Start"
+                                Grid.Column="0"
+                                HorizontalOptions="End"
                                 BackgroundColor="#1C2333"
                                 Stroke="#2B3448"
                                 StrokeThickness="1"
                                 StrokeShape="RoundRectangle 999"
                                 InputTransparent="True"
                                 IsVisible="{Binding ShowVpnIndicator}"
-                                SemanticProperties.Description="{Binding VpnIndicatorText}">
+                                SemanticProperties.Description="{Binding VpnIndicatorLongText}">
                             <Border.Triggers>
                                 <DataTrigger TargetType="Border"
                                              Binding="{Binding VpnIndicatorIsConnected}"
@@ -123,7 +128,9 @@
                                     <Setter Property="Stroke" Value="#FDE68A" />
                                 </DataTrigger>
                             </Border.Triggers>
-                            <HorizontalStackLayout Spacing="6">
+                            <!-- glyph | label (shrinks, one line, tail truncation) | remote-exit
+                                 icon (own column, never truncated) -->
+                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
                                 <Label Text="{Binding VpnIndicatorGlyph}"
                                        FontSize="{Binding Layout.PageSubtitleFontSize}"
                                        FontAttributes="Bold"
@@ -142,7 +149,10 @@
                                         </DataTrigger>
                                     </Label.Triggers>
                                 </Label>
-                                <Label Text="{Binding VpnIndicatorText}"
+                                <Label Grid.Column="1"
+                                       Text="{Binding VpnIndicatorText}"
+                                       MaxLines="1"
+                                       LineBreakMode="TailTruncation"
                                        FontSize="{Binding Layout.PageSubtitleFontSize}"
                                        FontAttributes="Bold"
                                        TextColor="#9CA3AF"
@@ -160,19 +170,30 @@
                                         </DataTrigger>
                                     </Label.Triggers>
                                 </Label>
-                            </HorizontalStackLayout>
+                                <!-- Another device is the exit: this marks it (no device name on the chip). -->
+                                <Label Grid.Column="2"
+                                       Text="↔"
+                                       IsVisible="{Binding VpnIndicatorUsesRemoteExit}"
+                                       FontSize="{Binding Layout.PageSubtitleFontSize}"
+                                       FontAttributes="Bold"
+                                       TextColor="#9CA3AF"
+                                       VerticalOptions="Center"
+                                       AutomationId="VpnChipRemoteExit"
+                                       SemanticProperties.Description="using another device's VPN exit" />
+                            </Grid>
                         </Border>
                         <!-- Android TV only: wall clock in the same h:mm tt form as
                              same-day kick-off chips, so unstarted games are easy to
                              compare. Hidden on phone/desktop via Layout.IsTv. -->
                         <Label x:Name="HomescreenClock"
+                               Grid.Column="1"
                                FontSize="{Binding Layout.PageTitleFontSize}"
                                FontAttributes="Bold"
                                TextColor="#E5E7EB"
                                VerticalOptions="Center"
                                InputTransparent="True"
                                IsVisible="{Binding Layout.IsTv}" />
-                        <Grid VerticalOptions="Center">
+                        <Grid Grid.Column="2" VerticalOptions="Center">
                             <Button x:Name="MenuButton"
                                     Text="Menu"
                                     Clicked="OnMenuClicked"
@@ -203,7 +224,7 @@
                                        VerticalTextAlignment="Center" />
                             </Border>
                         </Grid>
-                    </HorizontalStackLayout>
+                    </Grid>
                 </Grid>
 
                 <views:ErrorBannerView Text="{Binding ErrorMessage}"
