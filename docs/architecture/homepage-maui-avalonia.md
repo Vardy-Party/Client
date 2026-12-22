@@ -529,7 +529,7 @@ shared code:
   playback-visibility signal into `IsPlaybackActive`.
 - **Homepage toast** (`MatchEventToastViewModel` + `MatchEventToastView`):
   a compact banner — league icon + league name, both team badges (monogram
-  fallback), "GOAL — Jablonec 2–1 Rangers", tinted with the two teams'
+  fallback), with "GOAL 34' · Northvale" on the attribution line (the minute, then the team whose score rose; the minute is the chip minute at the poll that first showed the score — detected-at, so it can be up to a poll late; no minute when unknown, and "both teams" without one when both sides moved) above "Northvale 2–1 Eastmere", tinted with the two teams'
   `TeamPalette` colours as the same cheap 2-stop wash the flat cards use.
   Top-right within the safe area on Desktop/TV, bottom-centre on phones.
   Auto-dismisses after ~4s with a short slide/fade; every animation is

@@ -548,8 +548,8 @@ public class MatchEventDetectorTests
     {
         // Arrange
         var sut = new MatchEventDetector();
-        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
-        var next = LiveGame("Jablonec", "Rangers", 1, 0);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 0, 0)]);
+        var next = LiveGame("Northvale", "Eastmere", 1, 0);
         next.Minute = 34;
 
         // Act
@@ -558,8 +558,8 @@ public class MatchEventDetectorTests
         // Assert
         Assert.Equal(GoalSide.Home, goal.ScoringSide);
         Assert.Equal("34'", goal.MinuteLabel);
-        Assert.Equal("GOAL · Jablonec 34'", MatchEventPresenter.AttributionLabel(goal));
-        Assert.Equal("GOAL! Jablonec scored (34') — Jablonec 1–0 Rangers", MatchEventPresenter.Headline(goal));
+        Assert.Equal("GOAL 34' · Northvale", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL! Northvale scored (34') — Northvale 1–0 Eastmere", MatchEventPresenter.Headline(goal));
     }
 
     [Fact]
@@ -567,16 +567,16 @@ public class MatchEventDetectorTests
     {
         // Arrange
         var sut = new MatchEventDetector();
-        sut.Observe([LiveGame("Jablonec", "Rangers", 1, 1)]);
-        var next = LiveGame("Jablonec", "Rangers", 1, 2);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 1, 1)]);
+        var next = LiveGame("Northvale", "Eastmere", 1, 2);
         next.Minute = 4502;
 
         // Act
         var goal = Assert.Single(sut.Observe([next]));
 
         // Assert
-        Assert.Equal("GOAL · Rangers 45+2'", MatchEventPresenter.AttributionLabel(goal));
-        Assert.Equal("GOAL! Rangers scored (45+2') — Jablonec 1–2 Rangers", MatchEventPresenter.Headline(goal));
+        Assert.Equal("GOAL 45+2' · Eastmere", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL! Eastmere scored (45+2') — Northvale 1–2 Eastmere", MatchEventPresenter.Headline(goal));
     }
 
     [Fact]
@@ -584,14 +584,14 @@ public class MatchEventDetectorTests
     {
         // Arrange
         var sut = new MatchEventDetector();
-        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 0, 0)]);
 
         // Act
-        var goal = Assert.Single(sut.Observe([LiveGame("Jablonec", "Rangers", 0, 1)]));
+        var goal = Assert.Single(sut.Observe([LiveGame("Northvale", "Eastmere", 0, 1)]));
 
         // Assert
         Assert.Null(goal.MinuteLabel);
-        Assert.Equal("GOAL · Rangers", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL · Eastmere", MatchEventPresenter.AttributionLabel(goal));
         Assert.DoesNotContain("null", MatchEventPresenter.Headline(goal), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("0'", MatchEventPresenter.Headline(goal), StringComparison.Ordinal);
     }
@@ -601,8 +601,8 @@ public class MatchEventDetectorTests
     {
         // Arrange
         var sut = new MatchEventDetector();
-        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
-        var next = LiveGame("Jablonec", "Rangers", 2, 0);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 0, 0)]);
+        var next = LiveGame("Northvale", "Eastmere", 2, 0);
         next.Minute = 61;
 
         // Act
@@ -610,8 +610,8 @@ public class MatchEventDetectorTests
 
         // Assert
         var goal = Assert.Single(events);
-        Assert.Equal("GOAL · Jablonec 61'", MatchEventPresenter.AttributionLabel(goal));
-        Assert.Equal("GOAL! Jablonec scored (61') — Jablonec 2–0 Rangers", MatchEventPresenter.Headline(goal));
+        Assert.Equal("GOAL 61' · Northvale", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL! Northvale scored (61') — Northvale 2–0 Eastmere", MatchEventPresenter.Headline(goal));
     }
 
     [Fact]
@@ -619,10 +619,10 @@ public class MatchEventDetectorTests
     {
         // Arrange
         var sut = new MatchEventDetector();
-        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 0, 0)]);
 
         // Act
-        var goal = Assert.Single(sut.Observe([LiveGame("Jablonec", "Rangers", 1, 1)]));
+        var goal = Assert.Single(sut.Observe([LiveGame("Northvale", "Eastmere", 1, 1)]));
 
         // Assert
         Assert.Equal("GOAL · both teams", MatchEventPresenter.AttributionLabel(goal));
@@ -634,10 +634,10 @@ public class MatchEventDetectorTests
     {
         // Arrange
         var sut = new MatchEventDetector();
-        sut.Observe([LiveGame("Jablonec", "Rangers", 1, 0)]);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 1, 0)]);
 
         // Act
-        var afterVar = sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
+        var afterVar = sut.Observe([LiveGame("Northvale", "Eastmere", 0, 0)]);
 
         // Assert
         Assert.Empty(afterVar);
@@ -648,15 +648,33 @@ public class MatchEventDetectorTests
     {
         // Arrange
         var sut = new MatchEventDetector();
-        sut.Observe([LiveGame("Jablonec", "Rangers", 1, 0)]);
-        sut.Observe([LiveGame("Jablonec", "Rangers", 0, 0)]);
-        var next = LiveGame("Jablonec", "Rangers", 0, 1);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 1, 0)]);
+        sut.Observe([LiveGame("Northvale", "Eastmere", 0, 0)]);
+        var next = LiveGame("Northvale", "Eastmere", 0, 1);
         next.Minute = 70;
 
         // Act
         var goal = Assert.Single(sut.Observe([next]));
 
         // Assert
-        Assert.Equal("GOAL · Rangers 70'", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL 70' · Eastmere", MatchEventPresenter.AttributionLabel(goal));
     }
-}
+
+    [Fact]
+    public void Observe_TheMinuteIsFixedAtDetection_NotReadAgainWhenTheAlertIsDrawn()
+    {
+        // Arrange
+        var sut = new MatchEventDetector();
+        sut.Observe([LiveGame("Northvale", "Eastmere", 0, 0)]);
+        var scored = LiveGame("Northvale", "Eastmere", 1, 0);
+        scored.Minute = 34;
+        var goal = Assert.Single(sut.Observe([scored]));
+
+        // Act — the same game object moves on before the toast is rendered
+        scored.Minute = 70;
+        scored.StatusText = "70'";
+
+        // Assert
+        Assert.Equal("34'", goal.MinuteLabel);
+        Assert.Equal("GOAL 34' · Northvale", MatchEventPresenter.AttributionLabel(goal));
+    }}

@@ -1,4 +1,7 @@
 using System;
+using System.Linq;
+using AutoFixture;
+using VardyParty.TestSupport;
 using VardyParty.Kernel;
 using VardyParty.Presentation;
 using Xunit;
@@ -7,20 +10,32 @@ namespace VardyParty.Presentation.Tests;
 
 public sealed class MatchEventPresenterTests
 {
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
     [Fact]
     public void Headline_Goal_ShowsScoreline()
     {
+        // Arrange
         var matchEvent = Event(MatchEventKind.Goal, homeScore: 2, awayScore: 1) with { ScoringSide = GoalSide.Home, MinuteLabel = "34'" };
 
-        Assert.Equal("GOAL! Jablonec scored (34') — Jablonec 2–1 Rangers", MatchEventPresenter.Headline(matchEvent));
+        // Act
+        var headline = MatchEventPresenter.Headline(matchEvent);
+
+        // Assert
+        Assert.Equal("GOAL! Northvale scored (34') — Northvale 2–1 Eastmere", headline);
     }
 
     [Fact]
     public void Headline_PenaltyGoal_KeepsRegulationAndAppendsPens()
     {
+        // Arrange
         var matchEvent = PenaltyGoalEvent(regulationHome: 2, regulationAway: 2, penHome: 1, penAway: 1);
 
-        Assert.Equal("PENALTY! Rangers scored — Jablonec 2–2 Rangers (pens 1–1)", MatchEventPresenter.Headline(matchEvent));
+        // Act
+        var headline = MatchEventPresenter.Headline(matchEvent);
+
+        // Assert
+        Assert.Equal("PENALTY! Eastmere scored — Northvale 2–2 Eastmere (pens 1–1)", headline);
     }
 
     [Fact]
@@ -35,7 +50,7 @@ public sealed class MatchEventPresenterTests
     {
         var matchEvent = Event(MatchEventKind.ExtraTime);
 
-        Assert.Equal("EXTRA TIME — Jablonec v Rangers", MatchEventPresenter.Headline(matchEvent));
+        Assert.Equal("EXTRA TIME — Northvale v Eastmere", MatchEventPresenter.Headline(matchEvent));
     }
 
     [Fact]
@@ -43,7 +58,7 @@ public sealed class MatchEventPresenterTests
     {
         var matchEvent = Event(MatchEventKind.Penalties);
 
-        Assert.Equal("PENALTIES — Jablonec v Rangers", MatchEventPresenter.Headline(matchEvent));
+        Assert.Equal("PENALTIES — Northvale v Eastmere", MatchEventPresenter.Headline(matchEvent));
     }
 
     [Fact]
@@ -51,7 +66,7 @@ public sealed class MatchEventPresenterTests
     {
         var matchEvent = Event(MatchEventKind.FullTime, homeScore: 2, awayScore: 1);
 
-        Assert.Equal("FULL TIME — Jablonec 2–1 Rangers", MatchEventPresenter.Headline(matchEvent));
+        Assert.Equal("FULL TIME — Northvale 2–1 Eastmere", MatchEventPresenter.Headline(matchEvent));
     }
 
     [Fact]
@@ -64,7 +79,7 @@ public sealed class MatchEventPresenterTests
             penaltyHome: 5,
             penaltyAway: 4);
 
-        Assert.Equal("FULL TIME — Jablonec 2–2 Rangers (5–4 pens)", MatchEventPresenter.Headline(matchEvent));
+        Assert.Equal("FULL TIME — Northvale 2–2 Eastmere (5–4 pens)", MatchEventPresenter.Headline(matchEvent));
     }
 
     [Theory]
@@ -84,7 +99,7 @@ public sealed class MatchEventPresenterTests
         // badge directly after it, so nothing may precede the home team.
         var fixture = MatchEventPresenter.Fixture(Event(MatchEventKind.Goal, homeScore: 2, awayScore: 1));
 
-        Assert.Equal("Jablonec 2–1 Rangers", fixture);
+        Assert.Equal("Northvale 2–1 Eastmere", fixture);
     }
 
     [Theory]
@@ -92,7 +107,7 @@ public sealed class MatchEventPresenterTests
     [InlineData(MatchEventKind.Penalties)]
     public void Fixture_NonGoal_NamesTheTeamsOnly(MatchEventKind kind)
     {
-        Assert.Equal("Jablonec v Rangers", MatchEventPresenter.Fixture(Event(kind)));
+        Assert.Equal("Northvale v Eastmere", MatchEventPresenter.Fixture(Event(kind)));
     }
 
     [Fact]
@@ -104,7 +119,7 @@ public sealed class MatchEventPresenterTests
     [Fact]
     public void Fixture_UnknownKind_NamesTheTeamsOnly()
     {
-        Assert.Equal("Jablonec v Rangers", MatchEventPresenter.Fixture(Event((MatchEventKind)99)));
+        Assert.Equal("Northvale v Eastmere", MatchEventPresenter.Fixture(Event((MatchEventKind)99)));
     }
 
     [Theory]
@@ -118,7 +133,7 @@ public sealed class MatchEventPresenterTests
         // In-player banners have always shown the score for ET / penalties.
         var line = MatchEventPresenter.Scoreline(Event(kind, homeScore: 1, awayScore: 1));
 
-        Assert.Equal("Jablonec 1–1 Rangers", line);
+        Assert.Equal("Northvale 1–1 Eastmere", line);
     }
 
     [Fact]
@@ -131,13 +146,13 @@ public sealed class MatchEventPresenterTests
             penaltyHome: 4,
             penaltyAway: 3));
 
-        Assert.Equal("Jablonec 1–1 Rangers (4–3 pens)", line);
+        Assert.Equal("Northvale 1–1 Eastmere (4–3 pens)", line);
     }
 
     [Fact]
     public void Headline_UnknownKind_UsesNeutralKind()
     {
-        Assert.Equal("MATCH — Jablonec v Rangers", MatchEventPresenter.Headline(Event((MatchEventKind)99)));
+        Assert.Equal("MATCH — Northvale v Eastmere", MatchEventPresenter.Headline(Event((MatchEventKind)99)));
     }
 
     [Fact]
@@ -164,8 +179,8 @@ public sealed class MatchEventPresenterTests
     {
         var game = new Game
         {
-            Home = "Jablonec",
-            Away = "Rangers",
+            Home = "Northvale",
+            Away = "Eastmere",
             League = league,
             Start = new DateTime(2026, 8, 27, 19, 0, 0, DateTimeKind.Utc),
             HomeScore = homeScore,
@@ -177,23 +192,28 @@ public sealed class MatchEventPresenterTests
         return new MatchEvent(kind, game, homeScore, awayScore);
     }
 
-    private static MatchEvent GoalBy(GoalSide side, string? minute = null, string home = "Jablonec", string away = "Rangers") =>
-        new(
-            MatchEventKind.Goal,
-            new Game { Home = home, Away = away, HomeScore = 1, AwayScore = 0, IsInProgress = true },
-            1,
-            0,
-            side,
-            MinuteLabel: minute);
+    private MatchEvent GoalBy(GoalSide? side, string? minute = null, string home = "Northvale", string away = "Eastmere")
+    {
+        var game = _fixture.Build<Game>()
+            .With(g => g.Home, home)
+            .With(g => g.Away, away)
+            .With(g => g.BBCHome, string.Empty)
+            .With(g => g.BBCAway, string.Empty)
+            .With(g => g.HomeScore, 1)
+            .With(g => g.AwayScore, 0)
+            .Create();
+        return new MatchEvent(MatchEventKind.Goal, game, 1, 0, side, MinuteLabel: minute);
+    }
 
     [Theory]
-    [InlineData(GoalSide.Home, "34'", "GOAL · Jablonec 34'")]
-    [InlineData(GoalSide.Away, "45+2'", "GOAL · Rangers 45+2'")]
-    [InlineData(GoalSide.Home, "90+3'", "GOAL · Jablonec 90+3'")]
-    [InlineData(GoalSide.Away, null, "GOAL · Rangers")]
-    [InlineData(GoalSide.Home, "", "GOAL · Jablonec")]
+    [InlineData(GoalSide.Home, "34'", "GOAL 34' · Northvale")]
+    [InlineData(GoalSide.Away, "45+2'", "GOAL 45+2' · Eastmere")]
+    [InlineData(GoalSide.Home, "90+3'", "GOAL 90+3' · Northvale")]
+    [InlineData(GoalSide.Away, null, "GOAL · Eastmere")]
+    [InlineData(GoalSide.Home, "", "GOAL · Northvale")]
     [InlineData(GoalSide.Both, "60'", "GOAL · both teams")]
-    public void AttributionLabel_Goal_NamesTheScoringSideAndTheMinuteWhenKnown(GoalSide side, string? minute, string expected)
+    [InlineData(null, "60'", "GOAL")]
+    public void AttributionLabel_Goal_NamesTheScoringSideAndTheMinuteWhenKnown(GoalSide? side, string? minute, string expected)
     {
         // Arrange
         var matchEvent = GoalBy(side, minute);
@@ -213,7 +233,27 @@ public sealed class MatchEventPresenterTests
     [InlineData(MatchEventKind.FullTime, "FULL TIME")]
     public void AttributionLabel_OtherEvents_AreJustTheKind(MatchEventKind kind, string expected)
     {
-        Assert.Equal(expected, MatchEventPresenter.AttributionLabel(Event(kind)));
+        // Arrange
+        var matchEvent = Event(kind);
+
+        // Act
+        var label = MatchEventPresenter.AttributionLabel(matchEvent);
+
+        // Assert
+        Assert.Equal(expected, label);
+    }
+
+    [Fact]
+    public void AttributionLabel_ShootoutGoal_IsPenaltyAndNamesTheTeamWithNoMinute()
+    {
+        // Arrange
+        var matchEvent = PenaltyGoalEvent(regulationHome: 2, regulationAway: 2, penHome: 0, penAway: 1);
+
+        // Act
+        var label = MatchEventPresenter.AttributionLabel(matchEvent);
+
+        // Assert
+        Assert.Equal("PENALTY · Eastmere", label);
     }
 
     [Fact]
@@ -226,44 +266,75 @@ public sealed class MatchEventPresenterTests
         var label = MatchEventPresenter.AttributionLabel(matchEvent);
 
         // Assert
-        Assert.Equal("GOAL · Fictional Athletic As… 12'", label);
+        Assert.Equal("GOAL 12' · Fictional Athletic As…", label);
         Assert.Equal(MatchEventPresenter.MaxTeamNameLength, MatchEventPresenter.ScoringTeam(matchEvent)!.Length);
     }
 
     [Fact]
-    public void Headline_AwayGoalWithoutAMinute_NamesTheAwayTeamAndOmitsTheMinuteCleanly()
+    public void ScoringTeam_CutsOnTextElements_NeverSplittingASurrogatePairOrACombiningMark()
     {
-        var headline = MatchEventPresenter.Headline(GoalBy(GoalSide.Away));
+        // Arrange — 30 emoji (surrogate pairs) and 30 "e" + combining acute accents
+        var emoji = string.Concat(Enumerable.Repeat("\U0001F600", 30));
+        var combining = string.Concat(Enumerable.Repeat("e\u0301", 30));
 
-        Assert.Equal("GOAL! Rangers scored — Jablonec 1–0 Rangers", headline);
+        // Act
+        var cutEmoji = MatchEventPresenter.ScoringTeam(GoalBy(GoalSide.Home, home: emoji))!;
+        var cutCombining = MatchEventPresenter.ScoringTeam(GoalBy(GoalSide.Home, home: combining))!;
+
+        // Assert
+        Assert.Equal(string.Concat(Enumerable.Repeat("\U0001F600", MatchEventPresenter.MaxTeamNameLength - 1)) + "…", cutEmoji);
+        Assert.Equal(string.Concat(Enumerable.Repeat("e\u0301", MatchEventPresenter.MaxTeamNameLength - 1)) + "…", cutCombining);
     }
 
     [Theory]
-    [InlineData(34, null, "34'")]
-    [InlineData(4502, null, "45+2'")]
-    [InlineData(9003, null, "90+3'")]
-    [InlineData(4500, null, "45'")]
-    [InlineData(null, "34'", "34'")]
-    [InlineData(null, "45+2'", "45+2'")]
-    [InlineData(null, "90+3", "90+3'")]
-    [InlineData(0, null, null)]
-    [InlineData(null, null, null)]
-    [InlineData(null, "HT", null)]
-    [InlineData(null, "Live", null)]
-    [InlineData(null, "0'", null)]
-    [InlineData(-3, "FT", null)]
-    public void GoalMinute_IsTheChipMinute_OrNullWhenUnknown(int? minute, string? status, string? expected)
+    [InlineData(GoalSide.Home, "   ", "GOAL 34' · Home")]
+    [InlineData(GoalSide.Away, "", "GOAL 34' · Away")]
+    public void AttributionLabel_ABlankTeamName_FallsBackWithoutADoubleSpace(GoalSide side, string blankName, string expected)
     {
         // Arrange
-        var game = new Game { Minute = minute, StatusText = status ?? string.Empty };
+        var matchEvent = GoalBy(side, "34'", home: blankName, away: blankName);
 
         // Act
-        var label = MatchEventPresenter.GoalMinute(game);
+        var label = MatchEventPresenter.AttributionLabel(matchEvent);
 
         // Assert
         Assert.Equal(expected, label);
+        Assert.DoesNotContain("  ", label, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(GoalSide.Home, "34'", "GOAL! Northvale scored (34') — Northvale 1–0 Eastmere")]
+    [InlineData(GoalSide.Away, null, "GOAL! Eastmere scored — Northvale 1–0 Eastmere")]
+    [InlineData(GoalSide.Both, "60'", "GOAL! Both teams scored — Northvale 1–0 Eastmere")]
+    [InlineData(null, "60'", "GOAL — Northvale 1–0 Eastmere")]
+    public void Headline_Goal_AgreesWithTheAttributionLabelAboutTeamAndMinute(GoalSide? side, string? minute, string expected)
+    {
+        // Arrange
+        var matchEvent = GoalBy(side, minute);
+
+        // Act
+        var headline = MatchEventPresenter.Headline(matchEvent);
+
+        // Assert — both teams / unknown side carry no minute in the headline, as in the label
+        Assert.Equal(expected, headline);
+    }
+
+    [Fact]
+    public void BannerPrefix_Goal_DropsTheLeagueSoTheMinuteIsNeverTheCutPart_OtherEventsKeepIt()
+    {
+        // Arrange
+        var goal = GoalBy(GoalSide.Home, "34'");
+        goal.Game.League = "Cup Alpha";
+        var extraTime = Event(MatchEventKind.ExtraTime);
+
+        // Act
+        var goalPrefix = MatchEventPresenter.BannerPrefix(goal);
+        var extraTimePrefix = MatchEventPresenter.BannerPrefix(extraTime);
+
+        // Assert
+        Assert.Equal("GOAL 34' · Northvale", goalPrefix);
+        Assert.Equal("EXTRA TIME · Cup Alpha", extraTimePrefix);
+    }
     private static MatchEvent PenaltyGoalEvent(
         int regulationHome,
         int regulationAway,
@@ -272,8 +343,8 @@ public sealed class MatchEventPresenterTests
     {
         var game = new Game
         {
-            Home = "Jablonec",
-            Away = "Rangers",
+            Home = "Northvale",
+            Away = "Eastmere",
             League = "Cup Alpha",
             Start = new DateTime(2026, 8, 27, 19, 0, 0, DateTimeKind.Utc),
             HomeScore = regulationHome,

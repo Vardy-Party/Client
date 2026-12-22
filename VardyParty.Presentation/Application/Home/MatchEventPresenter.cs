@@ -16,84 +16,91 @@ public static class MatchEventPresenter
     /// </summary>
     public static string Headline(MatchEvent matchEvent) =>
         matchEvent.Kind == MatchEventKind.Goal
-            ? $"{Kind(matchEvent)}! {ScoredBy(matchEvent)} — {Fixture(matchEvent)}"
+            ? GoalHeadline(matchEvent)
             : $"{Kind(matchEvent)} — {Fixture(matchEvent)}";
 
-    /// <summary>The longest team name shown in a goal line; longer names end in an ellipsis.</summary>
+    private static string GoalHeadline(MatchEvent matchEvent)
+    {
+        var scoredBy = ScoredBy(matchEvent);
+        return scoredBy.Length == 0
+            ? $"{Kind(matchEvent)} — {Fixture(matchEvent)}"
+            : $"{Kind(matchEvent)}! {scoredBy} — {Fixture(matchEvent)}";
+    }
+
+    /// <summary>The longest team name shown in a goal line, counted in text elements; longer names end in an ellipsis.</summary>
     public const int MaxTeamNameLength = 22;
 
     /// <summary>
-    /// The goal toast's attribution: "GOAL · Home United 34'" (the side whose score rose, then the minute
-    /// when known); "GOAL · both teams" when both scores moved in one update; just the kind for any other
-    /// event. The same text on every head.
+    /// The goal attribution, the same text on every head: "GOAL 34' · Home United" (the minute at detection, then the side
+    /// whose score rose, so that an end-ellipsis on a narrow banner cuts the team name's tail and never the minute),
+    /// "GOAL · Home United" when the minute is unknown, "GOAL · both teams" when both scores moved in one update (no minute:
+    /// a missed update makes it unreliable), and just "GOAL" when the side is not known. Any other event is just its kind.
     /// </summary>
-    public static string AttributionLabel(MatchEvent matchEvent) =>
-        matchEvent.Kind == MatchEventKind.Goal
-            ? $"{Kind(matchEvent)} · {GoalDetail(matchEvent)}"
-            : Kind(matchEvent);
-
-    /// <summary>"Home United 34'", "Home United" when the minute is unknown, "both teams" when both moved.</summary>
-    public static string GoalDetail(MatchEvent matchEvent)
+    public static string AttributionLabel(MatchEvent matchEvent)
     {
+        var kind = Kind(matchEvent);
+        if (matchEvent.Kind != MatchEventKind.Goal)
+            return kind;
+
+        if (matchEvent.ScoringSide == GoalSide.Both)
+            return $"{kind} · both teams";
+
         var team = ScoringTeam(matchEvent);
         if (team is null)
-            return "both teams";
+            return kind;
 
-        return string.IsNullOrEmpty(matchEvent.MinuteLabel) ? team : $"{team} {matchEvent.MinuteLabel}";
+        return string.IsNullOrEmpty(matchEvent.MinuteLabel)
+            ? $"{kind} · {team}"
+            : $"{kind} {matchEvent.MinuteLabel} · {team}";
     }
+    /// <summary>
+    /// The text in front of the fixture on the in-player banners. A goal is its attribution alone: the league is dropped
+    /// so that the minute and the team (the tail of the line, which is what an ellipsis cuts) are never the part that is
+    /// lost; every other event keeps "KIND · league".
+    /// </summary>
+    public static string BannerPrefix(MatchEvent matchEvent) =>
+        matchEvent.Kind == MatchEventKind.Goal
+            ? AttributionLabel(matchEvent)
+            : $"{Kind(matchEvent)} · {matchEvent.Game.DisplayLeague}";
 
-    /// <summary>"Home United scored (34')" / "Home United scored" / "both teams scored".</summary>
+    /// <summary>"Home United scored (34')", "Home United scored", "Both teams scored", or no text when the side is unknown.</summary>
     private static string ScoredBy(MatchEvent matchEvent)
     {
-        var team = ScoringTeam(matchEvent) ?? "Both teams";
+        if (matchEvent.ScoringSide == GoalSide.Both)
+            return "Both teams scored";
+
+        var team = ScoringTeam(matchEvent);
+        if (team is null)
+            return string.Empty;
+
         var minute = string.IsNullOrEmpty(matchEvent.MinuteLabel) ? "" : $" ({matchEvent.MinuteLabel})";
         return $"{team} scored{minute}";
     }
 
     /// <summary>
     /// The team whose score rose (home or away, by which score increased), ellipsized to
-    /// <see cref="MaxTeamNameLength"/>; null when both moved in one update or the side is unknown.
+    /// <see cref="MaxTeamNameLength"/> text elements; "Home" / "Away" when the name is blank; null when both moved in
+    /// one update or the side is unknown.
     /// </summary>
     public static string? ScoringTeam(MatchEvent matchEvent) => matchEvent.ScoringSide switch
     {
-        GoalSide.Home => Ellipsize(matchEvent.Game.DisplayHome),
-        GoalSide.Away => Ellipsize(matchEvent.Game.DisplayAway),
+        GoalSide.Home => Ellipsize(matchEvent.Game.DisplayHome, "Home"),
+        GoalSide.Away => Ellipsize(matchEvent.Game.DisplayAway, "Away"),
         _ => null,
     };
 
-    /// <summary>
-    /// The match minute of a goal as the chip shows it: "34'", "45+2'"; null when the game carries no minute
-    /// (never "0'" or "null"). Reads <see cref="Game.Minute"/> (4502 = 45+2) then a "34'" / "90+3'" status text.
-    /// </summary>
-    public static string? GoalMinute(Game game)
+    private static string Ellipsize(string? name, string blankFallback)
     {
-        if (game.Minute is { } minute and > 0)
-        {
-            if (minute >= 1000)
-            {
-                var extra = minute % 100;
-                return extra > 0 ? $"{minute / 100}+{extra}'" : $"{minute / 100}'";
-            }
+        var trimmed = (name ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return blankFallback;
 
-            return $"{minute}'";
-        }
-
-        var match = System.Text.RegularExpressions.Regex.Match(
-            game.StatusText ?? string.Empty, @"^\s*(?<base>[1-9]\d{0,2})(?:\s*\+\s*(?<extra>[1-9]\d?))?\s*'?\s*$");
-        if (!match.Success)
-            return null;
-
-        return match.Groups["extra"].Success
-            ? $"{match.Groups["base"].Value}+{match.Groups["extra"].Value}'"
-            : $"{match.Groups["base"].Value}'";
+        // Cut on text elements, not UTF-16 units, so a surrogate pair or a letter with its combining marks is never split.
+        var info = new System.Globalization.StringInfo(trimmed);
+        return info.LengthInTextElements <= MaxTeamNameLength
+            ? trimmed
+            : info.SubstringByTextElements(0, MaxTeamNameLength - 1).TrimEnd() + "…";
     }
-
-    private static string Ellipsize(string name)
-    {
-        var trimmed = name.Trim();
-        return trimmed.Length <= MaxTeamNameLength ? trimmed : trimmed[..(MaxTeamNameLength - 1)].TrimEnd() + "…";
-    }
-
     /// <summary>
     /// "GOAL" / "PENALTY" / "EXTRA TIME" / "PENALTIES" / "FULL TIME"; a neutral
     /// "MATCH" for any kind added later, so a new event can never masquerade as

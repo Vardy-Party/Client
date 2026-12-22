@@ -134,6 +134,32 @@ public class Game
         }
     }
 
+    /// <summary>
+    /// The match minute as the chip writes it: "34'", "45+2'"; null when the game carries none (never "0'").
+    /// Reads <see cref="Minute"/> first, then the minute in <see cref="StatusText"/>; shares the stoppage-time
+    /// encoding (4502 = 45+2) with <see cref="LiveMinuteForOrdering"/> and <see cref="FormatMinute"/>.
+    /// </summary>
+    public string? MinuteLabel
+    {
+        get
+        {
+            var minute = Minute ?? MinuteFromStatus;
+            return minute is > 0 ? FormatMinute(minute.Value) : null;
+        }
+    }
+
+    /// <summary>"34'" or, for the stoppage-time encoding (>= 1000, 4502), "45+2'" ("45'" when the extra is 0).</summary>
+    public static string FormatMinute(int minute)
+    {
+        if (minute >= 1000)
+        {
+            var extra = minute % 100;
+            return extra > 0 ? $"{minute / 100}+{extra}'" : $"{minute / 100}'";
+        }
+
+        return $"{minute}'";
+    }
+
     public double LiveMinuteForOrdering
     {
         get

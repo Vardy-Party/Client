@@ -29,7 +29,8 @@ public enum GoalSide
 }
 
 /// <summary>
-/// One detected match event with its scoring context. <see cref="HomeScore"/>
+/// One detected match event with its scoring context. <see cref="MinuteLabel"/> is the chip minute at
+/// detection (the poll that first showed the score), null when unknown. <see cref="HomeScore"/>
 /// and <see cref="AwayScore"/> are the NEW (post-event) scores — regulation
 /// for open-play goals, penalty-shoot-out totals for pen goals.
 /// </summary>
@@ -100,9 +101,10 @@ public sealed class MatchEventDetector
                     var side = homeScored && awayScored
                         ? GoalSide.Both
                         : homeScored ? GoalSide.Home : GoalSide.Away;
-                    // The minute is read now, when the goal is seen, not when the toast is drawn.
+                    // The minute is the chip minute of the poll that first showed the score (it can be a poll
+                    // late), read now, when the goal is detected, not when the toast is drawn.
                     events.Add(new MatchEvent(MatchEventKind.Goal, game, home, away, side,
-                        MinuteLabel: MatchEventPresenter.GoalMinute(game)));
+                        MinuteLabel: game.MinuteLabel));
                 }
 
                 // Pen shoot-out goals: BBC often leaves IsFinished/FT on while
