@@ -13,7 +13,7 @@ public enum StreamDeferReason
     /// <summary>Not deferred.</summary>
     None,
 
-    /// <summary>The local service did not answer (unreachable, timed out, failed itself).</summary>
+    /// <summary>The local service did not answer (unreachable, timed out, failed itself). Retryable: asking again can succeed.</summary>
     LocalService,
 
     /// <summary>
@@ -31,7 +31,15 @@ public enum StreamDeferReason
     /// The service is fine and so is the stream: nothing is known about the row. Never a
     /// verdict, never counted as tested, never reported or dropped; the walk stops at the first.
     /// </summary>
-    VpnRefused
+    VpnRefused,
+
+    /// <summary>
+    /// The local service answered and said no, and asking again cannot change it: the v2 plugin is
+    /// not registered / disabled, or the Client is not authorised. Never a verdict on the stream.
+    /// Unlike <see cref="LocalService"/> (restarting, timed out, 5xx) it is not retryable, which is
+    /// what lets the live asks stop instead of polling to the end of the match.
+    /// </summary>
+    LocalServiceRefused,
 }
 
 /// <summary>
@@ -192,6 +200,50 @@ public static class CdnReachabilityPolicy
 
     /// <summary>True when the text names a DNS failure (kept dead).</summary>
     public static bool MentionsHostNotResolved(string? text) => ContainsAny(text, DnsMarkers);
+
+    /// <summary>
+    /// Key under which the connect layer records, in <see cref="Exception.Data"/>, the node address it was connecting to when
+    /// the attempt failed (Client#217): a connect that waits ~10 s and is cancelled names only the host, and an IP block by one
+    /// CDN node is only recognisable with the address in the log.
+    /// </summary>
+    public const string ConnectAddressDataKey = "VardyParty.ConnectAddress";
+
+    /// <summary>
+    /// The node addresses recorded by the connect layer anywhere in the exception chain, distinct, in the order met, joined by
+    /// ", " (at most <see cref="MaxLoggedConnectAddresses"/>), or null. A dual-stack failure holds one branch per family and the
+    /// branch that failed first is not necessarily the blocking node, so all of them are named.
+    /// </summary>
+    public static string? ConnectAddressOf(Exception? exception)
+    {
+        var found = new List<string>();
+        CollectConnectAddresses(exception, found, 0);
+        return found.Count == 0 ? null : string.Join(", ", found);
+    }
+
+    /// <summary>How many distinct node addresses one log line names.</summary>
+    public const int MaxLoggedConnectAddresses = 4;
+
+    private static void CollectConnectAddresses(Exception? exception, List<string> found, int depth)
+    {
+        for (var e = exception; e != null && depth < 16; e = e.InnerException, depth++)
+        {
+            if (e.Data.Contains(ConnectAddressDataKey)
+                && e.Data[ConnectAddressDataKey] is string address
+                && found.Count < MaxLoggedConnectAddresses
+                && !found.Contains(address))
+            {
+                found.Add(address);
+            }
+
+            if (e is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                {
+                    CollectConnectAddresses(inner, found, depth + 1);
+                }
+            }
+        }
+    }
 
     /// <summary>True when the text names a connect, reset, timeout or TLS failure (and not DNS).</summary>
     public static bool MentionsConnectFailure(string? text) =>
