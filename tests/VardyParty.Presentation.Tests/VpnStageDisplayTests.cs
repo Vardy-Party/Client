@@ -18,12 +18,11 @@ public sealed class VpnStageDisplayTests
 {
     private static readonly string[] LocalSequence =
     [
-        "VPN not connected · loading WireGuard config",
-        "VPN not connected · bringing the tunnel up",
-        "VPN not connected · handshake initiated",
-        "VPN not connected · handshake complete",
-        "VPN not connected · verifying traffic",
-        "VPN connected",
+        "VPN setting up",
+        "VPN connecting",
+        "VPN handshake", // handshake initiated and complete share one chip text
+        "VPN verifying",
+        "VPN on",
     ];
 
     private static List<string> Walk(VpnStageDisplay display, FakeTimeProvider time, VpnConnectionState state, VpnPhaseStatus phase, int steps)
@@ -80,7 +79,7 @@ public sealed class VpnStageDisplayTests
 
     [Fact]
     [Trait("Protocol", "CLI-ST-03")]
-    public void RemoteExit_StagesAreShownInOrderAndNamedByTheExitDevice()
+    public void RemoteExit_StagesAreShownInOrder_WithTheRemoteExitIconAndNoDeviceName()
     {
         // Arrange — Windows plays through the TV's exit; the TV reports handshake complete.
         var time = new FakeTimeProvider();
@@ -93,13 +92,11 @@ public sealed class VpnStageDisplayTests
 
         // Assert
         Assert.Equal(
-            [
-                "VPN not connected · Good Eel exit: loading WireGuard config",
-                "VPN not connected · Good Eel exit: bringing the tunnel up",
-                "VPN not connected · Good Eel exit: handshake initiated",
-                "VPN not connected · Good Eel exit: handshake complete",
-            ],
+            ["VPN setting up", "VPN connecting", "VPN handshake"],
             seen);
+        Assert.All(seen, t => Assert.DoesNotContain("Good Eel", t, StringComparison.Ordinal));
+        Assert.True(display.Update(VpnConnectionState.Reconnecting,
+            new VpnPhaseStatus(VpnPhase.HandshakeComplete, ExitDevice: "Good Eel")).UsesRemoteExit);
     }
 
     [Fact]
@@ -115,8 +112,8 @@ public sealed class VpnStageDisplayTests
             new VpnPhaseStatus(VpnPhase.Connected, ExitDevice: "Good Eel"), 10);
 
         // Assert
-        Assert.DoesNotContain(seen, t => t == "VPN connected");
-        Assert.Equal("VPN not connected · Good Eel exit: verifying traffic", seen[^1]);
+        Assert.DoesNotContain(seen, t => t == "VPN on");
+        Assert.Equal("VPN verifying", seen[^1]);
     }
 
     [Fact]
@@ -133,7 +130,8 @@ public sealed class VpnStageDisplayTests
             new VpnPhaseStatus(VpnPhase.Failed, VpnPhase.HandshakeInitiated, "no handshake response"));
 
         // Assert
-        Assert.Equal("VPN not connected · failed at handshake initiated: no handshake response", chip.Text);
+        Assert.Equal("VPN failed", chip.Text);
+        Assert.Equal("VPN not connected · failed at handshake initiated: no handshake response", chip.LongText);
         Assert.False(chip.IsConnected);
     }
 
@@ -150,7 +148,8 @@ public sealed class VpnStageDisplayTests
         var chip = display.Update(VpnConnectionState.Reconnecting, new VpnPhaseStatus(VpnPhase.BringingTunnelUp));
 
         // Assert
-        Assert.Equal("VPN not connected · bringing the tunnel up", chip.Text);
+        Assert.Equal("VPN connecting", chip.Text);
+        Assert.Equal("VPN not connected · bringing the tunnel up", chip.LongText);
     }
 
     [Fact]
@@ -184,5 +183,32 @@ public sealed class VpnStageDisplayTests
 
         // Assert
         Assert.All(seen, t => Assert.DoesNotContain("mullvad", t, StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void SharedStageTexts_StillStepThroughEveryPhase_OnlyTheTextRepeats()
+    {
+        // Arrange — handshake initiated and handshake complete draw the same chip text.
+        var time = new FakeTimeProvider();
+        var display = new VpnStageDisplay(time);
+        display.Update(VpnConnectionState.Off, new VpnPhaseStatus(VpnPhase.Off));
+        var phases = new List<VpnPhase>();
+
+        // Act
+        for (var i = 0; i < 8; i++)
+        {
+            display.Update(VpnConnectionState.Connected, new VpnPhaseStatus(VpnPhase.Connected));
+            if (phases.Count == 0 || phases[^1] != display.Shown.Phase)
+            {
+                phases.Add(display.Shown.Phase);
+            }
+
+            time.Advance(VpnStageDisplay.MinimumDwell);
+        }
+
+        // Assert
+        Assert.Equal(
+            [VpnPhase.LoadingConfig, VpnPhase.BringingTunnelUp, VpnPhase.HandshakeInitiated, VpnPhase.HandshakeComplete, VpnPhase.VerifyingTraffic, VpnPhase.Connected],
+            phases);
     }
 }
