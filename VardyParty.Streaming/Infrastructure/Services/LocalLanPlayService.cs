@@ -843,6 +843,7 @@ public class LocalLanPlayService(
             var response = await httpClient.GetAsync(healthUrl, cts.Token);
             if (!response.IsSuccessStatusCode)
             {
+                ForgetBrowserReady(baseUrl);
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                 {
                     logger.LogWarning("[LocalLanPlay] Health check rejected with 401 Unauthorized reading capabilities from {Url}", healthUrl);
@@ -858,10 +859,13 @@ public class LocalLanPlayService(
                 ? await response.Content.ReadAsStringAsync(cts.Token)
                 : string.Empty;
             if (string.IsNullOrWhiteSpace(json))
+            {
+                ForgetBrowserReady(baseUrl);
                 return [];
+            }
 
             using var doc = JsonDocument.Parse(json);
-            ApplyHealthPayload(doc.RootElement);
+            ApplyHealthPayload(baseUrl, doc.RootElement);
             return _cachedCapabilities;
         }
         catch (Exception ex) when (IsCallerCancellation(ex, cancellationToken))
@@ -870,16 +874,42 @@ public class LocalLanPlayService(
         }
         catch (Exception ex)
         {
+            ForgetBrowserReady(baseUrl);
             logger.LogDebug(ex, "[LocalLanPlay] Failed to read capabilities from {Url}", healthUrl);
             return [];
         }
     }
 
-    private void ApplyHealthPayload(JsonElement root)
+    private void ApplyHealthPayload(string baseUrl, JsonElement root)
     {
         _cachedCapabilities = ParseCapabilities(root);
         _cachedServiceVersion = ParseServiceVersion(root) ?? _cachedServiceVersion;
+        // Additive field: an older service omits it, which reads as "no opinion" (null), never as not ready.
+        if (root.TryGetProperty("browserReady", out var ready)
+            && ready.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            _browserReady[EndpointKey(baseUrl)] = ready.ValueKind == JsonValueKind.True;
+        }
+        else
+        {
+            ForgetBrowserReady(baseUrl);
+        }
     }
+
+    /// <summary>
+    /// <c>browserReady</c> from the last <c>/health</c> of <paramref name="baseUrl"/>: false while that service is
+    /// still installing its browser; null when it does not say (older builds), has not been asked, or its last
+    /// health call failed. Kept per endpoint so one service never gates another, and never held past a failure.
+    /// </summary>
+    internal bool? BrowserReadyFor(string baseUrl) =>
+        _browserReady.TryGetValue(EndpointKey(baseUrl), out var ready) ? ready : null;
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _browserReady =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static string EndpointKey(string baseUrl) => baseUrl.TrimEnd('/');
+
+    private void ForgetBrowserReady(string baseUrl) => _browserReady.TryRemove(EndpointKey(baseUrl), out _);
 
     private static string[] ParseCapabilities(JsonElement root)
     {
@@ -935,6 +965,7 @@ public class LocalLanPlayService(
             var isOk = response.IsSuccessStatusCode;
             if (!isOk)
             {
+                ForgetBrowserReady(baseUrl);
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                 {
                     logger.LogWarning(
@@ -963,8 +994,12 @@ public class LocalLanPlayService(
                 if (!string.IsNullOrWhiteSpace(json))
                 {
                     using var doc = JsonDocument.Parse(json);
-                    ApplyHealthPayload(doc.RootElement);
+                    ApplyHealthPayload(baseUrl, doc.RootElement);
                     _capabilitiesCachedAt = DateTimeOffset.UtcNow;
+                }
+                else
+                {
+                    ForgetBrowserReady(baseUrl);
                 }
             }
 
@@ -976,6 +1011,7 @@ public class LocalLanPlayService(
         }
         catch (Exception ex)
         {
+            ForgetBrowserReady(baseUrl);
             LastHealthStatus = null;
             logger.LogInformation(ex, "[LocalLanPlay] Health check request failed for {Url}. " +
                 "Unable to connect to discovered local service endpoint.",
@@ -1404,6 +1440,14 @@ public class LocalLanPlayService(
                         path, streamUrl, vpnRefusal);
                     harvest.Fail(LocalServicePlayFailure.VpnRefusedFailure(vpnRefusalInfo));
                 }
+                else if (LocalServicePlayFailure.TryDescribeNotReady(
+                             (int)response.StatusCode, body, RetryAfterOf(response), out var notReadyWait))
+                {
+                    logger.LogInformation(
+                        "[LocalLanPlay] POST {Path} returned 503 not ready for {StreamUrl}; retry after {Seconds}s. Deferred, not dead",
+                        path, streamUrl, notReadyWait.TotalSeconds);
+                    harvest.Fail(NotReadyException(notReadyWait));
+                }
                 else
                 {
                     logger.LogWarning(
@@ -1566,6 +1610,17 @@ public class LocalLanPlayService(
         !string.IsNullOrEmpty(body)
         && body.Contains("scrape disabled", StringComparison.OrdinalIgnoreCase);
 
+    private static TimeSpan? RetryAfterOf(HttpResponseMessage response) =>
+        response.Headers.RetryAfter is { } header
+            ? header.Delta ?? (header.Date is { } date ? date - DateTimeOffset.UtcNow : null)
+            : null;
+
+    private static LocalServiceUnavailableException NotReadyException(TimeSpan wait) =>
+        new(LocalServiceUnavailableReason.NotReady, "Local service is starting (its browser is still installing)")
+        {
+            RetryAfter = wait,
+        };
+
     private static LocalServiceUnavailableException V2DisabledException() =>
         new(LocalServiceUnavailableReason.V2Disabled, "V2/MP scrape disabled on the local service");
 
@@ -1607,6 +1662,18 @@ public class LocalLanPlayService(
         if (!string.IsNullOrWhiteSpace(playerStreamName))
         {
             url += $"?stream={Uri.EscapeDataString(playerStreamName.Trim())}";
+        }
+
+        // /health said the browser is still installing: do not send a scrape that can only be refused.
+        // Look again first (it may be ready now); older services never say, so this never fires for them.
+        if (BrowserReadyFor(baseUrl) == false)
+        {
+            await CheckHealthAsync(baseUrl, cancellationToken).ConfigureAwait(false);
+            if (BrowserReadyFor(baseUrl) == false)
+            {
+                logger.LogInformation("[LocalLanPlay] /health says the browser is not ready; not asking /play for {StreamUrl} yet", streamUrl);
+                throw NotReadyException(LocalServicePlayFailure.DefaultNotReadyWait);
+            }
         }
 
         try
@@ -1655,6 +1722,16 @@ public class LocalLanPlayService(
                         "[LocalLanPlay] GET /play refused for {StreamUrl}: LocalService says \"{Refusal}\" (this Client wants VPN). Deferred, not dead",
                         streamUrl, vpnRefusal);
                     throw LocalServicePlayFailure.VpnRefusedFailure(vpnRefusalInfo);
+                }
+                else if (LocalServicePlayFailure.TryDescribeNotReady(
+                             (int)response.StatusCode, json, RetryAfterOf(response), out var notReadyWait))
+                {
+                    // The service is starting (its browser is still installing). Not a verdict on the stream:
+                    // defer it, and ask again after the delay the service named.
+                    logger.LogInformation(
+                        "[LocalLanPlay] GET /play returned 503 not ready for {StreamUrl}; retry after {Seconds}s. Deferred, not dead",
+                        streamUrl, notReadyWait.TotalSeconds);
+                    throw NotReadyException(notReadyWait);
                 }
                 else if (LocalServicePlayFailure.TryDescribeCdnUnreachable((int)response.StatusCode, json, out var cdnReason))
                 {
@@ -2029,7 +2106,7 @@ public class LocalLanPlayService(
         // reply or a second LAN host that was not chosen never reaches here, so it cannot flip the
         // identity and retire a good harvest. The instance is recorded for the URL just chosen.
         NoteServiceInstance(instanceId);
-        ApplyHealthPayload(root);
+        ApplyHealthPayload(discoveredUrl, root);
         _capabilitiesCachedAt = DateTimeOffset.UtcNow;
         logger.LogInformation("[LocalLanPlay] Successfully discovered local service endpoint: {Endpoint}", discoveredUrl);
         return discoveredUrl;
