@@ -296,6 +296,7 @@ public sealed class VpnProfileSwitchTests
         var exit = _fixture.GetMock<IVpnExitHost>();
         exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnExitBinding(Host, Port, Pin));
+        exit.Setup(e => e.SelectHost(It.IsAny<string>())).Returns(Host);
         var carrier = _fixture.GetMock<IVpnCarrierHost>();
         carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
