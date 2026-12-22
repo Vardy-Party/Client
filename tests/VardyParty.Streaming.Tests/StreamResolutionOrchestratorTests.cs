@@ -2461,8 +2461,7 @@ public class StreamResolutionOrchestratorTests
 
         // Act
         var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object, safety.Token)
-            .WaitAsync(TimeSpan.FromSeconds(10))
-            .ConfigureAwait(false);
+            .WaitAsync(TimeSpan.FromSeconds(10));
 
         // Assert — a refusal ends with a small bounded number of asks and LocalServiceUnavailable;
         // a retryable answer keeps asking (the safety token is what ends it).
