@@ -22,7 +22,7 @@ namespace VardyParty.Hosting;
 /// <c>requiresToken: false</c> (BBC fixtures only, Client#232): there is no token to wait for, so every
 /// request goes through the VPN while the route is verified up and direct otherwise, never fail-closed.
 /// Stream, candidate, playback, probe and LocalService traffic does not use this policy and stays
-/// fail-closed. Owner decision, 10 Dec 2026; see docs/MULLVAD_VPN_PLAN.md.
+/// fail-closed. Owner decision, 10 Dec 2026; see docs/VPN_PLAN.md.
 /// </summary>
 public sealed class FirstPartyApiRoutingHandler : HttpMessageHandler
 {
