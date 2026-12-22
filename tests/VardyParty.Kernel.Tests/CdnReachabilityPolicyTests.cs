@@ -279,4 +279,5 @@ public class CdnReachabilityPolicyTests
         // Assert
         Assert.Equal(CdnReachabilityPolicy.MaxLoggedConnectAddresses, named!.Split(", ").Length);
         Assert.Equal("192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4", named);
-    }}
+    }
+}
