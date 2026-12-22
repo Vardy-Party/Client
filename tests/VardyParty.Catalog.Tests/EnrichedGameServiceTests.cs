@@ -201,7 +201,11 @@ public class EnrichedGameServiceTests
         {
             // Act: let at least two API polls complete while BBC is in flight.
             svc.StartBackgroundPolling();
-            await Task.Delay(2500);
+            // Wait for the second API poll itself, not for elapsed time: a loaded runner can run fewer polls in a fixed delay.
+            for (var i = 0; i < 300 && System.Linq.Enumerable.Count(api.Invocations, inv => inv.Method.Name == nameof(IGamesCatalogApi.GetAllGamesAsync)) < 2; i++)
+            {
+                await Task.Delay(100);
+            }
 
             // Assert: every API publish was held; releasing BBC publishes one
             // enriched board.

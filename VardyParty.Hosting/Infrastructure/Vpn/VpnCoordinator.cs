@@ -2372,6 +2372,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             return;
         }
 
+        // A diagnostics result the viewer is meant to read (SetDiagnosticResult) is held against polls; a poll that
+        // starts another run now would end it and re-arm the hold from its own result. Asking again (Run diagnostics)
+        // clears the hold first, so it is never blocked here (Client#255 item 1).
+        if (DiagnosticHoldActive(Status))
+        {
+            return;
+        }
+
         if (Interlocked.CompareExchange(ref _selfTestInFlight, 1, 0) != 0)
         {
             return;
