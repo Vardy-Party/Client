@@ -236,6 +236,10 @@ public class LocalLanPlayService(
 
     public void InvalidateHealthCache() => InvalidateDiscoveryCache();
 
+    public void ReportTransportFailure(string baseUrl, Exception? exception) => RecordConnectionFailure(baseUrl, exception);
+
+    public void ReportServiceResponded() => RecordServiceResponded();
+
     public Task<string?> RediscoverAsync(CancellationToken cancellationToken = default)
     {
         // Drop the learned endpoint (and its last-good fallback) so a stale address is never reused.
