@@ -100,6 +100,23 @@ then:
   **F11**). **Escape** closes menus, then leaves fullscreen, then closes
   playback.
 
+## Only one Client at a time
+
+Vardy Party keeps one set of settings and sign-in files per user account
+(`~/.config/VardyParty`). If you start it while it is already running, the second
+start prints a message on the terminal and exits (exit code 3) instead of
+overwriting the first one's settings. Switch to the running window, or close it
+first. To run a second, separate copy for testing, give it its own config home
+(you sign in again there):
+
+```bash
+XDG_CONFIG_HOME=/tmp/vardyparty-second vardyparty      # snap
+XDG_CONFIG_HOME=/tmp/vardyparty-second ./VardyPartyLinux   # self-built publish
+```
+
+Starting it from a desktop launcher shows no window for the refused start; the
+message only appears on a terminal.
+
 ## Audio
 
 The client asks LibVLC for PulseAudio output (PipeWire's Pulse layer works).
@@ -148,5 +165,6 @@ the new service on first contact.
 | `GLIBC_… not found` when starting | Your distro is older than Ubuntu 24.04's glibc. Use a newer distro. |
 | App starts but text is missing or boxes | Install fonts (`fonts-dejavu-core` on Ubuntu/Debian) and `fontconfig`. |
 | No sound | See [Audio](#audio). |
+| Second start exits at once (code 3) | Another Client is already running for this user: see [Only one Client at a time](#only-one-client-at-a-time). |
 
 More detail: [LINUX_SUPPORT.md](LINUX_SUPPORT.md).
