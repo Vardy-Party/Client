@@ -207,7 +207,7 @@ In order, on `main`:
    `Packaging ApplicationVersion 156 (commit 156, released max 155)` and
    `Dispatched CD for ApplicationVersion 156`. If it logs a "Skipping — triggering commit is
    already a version commit" notice, the squash subject was wrong (see Step 3).
-3. **CD - Package & Release** — one dispatched run, jobs for Windows, Android, iOS, macOS,
+3. **CD - Package & Release** — one dispatched run, jobs for Windows, Android,
    Linux x64, Linux arm64. Each `Extract app version metadata` step must print
    `Using app version: 2.0.0 (build 156)`.
 4. **Release** `VardyParty v2.0.0-b156`, tag `2.0.0-b156`, with the platform assets attached.
