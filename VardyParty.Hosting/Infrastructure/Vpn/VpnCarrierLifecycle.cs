@@ -769,6 +769,7 @@ internal sealed class VpnCarrierLifecycle
             snapshot.ListenPort.Value,
             pin);
         _c._hasAdoptedExit = true;
+        _c.ReleaseRouteBlock();
         _c.SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
         _c._logger.LogInformation(
             "VPN exit adopted; profile in use by {ExitDevice}",
