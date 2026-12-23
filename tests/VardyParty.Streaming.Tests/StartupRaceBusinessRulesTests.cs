@@ -78,7 +78,7 @@ public class StartupRaceBusinessRulesTests
             partnerStarted.TrySetResult();
             return await releasePartner.Task;
         });
-        ResolverYields(_ => _resolver.Yield(first, partner, cached));
+        ResolverYields(_ => _resolver.YieldOnFirstAsk(first, partner, cached));
         var played = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var player = Player((url, _) =>
         {
@@ -121,7 +121,7 @@ public class StartupRaceBusinessRulesTests
             url.Contains("north", StringComparison.Ordinal)
                 ? PlaylistVideoVerdict.AudioOnly
                 : PlaylistVideoVerdict.Video));
-        ResolverYields(_ => _resolver.Yield(first, partner));
+        ResolverYields(_ => _resolver.YieldOnFirstAsk(first, partner));
         var played = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var player = Player((url, _) =>
         {

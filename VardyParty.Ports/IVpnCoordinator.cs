@@ -123,6 +123,12 @@ public interface IVpnCoordinator
     string Status { get; }
 
     /// <summary>
+    /// Why the local service would not take this device's VPN profile, worded for the viewer, or null. A search it
+    /// refuses then says this instead of asking for a profile that was already chosen.
+    /// </summary>
+    string? ProfileRefusalText => null;
+
+    /// <summary>
     /// <see cref="VpnConnectionState.Off"/> when VPN is off,
     /// <see cref="VpnConnectionState.Reconnecting"/> while traffic is blocked
     /// waiting for the tunnel or exit, otherwise <see cref="VpnConnectionState.Connected"/>.
