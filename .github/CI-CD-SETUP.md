@@ -47,6 +47,8 @@ CD Workflow (Package Artifacts)
 | `docs/WINDOWS_INSTALL.md` | yes | copied into the Windows package by `cd.yml` |
 | anything else, unknown types included | yes | safer to build |
 
+Changes are listed against the default branch, not the PR's base, so a docs PR stacked on an unmerged branch is built and stays built when retargeted. No pull request is exempt by title, branch or author. The display-version bump PR gets no CI run, so `bump-display-version.yml` reports `CI Complete` for it (`scripts/vouch-version-bump.sh`, only when it changes `Version.props` alone); the required check must accept a commit status from GitHub Actions.
+
 This replaces the earlier allowlist, so workflow and script changes that used to start no CI (Client#242) now build. If tests or a build start reading another document, add it to the script; `scripts/tests/ci-needs-build.test.sh` fails when a test names a file under `docs/` that is treated as documentation.
 
 **Before requiring `CI Complete` on `main`:** checks from a `workflow_dispatch` run do not satisfy a required check ([GitHub docs](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)). Heads pushed by the update-from-main job therefore stay blocked until their `pull_request` run is approved or someone pushes (Client#284).

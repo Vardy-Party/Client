@@ -7,22 +7,23 @@
 # Run:     prints build=true or build=false.
 
 ci_needs_build() {
-  local f seen=0
+  # Reads to the end before answering: returning early would give the writer SIGPIPE.
+  local f seen=0 build=0
   while IFS= read -r f || [[ -n "${f}" ]]; do
     [[ -z "${f}" ]] && continue
     seen=1
     case "${f}" in
       # Under tests/ anything can be a fixture, Markdown included.
-      tests/*) return 0 ;;
+      tests/*) build=1 ;;
       # Documentation that the tests or the packaging read.
-      docs/protocol/*|docs/PROBE_SCHEDULING_RULES.md|docs/WINDOWS_INSTALL.md) return 0 ;;
+      docs/protocol/*|docs/PROBE_SCHEDULING_RULES.md|docs/WINDOWS_INSTALL.md) build=1 ;;
       # Documentation.
       docs/*|*.md) ;;
-      *) return 0 ;;
+      *) build=1 ;;
     esac
   done
   # Nothing listed: unknown, so build.
-  (( seen )) && return 1
+  (( seen && ! build )) && return 1
   return 0
 }
 

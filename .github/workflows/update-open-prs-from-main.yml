@@ -31,6 +31,9 @@ on:
       - "scripts/ci-needs-build.sh"
       - "scripts/tests/ci-needs-build.test.sh"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/bump-display-version.yml"
+      - "scripts/vouch-version-bump.sh"
+      - "scripts/tests/vouch-version-bump.test.sh"
       - "scripts/tests/merge-base-into-branch.test.sh"
       - "scripts/tests/update-open-prs-from-main.test.sh"
       - ".github/workflows/update-open-prs-from-main.yml"
@@ -96,3 +99,4 @@ jobs:
       - run: bash scripts/tests/merge-base-into-branch.test.sh
       - run: bash scripts/tests/update-open-prs-from-main.test.sh
       - run: bash scripts/tests/ci-needs-build.test.sh
+      - run: bash scripts/tests/vouch-version-bump.test.sh

@@ -45,7 +45,9 @@ add_row() { rows+=("| #$1 | \`$(esc_cell "$2")\` | $3 | $4 |"); }
 source "${HERE}/ci-needs-build.sh"
 
 needs_ci() {
-  git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE}...HEAD" | ci_needs_build
+  local files
+  files="$(git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE}...HEAD")" || return 0  # unknown: build
+  ci_needs_build <<< "${files}"
 }
 # Bot-made PRs only: the display-version bump PR is squash-merged within seconds and
 # must not be touched. A human PR titled "ci: ..." is a normal PR and is updated.
