@@ -44,6 +44,7 @@ public class EnrichedGameService(
     private readonly object _stateLock = new();
     private readonly object _publishLock = new();
     private readonly TodaysApiGames _todaysApiGames = new();
+    private readonly LiveReadingGuard _liveReadings = new();
     private readonly BehaviorSubject<Dictionary<string, List<Game>>?> _subject = new(null);
     private Timer? _apiTimer;
     private Timer? _bbcTimer;
@@ -202,7 +203,7 @@ public class EnrichedGameService(
             var fixtures = await bbc.GetRollingWindowFixturesAsync();
             lock (_stateLock)
             {
-                _latestBbcFixtures = fixtures;
+                _latestBbcFixtures = _liveReadings.Apply(fixtures, DateTime.UtcNow);
             }
 
             fetched = true;
