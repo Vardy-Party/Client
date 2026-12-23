@@ -49,7 +49,7 @@ mkbranch() { # <name> <file> <content>
 }
 mkbranch docsonly docs/note.md x
 mkbranch product src/New.cs x
-mkbranch humanci scripts/tool.sh x          # PR title "ci: ..." must NOT be skipped
+mkbranch humanci docs/tool.md x             # PR title "ci: ..." must NOT be skipped
 mkbranch conflicting a.txt mine
 mkbranch drafty docs/d.md x
 mkbranch forky docs/f.md x
@@ -59,17 +59,11 @@ mkbranch rejected src/Rej.cs x              # push always refused
 mkbranch flaky src/Flaky.cs x               # first push refused, retry succeeds
 mkbranch dispatchfails src/Df.cs x
 mkbranch current docs/current.md x
-mkbranch noproduct scripts/only.sh x         # not in ci.yml paths: no dispatch
-# Build-affecting workflows/scripts keep triggering CI; housekeeping ones do not.
-# KEEP IN STEP WITH ci.yml `paths` (the drift guard below fails if they diverge).
-RUN_FILES=(.github/workflows/ci.yml .github/workflows/cd.yml .github/workflows/release.yml
-  .github/workflows/increment-build-version.yml .github/workflows/bump-display-version.yml
-  scripts/merge-appsettings-secrets.sh scripts/install-msix.ps1
-  scripts/sync-application-version.sh scripts/dispatch-cd-for-release.sh)
-SKIP_FILES=(.github/workflows/update-open-prs-from-main.yml .github/workflows/bump-version-on-pr.yml
-  .github/workflows/auto-increment-build-version.yml scripts/update-open-prs-from-main.sh
-  scripts/merge-base-into-branch.sh scripts/tests/example.test.sh scripts/gen/Helper.cs
-  scripts/launch-linux-app.sh)
+mkbranch noproduct .cursor/notes.md x       # documentation outside docs/: no dispatch
+# Everything that is not documentation dispatches CI, unknown file types included (Client#304).
+RUN_FILES=(.github/workflows/update-open-prs-from-main.yml scripts/only.sh Tools/unknown.bin
+  LICENSE docs/protocol/vpn-localservice-protocol.md tests/fixture.md)
+SKIP_FILES=(README.md AGENTS.md .github/CI-CD-SETUP.md docs/reviews/x.md docs/picture.png)
 n=13; declare -A RUN_ROW SKIP_ROW
 for fl in "${RUN_FILES[@]}"; do n=$((n+1)); RUN_ROW["${fl}"]=${n}; mkbranch "run${n}" "${fl}" x; done
 for fl in "${SKIP_FILES[@]}"; do n=$((n+1)); SKIP_ROW["${fl}"]=${n}; mkbranch "skip${n}" "${fl}" x; done
@@ -137,7 +131,7 @@ has 2 updated && contains_main product && pass "product PR is merged" || fail "p
 grep -q -- '--ref product$' "${STUB_LOG}" && pass "product head gets a CI dispatch" || fail "product not dispatched: $(cat "${STUB_LOG}")"
 
 has 3 updated && contains_main humanci && pass "human PR titled 'ci: ...' is updated (title is not a skip signal)" || fail "humanci: $(row 3)"
-! grep -q -- '--ref humanci' "${STUB_LOG}" && pass "scripts/*.sh only: no CI dispatch (mirrors ci.yml paths)" || fail "humanci dispatched"
+! grep -q -- '--ref humanci' "${STUB_LOG}" && pass "documentation only: no CI dispatch" || fail "humanci dispatched"
 
 has 4 conflict && has 4 a.txt && pass "conflicting PR is listed with its path" || fail "conflict: $(row 4)"
 ! contains_main conflicting && pass "conflicting PR is left alone" || fail "conflicting was touched"
@@ -153,30 +147,24 @@ has 9 "retried" && pass "refused push was retried once" || fail "no retry noted:
 has 10 updated && contains_main flaky && pass "a push refused once succeeds on the retry" || fail "flaky: $(row 10)"
 has 11 updated && has 11 "dispatch failed" && pass "a failed CI dispatch is reported, PR still counted updated" || fail "dispatchfails: $(row 11)"
 has 12 "up to date" && pass "up-to-date PR is left alone" || fail "current: $(row 12)"
-has 13 updated && ! grep -q -- '--ref noproduct' "${STUB_LOG}" && pass "non-product head merged, no dispatch" || fail "noproduct: $(row 13)"
+has 13 updated && ! grep -q -- '--ref noproduct' "${STUB_LOG}" && pass "documentation-only head merged, no dispatch" || fail "noproduct: $(row 13)"
 for fl in "${RUN_FILES[@]}"; do
   r=${RUN_ROW[${fl}]}
-  has "${r}" updated && grep -q -- "--ref run${r}\$" "${STUB_LOG}" && pass "${fl}: build-affecting, CI dispatched" || fail "${fl}: $(row "${r}")"
+  has "${r}" updated && grep -q -- "--ref run${r}\$" "${STUB_LOG}" && pass "${fl}: not documentation, CI dispatched" || fail "${fl}: $(row "${r}")"
 done
 for fl in "${SKIP_FILES[@]}"; do
   r=${SKIP_ROW[${fl}]}
-  has "${r}" updated && ! grep -q -- "--ref skip${r}\$" "${STUB_LOG}" && pass "${fl}: housekeeping, merged without CI dispatch" || fail "${fl}: $(row "${r}")"
+  has "${r}" updated && ! grep -q -- "--ref skip${r}\$" "${STUB_LOG}" && pass "${fl}: documentation, merged without CI dispatch" || fail "${fl}: $(row "${r}")"
 done
-has "${MIXED_ROW}" updated && grep -q -- '--ref mixed$' "${STUB_LOG}" && pass "housekeeping workflow plus a product file: CI dispatched" || fail "mixed: $(row "${MIXED_ROW}")"
+has "${MIXED_ROW}" updated && grep -q -- '--ref mixed$' "${STUB_LOG}" && pass "workflow plus a source file: CI dispatched" || fail "mixed: $(row "${MIXED_ROW}")"
 
-# Drift guard: every negation and re-include in ci.yml `paths` must appear in needs_ci
-# with the same file name (and the other way round for the explicit files).
+# Drift guard: ci.yml and this script use the one classifier, and ci.yml filters no paths.
 CIYML="$(cd "$(dirname "${SCRIPT}")/.." && pwd)/.github/workflows/ci.yml"
-needs_body="$(sed -n '/^needs_ci()/,/^}/p' "${SCRIPT}")"
 drift=""
-for fl in "${RUN_FILES[@]}"; do
-  grep -qF "      - \"${fl}\"" "${CIYML}" || drift+=" ci.yml-missing:${fl}"
-  grep -qF "${fl}" <<< "${needs_body}" || drift+=" needs_ci-missing:${fl}"
-done
-for neg in '!.github/workflows/**' '!scripts/**'; do grep -qF "      - \"${neg}\"" "${CIYML}" || drift+=" ci.yml-missing:${neg}"; done
-listed="$(sed -n '/^  pull_request:/,/^  merge_group:/p' "${CIYML}" | grep -oE '"(\.github/workflows|scripts)/[^*"]+"' | tr -d '"' | sort -u)"
-for fl in ${listed}; do printf '%s\n' "${RUN_FILES[@]}" | grep -qxF "${fl}" || drift+=" test-list-missing:${fl}"; done
-[[ -z "${drift}" ]] && pass "needs_ci, ci.yml paths and the test list agree" || fail "drift:${drift}"
+grep -q 'bash scripts/ci-needs-build.sh' "${CIYML}" || drift+=" ci.yml-not-using-the-classifier"
+grep -q 'source "${HERE}/ci-needs-build.sh"' "${SCRIPT}" || drift+=" script-not-using-the-classifier"
+sed -n '/^  pull_request:/,/^  merge_group:/p' "${CIYML}" | grep -q 'paths' && drift+=" ci.yml-has-a-paths-filter"
+[[ -z "${drift}" ]] && pass "ci.yml and needs_ci share one rule" || fail "drift:${drift}"
 
 grep -q "updated: $((6+${#RUN_FILES[@]}+${#SKIP_FILES[@]}+1)) · conflicts: 1 · merge failed: 0 · push rejected: 1 · skipped: 5" "${summary}" && pass "summary counts are right" || fail "counts: $(sed -n 3p "${summary}")"
 

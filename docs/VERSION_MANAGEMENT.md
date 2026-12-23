@@ -112,11 +112,14 @@ GitHub's Update Branch) fails on all of them. Now only `main` owns the number:
 The merge is pushed with `GITHUB_TOKEN`, which starts no workflows, so no
 `pull_request` run appears by itself. The job therefore runs
 `gh workflow run ci.yml --ref <branch>` for each updated head, but only when the head
-changes a file in `ci.yml`'s `pull_request` `paths` list (`needs_ci` in the script
-mirrors that list, including its carve-outs: housekeeping-only workflow and script changes do not trigger CI, build-affecting ones do; see the table in [CI-CD-SETUP.md](../.github/CI-CD-SETUP.md); keep the two in step). A
+is not documentation only (`needs_ci` uses `scripts/ci-needs-build.sh`, the rule
+`ci.yml` applies to pull requests; see the table in
+[CI-CD-SETUP.md](../.github/CI-CD-SETUP.md)). The dispatched run's checks do not
+satisfy a required check on the pull request (Client#284). A
 `workflow_dispatch` run is not held for approval, so Jon approves nothing for CI, and
 no PAT is used. What he still does: review the merge head (a new push dismisses stale
-approvals) and merge. The run shows on the PR as `CI - Build & Test` on the branch.
+approvals) and merge. The run is listed under Actions as `CI - Build & Test` on the
+branch.
 
 ## Do not
 
