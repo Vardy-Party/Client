@@ -16,56 +16,22 @@ env:
 # branches). Push is main-only so a PR push does not also fire a duplicate
 # branch-push workflow.
 #
-# Version.props-only bot bump PRs used to skip this workflow (paths allowlist).
-# Feature branches no longer bump ApplicationVersion (Client#235), so Version.props
-# is not in the allowlist. Job-level skip still covers leftover
-# ci/increment-application-version-* / "ci: auto-increment" PRs.
-# Housekeeping-only changes under .github/workflows/** or scripts/** start no CI.
-# Workflows and scripts that build, package or release the app still do (re-included
-# at the end of `paths`; table in .github/CI-CD-SETUP.md, Client#242).
-# scripts/update-open-prs-from-main.sh mirrors this `paths` list in needs_ci();
-# keep the two in step. That job also starts this workflow with workflow_dispatch
-# on heads it updated (GITHUB_TOKEN pushes start no pull_request run).
+# Every pull request starts this workflow, with no `paths` filter, so
+# "CI Complete" can be a required check (Client#304): a filtered-out workflow
+# would leave it pending for ever. "Resolve CI Flags" reads the changed files
+# with scripts/ci-needs-build.sh and skips the build and test jobs when every
+# one is documentation (table in .github/CI-CD-SETUP.md).
+# scripts/update-open-prs-from-main.sh uses the same script, and starts this
+# workflow with workflow_dispatch on heads it updated (GITHUB_TOKEN pushes
+# start no pull_request run; a dispatched run's checks do not satisfy a
+# required check, Client#284).
+# Leftover ci/increment-application-version-* / "ci: auto-increment" PRs are
+# skipped job by job.
 on:
   push:
     branches:
       - main
   pull_request:
-    paths:
-      - "**/*.sln"
-      - "**/*.slnx"
-      - "**/*.csproj"
-      - "**/*.cs"
-      - "**/*.xaml"
-      - "**/*.axaml"
-      - "**/*.resx"
-      - "**/*.yml"
-      - "**/*.yaml"
-      - "Directory.Build.props"
-      - "Directory.Build.targets"
-      - "Directory.Packages.props"
-      - "Directory.WireProxy.targets"
-      - "Tools/wireproxy-android/**"
-      - "**/AndroidManifest.xml"
-      - "**/*.plist"
-      - "VardyParty/appsettings.json"
-      - "VardyParty.Linux/appsettings.json"
-      - "VardyParty/Resources/**"
-      - "tests/**"
-      # Housekeeping workflows and scripts start no CI (Client#242): carve them out of
-      # the allowlist above. GitHub applies the LAST matching pattern, so the negations
-      # come first and the build-affecting files are re-included after them.
-      - "!.github/workflows/**"
-      - "!scripts/**"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/cd.yml"
-      - ".github/workflows/release.yml"
-      - ".github/workflows/increment-build-version.yml"
-      - ".github/workflows/bump-display-version.yml"
-      - "scripts/merge-appsettings-secrets.sh"
-      - "scripts/install-msix.ps1"
-      - "scripts/sync-application-version.sh"
-      - "scripts/dispatch-cd-for-release.sh"
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -88,7 +54,30 @@ jobs:
     outputs:
       skip_unittests: ${{ steps.flags.outputs.skip_unittests }}
       skip_codequality: ${{ steps.flags.outputs.skip_codequality }}
+      build: ${{ steps.changes.outputs.build }}
     steps:
+      # The pull request merge commit and its first parent (the base), to list the changes.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # Only a pull request is ever narrowed; push, merge_group and workflow_dispatch build.
+      # Anything that goes wrong here builds too.
+      - name: Does this change need a build?
+        id: changes
+        shell: bash
+        run: |
+          build="build=true"
+          if [[ "${{ github.event_name }}" == "pull_request" && -f scripts/ci-needs-build.sh ]]; then
+            if files="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)"; then
+              if [[ "$(printf '%s\n' "${files}" | bash scripts/ci-needs-build.sh)" == "build=false" ]]; then
+                build="build=false"
+              fi
+            fi
+          fi
+          echo "${build}"
+          echo "${build}" >> "$GITHUB_OUTPUT"
       - id: flags
         shell: bash
         run: |
@@ -99,7 +88,7 @@ jobs:
     name: Run Unit Tests
     runs-on: ubuntu-latest
     needs: resolve-flags
-    if: ${{ needs.resolve-flags.outputs.skip_unittests != 'true' }}
+    if: ${{ needs.resolve-flags.outputs.build == 'true' && needs.resolve-flags.outputs.skip_unittests != 'true' }}
     env:
       # Flows into HomeUi as an MSBuild property (not stripped on ProjectReference).
       HomeUiTargetFrameworks: net11.0
@@ -144,7 +133,7 @@ jobs:
     needs:
       - resolve-flags
       - test
-    if: ${{ needs.resolve-flags.outputs.skip_codequality != 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    if: ${{ needs.resolve-flags.outputs.build == 'true' && needs.resolve-flags.outputs.skip_codequality != 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v7
       - name: Setup .NET 11
@@ -266,6 +255,7 @@ jobs:
     # pre-merge check of the cgo ABIs and the Linux build path.
     runs-on: ubuntu-latest
     needs: resolve-flags
+    if: ${{ needs.resolve-flags.outputs.build == 'true' }}
     steps:
       - uses: actions/checkout@v7
       - name: Setup Go
@@ -702,6 +692,7 @@ jobs:
     name: CI Complete
     runs-on: ubuntu-latest
     needs:
+      - resolve-flags
       - test
       - code-quality
       - build-windows
@@ -733,6 +724,23 @@ jobs:
         shell: bash
       - name: Check CI status
         run: |
+          # Without the flags nothing below can be trusted to have been skipped on purpose.
+          if [[ "${{ needs.resolve-flags.result }}" != "success" ]]; then
+            echo "❌ Resolve CI Flags ended '${{ needs.resolve-flags.result }}'"
+            exit 1
+          fi
+
+          # Documentation only: every job is skipped, and none may have failed or been cancelled.
+          if [[ "${{ needs.resolve-flags.outputs.build }}" == "false" ]]; then
+            results=" ${{ join(needs.*.result, ' ') }} "
+            if [[ "${results}" == *" failure "* || "${results}" == *" cancelled "* ]]; then
+              echo "❌ CI pipeline failed"
+              exit 1
+            fi
+            echo "✅ Documentation-only change: nothing to build"
+            exit 0
+          fi
+
           if [[ "${{ needs.test.result }}" == "skipped" || "${{ needs.code-quality.result }}" == "skipped" ]]; then
             echo "Tasks skipped"
             exit 1

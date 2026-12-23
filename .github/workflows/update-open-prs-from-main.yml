@@ -26,6 +26,9 @@ on:
     paths:
       - "scripts/merge-base-into-branch.sh"
       - "scripts/update-open-prs-from-main.sh"
+      - "scripts/ci-needs-build.sh"
+      - "scripts/tests/ci-needs-build.test.sh"
+      - ".github/workflows/ci.yml"
       - "scripts/tests/merge-base-into-branch.test.sh"
       - "scripts/tests/update-open-prs-from-main.test.sh"
       - ".github/workflows/update-open-prs-from-main.yml"
@@ -84,3 +87,4 @@ jobs:
           persist-credentials: false
       - run: bash scripts/tests/merge-base-into-branch.test.sh
       - run: bash scripts/tests/update-open-prs-from-main.test.sh
+      - run: bash scripts/tests/ci-needs-build.test.sh

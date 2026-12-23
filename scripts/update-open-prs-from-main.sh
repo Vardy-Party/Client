@@ -9,7 +9,7 @@
 # Env
 #   BASE         branch whose open PRs are updated (default: main)
 #   DISPATCH_CI  true|false (default true): start "CI - Build & Test" on each updated
-#                head that changes product files (see docs/VERSION_MANAGEMENT.md)
+#                head that is not documentation only (see docs/VERSION_MANAGEMENT.md)
 #   GITHUB_REPOSITORY, GH_TOKEN, GITHUB_STEP_SUMMARY: set by Actions
 set -uo pipefail
 
@@ -36,29 +36,14 @@ esc_cell() { local s="$1"; s="${s//$'\r'/ }"; s="${s//$'\n'/ }"; s="${s//'|'/'/'
 
 add_row() { rows+=("| #$1 | \`$(esc_cell "$2")\` | $3 | $4 |"); }
 
-# Product files, exactly the pull_request `paths` allowlist of ci.yml. A head that
-# changes none of them would not start CI on an ordinary push, so do not dispatch it
-# either. KEEP IN STEP WITH ci.yml.
-needs_ci() {
-  local f
-  while IFS= read -r f; do
-    case "${f}" in
-      # Mirror of ci.yml's carve-outs. GitHub applies the LAST matching pattern; case
-      # applies the FIRST, so the build-affecting re-includes come before the skip.
-      .github/workflows/ci.yml|.github/workflows/cd.yml|.github/workflows/release.yml) return 0 ;;
-      .github/workflows/increment-build-version.yml|.github/workflows/bump-display-version.yml) return 0 ;;
-      scripts/merge-appsettings-secrets.sh|scripts/install-msix.ps1) return 0 ;;
-      scripts/sync-application-version.sh|scripts/dispatch-cd-for-release.sh) return 0 ;;
-      .github/workflows/*|scripts/*) continue ;;
-      *.sln|*.slnx|*.csproj|*.cs|*.xaml|*.axaml|*.resx|*.yml|*.yaml) return 0 ;;
-      Directory.Build.props|Directory.Build.targets|Directory.Packages.props|Directory.WireProxy.targets) return 0 ;;
-      Tools/wireproxy-android/*|AndroidManifest.xml|*/AndroidManifest.xml|*.plist) return 0 ;;
-      VardyParty/appsettings.json|VardyParty.Linux/appsettings.json|VardyParty/Resources/*|tests/*) return 0 ;;
-    esac
-  done < <(git diff --name-only "origin/${BASE}...HEAD")
-  return 1
-}
+# The rule ci.yml applies to a pull request: build unless every changed file is documentation.
+# Sourced now, from main: the clone later checks out pull request branches.
+# shellcheck source=ci-needs-build.sh
+source "${HERE}/ci-needs-build.sh"
 
+needs_ci() {
+  git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE}...HEAD" | ci_needs_build
+}
 # Bot-made PRs only: the display-version bump PR is squash-merged within seconds and
 # must not be touched. A human PR titled "ci: ..." is a normal PR and is updated.
 is_automation() {
@@ -123,7 +108,7 @@ while IFS=$'\t' read -r number ref draft head_repo user_type; do
       echo "::warning title=PR #${number} push rejected::$(esc_cmd "${ref}: ${detail}")"
       rejected=$((rejected+1)) ;;
     updated)
-      ci_note="CI not needed (no product files)"
+      ci_note="CI not needed (documentation only)"
       if [[ "${DISPATCH_CI}" != "true" ]]; then
         ci_note="CI dispatch disabled"
       elif needs_ci; then
