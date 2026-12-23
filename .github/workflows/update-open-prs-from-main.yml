@@ -38,6 +38,13 @@ on:
       - "scripts/tests/merge-base-into-branch.test.sh"
       - "scripts/tests/update-open-prs-from-main.test.sh"
       - ".github/workflows/update-open-prs-from-main.yml"
+      - "scripts/apple-queue-limit.sh"
+      - "scripts/tests/apple-queue-limit.test.sh"
+      - ".github/workflows/apple-build.yml"
+      - ".github/workflows/build-ios.yml"
+      - ".github/workflows/build-macos.yml"
+      - ".github/workflows/cd.yml"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       dispatch_ci:
@@ -101,3 +108,4 @@ jobs:
       - run: bash scripts/tests/update-open-prs-from-main.test.sh
       - run: bash scripts/tests/ci-needs-build.test.sh
       - run: bash scripts/tests/vouch-version-bump.test.sh
+      - run: bash scripts/tests/apple-queue-limit.test.sh

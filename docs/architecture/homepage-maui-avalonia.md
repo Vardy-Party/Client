@@ -619,15 +619,16 @@ build**:
 1. `test` (SDK `11.0.x`, all `tests/*Tests` projects), then
 2. `code-quality` (SDK `11.0.x`: analyzers with warnings-as-errors +
    `dotnet format --verify-no-changes`), then
-3. `build-android`, `build-windows`, `build-ios`, `build-macos` and
-   `build-linux` — each with `needs: code-quality`, and finally
+3. `build-android`, `build-windows` and `build-linux` — each with
+   `needs: code-quality`, and finally
 4. `linux-runtime-smoke` (needs `build-linux`): rebuilds the Linux
    head and runs it for 20 s under `xvfb-run` with
    `VARDYPARTY_LINUX_SAMPLE_DATA=1` — the startup smoke test that used to
    guard `VardyParty.Linux`.
 
 `ci-complete` fails on any failure of test/code-quality/android/windows/
-desktop-build/desktop-smoke (iOS/macOS remain informational, as before).
+desktop-build/desktop-smoke. iOS and macOS are informational and build in
+their own workflows (`build-ios.yml`, `build-macos.yml`).
 The old `build-linux` and `linux-runtime-smoke` jobs are gone with the
 project; CD's Linux snap jobs package `VardyParty.Linux` instead.
 
