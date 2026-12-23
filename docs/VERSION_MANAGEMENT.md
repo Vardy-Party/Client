@@ -109,6 +109,14 @@ GitHub's Update Branch) fails on all of them. Now only `main` owns the number:
 
 ### CI and approval on an updated head
 
+**With the `UPDATE_PRS_TOKEN` secret** (a PAT or GitHub App token with contents and
+workflows write, Client#284) the job pushes with that token. The push then starts the
+pull request's own `CI - Build & Test` run, whose checks can satisfy a required check,
+and nothing is dispatched. The token is used only as the git push credential and is
+never printed. The job runs `main`'s copy of the scripts, never a pull request's.
+
+**Without the secret** the job behaves as follows.
+
 The merge is pushed with `GITHUB_TOKEN`, which starts no workflows, so no
 `pull_request` run appears by itself. The job therefore runs
 `gh workflow run ci.yml --ref <branch>` for each updated head, but only when the head

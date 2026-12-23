@@ -173,6 +173,52 @@ grep -q "updated: $((6+${#RUN_FILES[@]}+${#SKIP_FILES[@]}+1)) · conflicts: 1 ·
 bash -c 'source <(sed -n "/^esc_cmd()/,/^esc_cell()/p" "$1"); [[ "$(esc_cmd $'"'"'a%b\nc'"'"')" == "a%25b%0Ac" ]] && [[ "$(esc_cell "a|b")" == "a/b" ]]' _ "${SCRIPT}" \
   && pass "workflow-command and table-cell escaping" || fail "escaping"
 
+
+# --- Client#284: UPDATE_PRS_TOKEN ---------------------------------------------
+# business rule: a push made with the token starts CI itself, so nothing is dispatched.
+# e2e: the update job's own `run:` steps, in a clone that carries the scripts, where one
+# pull request branch has replaced the merge script (it must never run).
+WORKFLOW="$(cd "$(dirname "${SCRIPT}")/.." && pwd)/.github/workflows/update-open-prs-from-main.yml"
+job="$(sed -n '/^  update:/,/^  script-tests:/p' "${WORKFLOW}" | tr -d '\r')"
+grep -qF 'token: ${{ secrets.UPDATE_PRS_TOKEN || github.token }}' <<< "${job}" && pass "the push uses UPDATE_PRS_TOKEN, else GITHUB_TOKEN" || fail "checkout token"
+grep -qF "PUSH_STARTS_CI: \${{ secrets.UPDATE_PRS_TOKEN != '' }}" <<< "${job}" && pass "the script is told when the token is in use" || fail "PUSH_STARTS_CI wiring"
+
+steps() { grep -E '^        run: ' <<< "${job}" | sed 's/^        run: //'; }
+
+token_run() { # <name> <PUSH_STARTS_CI> : a fresh origin, a tampering branch first, then a product one
+  local dir="${ROOT}/$1"
+  git init --quiet --bare --initial-branch=main "${dir}/origin.git"
+  git clone --quiet "${dir}/origin.git" "${dir}/dev" 2>/dev/null
+  cd "${dir}/dev" || exit 1
+  git config user.name t; git config user.email t@example.com
+  mkdir -p scripts; cp "$(dirname "${SCRIPT}")"/{update-open-prs-from-main.sh,merge-base-into-branch.sh,ci-needs-build.sh} scripts/
+  chmod +x scripts/*.sh; echo one > a.txt
+  git add -A; git update-index --chmod=+x scripts/*.sh; git commit --quiet -m init; git push --quiet origin HEAD:main
+  git checkout --quiet -B tamper main
+  printf '#!/usr/bin/env bash\ntouch "%s/pwned"\nexit 10\n' "${dir}" > scripts/merge-base-into-branch.sh
+  git add -A; git commit --quiet -m tamper; git push --quiet origin HEAD:refs/heads/tamper
+  mkbranch later src/Later.cs x
+  git checkout --quiet -B main origin/main; echo two > b.txt; git add -A; git commit --quiet -m moves; git push --quiet origin HEAD:main
+  printf '%s\t%s\t%s\t%s\t%s\n' 1 tamper false o/r User 2 later false o/r User > "${STUB_PRS}"
+  : > "${STUB_LOG}"
+  git clone --quiet "${dir}/origin.git" "${dir}/ci" 2>/dev/null
+  cd "${dir}/ci" || exit 1
+  git config user.name t; git config user.email t@example.com
+  mkdir -p "${dir}/runner"
+  local step
+  while IFS= read -r step; do
+    RUNNER_TEMP="${dir}/runner" GITHUB_REPOSITORY=o/r GITHUB_STEP_SUMMARY="${dir}/summary.md" \
+      PUSH_STARTS_CI="$2" PATH="${STUB}:${PATH}" bash -c "${step}" >> "${dir}/out.txt" 2>&1
+  done < <(steps)
+}
+
+token_run with-token true
+[[ -e "${ROOT}/with-token/pwned" ]] && fail "a pull request's copy of the merge script ran" || pass "pull request copies of the scripts never run"
+grep -q '^| #2 .*updated.*CI starts from the push' "${ROOT}/with-token/summary.md" && ! grep -q -- '--ref' "${STUB_LOG}" \
+  && pass "with the token: merged, and nothing dispatched" || fail "with token: $(cat "${ROOT}/with-token/summary.md" "${STUB_LOG}")"
+
+token_run without-token false
+grep -q -- '--ref later$' "${STUB_LOG}" && pass "without the token: CI is dispatched as before" || fail "without token: $(cat "${ROOT}/without-token/out.txt")"
 echo
 if [[ ${failures} -eq 0 ]]; then echo "all passed"; exit 0; fi
 echo "${failures} failed"; exit 1

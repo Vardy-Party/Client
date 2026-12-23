@@ -10,11 +10,14 @@
 #   BASE         branch whose open PRs are updated (default: main)
 #   DISPATCH_CI  true|false (default true): start "CI - Build & Test" on each updated
 #                head that is not documentation only (see docs/VERSION_MANAGEMENT.md)
+#   PUSH_STARTS_CI true when the push uses UPDATE_PRS_TOKEN (Client#284): the push starts the
+#                pull request's own CI run, so nothing is dispatched (default: false)
 #   GITHUB_REPOSITORY, GH_TOKEN, GITHUB_STEP_SUMMARY: set by Actions
 set -uo pipefail
 
 BASE="${BASE:-main}"
 DISPATCH_CI="${DISPATCH_CI:-true}"
+PUSH_STARTS_CI="${PUSH_STARTS_CI:-false}"
 REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -109,7 +112,9 @@ while IFS=$'\t' read -r number ref draft head_repo user_type; do
       rejected=$((rejected+1)) ;;
     updated)
       ci_note="CI not needed (documentation only)"
-      if [[ "${DISPATCH_CI}" != "true" ]]; then
+      if [[ "${PUSH_STARTS_CI}" == "true" ]]; then
+        ci_note="CI starts from the push"
+      elif [[ "${DISPATCH_CI}" != "true" ]]; then
         ci_note="CI dispatch disabled"
       elif needs_ci; then
         if gh workflow run ci.yml --repo "${REPO}" --ref "${ref}" >/dev/null 2>&1; then
