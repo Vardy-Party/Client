@@ -18,7 +18,7 @@ namespace VardyParty.Linux.Services;
 /// <summary>
 /// Linux has no MAUI file picker, so Choose WireGuard profile opens a dialog that takes the
 /// profile either from a file (Avalonia storage provider, when the desktop offers one) or
-/// pasted as text. The text sits only in the dialog's box: it is not bound, not logged and
+/// pasted as text. The text sits only in the dialog's box, which never draws it: it is not bound, not logged and
 /// has no undo history, and the box is emptied when the dialog closes (best effort: .NET
 /// strings are immutable, so copies can linger until collected). An invalid paste is
 /// explained inside the dialog and kept, so it is not lost.
@@ -52,14 +52,7 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
         }
 
         var note = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, MinHeight = 20 };
-        var box = new TextBox
-        {
-            AcceptsReturn = true,
-            IsUndoEnabled = false,
-            TextWrapping = Avalonia.Media.TextWrapping.NoWrap,
-            Height = 260,
-            PlaceholderText = "Paste the WireGuard file here ([Interface] and [Peer]), or choose a file or QR image.",
-        };
+        var box = LinuxVpnProfileBox.Create(note, _validator);
         var chooseFile = new Button { Content = "Choose file…" };
         var use = new Button { Content = "Use profile" };
         var cancel = new Button { Content = "Cancel", IsCancel = true };
@@ -130,27 +123,24 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                     return;
                 }
 
-                var files = await provider.OpenFilePickerAsync(new FilePickerOpenOptions
+                await LinuxVpnProfileChooser.ChooseAsync(box, note, _validator, async () =>
                 {
-                    Title = "WireGuard configuration",
-                    AllowMultiple = false,
-                });
-                if (files.Count == 0)
-                {
-                    return;
-                }
+                    var files = await provider.OpenFilePickerAsync(new FilePickerOpenOptions
+                    {
+                        Title = "WireGuard configuration",
+                        AllowMultiple = false,
+                    });
+                    if (files.Count == 0)
+                    {
+                        return null;
+                    }
 
-                await using var stream = await files[0].OpenReadAsync();
-                var read = await MauiVpnProfileInput.ReadAsync(stream);
-                if (read.Kind == VpnProfileInputKind.Text)
-                {
-                    box.Text = read.Conf;
-                    note.Text = "";
-                }
-                else
-                {
-                    note.Text = read.Error ?? MauiVpnProfileInput.NotAProfile;
-                }
+                    return async () =>
+                    {
+                        await using var stream = await files[0].OpenReadAsync();
+                        return await MauiVpnProfileInput.ReadAsync(stream);
+                    };
+                });
             }
             catch (Exception ex)
             {
