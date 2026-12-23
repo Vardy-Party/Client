@@ -95,10 +95,36 @@ public class EnrichedGameServiceTests
         api.Setup(x => x.GetAllGamesAsync(It.IsAny<bool>()))
             .ReturnsAsync(() => new Dictionary<string, List<Game>>
             {
-                [league] = [new Game { Home = "North Athletic", Away = "South Wanderers", Start = kickOff, League = league }],
+                [league] =
+                [
+                    _fixture.Build<Game>().OmitAutoProperties()
+                        .With(g => g.Home, "North Athletic")
+                        .With(g => g.Away, "South Wanderers")
+                        .With(g => g.Start, kickOff)
+                        .With(g => g.League, league)
+                        .Create(),
+                ],
             });
-        BbcFixture Reading(int minute, int away) => new(
-            "North Athletic", "South Wanderers", kickOff, "", false, true, false, minute, 0, away, "", "", league, true);
+        BbcFixture Reading(int minute, int away) => _fixture.Create<BbcFixture>() with
+        {
+            Home = "North Athletic",
+            Away = "South Wanderers",
+            KickoffUtc = kickOff,
+            Status = "",
+            IsFinished = false,
+            IsInProgress = true,
+            IsHalfTime = false,
+            Minute = minute,
+            HomeScore = 0,
+            AwayScore = away,
+            League = league,
+            HasProgress = true,
+            PenaltyWinner = "",
+            PenaltyWinnerGoals = null,
+            PenaltyLoserGoals = null,
+            PenaltyHomeScore = null,
+            PenaltyAwayScore = null,
+        };
         var olderPageServed = 0;
         bbc.SetupSequence(x => x.GetRollingWindowFixturesAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync([Reading(28, 1)])

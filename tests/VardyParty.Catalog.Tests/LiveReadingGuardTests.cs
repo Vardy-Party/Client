@@ -16,14 +16,36 @@ public class LiveReadingGuardTests
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly LiveReadingGuard _sut = new();
 
-    private static BbcFixture Live(int? minute, int away = 0, string home = "North Athletic") =>
-        new(home, "South Wanderers", Now.Date.AddHours(15), "", false, true, false, minute, 0, away, "", "", "League Beta", true);
+    private BbcFixture Live(int? minute, int away = 0, string home = "North Athletic") =>
+        _fixture.Create<BbcFixture>() with
+        {
+            Home = home,
+            Away = "South Wanderers",
+            KickoffUtc = Now.Date.AddHours(15),
+            Status = "",
+            IsFinished = false,
+            IsInProgress = true,
+            IsHalfTime = false,
+            Minute = minute,
+            HomeScore = 0,
+            AwayScore = away,
+            HasProgress = true,
+            AfterExtraTime = false,
+            PenaltyWinner = "",
+            PenaltyWinnerGoals = null,
+            PenaltyLoserGoals = null,
+            PenaltyHomeScore = null,
+            PenaltyAwayScore = null,
+        };
 
-    private static BbcFixture HalfTime() => Live(null) with { IsHalfTime = true, IsInProgress = false };
+    private BbcFixture HalfTime() => Live(null) with { IsHalfTime = true, IsInProgress = false, Status = "HT" };
 
-    private static BbcFixture FullTime() => Live(null) with { IsFinished = true, IsInProgress = false };
+    private BbcFixture FullTime() => Live(null) with { IsFinished = true, IsInProgress = false, Status = "FT" };
 
-    private static BbcFixture NotStarted() => Live(null) with { IsInProgress = false, HasProgress = false, HomeScore = null, AwayScore = null };
+    private BbcFixture NotStarted() => Live(null) with { IsInProgress = false, HasProgress = false, HomeScore = null, AwayScore = null };
+
+    private BbcFixture Shootout(int? home = null, int? away = null) =>
+        Live(null, away: 1) with { Status = "Penalties", PenaltyHomeScore = home, PenaltyAwayScore = away };
 
     private BbcFixture Poll(BbcFixture reading, int minutesLater = 0) =>
         _sut.Apply([reading], Now.AddMinutes(minutesLater)).Single();
@@ -161,7 +183,7 @@ public class LiveReadingGuardTests
     }
 
     [Fact]
-    public void AnAbandonedMatch_IsShown()
+    public void APostponedMatch_IsShown()
     {
         // Arrange
         Poll(Live(30));
@@ -173,18 +195,131 @@ public class LiveReadingGuardTests
         Assert.Equal("Postponed", result.Status);
     }
 
+    [Theory]
+    [InlineData("Penalties")]
+    [InlineData("ET")]
+    public void AStatedStatusWithNoClockOrShootoutScore_IsShownAtOnce(string status)
+    {
+        // Arrange
+        Poll(Live(120, away: 1));
+
+        // Act
+        var result = Poll(Live(null, away: 1) with { Status = status }, minutesLater: 1);
+
+        // Assert
+        Assert.Equal(status, result.Status);
+        Assert.Null(result.Minute);
+    }
+
+    [Theory]
+    [InlineData("Penalties")]
+    [InlineData("ET")]
+    public void AnOlderCopyAfterAReadingWithNoClock_IsStillIgnored(string status)
+    {
+        // Arrange
+        Poll(Live(105));
+        Poll(Live(null) with { Status = status }, minutesLater: 1);
+
+        // Act
+        var result = Poll(Live(88), minutesLater: 2);
+
+        // Assert
+        Assert.Equal(status, result.Status);
+    }
+
     [Fact]
-    public void ASourceThatKeepsReportingTheEarlierMinute_IsBelievedAfterTheHoldLimit()
+    public void ALowerShootoutScore_IsAnOlderCopy()
+    {
+        // Arrange
+        Poll(Shootout(3, 2));
+
+        // Act
+        var result = Poll(Shootout(2, 2), minutesLater: 1);
+
+        // Assert
+        Assert.Equal(3, result.PenaltyHomeScore);
+    }
+
+    [Fact]
+    public void AStaleSecondHalfCopyAfterHalfTimeInExtraTime_IsIgnored()
+    {
+        // Arrange
+        Poll(Live(105));
+        Poll(HalfTime(), minutesLater: 1);
+
+        // Act
+        var result = Poll(Live(70), minutesLater: 2);
+
+        // Assert
+        Assert.True(result.IsHalfTime);
+    }
+
+    [Fact]
+    public void AnOrdinaryHalfTimeCopyEarlyInExtraTime_IsIgnored()
+    {
+        // Arrange
+        Poll(Live(95));
+
+        // Act
+        var result = Poll(HalfTime(), minutesLater: 1);
+
+        // Assert
+        Assert.Equal(95, result.Minute);
+    }
+
+    [Fact]
+    public void ACopyReadWithoutItsKickOffTime_IsStillCompared()
+    {
+        // Arrange
+        Poll(Live(60));
+
+        // Act
+        var result = Poll(Live(20) with { KickoffUtc = DateTime.MinValue }, minutesLater: 1);
+
+        // Assert
+        Assert.Equal(60, result.Minute);
+    }
+
+    [Fact]
+    public void TheSameTeamsOnAnotherDay_AreAnotherMatch()
     {
         // Arrange
         Poll(Live(90));
-        Poll(Live(25), minutesLater: 9);
 
         // Act
-        var result = Poll(Live(26), minutesLater: 10);
+        var result = Poll(Live(3) with { KickoffUtc = Now.Date.AddDays(1) }, minutesLater: 1);
 
         // Assert
-        Assert.Equal(26, result.Minute);
+        Assert.Equal(3, result.Minute);
+    }
+
+    [Fact]
+    public void ASourceThatGoesOnReportingTheEarlierMinute_IsBelievedAfterTheHoldLimit()
+    {
+        // Arrange
+        Poll(Live(90));
+        Poll(Live(25), minutesLater: 1);
+
+        // Act
+        var held = Poll(Live(33), minutesLater: 9);
+        var believed = Poll(Live(35), minutesLater: 11);
+
+        // Assert
+        Assert.Equal(90, held.Minute);
+        Assert.Equal(35, believed.Minute);
+    }
+
+    [Fact]
+    public void OneOlderCopyAfterALongGapWithNoPolls_IsNotBelieved()
+    {
+        // Arrange
+        Poll(Live(60));
+
+        // Act
+        var result = Poll(Live(25), minutesLater: 30);
+
+        // Assert
+        Assert.Equal(60, result.Minute);
     }
 
     [Fact]
