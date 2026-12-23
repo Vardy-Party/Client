@@ -1153,6 +1153,27 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task Refresh_WhenTheExitStopsBeingReadyAfterAdoption_AndThisDeviceCannotTakeOver_SaysItIsWaitingForTheExit()
+    {
+        // Arrange
+        var (sut, transport, directory, _) = NewAdoptedWatcher();
+        await sut.RefreshAsync();
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert — plain progress wording, still blocked, never direct
+        Assert.Equal("VPN is on. Waiting for the exit to be ready; traffic is blocked.", sut.Status);
+        Assert.DoesNotContain("not ready yet", sut.Status, StringComparison.Ordinal);
+        Assert.True(sut.Enabled);
+        Assert.True(transport.IsActive);
+        await Assert.ThrowsAsync<IOException>(() => transport.ConnectAsync("streams.example.com", 443, CancellationToken.None));
+        sut.Dispose();
+    }
+
+    [Fact]
     [Trait("Protocol", "CLI-FC-01")]
     public async Task Refresh_WhenTheTokenDisappearsAfterAdoption_FailsClosed()
     {
