@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Linked Linux sources assume implicit usings. -->
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Headless needs no display, so these run with every other test project. The version follows the
+         Avalonia the Linux head resolves (Avalonia.Controls.Maui.Desktop brings 12.1.4). -->
+    <PackageReference Include="Avalonia.Headless" Version="12.1.4" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4" />
+    <ProjectReference Include="..\..\VardyParty.Ports\VardyParty.Ports.csproj" />
+    <!-- The real validator, as the app wires it. -->
+    <ProjectReference Include="..\..\VardyParty.Hosting\VardyParty.Hosting.csproj" />
+    <!-- The profile box is Avalonia only; the Linux head itself (a MAUI/Avalonia exe) is not referenced. -->
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileBox.cs" Link="LinuxVpnProfileBox.cs" />
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileDialogPolicy.cs" Link="LinuxVpnProfileDialogPolicy.cs" />
+  </ItemGroup>
+</Project>

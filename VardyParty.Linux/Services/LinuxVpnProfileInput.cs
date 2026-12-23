@@ -18,7 +18,7 @@ namespace VardyParty.Linux.Services;
 /// <summary>
 /// Linux has no MAUI file picker, so Choose WireGuard profile opens a dialog that takes the
 /// profile either from a file (Avalonia storage provider, when the desktop offers one) or
-/// pasted as text. The text sits only in the dialog's box: it is not bound, not logged and
+/// pasted as text. The text sits only in the dialog's box, which never draws it: it is not bound, not logged and
 /// has no undo history, and the box is emptied when the dialog closes (best effort: .NET
 /// strings are immutable, so copies can linger until collected). An invalid paste is
 /// explained inside the dialog and kept, so it is not lost.
@@ -27,6 +27,9 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
 {
     public const string NoWindow = "The window is not ready to show the profile dialog.";
     public const string NoChooser = "This desktop has no file chooser. Paste the profile text instead.";
+
+    private const string WaitingForChooser = "Waiting for the file chooser…";
+    private const string ReadingFile = "Reading the file…";
 
     private readonly IVpnProfileValidator? _validator;
 
@@ -52,14 +55,7 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
         }
 
         var note = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, MinHeight = 20 };
-        var box = new TextBox
-        {
-            AcceptsReturn = true,
-            IsUndoEnabled = false,
-            TextWrapping = Avalonia.Media.TextWrapping.NoWrap,
-            Height = 260,
-            PlaceholderText = "Paste the WireGuard file here ([Interface] and [Peer]), or choose a file or QR image.",
-        };
+        var box = LinuxVpnProfileBox.Create(note, _validator);
         var chooseFile = new Button { Content = "Choose file…" };
         var use = new Button { Content = "Use profile" };
         var cancel = new Button { Content = "Cancel", IsCancel = true };
@@ -130,6 +126,8 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                     return;
                 }
 
+                // Some desktops take seconds to hand the chooser's answer back: say what is being waited for.
+                note.Text = WaitingForChooser;
                 var files = await provider.OpenFilePickerAsync(new FilePickerOpenOptions
                 {
                     Title = "WireGuard configuration",
@@ -137,15 +135,19 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                 });
                 if (files.Count == 0)
                 {
+                    note.Text = LinuxVpnProfileDialogPolicy.Summary(box.Text, _validator);
                     return;
                 }
 
+                note.Text = ReadingFile;
+
                 await using var stream = await files[0].OpenReadAsync();
-                var read = await MauiVpnProfileInput.ReadAsync(stream);
+                // Off the UI thread, so the line above is drawn while a QR image is decoded.
+                var read = await Task.Run(() => MauiVpnProfileInput.ReadAsync(stream));
                 if (read.Kind == VpnProfileInputKind.Text)
                 {
                     box.Text = read.Conf;
-                    note.Text = "";
+                    note.Text = LinuxVpnProfileDialogPolicy.Summary(box.Text, _validator);
                 }
                 else
                 {
