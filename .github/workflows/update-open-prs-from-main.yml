@@ -40,6 +40,8 @@ on:
       - ".github/workflows/apple-build.yml"
       - ".github/workflows/build-ios.yml"
       - ".github/workflows/build-macos.yml"
+      - ".github/workflows/cd.yml"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       dispatch_ci:

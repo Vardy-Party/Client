@@ -21,7 +21,8 @@ jobs:
       actions: write
       contents: read
       packages: read
-    secrets: inherit
+    secrets:
+      NUGET_READ_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
     with:
       platform: maccatalyst
       runtime: maccatalyst-arm64

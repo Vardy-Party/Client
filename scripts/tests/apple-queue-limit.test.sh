@@ -83,6 +83,14 @@ for platform in ios macos; do
     && pass "build-${platform}.yml may cancel its own run and builds one platform" || fail "build-${platform}.yml"
 done
 
+! grep -qiE 'xcode|maccatalyst|net11\.0-ios|package-(ios|macos)' <<< "$(cat "${WF}"/cd.yml "${WF}"/release.yml | grep -vE '^\s*#')" \
+  && pass "CD and release have no Apple job to wait for" || fail "Apple job left in cd.yml or release.yml"
+
+# The Apple runs get the one secret they use, nothing else.
+! grep -q 'secrets: inherit' "${WF}"/apple-build.yml "${WF}"/build-ios.yml "${WF}"/build-macos.yml \
+  && [[ "$(grep -ohE 'secrets\.[A-Z0-9_]+' "${WF}"/apple-build.yml "${WF}"/build-ios.yml "${WF}"/build-macos.yml | sort -u)" == "secrets.NUGET_READ_TOKEN" ]] \
+  && pass "the Apple runs are passed NUGET_READ_TOKEN only" || fail "secrets passed to the Apple runs"
+
 # The Apple build keeps the same SDK and workload set as every other platform job.
 pins() { grep -ohE 'DOTNET_VERSION: "[^"]+"|--version [0-9.]+' "$@" | sort -u; }
 [[ -n "$(pins "${WF}/apple-build.yml")" && "$(pins "${WF}/apple-build.yml")" == "$(pins "${WF}/ci.yml")" ]] \
