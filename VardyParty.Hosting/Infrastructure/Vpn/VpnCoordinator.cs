@@ -1032,6 +1032,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _logger.LogWarning(ex.GetBaseException(), "VPN claim release on close did not reach the local-service; its owner-gone grace applies");
         }
     }
+    /// <summary>
+    /// What a device that cannot take the exit over shows while the exit it was using is not ready: it is waiting for that exit
+    /// (it cannot do anything else), and traffic stays blocked meanwhile.
+    /// </summary>
+    internal const string WaitingForExitToBeReadyStatus = "VPN is on. Waiting for the exit to be ready; traffic is blocked.";
+
     /// <summary>Progress while this device waits for another device's unready claim to release or time out.</summary>
     internal string WaitingForExitStatus()
     {

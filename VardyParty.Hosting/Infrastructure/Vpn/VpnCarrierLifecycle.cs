@@ -520,7 +520,7 @@ internal sealed class VpnCarrierLifecycle
                             ? _c.WaitingForExitStatus()
                             : string.IsNullOrWhiteSpace(snapshot.ExitCertSha256)
                                 ? "VPN is on. Waiting for a tunnel token; traffic is blocked."
-                                : "VPN is on. Exit is not ready yet; traffic is blocked.");
+                                : VpnCoordinator.WaitingForExitToBeReadyStatus);
                     _c.ScheduleSelfTestDiagnostics();
                 }
                 else
