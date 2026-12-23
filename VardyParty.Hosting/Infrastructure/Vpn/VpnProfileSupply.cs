@@ -31,6 +31,9 @@ internal sealed class VpnProfileSupply
         // the poll below is allowed to adopt.
         _c.SetUseVpn(true);
 
+        // Client#309: from here until a route is up or Use VPN is turned off, nothing goes direct, however this ends.
+        _c.HoldRouteBlock();
+
         if (!_c.CanSupply)
         {
             await _c._carrierLifecycle.ProbeForExitAsync(cancellationToken).ConfigureAwait(false);
@@ -93,6 +96,7 @@ internal sealed class VpnProfileSupply
         }
 
         _c.SetUseVpn(true);
+        _c.HoldRouteBlock();
 
         await _c._gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var stored = false;
@@ -252,7 +256,7 @@ internal sealed class VpnProfileSupply
                 _c._reportedExitStageKey = -1;
                 _c._hasAdoptedExit = true;
                 _c._attachedToLocalService = false;
-                _c._switchBlockHeld = false;
+                _c.ReleaseRouteBlock();
                 _c.SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
                 _c._logger.LogInformation("VPN is on in standalone mode on this device (no local-service found)");
                 _c.SetStatus("VPN is on (this device).");
@@ -275,7 +279,7 @@ internal sealed class VpnProfileSupply
                 // traffic; only the LAN exit attach failed. Playback does not
                 // need local-service, so stay on and let the poll re-attach.
                 await _c._carrierLifecycle.StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
-                _c._switchBlockHeld = false;
+                _c.ReleaseRouteBlock();
                 return;
             }
 
@@ -291,7 +295,7 @@ internal sealed class VpnProfileSupply
             _c._exitPort = binding.Port;
             _c._tunnelToken = enabled.TunnelToken;
             _c._exitCertSha256 = binding.CertSha256;
-            _c._switchBlockHeld = false;
+            _c.ReleaseRouteBlock();
             _c.SetEnabledFlag(true, "this device's tunnel is up and is the local-service exit");
             _c._logger.LogInformation(
                 "VPN exit is {ExitDevice} via {ServerLabel}",
@@ -422,7 +426,7 @@ internal sealed class VpnProfileSupply
         var notApplied = "The new WireGuard profile was not applied: " + failure.Message.TrimEnd('.') + ".";
         if (_c.Enabled && _c._weAreExit)
         {
-            _c._switchBlockHeld = false;
+            _c.ReleaseRouteBlock();
             _c.SetDiagnosticResult(notApplied + " Still using the previous one.");
             return;
         }
