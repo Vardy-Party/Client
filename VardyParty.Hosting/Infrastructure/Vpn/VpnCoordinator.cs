@@ -499,6 +499,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _transport.ConnectFailed += OnTransportConnectFailed;
             _transport.ConnectSucceeded += OnTransportConnectSucceeded;
         }
+
+        // Client#309: a saved On is blocked from the start, before any poll and whatever the polls then find.
+        if (_useVpnChoice == true)
+        {
+            HoldRouteBlock();
+        }
     }
 
     public bool Enabled { get; private set; }
@@ -1162,8 +1168,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal async Task TryStartSavedOnExitAsync(CancellationToken cancellationToken)
     {
-        _blockHeld = true;
-        UseRoute(FailClosedDialer.Instance);
+        HoldRouteBlock();
         try
         {
             await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
@@ -1194,7 +1199,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (Enabled && _weAreExit)
         {
-            _blockHeld = false;
+            ReleaseRouteBlock();
             _nextAutoStartUtc = DateTimeOffset.MinValue;
             return;
         }
@@ -1898,10 +1903,28 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     internal volatile bool _switchBlockHeld;
 
     /// <summary>
-    /// Client#293: set when a saved On starts this device's exit, until it is up or Use VPN is turned off.
-    /// A start that fails, and the polls in its retry pause, must leave traffic blocked, never direct.
+    /// Client#293 and #309: set when the app starts with a saved On and when the viewer switches Use VPN on; held
+    /// until a route is up or Use VPN is turned off. A start that fails, and the polls that follow it, must leave
+    /// traffic blocked, never direct.
     /// </summary>
     private volatile bool _blockHeld;
+
+    /// <summary>Block traffic now, unless a real route is already installed, and keep it blocked (see <see cref="_blockHeld"/>).</summary>
+    internal void HoldRouteBlock()
+    {
+        _blockHeld = true;
+        if (!_realRouteInstalled)
+        {
+            UseRoute(FailClosedDialer.Instance);
+        }
+    }
+
+    /// <summary>The route has settled: a later teardown follows the ordinary rules again.</summary>
+    internal void ReleaseRouteBlock()
+    {
+        _switchBlockHeld = false;
+        _blockHeld = false;
+    }
 
     private void ClearRoute()
     {
