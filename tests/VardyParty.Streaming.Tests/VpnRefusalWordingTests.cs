@@ -54,6 +54,23 @@ public class VpnRefusalWordingTests
     }
 
     [Theory]
+    [InlineData("egress-same-address", VpnRefusalText.EgressSameAddressText)]
+    [InlineData("egress-same-network", VpnRefusalText.EgressSameNetworkText)]
+    [InlineData("egress-not-a-provider-exit", VpnRefusalText.EgressNotAnExitText)]
+    public void Describe_ARefusalCode_DecidesTheText_WhateverTheDetailSays(string reason, string expected)
+    {
+        // Arrange — wording the Client has never seen: only the code can classify it
+        var detail = _fixture.Create<string>();
+
+        // Act
+        var refusal = VpnRefusalText.Describe(VpnRefusalText.EgressNotVerifiedError, reason, detail);
+
+        // Assert
+        Assert.Equal(expected, refusal!.Text);
+        Assert.Equal(VpnRefusalKind.EgressRefused, refusal.Kind);
+    }
+
+    [Theory]
     [InlineData("egress IP through the VPN equals this host's direct IP 192.0.2.9", VpnRefusalText.EgressSameAddressText)]
     [InlineData("egress through the VPN is in this host's own country and network (Testland, AS64500)", VpnRefusalText.EgressSameNetworkText)]
     [InlineData("egress IP is not a VPN exit", VpnRefusalText.EgressNotAnExitText)]
@@ -194,6 +211,26 @@ public class VpnRefusalWordingTests
         Assert.Equal(LocalServiceUnavailableReason.VpnRefused, ex.Reason);
         Assert.Equal(VpnRefusalText.EgressUnverifiedText, ex.VpnRefusal!.Text);
         Assert.DoesNotContain(VpnRefusalText.EgressUnverifiedText, ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("egress-same-address", VpnRefusalText.EgressSameAddressText)]
+    [InlineData("egress-same-network", VpnRefusalText.EgressSameNetworkText)]
+    [InlineData("egress-not-a-provider-exit", VpnRefusalText.EgressNotAnExitText)]
+    public async Task LocalService_Play503WithANewRefusalCode_IsARefusalWithItsText(string reason, string expected)
+    {
+        // Arrange
+        var service = CreateLan(Json(HttpStatusCode.ServiceUnavailable,
+            $"{{\"error\":\"vpn egress not verified\",\"reason\":\"{reason}\",\"detail\":\"reworded refusal\"}}"));
+
+        // Act
+        var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(
+            () => service.ResolveM3U8UrlAsync("https://streams.example.test/match"));
+
+        // Assert
+        Assert.Equal(LocalServiceUnavailableReason.VpnRefused, ex.Reason);
+        Assert.Equal(VpnRefusalKind.EgressRefused, ex.VpnRefusal!.Kind);
+        Assert.Equal(expected, ex.VpnRefusal.Text);
     }
 
     [Fact]
