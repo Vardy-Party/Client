@@ -2084,19 +2084,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (string.Equals(hop, "egress.probe", StringComparison.Ordinal)
             && report.ViaVpn
-            && IsRateLimitedProbeError(report.Error))
+            && VpnSelfTestStatus.IsRateLimited(report.Error))
         {
             return false;
         }
 
         return true;
     }
-
-    private static bool IsRateLimitedProbeError(string? error) =>
-        !string.IsNullOrWhiteSpace(error)
-        && (error.Contains("429", StringComparison.Ordinal)
-            || error.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
-            || error.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase));
 
     internal static string ExitStatus(string? device) =>
         string.IsNullOrWhiteSpace(device) ? "VPN is on." : "VPN is on. Exit is " + device + ".";
