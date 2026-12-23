@@ -287,6 +287,25 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <summary>The last attach refusal that was logged, so a repeated refusal is logged once, not on every retry.</summary>
     internal string? _lastAttachFailure;
 
+    /// <summary>Why LocalService last refused to store the profile, until an attach succeeds or Use VPN goes off.</summary>
+    internal string? _profileRefusal;
+
+    public string? ProfileRefusalText =>
+        _profileRefusal is { } reason ? VardyParty.Kernel.VpnRefusalText.ProfileRefused(reason) : null;
+
+    internal void NoteProfileRefusal(Exception ex)
+    {
+        if (ex is VpnProfileRefusedException)
+        {
+            _profileRefusal = ex.Message;
+        }
+    }
+
+    internal string OwnTunnelOnlyStatus() =>
+        ProfileRefusalText is { } refused
+            ? "VPN is on (this device). " + refused
+            : "VPN is on (this device). Reconnecting to local-service (retrying).";
+
     /// <inheritdoc />
     public bool LocalServiceReachable => !_localServiceUnreachable;
     internal volatile int _activeLocalTunnelPort;
@@ -1132,6 +1151,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal async Task TryStartSavedOnExitAsync(CancellationToken cancellationToken)
     {
+        _blockHeld = true;
+        UseRoute(FailClosedDialer.Instance);
         try
         {
             await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
@@ -1162,6 +1183,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (Enabled && _weAreExit)
         {
+            _blockHeld = false;
             _nextAutoStartUtc = DateTimeOffset.MinValue;
             return;
         }
@@ -1336,6 +1358,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         _useVpn = enabled;
         _useVpnChoice = enabled;
         _switchBlockHeld &= enabled;
+        _blockHeld &= enabled;
+        if (!enabled)
+        {
+            _profileRefusal = null;
+        }
         _directory.SetUseVpn(enabled);
         try
         {
@@ -1859,9 +1886,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal volatile bool _switchBlockHeld;
 
+    /// <summary>
+    /// Client#293: set when a saved On starts this device's exit, until it is up or Use VPN is turned off.
+    /// A start that fails, and the polls in its retry pause, must leave traffic blocked, never direct.
+    /// </summary>
+    private volatile bool _blockHeld;
+
     private void ClearRoute()
     {
-        if (_switchBlockHeld && _useVpn)
+        if ((_switchBlockHeld || _blockHeld) && _useVpn)
         {
             UseRoute(FailClosedDialer.Instance);
             return;
@@ -1977,6 +2010,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         {
             // The enabled flag moved (exit dropped or came back): a real state change ends the hold.
             Volatile.Write(ref _diagnosticHold, null);
+        }
+
+        // Another device's exit adopted after a failed start is a real route: the block is over.
+        if (enabled && _blockHeld && _transport?.CurrentDialer is { } route && route is not FailClosedDialer)
+        {
+            _blockHeld = false;
         }
 
         if (IsHeldDiagnosticStatus(Status) && IsNominalConnectedStatus(status))

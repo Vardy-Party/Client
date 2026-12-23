@@ -26,7 +26,8 @@ public class StreamResolutionOrchestrator(
     IUpcomingStreamPrewarmer? prewarmer,
     ResolverRaceThrottle? raceThrottle,
     IRacePlaylistProbe? playlistProbe,
-    StreamVpnRouteJudge? vpnRouteJudge) : IStreamResolutionOrchestrator
+    StreamVpnRouteJudge? vpnRouteJudge,
+    IVpnCoordinator? vpn) : IStreamResolutionOrchestrator
 {
     private static readonly TimeSpan PlaybackHealthInterval = TimeSpan.FromSeconds(30);
 
@@ -462,7 +463,11 @@ public class StreamResolutionOrchestrator(
                 if (vpnRefused)
                 {
                     vpnRefusedSeen = true;
-                    vpnRefusalText = enrichedStream.VpnRefusalText ?? vpnRefusalText;
+                    // "No profile yet" after the service refused the one we offered: say why (Client#298).
+                    vpnRefusalText = enrichedStream.VpnRefusalText == VpnRefusalText.NoProfileText
+                                     && vpn?.ProfileRefusalText is { } profileRefused
+                        ? profileRefused
+                        : enrichedStream.VpnRefusalText ?? vpnRefusalText;
                     _status = vpnRefusalText ?? VpnRefusedStatus;
                     PublishProgress();
                 }
@@ -598,22 +603,27 @@ public class StreamResolutionOrchestrator(
                 firstPassDone.TrySetResult();
             }
 
-            liveScan = SweepNewlyOnlinePagesAsync(
-                game,
-                orderedStreams,
-                cdnDeferred,
-                cdnInFlight,
-                confirmedEmpty,
-                () =>
-                {
-                    lock (playbackLock)
-                        return streamSwitchingService.CountSwitchable();
-                },
-                playbackLock,
-                OnSweepHealthy,
-                () => playbackTask,
-                probeGate,
-                enumerationCts.Token);
+            // Every ask refused for the VPN and nothing plays: asking all the other pages again would only keep
+            // "Finding streams" up before the same answer (Client#298). The next pick asks afresh.
+            var refusedOutright = vpnRefusedSeen && deferred.Count > 0 && _healthyStreamCount == 0 && playbackTask == null;
+            liveScan = refusedOutright
+                ? Task.CompletedTask
+                : SweepNewlyOnlinePagesAsync(
+                    game,
+                    orderedStreams,
+                    cdnDeferred,
+                    cdnInFlight,
+                    confirmedEmpty,
+                    () =>
+                    {
+                        lock (playbackLock)
+                            return streamSwitchingService.CountSwitchable();
+                    },
+                    playbackLock,
+                    OnSweepHealthy,
+                    () => playbackTask,
+                    probeGate,
+                    enumerationCts.Token);
 
             // CDN unreachable is never dead (Deferred): while fewer than two streams work,
             // the first NoBackupBurstAttempts rechecks wait FirstRecheckWithoutBackup (30s), then
