@@ -8,11 +8,14 @@ name: Update open PRs from main
 # Design and the rules it rests on: docs/VERSION_MANAGEMENT.md, "Open PRs follow main".
 #   1. Branches no longer bump Version.props, so siblings stop conflicting on it.
 #      A leftover old bump is the one conflict the script resolves (takes main's file).
-#   2. This job pushes with GITHUB_TOKEN, which starts no workflows. So it dispatches
-#      "CI - Build & Test" itself (workflow_dispatch IS allowed for GITHUB_TOKEN and is
-#      not held for approval). No PAT, no broader access than contents/actions write.
+#   2. With the UPDATE_PRS_TOKEN secret (contents and workflows write) the push is not
+#      GITHUB_TOKEN's, so it starts the pull request's own CI run (Client#284). Without
+#      the secret the job pushes with GITHUB_TOKEN, which starts no workflows, and
+#      dispatches "CI - Build & Test" itself; those checks cannot satisfy a required
+#      check. The scripts run from a copy taken from main, never from a PR branch.
 #   3. Drafts, forks, automation PRs, up-to-date PRs and conflicting PRs are skipped
-#      and listed in the run summary. The run never fails because of them.
+#      and listed in the run summary; these do not fail the run. A failed merge, push or CI
+#      dispatch does, after every PR has been tried.
 #
 # Limits (also in the docs): merges to main made with GITHUB_TOKEN (Bump Display
 # Version) do not start this workflow, and a PR opened while behind waits for the next
@@ -75,12 +78,18 @@ jobs:
           fetch-depth: 0
           token: ${{ github.token }}
 
+      # The job checks out pull request branches in this clone: run main's scripts from outside it.
+      - name: Copy the scripts out of the work tree
+        run: cp -R scripts "$RUNNER_TEMP/update-scripts"
+
       - name: Merge main into open PR branches
         env:
           GH_TOKEN: ${{ github.token }}
           BASE: main
           DISPATCH_CI: ${{ github.event_name != 'workflow_dispatch' || inputs.dispatch_ci }}
-        run: bash scripts/update-open-prs-from-main.sh
+          # Used by git push alone, through its environment; never stored or printed.
+          UPDATE_PRS_TOKEN: ${{ secrets.UPDATE_PRS_TOKEN }}
+        run: bash "$RUNNER_TEMP/update-scripts/update-open-prs-from-main.sh"
 
   # Unit and business-rule tests for both scripts (throwaway git repositories, stub gh).
   # Read-only token: it executes scripts from the pull request branch.
