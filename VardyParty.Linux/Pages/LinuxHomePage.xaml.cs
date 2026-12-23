@@ -1046,6 +1046,12 @@ public partial class LinuxHomePage : ContentPage
             warning = null;
         }
 
+        if (warning is null && StreamResolutionOutcomeUx.ClearsWhenLocalServiceIsBack(_serviceError))
+        {
+            _serviceError = null;
+            _viewModel.SetServiceError(null);
+        }
+
         _lanWarning = warning;
         _viewModel.SetLanWarning(warning);
     }
@@ -1069,7 +1075,7 @@ public partial class LinuxHomePage : ContentPage
         else if (!string.IsNullOrWhiteSpace(_lanWarning))
         {
             _logger.LogInformation("[LinuxHome] Refusing stream resolution: local service unavailable ({Warning})", _lanWarning);
-            _serviceError = _lanWarning;
+            _serviceError = StreamResolutionOutcomeUx.PickRefused(_lanWarning);
             PushErrorBanner();
             _sounds.Play(UiSound.Error);
             return;
