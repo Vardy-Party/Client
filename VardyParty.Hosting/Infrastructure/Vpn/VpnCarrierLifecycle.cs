@@ -540,6 +540,7 @@ internal sealed class VpnCarrierLifecycle
         catch (VpnAuthException ex)
         {
             _c._localServiceMisses = 0;
+            _savedOnMisses = 0;
             // GET /vpn still 401 after a token refresh: this device's sign-in,
             // not the exit, is the problem. Keep whatever route is installed
             // (never go direct, never fail closed on top of a working tunnel),
@@ -562,6 +563,13 @@ internal sealed class VpnCarrierLifecycle
         {
             // Not a detach-worthy miss: the misses must be consecutive.
             _c._localServiceMisses = 0;
+
+            // An answer between two saved-On misses starts the count again (Client#303). A first miss is
+            // rethrown to here itself, so it must not clear its own count.
+            if (!IsNoServiceAnswer(ex))
+            {
+                _savedOnMisses = 0;
+            }
 
             // A transient directory or carrier error must never send a device
             // that routes through an exit direct. Only an authoritative "off"
@@ -608,10 +616,14 @@ internal sealed class VpnCarrierLifecycle
     /// <summary>Polls in a row that found no local-service while a saved On waited to start.</summary>
     private int _savedOnMisses;
 
+    /// <summary>Nothing answered, or the certificate was refused so nothing was sent.</summary>
+    private static bool IsNoServiceAnswer(Exception exception) =>
+        VpnLocalServiceReachability.IsUnreachable(exception)
+        || exception is HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
+        || exception is HttpRequestException { InnerException: System.Security.Authentication.AuthenticationException };
+
     private bool MayStartSavedOnWithoutService(Exception exception) =>
-        (VpnLocalServiceReachability.IsUnreachable(exception)
-            || exception is HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
-            || exception is HttpRequestException { InnerException: System.Security.Authentication.AuthenticationException })
+        IsNoServiceAnswer(exception)
         && _c._useVpnChoice == true
         && _c._useVpn
         && _c.CanSupply
