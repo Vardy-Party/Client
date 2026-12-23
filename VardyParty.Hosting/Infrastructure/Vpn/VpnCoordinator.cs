@@ -853,8 +853,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         return _profileSupply.SetEnabledAsync(enabled, cancellationToken);
     }
 
-    public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
-        _profileSupply.SupplyProfileAsync(conf, cancellationToken);
+    public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default)
+    {
+        // The viewer picked a profile: a held diagnostics line must not cover what happens next.
+        Volatile.Write(ref _diagnosticHold, null);
+        return _profileSupply.SupplyProfileAsync(conf, cancellationToken);
+    }
 
     public Task RefreshAsync(CancellationToken cancellationToken = default) =>
         _carrierLifecycle.RefreshAsync(cancellationToken);
@@ -1353,6 +1357,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     {
         _useVpn = enabled;
         _useVpnChoice = enabled;
+        _switchBlockHeld &= enabled;
         _blockHeld &= enabled;
         if (!enabled)
         {
@@ -1875,6 +1880,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     }
 
     /// <summary>
+    /// Client#268: set while this device swaps its running exit to another profile, and kept if that goes wrong,
+    /// until the exit claim has settled or Use VPN is turned off. Routing through the local tunnel is not enough:
+    /// the attach can still lose the claim and tear it down. No teardown may leave traffic direct meanwhile.
+    /// </summary>
+    internal volatile bool _switchBlockHeld;
+
+    /// <summary>
     /// Client#293: set when a saved On starts this device's exit, until it is up or Use VPN is turned off.
     /// A start that fails, and the polls in its retry pause, must leave traffic blocked, never direct.
     /// </summary>
@@ -1882,7 +1894,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
     private void ClearRoute()
     {
-        if (_blockHeld && _useVpn)
+        if ((_switchBlockHeld || _blockHeld) && _useVpn)
         {
             UseRoute(FailClosedDialer.Instance);
             return;
@@ -2451,6 +2463,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             !quiet
             || Volatile.Read(ref _diagnosticsRequestId) > Volatile.Read(ref _diagnosticsServedId);
         using var budget = new CancellationTokenSource(SelfTestBudget, _time);
+        var stale = false;
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(_watch.Token, budget.Token);
@@ -2541,6 +2554,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
                 return;
             }
 
+            // Client#268: the profile was switched while this run was in flight. Its answer is about the old exit, so
+            // it must not put the old name back on the row; ask again about the new one.
+            if (!string.IsNullOrWhiteSpace(localConf) && !string.IsNullOrWhiteSpace(_conf)
+                && !VpnProfileSupply.SameProfile(localConf, _conf))
+            {
+                _logger.LogInformation("VPN self-test result dropped: the profile changed while it ran");
+                stale = true;
+                return;
+            }
+
             // Name the profile first: a report from another laptop or profile must not be mistaken for this one.
             var profileName = WireGuardConfDiagnostics.DescribeDeviceName(localConf)
                               ?? (string.IsNullOrWhiteSpace(_lastSnapshot?.ExitDevice) ? null : _lastSnapshot!.ExitDevice);
@@ -2623,6 +2646,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             }
 
             DiagnosticsRunEnding?.Invoke();
+            if (stale)
+            {
+                // Counted as a new request, after this run was marked served: the block below starts it.
+                Interlocked.Increment(ref _diagnosticsRequestId);
+            }
 
             Interlocked.Exchange(ref _selfTestInFlight, 0);
             if (!_watch.IsCancellationRequested
@@ -2654,7 +2682,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// <see cref="DiagnosticResultHold"/> so it can be read. The hold ends early when the status changes, the enabled flag
     /// moves, Use VPN is toggled, or a new run starts.
     /// </summary>
-    private void SetDiagnosticResult(string text)
+    internal void SetDiagnosticResult(string text)
     {
         SetStatus(text);
         Volatile.Write(ref _diagnosticHold, new DiagnosticHold(text, (_time.GetUtcNow() + DiagnosticResultHold).UtcTicks));

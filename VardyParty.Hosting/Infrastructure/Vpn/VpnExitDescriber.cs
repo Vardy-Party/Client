@@ -58,7 +58,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
         _profileStore = profileStore;
         _logger = logger;
         _time = time ?? TimeProvider.System;
-        coordinator.Changed += () => Updated?.Invoke();
+        coordinator.Changed += OnCoordinatorChanged;
     }
 
     public event Action? Updated;
@@ -87,6 +87,35 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
                     relay?.City,
                     relay?.Country);
             }
+        }
+    }
+
+    /// <summary>A switched profile is named at once (Client#268): reread it, without fetching anything.</summary>
+    private void OnCoordinatorChanged()
+    {
+        Updated?.Invoke();
+        bool loaded;
+        lock (_gate)
+        {
+            loaded = _deviceName is not null || _endpointHost is not null;
+        }
+
+        // Nothing read yet means nothing can be stale: the panel reads it when it opens.
+        if (loaded && _coordinator.Enabled && !_disposed.IsCancellationRequested)
+        {
+            _ = ReloadIdentityQuietlyAsync();
+        }
+    }
+
+    private async Task ReloadIdentityQuietlyAsync()
+    {
+        try
+        {
+            await LoadIdentityAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "VPN exit describer could not reread the profile");
         }
     }
 
