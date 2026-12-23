@@ -114,8 +114,11 @@ XDG_CONFIG_HOME=/tmp/vardyparty-second vardyparty      # snap
 XDG_CONFIG_HOME=/tmp/vardyparty-second ./VardyPartyLinux   # self-built publish
 ```
 
-Starting it from a desktop launcher shows no window for the refused start; the
-message only appears on a terminal.
+Started from a desktop launcher (no terminal), the refused start also posts a desktop
+notification, "Vardy Party is already running", through `notify-send`. That needs
+`notify-send` (package `libnotify-bin`) and a desktop session; without them the
+refusal is silent apart from the exit code, and the full message only appears when
+you start it from a terminal. Switching to the running window for you is not done.
 
 ## Audio
 
