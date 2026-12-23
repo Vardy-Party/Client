@@ -333,6 +333,12 @@ internal sealed class VpnCarrierLifecycle
                 {
                     // (A suspended exit role never reaches here: the poll returns at its first line.)
                     _c.LogSavedOnDecision(snapshot);
+                    if (_c.CanSupply)
+                    {
+                        // Client#309: with no exit to start (no profile, say) this device still must not go direct.
+                        _c.HoldRouteBlock();
+                    }
+
                     var why = !_c.CanSupply
                         ? "this device cannot supply a profile"
                         : snapshot is null

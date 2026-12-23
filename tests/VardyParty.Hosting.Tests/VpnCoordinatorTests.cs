@@ -1954,10 +1954,11 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.SetEnabledAsync(true);
 
-        // Assert — Changed is raised even though Enabled stayed false, so the
-        // two-way-bound switch resets.
+        // Assert — Changed is raised even though Enabled stayed false. The switch
+        // stays on and traffic is blocked (Client#309).
         Assert.False(sut.Enabled);
-        Assert.False(transport.IsActive);
+        Assert.True(sut.WantsVpn);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
         Assert.Equal("No WireGuard profile available from the local-service.", sut.Status);
         Assert.True(changed > 0);
     }
@@ -2036,7 +2037,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(sut.Enabled);
-        Assert.False(transport.IsActive);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
         Assert.Equal("local-service was not found.", sut.Status);
     }
 

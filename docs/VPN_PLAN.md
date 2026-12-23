@@ -154,6 +154,8 @@ stateDiagram-v2
 
 **Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
 
+**Switching on holds the block (Client#309, owner decision 23 Dec 2026).** Once the viewer switches **Use VPN** on, nothing goes direct until a route is up or the switch is turned off, whether or not this device has adopted an exit: a tunnel that fails to start, no profile anywhere, a cancelled profile choice and no exit to use all leave the switch on, the reason in the status and traffic blocked. The same holds for a saved **On** that finds no exit on a device that can supply one. First-party API calls still follow the policy above. A device that cannot supply and only has a saved **On** (no switch-on since the app started) keeps the rules above: the stream, probe and playback clients refuse to send (`VpnWantedGuardHandler`), and the transport stays direct until it adopts an exit.
+
 ## Use VPN default
 
 Same rule on every head (Windows, Android and Android TV, Linux, and `Tools/VardyParty.ProtocolAgent`). `IVpnUsePreferencesStore.LoadUseVpn()` returns `bool?`: **no saved choice until the user picks**. Nothing in the app ever writes the automatic value.
