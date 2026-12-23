@@ -738,15 +738,17 @@ jobs:
             exit 1
           fi
 
-          if [[ "${{ needs.test.result }}" == "failure" || \
-                "${{ needs.code-quality.result }}" == "failure" || \
-                "${{ needs.build-windows.result }}" == "failure" || \
-                "${{ needs.build-android.result }}" == "failure" || \
-                "${{ needs.wireproxy-android.result }}" == "failure" || \
+          # A cancelled non-Apple job (runner cancelled mid-run, a superseded run) is as red as a failed one.
+          # Apple jobs are not listed here on purpose: they never gate CI.
+          if [[ "${{ needs.test.result }}" == "failure" || "${{ needs.test.result }}" == "cancelled" || \
+                "${{ needs.code-quality.result }}" == "failure" || "${{ needs.code-quality.result }}" == "cancelled" || \
+                "${{ needs.build-windows.result }}" == "failure" || "${{ needs.build-windows.result }}" == "cancelled" || \
+                "${{ needs.build-android.result }}" == "failure" || "${{ needs.build-android.result }}" == "cancelled" || \
+                "${{ needs.wireproxy-android.result }}" == "failure" || "${{ needs.wireproxy-android.result }}" == "cancelled" || \
                 "${{ needs.wireproxy-android.result }}" == "skipped" || \
-                "${{ needs.build-linux.result }}" == "failure" || \
+                "${{ needs.build-linux.result }}" == "failure" || "${{ needs.build-linux.result }}" == "cancelled" || \
                 "${{ needs.build-linux.result }}" == "skipped" || \
-                "${{ needs.linux-runtime-smoke.result }}" == "failure" || \
+                "${{ needs.linux-runtime-smoke.result }}" == "failure" || "${{ needs.linux-runtime-smoke.result }}" == "cancelled" || \
                 "${{ needs.linux-runtime-smoke.result }}" == "skipped" ]]; then
             echo "❌ CI pipeline failed"
             exit 1
