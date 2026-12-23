@@ -20,7 +20,7 @@ public static class LinuxVpnProfileDialogPolicy
     public const string SubmitShortcutLabel = "Ctrl+Enter";
 
     /// <summary>The hint under the dialog title.</summary>
-    public const string Hint = "Choose a WireGuard file or QR image, or paste the profile text (it is shown as dots). " + SubmitShortcutLabel + " uses it.";
+    public const string Hint = "Choose a WireGuard file or QR image, or paste the profile text (its keys are shown as dots). " + SubmitShortcutLabel + " uses it.";
 
     /// <summary>
     /// What the dialog says about the hidden text: the device and server of a profile the validator accepts, or the
