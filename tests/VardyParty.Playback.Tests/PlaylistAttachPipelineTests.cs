@@ -52,13 +52,15 @@ public class PlaylistAttachPipelineTests
         Func<CancellationToken, Task<byte[]>>? fetch = null,
         Func<byte[], CancellationToken, Task<string>>? create = null,
         IReadOnlyDictionary<string, string>? headers = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<bool>? isStale = null)
         => pipeline.CreateAsync(
             Manifest,
             headers,
             fetch ?? (_ => { _events.Enqueue("fetch"); return Task.FromResult(new byte[] { 1, 2, 3 }); }),
             create ?? ((bytes, _) => { _events.Enqueue("create"); return Task.FromResult($"source:{bytes.Length}"); }),
-            cancellationToken);
+            cancellationToken,
+            isStale);
 
     [Fact]
     public async Task CreateAsync_FetchesThenSeedsThenBuildsTheSource_InThatOrder()
@@ -197,20 +199,44 @@ public class PlaylistAttachPipelineTests
         Assert.Empty(_events);
     }
 
-    [Fact]
-    public async Task CreateAsync_WhenTheEngineNeverBuildsTheSource_TimesOutAfterSeeding()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(500)] // seeding alone outlasts the budget, as it can on a loaded CI machine (Client#307)
+    public async Task CreateAsync_WhenTheEngineNeverBuildsTheSource_TimesOutAfterSeeding(int seedDelayMs)
     {
         // Arrange — the AdaptiveMediaSource case: variant playlists never answer.
         var store = RecordingStore();
+        store.Setup(s => s.Set(It.IsAny<PlaybackCookieSeed>())).Callback<PlaybackCookieSeed>(s =>
+        {
+            Thread.Sleep(seedDelayMs);
+            _events.Enqueue($"seed:{s.Name}");
+        });
+        using var engineAsked = new ManualResetEventSlim();
+        var staleChecks = 0;
+
+        // The budget is read after the staleness check, so holding the second and later checks until the
+        // engine has been asked stops the timeout racing the seed. The first check runs before any work starts.
+        bool HoldUntilEngineAsked()
+        {
+            if (Interlocked.Increment(ref staleChecks) > 1)
+                engineAsked.Wait(Generous);
+            return false;
+        }
 
         // Act
         var outcome = await Create(
             Pipeline(store.Object, OneCookie),
-            create: (_, _) => new TaskCompletionSource<string>().Task);
+            create: (_, _) =>
+            {
+                _events.Enqueue("create");
+                engineAsked.Set();
+                return new TaskCompletionSource<string>().Task;
+            },
+            isStale: HoldUntilEngineAsked);
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.TimedOut, outcome.Status);
-        Assert.Contains("seed:hlsSession", _events);
+        Assert.Equal(new[] { "fetch", "seed:hlsSession", "create" }, _events);
     }
 
     [Fact]
