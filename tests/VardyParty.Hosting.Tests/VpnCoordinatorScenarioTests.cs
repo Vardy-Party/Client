@@ -2046,6 +2046,23 @@ public sealed class VpnCoordinatorScenarioTests
     }
 
     [Fact]
+    public async Task Dispose_WhenNoThreadCanBeStartedForTheRelease_StillStopsTheTunnel()
+    {
+        // Arrange
+        var rig = new Rig(_fixture);
+        await rig.Sut.SupplyProfileAsync(Conf());
+        rig.Sut.StartCloseRelease = _ => throw new TaskSchedulerException("no thread");
+
+        // Act
+        var closing = Record.Exception(rig.Dispose);
+
+        // Assert
+        Assert.Null(closing);
+        Assert.Equal(0, rig.Service.Disables);
+        rig.Tunnel.Verify(t => t.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
     public async Task Dispose_SendsTheReleaseFromItsOwnThread_NotThePool()
     {
         // Arrange

@@ -1,4 +1,8 @@
-﻿namespace VardyParty
+﻿#if WINDOWS
+using VardyParty.HomeUi;
+#endif
+
+namespace VardyParty
 {
     public partial class App : Application
     {
@@ -62,6 +66,9 @@
                     Title = string.Empty,
                 };
                 WireForegroundState(window);
+#if WINDOWS
+                window.ReleaseVpnOnClose(_services.GetService<VardyParty.Ports.IVpnCoordinator>());
+#endif
                 Console.WriteLine("[App] CreateWindow - window created successfully");
                 return window;
             }

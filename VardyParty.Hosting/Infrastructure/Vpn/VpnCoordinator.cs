@@ -985,6 +985,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal TimeSpan CloseReleaseBudget { get; set; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>Starts the close-time release on a thread of its own (Client#312). Replaceable in tests.</summary>
+    internal Func<Func<Task>, Task> StartCloseRelease { get; set; } = release =>
+        Task.Factory.StartNew(release, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+
     /// <summary>
     /// A clean close by the exit owner releases its claim at once with its token, so adopters are not left
     /// waiting out the service's owner-gone grace (reserved for an unclean loss: crash, network drop). Same order
@@ -1021,11 +1025,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             using var budget = new CancellationTokenSource(CloseReleaseBudget);
             // On its own thread, not the pool: the close blocks while it waits, and a loaded device may
             // have no free pool thread, which would use up the budget before the release was ever sent.
-            var release = Task.Factory.StartNew(
-                () => _directory.DisableOwnClaimAsync(token, budget.Token),
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default).Unwrap();
+            var release = StartCloseRelease(() => _directory.DisableOwnClaimAsync(token, budget.Token));
             _ = release.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             if (release.Wait(CloseReleaseBudget))
             {
@@ -1038,8 +1038,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
         catch (AggregateException ex)
         {
-            // Task.Run wraps every failure (including a synchronous throw), so this is the only type that can arrive.
+            // The task wraps every failure of the release, a synchronous throw included.
             _logger.LogWarning(ex.GetBaseException(), "VPN claim release on close did not reach the local-service; its owner-gone grace applies");
+        }
+        catch (TaskSchedulerException ex)
+        {
+            // No thread could be started. The close still has to stop the tunnel, exit and carrier.
+            _logger.LogWarning(ex, "VPN claim release on close could not be started; the local-service owner-gone grace applies");
         }
     }
     /// <summary>
