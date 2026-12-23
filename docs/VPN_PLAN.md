@@ -65,6 +65,8 @@ sequenceDiagram
 
 While the profile is **enabled** (or a live exit is ready), LocalService refuses another Client's `PUT /vpn/profile` with `409` and `{error:"exit profile is in use", exitDevice}` unless `takeover: true`. `POST /vpn/enable` refuses only while `exitReady` (so the exit owner can rotate listen host/token after a tunnel restart). Clients probe `GET /vpn` before starting `wireproxy`: adopt a live exit, or wait fail-closed if enabled but not ready — never start a second tunnel process on a claimed profile. Caller-cancelled CONNECTs (handler rotate / request abort) must not latch the reconnecting toast.
 
+Picking a different profile on the device that runs the live exit switches it at once (Client#268): the device blocks its own traffic, stops its tunnel, starts it on the new profile and re-claims with `takeover: true` (its own claim). Another device's live exit is still adopted, never taken. The new profile is saved only once its tunnel is up. If it will not start, the previous profile stays saved and is restarted, with traffic blocked in between, and the status says the new one was not applied. If the previous one does not restart either, Use VPN stays on, traffic stays blocked and the poll retries; nothing goes direct until the viewer turns Use VPN off. If the pick cannot be applied at all (service silent or sign-in refused, or another device taking the claim), the running exit is left as it is and the status says why.
+
 ## API
 
 The local-service checks the Auth0 JWT locally, the same way it checks `/play` and `/mp` (`StreamViewerAuthorization`). It does not call Auth0 again on each VPN request.
