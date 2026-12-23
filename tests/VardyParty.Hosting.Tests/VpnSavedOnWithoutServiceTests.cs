@@ -84,6 +84,44 @@ public sealed class VpnSavedOnWithoutServiceTests
         Assert.Empty(rig.TunnelStarts);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    public async Task TwoMissesWithAnAnswerBetweenThem_DoNotStartTheTunnel(HttpStatusCode answer)
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: true);
+        rig.Service.Absent = true;
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        rig.Service.Absent = false;
+        rig.Service.FailsWith = answer;
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        rig.Service.Absent = true;
+
+        // Act
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.Empty(rig.TunnelStarts);
+    }
+
+    [Fact]
+    public async Task TwoMissesInARow_AfterAnAnswer_StillStartTheTunnel()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: true);
+        rig.Service.FailsWith = HttpStatusCode.InternalServerError;
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        rig.Service.Absent = true;
+
+        // Act
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.Single(rig.TunnelStarts);
+    }
+
     [Fact]
     public async Task WhenTheStartFails_PollsInTheRetryPause_NeverGoDirect()
     {
@@ -327,6 +365,8 @@ public sealed class VpnSavedOnWithoutServiceTests
 
         public bool RefusesProfile { get; set; }
 
+        public HttpStatusCode? FailsWith { get; set; }
+
         public bool ExitReady { get; private set; }
 
         public void ClaimedButNotReady(string host) =>
@@ -336,6 +376,9 @@ public sealed class VpnSavedOnWithoutServiceTests
         {
             if (RefusedCertificate)
                 throw new HttpRequestException(HttpRequestError.SecureConnectionError, "certificate refused");
+
+            if (FailsWith is { } status)
+                return new HttpResponseMessage(status);
 
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             using var json = string.IsNullOrEmpty(body) ? null : JsonDocument.Parse(body);
