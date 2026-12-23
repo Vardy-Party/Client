@@ -85,6 +85,53 @@ public class EnrichedGameServiceTests
     }
 
     [Fact]
+    public async Task ALaterPollThatReturnsAnOlderPage_DoesNotTakeTheMatchBack()
+    {
+        // Arrange: the real matcher and both pollers; the second BBC answer is an older copy of the page.
+        var api = _fixture.GetMock<IGamesCatalogApi>();
+        var bbc = _fixture.GetMock<IBbcFixturesService>();
+        var kickOff = DateTime.UtcNow.AddMinutes(-30);
+        const string league = "League Alpha";
+        api.Setup(x => x.GetAllGamesAsync(It.IsAny<bool>()))
+            .ReturnsAsync(() => new Dictionary<string, List<Game>>
+            {
+                [league] = [new Game { Home = "North Athletic", Away = "South Wanderers", Start = kickOff, League = league }],
+            });
+        BbcFixture Reading(int minute, int away) => new(
+            "North Athletic", "South Wanderers", kickOff, "", false, true, false, minute, 0, away, "", "", league, true);
+        var olderPageServed = 0;
+        bbc.SetupSequence(x => x.GetRollingWindowFixturesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([Reading(28, 1)])
+            .Returns(() =>
+            {
+                Interlocked.Increment(ref olderPageServed);
+                return Task.FromResult(new List<BbcFixture> { Reading(25, 0) });
+            });
+
+        using var svc = CreateService(api, bbc, bbcRefreshSeconds: 1);
+        var shown = new List<(int? Minute, int? AwayScore, bool AfterOlderPage)>();
+        using var subscription = svc.GamesStream.Subscribe(board =>
+        {
+            if (board is { Count: > 0 })
+            {
+                var game = board[league][0];
+                shown.Add((game.Minute, game.AwayScore, Volatile.Read(ref olderPageServed) > 0));
+            }
+        });
+
+        // Act
+        svc.StartBackgroundPolling();
+        for (var i = 0; i < 100 && !shown.Exists(s => s.AfterOlderPage); i++)
+        {
+            await Task.Delay(100);
+        }
+
+        // Assert
+        Assert.Contains(shown, s => s.AfterOlderPage);
+        Assert.All(shown, s => Assert.Equal((28, 1), (s.Minute, s.AwayScore)));
+    }
+
+    [Fact]
     public async Task RefreshAsync_HandlesExceptionsGracefully()
     {
         // Arrange
