@@ -98,7 +98,7 @@
                     </Grid>
 
                     <Label Grid.Column="1"
-                           Text="{Binding Current.Fixture}"
+                           FormattedText="{Binding Current.FixtureText}"
                            FontSize="{Binding Layout.TeamFontSize}"
                            FontAttributes="Bold"
                            TextColor="White"

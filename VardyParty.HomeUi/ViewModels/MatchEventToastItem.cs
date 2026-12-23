@@ -21,6 +21,7 @@ public sealed class MatchEventToastItem
         Headline = MatchEventPresenter.Headline(matchEvent);
         KindLabel = MatchEventPresenter.AttributionLabel(matchEvent);
         Fixture = MatchEventPresenter.Fixture(matchEvent);
+        FixtureText = Highlighted(MatchEventPresenter.FixtureSegments(matchEvent));
         LeagueName = MatchEventPresenter.LeagueName(matchEvent);
         GameKey = HomeBoardDiffer.GameKey(matchEvent.Game);
         LeagueIcon = leagueIcon;
@@ -49,11 +50,14 @@ public sealed class MatchEventToastItem
     public MatchEvent Event { get; }
     public string Headline { get; }
 
-    /// <summary>"GOAL 34' · Home United" etc. - shown on the attribution line, not before the home badge.</summary>
+    /// <summary>"GOAL 34'" etc. - shown on the attribution line, not before the home badge.</summary>
     public string KindLabel { get; }
 
     /// <summary>"Home 2–1 Away" - sits between the home and away badges.</summary>
     public string Fixture { get; }
+
+    /// <summary><see cref="Fixture"/> with the scoring team's name coloured; what the view draws.</summary>
+    public FormattedString FixtureText { get; }
     public string LeagueName { get; }
 
     /// <summary>Card identity (<see cref="HomeBoardDiffer.GameKey"/>) for the synchronized flash.</summary>
@@ -72,6 +76,20 @@ public sealed class MatchEventToastItem
     public Brush HomeAccent { get; }
     public Brush AwayAccent { get; }
     public Brush TintBrush { get; }
+
+    private static FormattedString Highlighted(IReadOnlyList<FixtureSegment> segments)
+    {
+        var text = new FormattedString();
+        foreach (var segment in segments)
+        {
+            var span = new Span { Text = segment.Text };
+            if (segment.IsScorer)
+                span.TextColor = Color.FromArgb(MatchEventPresenter.ScorerHighlightColor);
+            text.Spans.Add(span);
+        }
+
+        return text;
+    }
 
     private static Color WithAlpha(Color color, byte alpha) =>
         Color.FromRgba(color.Red, color.Green, color.Blue, alpha / 255f);

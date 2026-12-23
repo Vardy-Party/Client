@@ -558,8 +558,9 @@ public class MatchEventDetectorTests
         // Assert
         Assert.Equal(GoalSide.Home, goal.ScoringSide);
         Assert.Equal("34'", goal.MinuteLabel);
-        Assert.Equal("GOAL 34' · Northvale", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL 34'", MatchEventPresenter.AttributionLabel(goal));
         Assert.Equal("GOAL! Northvale scored (34') — Northvale 1–0 Eastmere", MatchEventPresenter.Headline(goal));
+        Assert.Equal(["Northvale"], Highlighted(goal));
     }
 
     [Fact]
@@ -575,8 +576,9 @@ public class MatchEventDetectorTests
         var goal = Assert.Single(sut.Observe([next]));
 
         // Assert
-        Assert.Equal("GOAL 45+2' · Eastmere", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL 45+2'", MatchEventPresenter.AttributionLabel(goal));
         Assert.Equal("GOAL! Eastmere scored (45+2') — Northvale 1–2 Eastmere", MatchEventPresenter.Headline(goal));
+        Assert.Equal(["Eastmere"], Highlighted(goal));
     }
 
     [Fact]
@@ -591,7 +593,7 @@ public class MatchEventDetectorTests
 
         // Assert
         Assert.Null(goal.MinuteLabel);
-        Assert.Equal("GOAL · Eastmere", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL", MatchEventPresenter.AttributionLabel(goal));
         Assert.DoesNotContain("null", MatchEventPresenter.Headline(goal), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("0'", MatchEventPresenter.Headline(goal), StringComparison.Ordinal);
     }
@@ -610,12 +612,12 @@ public class MatchEventDetectorTests
 
         // Assert
         var goal = Assert.Single(events);
-        Assert.Equal("GOAL 61' · Northvale", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL 61'", MatchEventPresenter.AttributionLabel(goal));
         Assert.Equal("GOAL! Northvale scored (61') — Northvale 2–0 Eastmere", MatchEventPresenter.Headline(goal));
     }
 
     [Fact]
-    public void Observe_BothSidesScoreInOnePoll_NamesNeitherTeamAsTheScorer()
+    public void Observe_BothSidesScoreInOnePoll_HighlightsBothNames()
     {
         // Arrange
         var sut = new MatchEventDetector();
@@ -625,8 +627,9 @@ public class MatchEventDetectorTests
         var goal = Assert.Single(sut.Observe([LiveGame("Northvale", "Eastmere", 1, 1)]));
 
         // Assert
-        Assert.Equal("GOAL · both teams", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL", MatchEventPresenter.AttributionLabel(goal));
         Assert.StartsWith("GOAL! Both teams scored", MatchEventPresenter.Headline(goal), StringComparison.Ordinal);
+        Assert.Equal(["Northvale", "Eastmere"], Highlighted(goal));
     }
 
     [Fact]
@@ -657,7 +660,7 @@ public class MatchEventDetectorTests
         var goal = Assert.Single(sut.Observe([next]));
 
         // Assert
-        Assert.Equal("GOAL 70' · Eastmere", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL 70'", MatchEventPresenter.AttributionLabel(goal));
     }
 
     [Fact]
@@ -676,6 +679,9 @@ public class MatchEventDetectorTests
 
         // Assert
         Assert.Equal("34'", goal.MinuteLabel);
-        Assert.Equal("GOAL 34' · Northvale", MatchEventPresenter.AttributionLabel(goal));
+        Assert.Equal("GOAL 34'", MatchEventPresenter.AttributionLabel(goal));
     }
+
+    private static System.Collections.Generic.IEnumerable<string> Highlighted(MatchEvent goal) =>
+        MatchEventPresenter.ScorelineSegments(goal).Where(s => s.IsScorer).Select(s => s.Text);
 }

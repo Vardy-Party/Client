@@ -181,7 +181,7 @@ namespace VardyParty.Platforms.Android
 
             var game = matchEvent.Game;
             _matchToastPrefix.Text = MatchEventPresenter.BannerPrefix(matchEvent);
-            _matchToastText.Text = MatchEventPresenter.Scoreline(matchEvent);
+            _matchToastText.TextFormatted = HighlightedScoreline(matchEvent);
             ApplyMatchToastTextWidths();
 
             // Artwork async from the shared byte cache; epoch-guarded so a
@@ -201,6 +201,25 @@ namespace VardyParty.Platforms.Android
                 _matchToastHandler.RemoveCallbacks(_matchToastHideRunnable);
                 _matchToastHandler.PostDelayed(_matchToastHideRunnable, MatchToastDurationMs);
             }
+        }
+
+        /// <summary>The scoreline with the scoring team's name in the shared highlight colour.</summary>
+        private static global::Android.Text.SpannableStringBuilder HighlightedScoreline(MatchEvent matchEvent)
+        {
+            var text = new global::Android.Text.SpannableStringBuilder();
+            var highlight = global::Android.Graphics.Color.ParseColor(MatchEventPresenter.ScorerHighlightColor);
+            foreach (var segment in MatchEventPresenter.ScorelineSegments(matchEvent))
+            {
+                var start = text.Length();
+                text.Append(segment.Text);
+                if (segment.IsScorer)
+                {
+                    text.SetSpan(new global::Android.Text.Style.ForegroundColorSpan(highlight), start, text.Length(),
+                        global::Android.Text.SpanTypes.ExclusiveExclusive);
+                }
+            }
+
+            return text;
         }
 
         /// <summary>

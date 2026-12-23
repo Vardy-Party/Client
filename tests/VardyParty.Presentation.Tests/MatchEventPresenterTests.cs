@@ -206,14 +206,13 @@ public sealed class MatchEventPresenterTests
     }
 
     [Theory]
-    [InlineData(GoalSide.Home, "34'", "GOAL 34' · Northvale")]
-    [InlineData(GoalSide.Away, "45+2'", "GOAL 45+2' · Eastmere")]
-    [InlineData(GoalSide.Home, "90+3'", "GOAL 90+3' · Northvale")]
-    [InlineData(GoalSide.Away, null, "GOAL · Eastmere")]
-    [InlineData(GoalSide.Home, "", "GOAL · Northvale")]
-    [InlineData(GoalSide.Both, "60'", "GOAL · both teams")]
-    [InlineData(null, "60'", "GOAL")]
-    public void AttributionLabel_Goal_NamesTheScoringSideAndTheMinuteWhenKnown(GoalSide? side, string? minute, string expected)
+    [InlineData(GoalSide.Home, "34'", "GOAL 34'")]
+    [InlineData(GoalSide.Away, "45+2'", "GOAL 45+2'")]
+    [InlineData(GoalSide.Home, "90+3'", "GOAL 90+3'")]
+    [InlineData(GoalSide.Away, null, "GOAL")]
+    [InlineData(GoalSide.Home, "", "GOAL")]
+    [InlineData(GoalSide.Both, "60'", "GOAL")]
+    public void AttributionLabel_Goal_IsTheKindAndTheMinuteOnly(GoalSide? side, string? minute, string expected)
     {
         // Arrange
         var matchEvent = GoalBy(side, minute);
@@ -244,7 +243,7 @@ public sealed class MatchEventPresenterTests
     }
 
     [Fact]
-    public void AttributionLabel_ShootoutGoal_IsPenaltyAndNamesTheTeamWithNoMinute()
+    public void AttributionLabel_ShootoutGoal_IsJustPenalty()
     {
         // Arrange
         var matchEvent = PenaltyGoalEvent(regulationHome: 2, regulationAway: 2, penHome: 0, penAway: 1);
@@ -253,20 +252,20 @@ public sealed class MatchEventPresenterTests
         var label = MatchEventPresenter.AttributionLabel(matchEvent);
 
         // Assert
-        Assert.Equal("PENALTY · Eastmere", label);
+        Assert.Equal("PENALTY", label);
     }
 
     [Fact]
-    public void AttributionLabel_ALongTeamName_IsEllipsizedSoItFitsTheBanner()
+    public void Headline_ALongTeamName_IsEllipsized()
     {
         // Arrange
         var matchEvent = GoalBy(GoalSide.Home, "12'", home: "Fictional Athletic Association of the Northern Valley");
 
         // Act
-        var label = MatchEventPresenter.AttributionLabel(matchEvent);
+        var headline = MatchEventPresenter.Headline(matchEvent);
 
         // Assert
-        Assert.Equal("GOAL 12' · Fictional Athletic As…", label);
+        Assert.StartsWith("GOAL! Fictional Athletic As… scored (12')", headline, StringComparison.Ordinal);
         Assert.Equal(MatchEventPresenter.MaxTeamNameLength, MatchEventPresenter.ScoringTeam(matchEvent)!.Length);
     }
 
@@ -287,19 +286,18 @@ public sealed class MatchEventPresenterTests
     }
 
     [Theory]
-    [InlineData(GoalSide.Home, "   ", "GOAL 34' · Home")]
-    [InlineData(GoalSide.Away, "", "GOAL 34' · Away")]
-    public void AttributionLabel_ABlankTeamName_FallsBackWithoutADoubleSpace(GoalSide side, string blankName, string expected)
+    [InlineData(GoalSide.Home, "   ", "Home")]
+    [InlineData(GoalSide.Away, "", "Away")]
+    public void ScoringTeam_ABlankTeamName_FallsBack(GoalSide side, string blankName, string expected)
     {
         // Arrange
         var matchEvent = GoalBy(side, "34'", home: blankName, away: blankName);
 
         // Act
-        var label = MatchEventPresenter.AttributionLabel(matchEvent);
+        var team = MatchEventPresenter.ScoringTeam(matchEvent);
 
         // Assert
-        Assert.Equal(expected, label);
-        Assert.DoesNotContain("  ", label, StringComparison.Ordinal);
+        Assert.Equal(expected, team);
     }
 
     [Theory]
@@ -320,7 +318,7 @@ public sealed class MatchEventPresenterTests
     }
 
     [Fact]
-    public void BannerPrefix_Goal_DropsTheLeagueSoTheMinuteIsNeverTheCutPart_OtherEventsKeepIt()
+    public void BannerPrefix_Goal_IsTheAttributionAlone_OtherEventsKeepTheLeague()
     {
         // Arrange
         var goal = GoalBy(GoalSide.Home, "34'");
@@ -332,9 +330,85 @@ public sealed class MatchEventPresenterTests
         var extraTimePrefix = MatchEventPresenter.BannerPrefix(extraTime);
 
         // Assert
-        Assert.Equal("GOAL 34' · Northvale", goalPrefix);
+        Assert.Equal("GOAL 34'", goalPrefix);
         Assert.Equal("EXTRA TIME · Cup Alpha", extraTimePrefix);
     }
+
+    [Theory]
+    [InlineData(GoalSide.Home, "Northvale")]
+    [InlineData(GoalSide.Away, "Eastmere")]
+    [InlineData(GoalSide.Both, "Northvale|Eastmere")]
+    [InlineData(null, "")]
+    public void ScorelineSegments_Goal_MarksOnlyTheScoringNames(GoalSide? side, string expected)
+    {
+        // Arrange
+        var matchEvent = GoalBy(side);
+
+        // Act
+        var segments = MatchEventPresenter.ScorelineSegments(matchEvent);
+
+        // Assert
+        Assert.Equal(expected, string.Join("|", segments.Where(s => s.IsScorer).Select(s => s.Text)));
+        Assert.Equal("Northvale 1–0 Eastmere", string.Concat(segments.Select(s => s.Text)));
+    }
+
+    [Fact]
+    public void ScorelineSegments_ShootoutGoal_MarksTheSideAndKeepsThePensSuffixPlain()
+    {
+        // Arrange
+        var matchEvent = PenaltyGoalEvent(regulationHome: 2, regulationAway: 2, penHome: 0, penAway: 1);
+
+        // Act
+        var segments = MatchEventPresenter.ScorelineSegments(matchEvent);
+
+        // Assert
+        Assert.Equal("Eastmere", Assert.Single(segments, s => s.IsScorer).Text);
+        Assert.Equal("Northvale 2–2 Eastmere (pens 0–1)", MatchEventPresenter.Scoreline(matchEvent));
+    }
+
+    [Theory]
+    [InlineData(MatchEventKind.ExtraTime)]
+    [InlineData(MatchEventKind.Penalties)]
+    [InlineData(MatchEventKind.FullTime)]
+    public void FixtureSegments_OtherEvents_MarkNothingAndMatchTheFixture(MatchEventKind kind)
+    {
+        // Arrange
+        var matchEvent = Event(kind);
+
+        // Act
+        var segments = MatchEventPresenter.FixtureSegments(matchEvent);
+
+        // Assert
+        Assert.DoesNotContain(segments, s => s.IsScorer);
+        Assert.Equal(MatchEventPresenter.Fixture(matchEvent), string.Concat(segments.Select(s => s.Text)));
+    }
+
+    [Theory]
+    [InlineData(0x12, 0x18, 0x2A, 0x42)] // homepage toast, under a white team tint (the lightest a team colour can make it)
+    [InlineData(0x10, 0x15, 0x21, 0x00)] // Android and Windows banners
+    public void ScorerHighlight_IsReadableOnTheBanner_AndIsNotTheWhiteOfTheOtherName(int r, int g, int b, int whiteTint)
+    {
+        // Arrange
+        var background = Luminance(Blend(r, whiteTint), Blend(g, whiteTint), Blend(b, whiteTint));
+        var rgb = Convert.FromHexString(MatchEventPresenter.ScorerHighlightColor.AsSpan(1));
+
+        // Act
+        var highlight = Luminance(rgb[0], rgb[1], rgb[2]);
+
+        // Assert — 4.5:1 is the WCAG floor for text; the blue channel is what tells gold from white
+        Assert.True((highlight + 0.05) / (background + 0.05) >= 4.5);
+        Assert.True(rgb[2] < 0x80);
+
+        static double Blend(int channel, int alpha) => channel + (255 - channel) * (alpha / 255.0);
+
+        static double Luminance(double red, double green, double blue)
+        {
+            static double Linear(double c) =>
+                c / 255 <= 0.04045 ? c / 255 / 12.92 : Math.Pow((c / 255 + 0.055) / 1.055, 2.4);
+            return 0.2126 * Linear(red) + 0.7152 * Linear(green) + 0.0722 * Linear(blue);
+        }
+    }
+
     private static MatchEvent PenaltyGoalEvent(
         int regulationHome,
         int regulationAway,

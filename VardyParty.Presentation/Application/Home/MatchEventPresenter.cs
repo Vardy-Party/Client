@@ -2,6 +2,9 @@ using VardyParty.Kernel;
 
 namespace VardyParty.Presentation;
 
+/// <summary>A piece of a toast's fixture line; <see cref="IsScorer"/> marks the name of a team that has just scored.</summary>
+public sealed record FixtureSegment(string Text, bool IsScorer = false);
+
 /// <summary>
 /// Display strings for a <see cref="MatchEvent"/>: the toast headline gives
 /// the sting its visual attribution (field report: "3 notes, no idea what it
@@ -9,6 +12,12 @@ namespace VardyParty.Presentation;
 /// </summary>
 public static class MatchEventPresenter
 {
+    /// <summary>
+    /// The scoring team's name on every head: gold, at least 4.5:1 against the banner background even under the
+    /// lightest team-colour tint, and clearly not the white of the other name.
+    /// </summary>
+    public const string ScorerHighlightColor = "#FFD54F";
+
     /// <summary>
     /// "GOAL — Home United 2–1 Away City" / "EXTRA TIME — Home United v Away
     /// City" / "PENALTIES — Home United v Away City" / "FULL TIME — Home United
@@ -31,32 +40,24 @@ public static class MatchEventPresenter
     public const int MaxTeamNameLength = 22;
 
     /// <summary>
-    /// The goal attribution, the same text on every head: "GOAL 34' · Home United" (the minute at detection, then the side
-    /// whose score rose, so that an end-ellipsis on a narrow banner cuts the team name's tail and never the minute),
-    /// "GOAL · Home United" when the minute is unknown, "GOAL · both teams" when both scores moved in one update (no minute:
-    /// a missed update makes it unreliable), and just "GOAL" when the side is not known. Any other event is just its kind.
+    /// The goal attribution, the same text on every head: "GOAL 34'" (the minute at detection), or just "GOAL" when the
+    /// minute is unknown or both scores moved in one update (a missed update makes the minute unreliable). The scoring
+    /// team is not named again: it is highlighted in the fixture (<see cref="ScorelineSegments"/>), so the toast adds as
+    /// little to read as it can. Any other event is just its kind.
     /// </summary>
     public static string AttributionLabel(MatchEvent matchEvent)
     {
         var kind = Kind(matchEvent);
-        if (matchEvent.Kind != MatchEventKind.Goal)
-            return kind;
-
-        if (matchEvent.ScoringSide == GoalSide.Both)
-            return $"{kind} · both teams";
-
-        var team = ScoringTeam(matchEvent);
-        if (team is null)
-            return kind;
-
-        return string.IsNullOrEmpty(matchEvent.MinuteLabel)
-            ? $"{kind} · {team}"
-            : $"{kind} {matchEvent.MinuteLabel} · {team}";
+        return matchEvent.Kind != MatchEventKind.Goal
+               || matchEvent.ScoringSide == GoalSide.Both
+               || string.IsNullOrEmpty(matchEvent.MinuteLabel)
+            ? kind
+            : $"{kind} {matchEvent.MinuteLabel}";
     }
+
     /// <summary>
-    /// The text in front of the fixture on the in-player banners. A goal is its attribution alone: the league is dropped
-    /// so that the minute and the team (the tail of the line, which is what an ellipsis cuts) are never the part that is
-    /// lost; every other event keeps "KIND · league".
+    /// The text in front of the fixture on the in-player banners. A goal is its attribution alone, without the league;
+    /// every other event keeps "KIND · league".
     /// </summary>
     public static string BannerPrefix(MatchEvent matchEvent) =>
         matchEvent.Kind == MatchEventKind.Goal
@@ -126,11 +127,13 @@ public static class MatchEventPresenter
     /// Homepage-toast wording: the score for a goal or full time, "v" otherwise.
     /// In-player banners use <see cref="Scoreline"/>.
     /// </remarks>
-    public static string Fixture(MatchEvent matchEvent) => matchEvent.Kind switch
+    public static string Fixture(MatchEvent matchEvent) => Join(FixtureSegments(matchEvent));
+
+    /// <summary><see cref="Fixture"/> in parts, so the homepage toast can colour the scoring team's name.</summary>
+    public static IReadOnlyList<FixtureSegment> FixtureSegments(MatchEvent matchEvent) => matchEvent.Kind switch
     {
-        MatchEventKind.Goal or MatchEventKind.FullTime => Scoreline(matchEvent),
-        MatchEventKind.ExtraTime or MatchEventKind.Penalties => Versus(matchEvent),
-        _ => Versus(matchEvent),
+        MatchEventKind.Goal or MatchEventKind.FullTime => ScorelineSegments(matchEvent),
+        _ => [new FixtureSegment(Versus(matchEvent))],
     };
 
     /// <summary>
@@ -140,26 +143,51 @@ public static class MatchEventPresenter
     /// goals keep the regulation score and append <c>(pens H–A)</c>. Full time
     /// appends <c> (H–A pens)</c> when both shoot-out scores are present.
     /// </summary>
-    public static string Scoreline(MatchEvent matchEvent)
+    public static string Scoreline(MatchEvent matchEvent) => Join(ScorelineSegments(matchEvent));
+
+    /// <summary>
+    /// <see cref="Scoreline"/> in parts: home name, score, away name and any shoot-out suffix. The name of a team whose
+    /// score rose is marked (<see cref="FixtureSegment.IsScorer"/>), both names when both moved in one update.
+    /// </summary>
+    public static IReadOnlyList<FixtureSegment> ScorelineSegments(MatchEvent matchEvent)
     {
         var game = matchEvent.Game;
+        var goalBy = matchEvent.Kind == MatchEventKind.Goal ? matchEvent.ScoringSide : null;
+
+        string score;
+        var suffix = string.Empty;
         if (matchEvent.IsPenaltyGoal)
         {
             var regulationHome = game.HomeScore?.ToString() ?? "-";
             var regulationAway = game.AwayScore?.ToString() ?? "-";
-            return $"{game.DisplayHome} {regulationHome}–{regulationAway} {game.DisplayAway} (pens {matchEvent.HomeScore}–{matchEvent.AwayScore})";
+            score = $" {regulationHome}–{regulationAway} ";
+            suffix = $" (pens {matchEvent.HomeScore}–{matchEvent.AwayScore})";
         }
-
-        var line = $"{game.DisplayHome} {matchEvent.HomeScore}–{matchEvent.AwayScore} {game.DisplayAway}";
-        if (matchEvent.Kind == MatchEventKind.FullTime
-            && game.PenaltyHomeScore is { } penHome
-            && game.PenaltyAwayScore is { } penAway)
+        else
         {
-            line += $" ({penHome}–{penAway} pens)";
+            score = $" {matchEvent.HomeScore}–{matchEvent.AwayScore} ";
+            if (matchEvent.Kind == MatchEventKind.FullTime
+                && game.PenaltyHomeScore is { } penHome
+                && game.PenaltyAwayScore is { } penAway)
+            {
+                suffix = $" ({penHome}–{penAway} pens)";
+            }
         }
 
-        return line;
+        List<FixtureSegment> segments =
+        [
+            new(game.DisplayHome, goalBy is GoalSide.Home or GoalSide.Both),
+            new(score),
+            new(game.DisplayAway, goalBy is GoalSide.Away or GoalSide.Both),
+        ];
+        if (suffix.Length > 0)
+            segments.Add(new FixtureSegment(suffix));
+
+        return segments;
     }
+
+    private static string Join(IReadOnlyList<FixtureSegment> segments) =>
+        string.Concat(segments.Select(s => s.Text));
 
     private static string Versus(MatchEvent matchEvent) =>
         $"{matchEvent.Game.DisplayHome} v {matchEvent.Game.DisplayAway}";

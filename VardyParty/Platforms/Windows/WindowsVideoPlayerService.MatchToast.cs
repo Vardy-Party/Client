@@ -186,7 +186,7 @@ namespace VardyParty.Platforms.Windows
                 var game = matchEvent.Game;
 
                 matchToastPrefix.Text = MatchEventPresenter.BannerPrefix(matchEvent);
-                matchToastText.Text = MatchEventPresenter.Scoreline(matchEvent);
+                SetHighlightedScoreline(matchToastText, matchEvent);
                 ApplyMatchToastTextWidths();
 
                 var loader = VardyParty.AppServiceProvider.ServiceProvider?
@@ -207,6 +207,22 @@ namespace VardyParty.Platforms.Windows
                 matchToastHideTimer.Stop();
                 matchToastHideTimer.Interval = TimeSpan.FromMilliseconds(MatchToastDurationMs);
                 matchToastHideTimer.Start();
+            }
+
+            /// <summary>The scoreline with the scoring team's name in the shared highlight colour.</summary>
+            private static void SetHighlightedScoreline(Microsoft.UI.Xaml.Controls.TextBlock target, MatchEvent matchEvent)
+            {
+                var rgb = Convert.FromHexString(MatchEventPresenter.ScorerHighlightColor.AsSpan(1));
+                var highlight = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                    global::Windows.UI.Color.FromArgb(0xFF, rgb[0], rgb[1], rgb[2]));
+                target.Inlines.Clear();
+                foreach (var segment in MatchEventPresenter.ScorelineSegments(matchEvent))
+                {
+                    var run = new Microsoft.UI.Xaml.Documents.Run { Text = segment.Text };
+                    if (segment.IsScorer)
+                        run.Foreground = highlight;
+                    target.Inlines.Add(run);
+                }
             }
 
             /// <summary>

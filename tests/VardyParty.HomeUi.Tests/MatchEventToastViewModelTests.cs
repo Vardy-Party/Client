@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using VardyParty.HomeUi;
 using VardyParty.Kernel;
 using VardyParty.Presentation;
@@ -182,8 +183,9 @@ public sealed class MatchEventToastViewModelTests
 
         // Assert
         Assert.Equal("GOAL! Northvale scored — Northvale 2–1 Eastmere", item.Headline);
-        Assert.Equal("GOAL · Northvale", item.KindLabel);
+        Assert.Equal("GOAL", item.KindLabel);
         Assert.Equal("Northvale 2–1 Eastmere", item.Fixture);
+        Assert.Equal(item.Fixture, string.Concat(item.FixtureText.Spans.Select(s => s.Text)));
         Assert.Equal("Cup Alpha", item.LeagueName);
         Assert.Equal("N", item.HomeInitial);
         Assert.Equal("E", item.AwayInitial);
