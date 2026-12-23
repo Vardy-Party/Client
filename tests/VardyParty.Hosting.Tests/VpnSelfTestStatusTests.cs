@@ -1,6 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using Moq;
+using VardyParty.Auth;
+using VardyParty.Ports;
+using VardyParty.Streaming;
 using AutoFixture;
 using VardyParty.Hosting;
 using VardyParty.Kernel;
@@ -68,6 +75,69 @@ public sealed class VpnSelfTestStatusTests
         Assert.StartsWith("VPN self-test failed at tunnel.connected:", text, StringComparison.Ordinal);
         Assert.Contains("tunnel websocket is not connected", text, StringComparison.Ordinal);
         Assert.DoesNotContain("VPN self-test failed.", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("probe returned 429 from the echo host", true)]
+    [InlineData("HTTP 429 from the echo host", true)]
+    [InlineData("Too Many Requests", true)]
+    [InlineData("egress-same-network: exit AS429 is in this host's own country and network", false)]
+    [InlineData("egress-unverified: probe returned 429 from the echo host", false)]
+    [InlineData("lookup for AS4290 failed", false)]
+    [InlineData("no answer from 192.0.2.42:9429", false)]
+    public void Format_ReportsOk_OnlyForAThrottledProbe_NotForAny429(string error, bool throttled)
+    {
+        // Arrange
+        var report = _fixture.Build<VpnSelfTestReport>()
+            .With(r => r.Ok, false)
+            .With(r => r.ViaVpn, true)
+            .With(r => r.FailedHop, "egress.probe")
+            .With(r => r.Error, error)
+            .Create();
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report);
+
+        // Assert
+        Assert.Equal(throttled, text == "VPN self-test: local-service egress via VPN is OK.");
+    }
+
+    [Theory]
+    [InlineData("egress-same-network: exit AS429 is in this host's own country and network", false)]
+    [InlineData("probe returned 429 from the echo host", true)]
+    public async Task AReportFromLocalService_IsJudgedByItsStatusNotItsDigits(string error, bool throttled)
+    {
+        // Arrange — the report as local-service sends it, read by the real HTTP directory.
+        var json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            ok = false,
+            viaVpn = true,
+            failedHop = "egress.probe",
+            error,
+            hops = new[] { new { id = "egress.probe", ok = false, detail = error } },
+        });
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.Setup(l => l.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>())).ReturnsAsync("https://192.0.2.10:8756");
+        var factory = _fixture.GetMock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName)).Returns(() => new HttpClient(new Reply(json)));
+        var tokens = _fixture.GetMock<IAuthTokenProvider>();
+        tokens.Setup(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>())).ReturnsAsync("access-token");
+        var directory = new VpnHttpDirectory(factory.Object, lan.Object, tokens.Object, _fixture.Create<LocalServiceConnection>());
+
+        // Act
+        var text = VpnSelfTestStatus.Format(await directory.RunSelfTestAsync(CancellationToken.None));
+
+        // Assert
+        Assert.Equal(throttled, text == "VPN self-test: local-service egress via VPN is OK.");
+    }
+
+    private sealed class Reply(string json) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json"),
+            });
     }
 
     [Fact]
