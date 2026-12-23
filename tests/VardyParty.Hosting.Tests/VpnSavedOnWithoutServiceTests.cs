@@ -21,6 +21,7 @@ namespace VardyParty.Hosting.Tests;
 /// Client#294 / Client#293: a saved "Use VPN: On" with its own profile starts this device's tunnel although no
 /// local-service answers, and until that tunnel is up nothing goes direct, in the retry pause included.
 /// </summary>
+[Collection(nameof(StarvedThreadPoolCollection))]
 public sealed class VpnSavedOnWithoutServiceTests
 {
     private const string Host = "192.0.2.20";
@@ -225,6 +226,29 @@ public sealed class VpnSavedOnWithoutServiceTests
         Assert.Null(rig.Sut.ProfileRefusalText);
     }
 
+    // ---- Client#312: closing on a loaded device ----
+
+    [Fact]
+    public async Task Closing_WhenNoPoolThreadIsFree_ReleasesTheClaimAtTheService()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: true);
+        await rig.Sut.SetEnabledAsync(true);
+        var claimedBeforeClose = rig.Service.Claimed;
+        var closing = new Thread(rig.Sut.Dispose);
+
+        // Act
+        using (new StarvedThreadPool())
+        {
+            closing.Start();
+            closing.Join();
+        }
+
+        // Assert
+        Assert.True(claimedBeforeClose);
+        Assert.False(rig.Service.Claimed);
+    }
+
     private async Task<Rig> NewRig(bool savedOn, bool profile)
     {
         var service = new FakeService();
@@ -295,6 +319,8 @@ public sealed class VpnSavedOnWithoutServiceTests
 
         public bool Absent { get; set; }
 
+        public bool Claimed => _enabled;
+
         public bool RefusedCertificate { get; set; }
 
         public bool StoredProfile { get; set; }
@@ -332,6 +358,9 @@ public sealed class VpnSavedOnWithoutServiceTests
                     _listenHost = json!.RootElement.GetProperty("listenHost").GetString();
                     _listenPort = json.RootElement.GetProperty("listenPort").GetInt32();
                     (_enabled, _token) = (true, "token");
+                    break;
+                case "POST /vpn/disable":
+                    (_enabled, ExitReady, _token) = (false, false, null);
                     break;
                 case "POST /vpn/ready":
                     ExitReady = json!.RootElement.GetProperty("ready").GetBoolean();

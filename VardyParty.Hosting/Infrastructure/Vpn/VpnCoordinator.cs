@@ -1019,7 +1019,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         try
         {
             using var budget = new CancellationTokenSource(CloseReleaseBudget);
-            var release = Task.Run(() => _directory.DisableOwnClaimAsync(token, budget.Token));
+            // On its own thread, not the pool: the close blocks while it waits, and a loaded device may
+            // have no free pool thread, which would use up the budget before the release was ever sent.
+            var release = Task.Factory.StartNew(
+                () => _directory.DisableOwnClaimAsync(token, budget.Token),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap();
             _ = release.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             if (release.Wait(CloseReleaseBudget))
             {

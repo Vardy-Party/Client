@@ -29,7 +29,7 @@ public class PlaylistAttachPipelineTests
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly System.Collections.Concurrent.ConcurrentQueue<string> _events = new();
-    private readonly List<string> _log = [];
+    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _log = new();
 
     private Mock<IPlaylistCookieStore> RecordingStore()
     {
@@ -45,7 +45,7 @@ public class PlaylistAttachPipelineTests
         Func<Uri, IEnumerable<Cookie>?>? jar = null,
         Action<string>? disposeLate = null,
         TimeSpan? budget = null)
-        => new(store, jar, budget ?? Budget, disposeLate, (_, message) => _log.Add(message), Poll);
+        => new(store, jar, budget ?? Budget, disposeLate, (_, message) => _log.Enqueue(message), Poll);
 
     private Task<AdaptiveSourceCreateOutcome<string>> Create(
         PlaylistAttachPipeline<string> pipeline,
