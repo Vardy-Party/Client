@@ -378,7 +378,14 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
   and the exit role not suspended (not in the background) starts this device's exit like the toggle
   does. It stays fail-closed until traffic is proven through the route. A failed start keeps Use VPN on,
   shows "VPN is on, but this device's exit could not start. Retrying." and retries on the 30 s
-  `AutoStartRetry` pause. Nothing new is saved.
+  `AutoStartRetry` pause. Nothing new is saved. Traffic stays blocked through the failed start and its
+  pause (Client#293).
+- A saved On with its own stored profile does not need LocalService (Client#294): after two polls in which
+  nothing answers, or its certificate is refused, this device starts its own tunnel (standalone) and attaches
+  when the service is back. A restart also takes back its own unready claim at once, without the 30 s grace.
+- When LocalService refuses to store the profile (403, Client#298), this device keeps its own tunnel, and a
+  search the service refuses says the service's reason. A search refused outright ends after its two
+  retries without sweeping every catalog page again.
 - The header (`X-Vardy-Vpn`), the chip and the Menu switch all follow the choice: wants VPN and no exit
   is `Reconnecting`, never `Off`.
 - A 503 `vpn exit is offline`, `no vpn profile on this local-service` or `vpn egress not verified` on

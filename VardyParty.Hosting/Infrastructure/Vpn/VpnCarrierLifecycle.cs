@@ -160,6 +160,7 @@ internal sealed class VpnCarrierLifecycle
                         reclaimOwn).ConfigureAwait(false);
                     _c._nextDeferredAttachUtc = DateTimeOffset.MinValue;
                     _c._lastAttachFailure = null;
+                    _c._profileRefusal = null;
                     _c._attachedToLocalService = true;
                     _c._exitHost = binding.Host;
                     _c._exitPort = binding.Port;
@@ -179,7 +180,8 @@ internal sealed class VpnCarrierLifecycle
                         _c._logger.LogWarning("Deferred attach to local-service did not succeed; staying in standalone VPN mode: {Failure}", VpnLogText.Clean(failure));
                     }
 
-                    _c.SetStatus("VPN is on (this device). Reconnecting to local-service (retrying).");
+                    _c.NoteProfileRefusal(ex);
+                    _c.SetStatus(_c.OwnTunnelOnlyStatus());
                 }
 
                 return;
@@ -214,7 +216,23 @@ internal sealed class VpnCarrierLifecycle
                     .ConfigureAwait(false);
                 return;
             }
+            catch (Exception ex) when (MayStartSavedOnWithoutService(ex))
+            {
+                // Client#294: Use VPN is saved on, this device has its own profile, and nothing answered (or the
+                // certificate was refused, so nothing is sent there). Standalone: run this device's own tunnel.
+                // Two polls in a row, so a service that is just restarting is not raced for the key.
+                if (++_savedOnMisses < 2
+                    || string.IsNullOrWhiteSpace(await _c._profileStore.LoadAsync(cancellationToken).ConfigureAwait(false)))
+                {
+                    throw;
+                }
 
+                _savedOnMisses = 0;
+                await _c.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            _savedOnMisses = 0;
             _c._localServiceUnreachable = false;
             _c._localServiceMisses = 0;
             _c._lastSnapshot = snapshot;
@@ -463,7 +481,9 @@ internal sealed class VpnCarrierLifecycle
                 || string.IsNullOrWhiteSpace(snapshot.ExitCertSha256))
             {
                 _c.NoteStaleClaim();
-                if (_c._useVpn && _c.CanSupply && !_c._exitRoleSuspended && _c.ShouldTakeOverStaleClaim())
+                // This device's own claim (left by a restart) is not waited out: nobody else runs that exit.
+                if (_c._useVpn && _c.CanSupply && !_c._exitRoleSuspended
+                    && (_c.IsOwnClaim(snapshot) || _c.ShouldTakeOverStaleClaim()))
                 {
                     _c._logger.LogInformation(
                         "VPN poll: stale claim by {ExitDevice}; taking over as exit",
@@ -584,6 +604,22 @@ internal sealed class VpnCarrierLifecycle
             _c._gate.Release();
         }
     }
+
+    /// <summary>Polls in a row that found no local-service while a saved On waited to start.</summary>
+    private int _savedOnMisses;
+
+    private bool MayStartSavedOnWithoutService(Exception exception) =>
+        (VpnLocalServiceReachability.IsUnreachable(exception)
+            || exception is HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
+            || exception is HttpRequestException { InnerException: System.Security.Authentication.AuthenticationException })
+        && _c._useVpnChoice == true
+        && _c._useVpn
+        && _c.CanSupply
+        && !_c.Enabled
+        && !_c._weAreExit
+        && !_c._hasAdoptedExit
+        && !_c._exitRoleSuspended
+        && _c._time.GetUtcNow() >= _c._nextAutoStartUtc;
 
     internal async Task<bool> TryProbeLocalServiceAsync(CancellationToken cancellationToken)
     {
@@ -867,6 +903,7 @@ internal sealed class VpnCarrierLifecycle
         }
 
         var (binding, storedSnapshot, enabled) = attached;
+        _c._profileRefusal = null;
         _c.ClearStaleClaimClock();
         _c._weAreExit = true;
         _c._reportedExitStageKey = -1;
@@ -985,7 +1022,12 @@ internal sealed class VpnCarrierLifecycle
         _c._exitCertSha256 = null;
         _c._nextDeferredAttachUtc = _c._time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
         _c._logger.LogWarning(ex, "VPN local-service exit attach failed; this device's tunnel stays up");
-        _c.SetEnabledState(true, "VPN is on (this device). Reconnecting to local-service (retrying).");
-        _c.ScheduleSelfTestDiagnostics();
+        _c.NoteProfileRefusal(ex);
+        _c.SetEnabledState(true, _c.OwnTunnelOnlyStatus());
+        // A service that refused the profile has nothing to test against, and its result would replace the reason.
+        if (_c._profileRefusal is null)
+        {
+            _c.ScheduleSelfTestDiagnostics();
+        }
     }
 }
