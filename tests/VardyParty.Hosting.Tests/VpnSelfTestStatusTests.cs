@@ -224,6 +224,24 @@ public sealed class VpnSelfTestStatusTests
         Assert.StartsWith("VPN self-test for First Possum failed at egress.probe:", text, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("egress-same-address: reworded refusal about 192.0.2.9", VpnRefusalText.EgressSameAddressText)]
+    [InlineData("egress-same-network: reworded refusal", VpnRefusalText.EgressSameNetworkText)]
+    [InlineData("egress-not-a-provider-exit: reworded refusal about 192.0.2.9", VpnRefusalText.EgressNotAnExitText)]
+    public void Format_ACodePrefixedRefusal_UsesTheCodeAndShowsNeitherCodeNorAddress(string detail, string expected)
+    {
+        // Arrange
+        var report = Failed("egress.probe", detail);
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "First Possum", null);
+
+        // Assert
+        Assert.Contains(expected, text, StringComparison.Ordinal);
+        Assert.DoesNotContain("egress-", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("192.0.2.9", text, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Format_AnEgressDetailTheGuardDoesNotWrite_IsShownAsItIs()
     {
