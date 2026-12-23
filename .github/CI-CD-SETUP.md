@@ -36,27 +36,22 @@ CD Workflow (Package Artifacts)
 ### 1. **CI - Build & Test** (`.github/workflows/ci.yml`)
 **Triggers:** On pull requests and pushes to `main`, `develop`, and `feature/github-builds`
 
-**Path filters (pull_request):** the `paths` list in `ci.yml` is an allowlist of product files. Housekeeping-only changes under `.github/workflows/**` or `scripts/**` start no CI; anything that builds, packages or releases the app still does. They are carved out with negated patterns (GitHub forbids `paths` and `paths-ignore` together) and the build-affecting files are re-included after the negations (GitHub applies the last matching pattern). A PR that also touches a product file runs the full matrix. Docs-only changes still skip. `needs_ci` in `scripts/update-open-prs-from-main.sh` mirrors this list, and its bash test fails if the two drift apart. Single source of truth for the classification (Client#242):
+**Which pull requests build (Client#304):** `ci.yml` starts on every pull request (no `paths` filter), so `CI Complete` always reports and can be a required check. "Resolve CI Flags" reads the changed files with `scripts/ci-needs-build.sh`; the build and test jobs are skipped only when **every** changed file is documentation, and `CI Complete` then passes. `push`, `merge_group` and `workflow_dispatch` always build. `needs_ci` in `scripts/update-open-prs-from-main.sh` uses the same script.
 
-| File | Triggers CI | Why |
+| Changed file | Builds | Why |
 |---|---|---|
-| `.github/workflows/ci.yml` | yes | the build matrix itself; a broken one must not merge unnoticed |
-| `.github/workflows/cd.yml` | yes | packages and releases the app (MSIX, APK, snap, Xcode/workload pins) |
-| `.github/workflows/release.yml` | yes | builds and packages the release |
-| `.github/workflows/increment-build-version.yml` | yes | stamps the build version used by CD; runs `scripts/sync-application-version.sh` |
-| `.github/workflows/bump-display-version.yml` | yes | bumps the display version and dispatches CD; runs `scripts/dispatch-cd-for-release.sh` |
-| `.github/workflows/update-open-prs-from-main.yml` | no | PR housekeeping; its scripts are validated by its own `Merge script tests` job |
-| `.github/workflows/bump-version-on-pr.yml` | no | retired stub (Client#235); runs nothing |
-| `.github/workflows/auto-increment-build-version.yml` | no | reusable workflow with no caller; builds nothing |
-| `scripts/merge-appsettings-secrets.sh` | yes | run by `cd.yml` (Linux packages) and `release.yml` |
-| `scripts/install-msix.ps1` | yes | copied into the Windows package by `cd.yml` |
-| `scripts/sync-application-version.sh` | yes | run by `increment-build-version.yml` (conservative: release tooling) |
-| `scripts/dispatch-cd-for-release.sh` | yes | run by `bump-display-version.yml` (conservative: release tooling) |
-| `scripts/update-open-prs-from-main.sh`, `scripts/merge-base-into-branch.sh`, `scripts/tests/**` | no | housekeeping only; covered by `Merge script tests` |
-| every other file under `scripts/` (local dev and packaging helpers such as `launch-linux-app.*`, `make-msix.ps1`) | no | not called by any workflow |
+| `*.md` anywhere, `docs/**` | no | documentation |
+| `tests/**` (Markdown included) | yes | may be a test fixture |
+| `docs/protocol/**` | yes | read by the protocol conformance tests |
+| `docs/PROBE_SCHEDULING_RULES.md` | yes | a Streaming test checks its table |
+| `docs/WINDOWS_INSTALL.md` | yes | copied into the Windows package by `cd.yml` |
+| anything else, unknown types included | yes | safer to build |
 
-No composite action or `workflow_call` caller exists today (`.github/actions` is absent). If a build workflow gains a script, action or reusable workflow, add it here, to the `paths` re-includes and to `needs_ci`.
+Changes are listed against the default branch, not the PR's base, so a docs PR stacked on an unmerged branch is built and stays built when retargeted. No pull request is exempt by title, branch or author. The display-version bump PR gets no CI run, so `bump-display-version.yml` reports `CI Complete` for it (`scripts/vouch-version-bump.sh`, only when it changes `Version.props` alone); the required check must accept a commit status from GitHub Actions.
 
+This replaces the earlier allowlist, so workflow and script changes that used to start no CI (Client#242) now build. If tests or a build start reading another document, add it to the script; `scripts/tests/ci-needs-build.test.sh` fails when a test names a file under `docs/` that is treated as documentation.
+
+**Before requiring `CI Complete` on `main`:** checks from a `workflow_dispatch` run do not satisfy a required check ([GitHub docs](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)). Heads pushed by the update-from-main job therefore stay blocked until their `pull_request` run is approved or someone pushes (Client#284).
 **Jobs:**
 - **test** (Ubuntu): Runs unit tests for the core library
 - **code-quality** (Ubuntu): Runs StyleCop and code formatting checks
