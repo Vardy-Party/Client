@@ -28,9 +28,6 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
     public const string NoWindow = "The window is not ready to show the profile dialog.";
     public const string NoChooser = "This desktop has no file chooser. Paste the profile text instead.";
 
-    private const string WaitingForChooser = "Waiting for the file chooser…";
-    private const string ReadingFile = "Reading the file…";
-
     private readonly IVpnProfileValidator? _validator;
 
     public LinuxVpnProfileInput(IVpnProfileValidator? validator = null)
@@ -126,33 +123,24 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                     return;
                 }
 
-                // Some desktops take seconds to hand the chooser's answer back: say what is being waited for.
-                note.Text = WaitingForChooser;
-                var files = await provider.OpenFilePickerAsync(new FilePickerOpenOptions
+                await LinuxVpnProfileChooser.ChooseAsync(box, note, _validator, async () =>
                 {
-                    Title = "WireGuard configuration",
-                    AllowMultiple = false,
+                    var files = await provider.OpenFilePickerAsync(new FilePickerOpenOptions
+                    {
+                        Title = "WireGuard configuration",
+                        AllowMultiple = false,
+                    });
+                    if (files.Count == 0)
+                    {
+                        return null;
+                    }
+
+                    return async () =>
+                    {
+                        await using var stream = await files[0].OpenReadAsync();
+                        return await MauiVpnProfileInput.ReadAsync(stream);
+                    };
                 });
-                if (files.Count == 0)
-                {
-                    note.Text = LinuxVpnProfileDialogPolicy.Summary(box.Text, _validator);
-                    return;
-                }
-
-                note.Text = ReadingFile;
-
-                await using var stream = await files[0].OpenReadAsync();
-                // Off the UI thread, so the line above is drawn while a QR image is decoded.
-                var read = await Task.Run(() => MauiVpnProfileInput.ReadAsync(stream));
-                if (read.Kind == VpnProfileInputKind.Text)
-                {
-                    box.Text = read.Conf;
-                    note.Text = LinuxVpnProfileDialogPolicy.Summary(box.Text, _validator);
-                }
-                else
-                {
-                    note.Text = read.Error ?? MauiVpnProfileInput.NotAProfile;
-                }
             }
             catch (Exception ex)
             {
