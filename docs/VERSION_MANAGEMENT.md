@@ -71,8 +71,10 @@ never a force-push). Drafts, forks, bot-authored PRs (and the bot branches
 `ci/bump-display-version-*`, `ci/increment-application-version-*`) and PRs already up
 to date are skipped; a human PR titled `ci: ...` is updated like any other. A PR with
 a real conflict, or a merge that fails for another reason, is left alone and listed in
-the run summary (and as a warning); the run does not fail. A push refused because the
-branch moved meanwhile is retried once (re-fetch, merge again); never forced. Agents:
+the run summary. A conflict does not fail the run; a failed merge, push or CI dispatch
+does, after every PR has been tried. A push refused because the branch moved meanwhile is
+retried once (re-fetch, merge again); the push carries a lease on the merged tip, so it
+can only fast-forward and never re-creates a deleted branch. Agents:
 when it lists your PR, merge `origin/main` into the branch yourself.
 
 ### Limits (run it by hand to catch up)
@@ -112,8 +114,9 @@ GitHub's Update Branch) fails on all of them. Now only `main` owns the number:
 **With the `UPDATE_PRS_TOKEN` secret** (a PAT or GitHub App token with contents and
 workflows write, Client#284) the job pushes with that token. The push then starts the
 pull request's own `CI - Build & Test` run, whose checks can satisfy a required check,
-and nothing is dispatched. The token is used only as the git push credential and is
-never printed. The job runs `main`'s copy of the scripts, never a pull request's.
+and nothing is dispatched (the manual `dispatch_ci` input then has no effect). The token
+reaches only the `git push` process, through its environment: it is not stored in git
+config and is never printed. The job runs `main`'s copy of the scripts, never a pull request's.
 
 **Without the secret** the job behaves as follows.
 

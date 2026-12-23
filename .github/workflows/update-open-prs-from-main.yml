@@ -14,7 +14,8 @@ name: Update open PRs from main
 #      dispatches "CI - Build & Test" itself; those checks cannot satisfy a required
 #      check. The scripts run from a copy taken from main, never from a PR branch.
 #   3. Drafts, forks, automation PRs, up-to-date PRs and conflicting PRs are skipped
-#      and listed in the run summary. The run never fails because of them.
+#      and listed in the run summary; these do not fail the run. A failed merge, push or CI
+#      dispatch does, after every PR has been tried.
 #
 # Limits (also in the docs): merges to main made with GITHUB_TOKEN (Bump Display
 # Version) do not start this workflow, and a PR opened while behind waits for the next
@@ -68,8 +69,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          # The credential git push uses (never printed). GH_TOKEN below stays GITHUB_TOKEN.
-          token: ${{ secrets.UPDATE_PRS_TOKEN || github.token }}
+          token: ${{ github.token }}
 
       # The job checks out pull request branches in this clone: run main's scripts from outside it.
       - name: Copy the scripts out of the work tree
@@ -80,7 +80,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE: main
           DISPATCH_CI: ${{ github.event_name != 'workflow_dispatch' || inputs.dispatch_ci }}
-          PUSH_STARTS_CI: ${{ secrets.UPDATE_PRS_TOKEN != '' }}
+          # Used by git push alone, through its environment; never stored or printed.
+          UPDATE_PRS_TOKEN: ${{ secrets.UPDATE_PRS_TOKEN }}
         run: bash "$RUNNER_TEMP/update-scripts/update-open-prs-from-main.sh"
 
   # Unit and business-rule tests for both scripts (throwaway git repositories, stub gh).
