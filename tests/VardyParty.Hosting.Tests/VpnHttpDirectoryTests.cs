@@ -293,6 +293,23 @@ public sealed class VpnHttpDirectoryTests
     }
 
     [Fact]
+    public async Task RunSelfTestAsync_ARefusedExitFromTheService_ReadsAsItsOwnDiagnosticsLine()
+    {
+        // Arrange — the 200/503 body local-service writes: a code-prefixed detail and the additive hop reason
+        const string body = "{\"ok\":false,\"viaVpn\":true,\"failedHop\":\"egress.probe\","
+            + "\"error\":\"egress-same-network: reworded refusal\","
+            + "\"hops\":[{\"id\":\"egress.probe\",\"ok\":false,\"detail\":\"egress-same-network: reworded refusal\",\"reason\":\"egress-same-network\"}]}";
+        var sut = NewSut(_ => Task.FromResult(Reply(HttpStatusCode.ServiceUnavailable, body)));
+
+        // Act
+        var report = await sut.RunSelfTestAsync(CancellationToken.None);
+        var line = VpnSelfTestStatus.Format(report);
+
+        // Assert
+        Assert.Equal("VPN self-test failed at egress.probe: " + VardyParty.Kernel.VpnRefusalText.EgressSameNetworkText, line);
+    }
+
+    [Fact]
     public async Task DisableOwnClaimAsync_ReleasesTheClaimWithTheTunnelTokenHeader()
     {
         // Arrange — VPN off / app backgrounded on the exit device: release with proof of ownership.

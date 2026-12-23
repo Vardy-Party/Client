@@ -39,6 +39,9 @@ public static class VpnRefusalText
     public const string EgressNetworkUnknownReason = "egress-network-unknown";
     public const string EgressExitNetworkUnknownReason = "egress-exit-network-unknown";
     public const string EgressProviderUnavailableReason = "egress-provider-unavailable";
+    public const string EgressSameAddressReason = "egress-same-address";
+    public const string EgressSameNetworkReason = "egress-same-network";
+    public const string EgressNotAProviderExitReason = "egress-not-a-provider-exit";
 
     public const string ExitOfflineText = "Waiting for the VPN exit to come up. Try again in a moment.";
     public const string NoProfileText = "This computer's local service has no VPN profile yet. Choose a WireGuard profile, or turn Use VPN off.";
@@ -98,8 +101,8 @@ public static class VpnRefusalText
     }
 
     /// <summary>
-    /// Viewer wording for an egress-guard result given its reason code, or, when the guard sent none,
-    /// its detail line (same address, same network, provider says not an exit). Also reads a code
+    /// Viewer wording for an egress-guard result given its reason code, or, when there is no code it knows (an older
+    /// local-service sends none for same address, same network and not a provider exit), its detail line. Also reads a code
     /// written at the start of a detail line (<c>egress-unverified: no IP echo ...</c>), the form the
     /// self-test hop carries.
     /// </summary>
@@ -123,6 +126,12 @@ public static class VpnRefusalText
                 return (VpnRefusalKind.EgressNotChecked, EgressExitNetworkUnknownText);
             case EgressProviderUnavailableReason:
                 return (VpnRefusalKind.EgressNotChecked, EgressProviderUnavailableText);
+            case EgressSameAddressReason:
+                return (VpnRefusalKind.EgressRefused, EgressSameAddressText);
+            case EgressSameNetworkReason:
+                return (VpnRefusalKind.EgressRefused, EgressSameNetworkText);
+            case EgressNotAProviderExitReason:
+                return (VpnRefusalKind.EgressRefused, EgressNotAnExitText);
         }
 
         if (detail is not null)
