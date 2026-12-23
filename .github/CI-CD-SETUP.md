@@ -18,15 +18,13 @@ CI Workflow (Build All Platforms)
 ├─ code-quality: StyleCop & Formatting (Ubuntu)
 ├─ build-windows: Publish app → upload build-windows artifact
 ├─ build-android: Publish APK → upload build-android artifact
-├─ build-ios: Publish IPA → upload build-ios artifact
-├─ build-macos: Publish app → upload build-macos artifact
 └─ build-linux: Publish binaries → upload build-linux-x64, build-linux-arm64 artifacts
        ↓
 CD Workflow (Package Artifacts)
 ├─ package-windows: Download build-windows → ZIP → upload windows-installer
 ├─ package-android: Download build-android → upload android-installer
-├─ package-ios: Download build-ios → ZIP → upload ios-installer
-├─ package-macos: Download build-macos → ZIP → upload macos-installer
+├─ package-ios: Build from checkout → ZIP → upload ios-installer
+├─ package-macos: Build from checkout → ZIP → upload macos-installer
 ├─ package-linux-x64: Download build-linux-x64 → TAR.GZ → upload linux-x64-installer
 └─ package-linux-arm64: Download build-linux-arm64 → TAR.GZ → upload linux-arm64-installer
 ```
@@ -57,15 +55,11 @@ This replaces the earlier allowlist, so workflow and script changes that used to
 - **code-quality** (Ubuntu): Runs StyleCop and code formatting checks
 - **build-windows** (Windows): Builds and publishes Windows app
 - **build-android** (Ubuntu): Builds and publishes Android APK
-- **build-ios** (macOS): Builds and publishes iOS IPA
-- **build-macos** (macOS): Builds and publishes macOS app
 - **build-linux** (Ubuntu): Builds and publishes Linux binaries (x64 and ARM64)
 
 **Artifacts Uploaded:**
 - `build-windows` - Windows application files
 - `build-android` - Android APK files
-- `build-ios` - iOS IPA files
-- `build-macos` - macOS application files
 - `build-linux-x64` - Linux x64 binaries
 - `build-linux-arm64` - Linux ARM64 binaries
 
@@ -77,8 +71,8 @@ This replaces the earlier allowlist, so workflow and script changes that used to
 **Jobs:**
 - **package-windows**: Downloads `build-windows` artifact, creates ZIP installer, uploads `windows-installer`
 - **package-android**: Downloads `build-android` artifact, uploads `android-installer`
-- **package-ios**: Downloads `build-ios` artifact, creates ZIP installer, uploads `ios-installer`
-- **package-macos**: Downloads `build-macos` artifact, creates ZIP installer, uploads `macos-installer`
+- **package-ios**: Builds from the checkout, creates ZIP installer, uploads `ios-installer`
+- **package-macos**: Builds from the checkout, creates ZIP installer, uploads `macos-installer`
 - **package-linux-x64**: Downloads `build-linux-x64` artifact, creates TAR.GZ installer, uploads `linux-x64-installer`
 - **package-linux-arm64**: Downloads `build-linux-arm64` artifact, creates TAR.GZ installer, uploads `linux-arm64-installer`
 
@@ -116,12 +110,12 @@ Installers will be automatically created and attached to the GitHub Release.
 
 iOS and macOS (Mac Catalyst) are not released yet, so their jobs are informational and never gate CI, CD or a release.
 
-- **CI**: `build-ios` and `build-macos` have no job-level `continue-on-error` (it still draws the job red). Every step is `continue-on-error: true` with an `id`, each step runs only if the previous step succeeded, and a final `if: always() && contains(steps.*.outcome, 'failure')` step emits a `::warning::`. A failing Apple build therefore concludes the job **success**: the check stays green and the warning is on the run summary. The failed step itself still writes an error annotation in the log, so expect one next to the green check. A genuinely cancelled or skipped Apple job is still caught by the `CI Complete` warning step, which stays quiet when the test job did not succeed. `CI Complete` still lists the Apple jobs in `needs:` but never fails on them; every other job (test, code quality, Windows, Android, wireproxy, Linux, smoke) still fails `CI Complete` as before.
-- **CD**: `package-ios` and `package-macos` are `continue-on-error: true`, and the `ci_run_id` guard requires only the `build-windows` and `build-android` CI artifacts; missing `build-ios` / `build-macos` artifacts are a warning. When the Apple packages build they are attached to the release as before; otherwise the release ships Windows, Android and Linux only. A repackage run keeps an Apple asset that an earlier run already attached.
+- **CI** (Client#310): iOS and macOS build outside `CI - Build & Test`, in `build-ios.yml` and `build-macos.yml` (both call `apple-build.yml`), so `CI Complete` never waits for them. A `Build iOS` / `Build macOS` job that no runner has picked up after **one minute** has its run cancelled by a small Linux guard job (`scripts/apple-queue-limit.sh`); the limit is on waiting, not on build time, and a started build is never cancelled. One workflow per platform, because GitHub cancels a whole run. Neither may be made a required check. A failing build still ends **success** with a `::warning::` (every step is `continue-on-error: true`, each runs only if the previous one succeeded). They start alongside the tests rather than after them, and upload no artifact.
+- **CD**: `package-ios` and `package-macos` are `continue-on-error: true`, and the `ci_run_id` guard requires only the `build-windows` and `build-android` CI artifacts; the Apple packages build from the checkout. When the Apple packages build they are attached to the release as before; otherwise the release ships Windows, Android and Linux only. A repackage run keeps an Apple asset that an earlier run already attached.
 - **Release** (`release.yml`): the iOS and macOS package jobs are `continue-on-error: true` with the same in-job warning.
 - **Not surfaced as a failure**: because those jobs no longer fail CD, an Apple asset that was only half uploaded (the "delete it by hand" error from `publish_assets`) sits on the release without failing the workflow. Check the warning annotations if an Apple asset matters.
-- **Limit**: `continue-on-error` does not help when a job is cancelled because no runner could be acquired. Only branch protection or a ruleset can unblock that, and no Apple job is a required check today.
-- **If Apple checks are ever made required**: remove `continue-on-error` from the Apple jobs in `cd.yml` and `release.yml`, and drop the step-level `continue-on-error`, the `if:` chaining and the warning step from the Apple jobs in `ci.yml`, drop the Apple special-casing in `CI Complete` and in the `ci_run_id` guard, and add the Apple jobs back to the required checks.
+- **Limit**: a queue-limit cancel, or GitHub failing to acquire a runner, shows the Apple run as cancelled on the pull request. That blocks nothing: no Apple job is a required check.
+- **If Apple checks are ever made required**: remove `continue-on-error` from the Apple jobs in `cd.yml` and `release.yml`, move the Apple jobs from `apple-build.yml` back into `ci.yml` (without step-level `continue-on-error`, the `if:` chaining, the warning step or the queue limit), list them in `CI Complete`, and delete `build-ios.yml`, `build-macos.yml` and the guard.
 
 The Xcode 27.2 and workload pins are unchanged by this policy.
 

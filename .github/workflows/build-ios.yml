@@ -1,0 +1,28 @@
+name: Apple - iOS
+
+# Informational only (Client#310): never make this a required check. See apple-build.yml.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: apple-ios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  apple:
+    name: iOS
+    if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: bump ApplicationVersion')) }}"
+    uses: ./.github/workflows/apple-build.yml
+    permissions:
+      actions: write
+      contents: read
+      packages: read
+    secrets: inherit
+    with:
+      platform: ios
+      runtime: iossimulator-arm64
+      label: iOS

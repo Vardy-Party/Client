@@ -144,15 +144,8 @@ jobs:
               exit 1
             fi
           done
-          # Apple builds are not released yet, so their CI artifacts are optional.
-          # Package iOS / Package macOS are non-blocking and will fail on their own
-          # (and warn) if the overlay artifact is missing.
-          for a in build-ios build-macos; do
-            if [[ " ${LIVE} " != *" ${a} "* ]]; then
-              echo "::warning title=No '${a}' artifact (non-blocking)::CI run ${CI_RUN_ID} has no live '${a}' artifact. Apple builds are not released yet, so the matching Apple package job may fail without blocking the release."
-            fi
-          done
-          echo "CI run ${CI_RUN_ID} (${RUN_EVENT}, success) matches ${WANT_SHA} (or differs only in Version.props/markdown) and has live build-windows and build-android artifacts (Apple artifacts optional)."
+          # iOS and macOS are built from the checkout: CI produces no artifact for them (Client#310).
+          echo "CI run ${CI_RUN_ID} (${RUN_EVENT}, success) matches ${WANT_SHA} (or differs only in Version.props/markdown) and has live build-windows and build-android artifacts."
         shell: bash
 
   package-windows:
@@ -811,13 +804,6 @@ jobs:
         run: |
           dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
           dotnet workload install ios --version 11.0.100.1 --ignore-failed-sources
-      - name: Download iOS build artifact
-        if: ${{ env.CI_RUN_ID != '' }}
-        uses: actions/download-artifact@v8
-        with:
-          name: build-ios
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ env.CI_RUN_ID }}
       - name: Restore dependencies
         run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }}
       - name: Extract app version metadata
@@ -1002,13 +988,6 @@ jobs:
         run: |
           dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
           dotnet workload install maccatalyst --version 11.0.100.1 --ignore-failed-sources
-      - name: Download macOS build artifact
-        if: ${{ env.CI_RUN_ID != '' }}
-        uses: actions/download-artifact@v8
-        with:
-          name: build-macos
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ env.CI_RUN_ID }}
       - name: Restore dependencies
         run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }} --ignore-failed-sources -p:TargetFramework=net11.0-maccatalyst -r maccatalyst-arm64
       - name: Extract app version metadata

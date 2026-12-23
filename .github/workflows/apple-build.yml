@@ -1,0 +1,156 @@
+name: Apple build (reusable)
+
+# iOS and macOS are not released yet, so their builds are informational (Client#310).
+# They run outside "CI - Build & Test": nothing required waits for them, and when no
+# runner picks one up within a minute its own run is cancelled. Called by
+# build-ios.yml and build-macos.yml, one run per platform, because GitHub cancels a
+# whole run: a build that has started is never cancelled for the other one.
+# SDK and workload pins: keep in step with ci.yml (AGENTS.md "Toolchain").
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "ios or maccatalyst"
+        required: true
+        type: string
+      runtime:
+        required: true
+        type: string
+      label:
+        description: "iOS or macOS"
+        required: true
+        type: string
+
+env:
+  DOTNET_VERSION: "11.0.1xx"
+  VARDYPARTY_CSPROJ: "VardyParty/VardyParty.csproj"
+  VARDYPARTY_HOSTING_CSPROJ: "VardyParty.Hosting/VardyParty.Hosting.csproj"
+
+jobs:
+  changes:
+    name: Needs an Apple build?
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Same rule as ci.yml: a documentation-only pull request builds nothing.
+      - name: Does this change need a build?
+        id: changes
+        shell: bash
+        run: |
+          build="build=true"
+          if [[ "${{ github.event_name }}" == "pull_request" && -f scripts/ci-needs-build.sh ]]; then
+            if files="$(git -c core.quotePath=false diff --name-only --no-renames "origin/${{ github.event.repository.default_branch }}...HEAD")"; then
+              if [[ "$(printf '%s\n' "${files}" | bash scripts/ci-needs-build.sh)" == "build=false" ]]; then
+                build="build=false"
+              fi
+            fi
+          fi
+          echo "${build}"
+          echo "${build}" >> "$GITHUB_OUTPUT"
+
+  queue-limit:
+    name: Give up after a minute without a runner
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Cancel this run if the build has not started
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_NAME: Build ${{ inputs.label }}
+          LIMIT_SECONDS: "60"
+        run: bash scripts/apple-queue-limit.sh
+
+  build:
+    name: Build ${{ inputs.label }}
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    # .NET 11 GA Apple workloads (27.2.11039, workload set 11.0.100.1) require Xcode 27.2.
+    # The xcode-27 image includes it at /Applications/Xcode_27.2.app and is arm64-only.
+    runs-on: xcode-27
+    permissions:
+      contents: read
+      packages: read
+    # No job-level continue-on-error: it still draws the job red. Every step below is
+    # continue-on-error and the last one warns, so a failed build is a warning on a green check.
+    steps:
+      - uses: actions/checkout@v7
+        id: checkout
+        continue-on-error: true
+      - name: Select Xcode 27.2
+        id: select-xcode
+        if: ${{ steps.checkout.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          xcodebuild -version | grep -q '^Xcode 27.2'
+      - name: Setup .NET 11
+        id: setup-dotnet
+        if: ${{ steps.select-xcode.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+          source-url: https://nuget.pkg.github.com/Vardy-Party/index.json
+        env:
+          NUGET_AUTH_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
+      - name: Install MAUI workloads
+        id: install-workloads
+        if: ${{ steps.setup-dotnet.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
+          dotnet workload install ${{ inputs.platform }} --version 11.0.100.1 --ignore-failed-sources
+      - name: Restore core dependencies
+        id: restore-core
+        if: ${{ steps.install-workloads.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
+          dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
+      - name: Restore app dependencies
+        id: restore-app
+        if: ${{ steps.restore-core.outcome == 'success' }}
+        continue-on-error: true
+        run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }} --ignore-failed-sources -p:TargetFramework=net11.0-${{ inputs.platform }} -r ${{ inputs.runtime }}
+      # Same re-restore dance as the Android job: the head restore's global
+      # TargetFramework/RID poison the assets of every project that keeps
+      # TargetFramework negotiation (NETSDK1005 'no target for net11.0').
+      # HomeUi must be re-restored too — its ProjectReference deliberately
+      # keeps TargetFramework (cross-targeting protocol), so the head restore
+      # left it with ios-only assets while the build consumes it as net11.0.
+      - name: Restore domain libraries without the Apple TFM/RID
+        id: restore-domain
+        if: ${{ steps.restore-app.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
+          dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
+          dotnet restore VardyParty.HomeUi/VardyParty.HomeUi.csproj --ignore-failed-sources
+      - name: Build ${{ inputs.label }} app
+        id: build
+        if: ${{ steps.restore-domain.outcome == 'success' }}
+        continue-on-error: true
+        run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-${{ inputs.platform }} -r ${{ inputs.runtime }} --no-restore
+      # Final verdict. The risky steps above are step-level continue-on-error, so
+      # the job itself concludes success (no red check) while this step surfaces
+      # any failure as a visible warning annotation.
+      - name: Warn that the build is non-blocking
+        if: ${{ always() && contains(steps.*.outcome, 'failure') }}
+        shell: bash
+        run: echo "::warning title=Build ${{ inputs.label }} failed (non-blocking)::Build ${{ inputs.label }} failed, but Apple builds are not released yet, so the check stays green. Open the failed step in this job's log."
