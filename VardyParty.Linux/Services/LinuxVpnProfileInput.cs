@@ -76,7 +76,7 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                 Spacing = 10,
                 Children =
                 {
-                    new TextBlock { Text = "Choose a WireGuard file or QR image, or paste the profile text. Ctrl+Enter uses it.", TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                    new TextBlock { Text = LinuxVpnProfileDialogPolicy.Hint, TextWrapping = Avalonia.Media.TextWrapping.Wrap },
                     box,
                     note,
                     new StackPanel
@@ -90,19 +90,31 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
             },
         };
 
-        void Accept()
+        var submitted = false;
+
+        void Accept(bool fromShortcut)
         {
-            var text = box.Text ?? "";
-            if (_validator is not null && !string.IsNullOrWhiteSpace(text))
+            // Key auto-repeat can deliver Ctrl+Enter many times before the dialog is gone.
+            if (submitted)
             {
-                var reason = _validator.Validate(text);
-                if (reason is not null)
-                {
-                    note.Text = reason + ".";
-                    return;
-                }
+                return;
             }
 
+            var text = box.Text ?? "";
+            var decision = fromShortcut
+                ? LinuxVpnProfileDialogPolicy.DecideFromShortcut(text, _validator)
+                : LinuxVpnProfileDialogPolicy.Decide(text, _validator);
+            if (!decision.Accept)
+            {
+                if (decision.Note.Length > 0)
+                {
+                    note.Text = decision.Note;
+                }
+
+                return;
+            }
+
+            submitted = true;
             dialog.Close(text);
         }
 
@@ -149,16 +161,24 @@ public sealed class LinuxVpnProfileInput : IVpnProfileInput
                 chooseFile.IsEnabled = true;
             }
         };
-        use.Click += (_, _) => Accept();
+        use.Click += (_, _) => Accept(fromShortcut: false);
         cancel.Click += (_, _) => dialog.Close(null);
-        dialog.KeyDown += (_, e) =>
+        // Tunnel, not bubble: the multi-line box handles Enter itself (a new line) and marks it handled, so a
+        // plain KeyDown handler on the window never saw Ctrl+Enter (Client#253).
+        dialog.AddHandler(InputElement.KeyDownEvent, (_, e) =>
         {
-            if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Control))
+            var modifiers = e.KeyModifiers;
+            if (LinuxVpnProfileDialogPolicy.IsSubmitKey(
+                    e.Key == Key.Enter,
+                    modifiers.HasFlag(KeyModifiers.Control),
+                    modifiers.HasFlag(KeyModifiers.Shift),
+                    modifiers.HasFlag(KeyModifiers.Alt),
+                    modifiers.HasFlag(KeyModifiers.Meta)))
             {
                 e.Handled = true;
-                Accept();
+                Accept(fromShortcut: true);
             }
-        };
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         dialog.Opened += (_, _) => box.Focus();
 
         using var registration = cancellationToken.Register(() => Dispatcher.UIThread.Post(() => dialog.Close(null)));
