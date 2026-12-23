@@ -90,6 +90,67 @@ public class LinuxVpnProfileRedactionTests
         Assert.Equal("PrivateKey =\r\n" + Dots(Key.Length) + "\n", drawn);
     }
 
+    [Theory]
+    [InlineData("PrivatKy = abcdefgh")]
+    [InlineData("Private.Key = abcdefgh")]
+    [InlineData("abcdefgh")]
+    [InlineData("abcdefgh=")]
+    public void AnUnrecognisedLine_IsAllDots(string line)
+    {
+        // Arrange
+        // Act
+        var drawn = LinuxVpnProfileRedaction.Redact(line);
+
+        // Assert
+        Assert.DoesNotContain("abcdefgh", drawn);
+    }
+
+    [Theory]
+    [InlineData("[Int")]
+    [InlineData("Priv")]
+    [InlineData("Address")]
+    [InlineData("Endpoint = ")]
+    public void ASettingBeingTyped_IsShown(string line)
+    {
+        // Arrange
+        // Act
+        var drawn = LinuxVpnProfileRedaction.Redact(line);
+
+        // Assert
+        Assert.Equal(line, drawn);
+    }
+
+    [Theory]
+    [InlineData('\n')]
+    [InlineData('\u0085')]
+    [InlineData('\u2028')]
+    public void APrivateKeyWrappedAnywhere_HasNoPartShown(char lineBreak)
+    {
+        // Arrange
+        var text = "PublicKey = " + Key + lineBreak + "PrivateKey = " + Key[..19] + lineBreak + Key[19..38] + lineBreak + Key[38..];
+
+        // Act
+        var drawn = LinuxVpnProfileRedaction.Redact(text);
+
+        // Assert
+        Assert.Equal(
+            "PublicKey = " + Key + lineBreak + "PrivateKey = " + Dots(19) + lineBreak + Dots(19) + lineBreak + Dots(Key.Length - 38),
+            drawn);
+    }
+
+    [Fact]
+    public void AKeyAfterThePublicKey_IsDots()
+    {
+        // Arrange
+        var line = "PublicKey = " + Key + " # " + Key;
+
+        // Act
+        var drawn = LinuxVpnProfileRedaction.Redact(line);
+
+        // Assert
+        Assert.Equal("PublicKey = " + Key + " # " + Dots(Key.Length), drawn);
+    }
+
     [Fact]
     public void TheDrawnText_HasTheSameLengthAndLineBreaks()
     {

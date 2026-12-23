@@ -130,6 +130,52 @@ public class LinuxVpnProfileBoxTests
     });
 
     [Fact]
+    public Task EnterInTheMiddleOfAKey_DrawsNeitherHalf() => HeadlessDialogSession.RunAsync(() =>
+    {
+        // Arrange
+        var (window, box, _) = Show();
+        box.Text = "PrivateKey = " + PrivateKey;
+        box.CaretIndex = box.Text.Length - 12;
+
+        // Act
+        window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+        var drawn = Drawn(box);
+
+        // Assert
+        Assert.Contains('\n', box.Text);
+        Assert.DoesNotContain(PrivateKey[^12..], drawn);
+        AssertNoKeyIsDrawn(drawn);
+        window.Close();
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task MoreLinesThanFit_CanBeScrolledTo_AndTheCaretIsFollowed() => HeadlessDialogSession.RunAsync(() =>
+    {
+        // Arrange
+        var (window, box, _) = Show();
+        var scroll = box.GetVisualDescendants().OfType<ScrollViewer>().Single();
+
+        // Act
+        for (var i = 0; i < 40; i++)
+        {
+            window.KeyTextInput("Address = 10.64.0." + i);
+            window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+            Dispatcher.UIThread.RunJobs();
+        }
+
+        window.KeyTextInput("Endpoint = 192.0.2.10:51820");
+        var drawn = Drawn(box);
+
+        // Assert
+        Assert.True(scroll.Extent.Height > scroll.Viewport.Height);
+        Assert.True(scroll.Offset.Y > 0);
+        Assert.Contains("Endpoint = 192.0.2.10:51820", drawn);
+        window.Close();
+        return Task.CompletedTask;
+    });
+
+    [Fact]
     public Task SelectedText_CannotBeCopiedOrCutOut_AndIsStillDots() => HeadlessDialogSession.RunAsync(async () =>
     {
         // Arrange

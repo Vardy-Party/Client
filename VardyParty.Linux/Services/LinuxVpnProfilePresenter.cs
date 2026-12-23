@@ -17,17 +17,16 @@ public sealed class LinuxVpnProfilePresenter : TextPresenter
 
     protected override Size MeasureOverride(Size availableSize)
     {
+        // The base class drops its layout here, so the next one reads this width. Do not invalidate the layout
+        // as well: that invalidates the measure too, and the box then never grows or scrolls.
         _constraint = availableSize;
-        InvalidateTextLayout();
         return base.MeasureOverride(availableSize);
     }
 
     protected override Size ArrangeOverride(Size finalSize)
     {
-        var arranged = base.ArrangeOverride(finalSize);
-        _constraint = arranged;
-        InvalidateTextLayout();
-        return arranged;
+        _constraint = finalSize;
+        return base.ArrangeOverride(finalSize);
     }
 
     protected override TextLayout CreateTextLayout()
@@ -59,7 +58,7 @@ public sealed class LinuxVpnProfilePresenter : TextPresenter
             TextWrapping,
             flowDirection: FlowDirection,
             maxWidth: _constraint.Width <= 0 ? double.PositiveInfinity : _constraint.Width,
-            maxHeight: _constraint.Height <= 0 ? double.PositiveInfinity : _constraint.Height,
+            maxHeight: double.PositiveInfinity,
             lineHeight: LineHeight,
             letterSpacing: LetterSpacing,
             fontFeatures: FontFeatures,
