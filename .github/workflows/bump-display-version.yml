@@ -35,6 +35,7 @@ permissions:
   contents: write
   pull-requests: write
   actions: write
+  statuses: write   # "CI Complete" on the Version.props-only bump PR (Client#304)
 
 jobs:
   bump-display-version:
@@ -140,6 +141,9 @@ jobs:
           else
             echo "::notice::Reusing existing PR #${PR_NUMBER}"
           fi
+
+          # No CI runs on a PR opened with GITHUB_TOKEN; main requires "CI Complete".
+          bash scripts/vouch-version-bump.sh "$(git rev-parse HEAD)"
 
           if ! gh pr merge --squash --delete-branch --subject "$TITLE"; then
             echo "::error::Opened a version-bump PR but could not squash-merge it onto main. If required status checks or reviews block github-actions[bot], allow that actor to bypass those rules for this path, or merge the PR manually."

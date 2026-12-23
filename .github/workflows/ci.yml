@@ -25,8 +25,8 @@ env:
 # workflow with workflow_dispatch on heads it updated (GITHUB_TOKEN pushes
 # start no pull_request run; a dispatched run's checks do not satisfy a
 # required check, Client#284).
-# Leftover ci/increment-application-version-* / "ci: auto-increment" PRs are
-# skipped job by job.
+# No pull request is exempt by title, branch or author: a skipped "CI Complete" counts as
+# passed. Only the version-bump commit on main ("ci: bump ApplicationVersion") is skipped.
 on:
   push:
     branches:
@@ -47,20 +47,20 @@ concurrency:
 jobs:
   resolve-flags:
     name: Resolve CI Flags
-    # Product CI only. Skip github-actions[bot] / ci/increment-application-version-*
-    # / "ci: auto-increment*" PRs, and version commits already on main.
-    if: "${{ !((github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'github-actions[bot]' || startsWith(github.head_ref, 'ci/increment-application-version-') || startsWith(github.event.pull_request.title, 'ci: auto-increment'))) || (github.event_name == 'merge_group' && startsWith(github.head_ref, 'ci/increment-application-version-')) || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'ci: auto-increment') || startsWith(github.event.head_commit.message, 'ci: bump')))) }}"
+    # Skip only the version-bump commit already on main.
+    if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: bump ApplicationVersion')) }}"
     runs-on: ubuntu-latest
     outputs:
       skip_unittests: ${{ steps.flags.outputs.skip_unittests }}
       skip_codequality: ${{ steps.flags.outputs.skip_codequality }}
       build: ${{ steps.changes.outputs.build }}
     steps:
-      # The pull request merge commit and its first parent (the base), to list the changes.
+      # Changes are listed against the default branch, not the PR's base: a docs PR stacked on
+      # an unmerged branch is built, so retargeting it to main leaves no unbuilt green result.
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       # Only a pull request is ever narrowed; push, merge_group and workflow_dispatch build.
       # Anything that goes wrong here builds too.
@@ -70,7 +70,7 @@ jobs:
         run: |
           build="build=true"
           if [[ "${{ github.event_name }}" == "pull_request" && -f scripts/ci-needs-build.sh ]]; then
-            if files="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)"; then
+            if files="$(git -c core.quotePath=false diff --name-only --no-renames "origin/${{ github.event.repository.default_branch }}...HEAD")"; then
               if [[ "$(printf '%s\n' "${files}" | bash scripts/ci-needs-build.sh)" == "build=false" ]]; then
                 build="build=false"
               fi
@@ -702,7 +702,7 @@ jobs:
       - build-macos
       - build-linux
       - linux-runtime-smoke
-    if: "${{ always() && !((github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'github-actions[bot]' || startsWith(github.head_ref, 'ci/increment-application-version-') || startsWith(github.event.pull_request.title, 'ci: auto-increment'))) || (github.event_name == 'merge_group' && startsWith(github.head_ref, 'ci/increment-application-version-')) || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'ci: auto-increment') || startsWith(github.event.head_commit.message, 'ci: bump')))) }}"
+    if: "${{ always() && !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: bump ApplicationVersion')) }}"
     steps:
       # Apple builds (iOS, macOS) are not released yet, so they never gate CI.
       # Apple builds (iOS, macOS) are not released yet, so they never gate CI. Their

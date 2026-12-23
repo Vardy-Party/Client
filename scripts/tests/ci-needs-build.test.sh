@@ -38,6 +38,10 @@ expect false "every file is documentation: no build" README.md docs/a.md .cursor
 expect true  "one other file among documentation: build" README.md docs/a.md src/A.cs
 expect true  "no files listed: unknown, so build" ""
 
+# A large change must not be read as documentation (SIGPIPE under pipefail).
+big="$( { echo src/A.cs; for i in $(seq 1 5000); do echo "docs/page-${i}.md"; done; } )"
+( set -o pipefail; source "${SCRIPT}"; printf '%s\n' "${big}" | ci_needs_build ) && pass "5001 files, one of them code: build" || fail "large change: status $?"
+
 # A document under docs/ that the tests name must build, or a docs-only change could break them.
 missed=""
 for doc in $(git -C "${REPO_ROOT}" ls-files docs); do
@@ -65,6 +69,7 @@ git config user.name t; git config user.email t@example.com; git config core.aut
 mkdir -p scripts; cp "${SCRIPT}" scripts/
 mkdir -p src docs; echo one > src/A.cs; echo one > docs/a.md
 git add -A; git commit --quiet -m base
+git update-ref refs/remotes/origin/main main
 
 flags() { # <branch> <event> <file>... : a merge commit of the branch into main, then the step
   local branch="$1" event="$2" f; shift 2
@@ -72,7 +77,7 @@ flags() { # <branch> <event> <file>... : a merge commit of the branch into main,
   for f in "$@"; do mkdir -p "$(dirname "${f}")"; echo "${branch}" > "${f}"; done
   git add -A; git commit --quiet -m "${branch}"
   git checkout --quiet -B "merge-${branch}" main; git merge --quiet --no-ff --no-edit "${branch}" >/dev/null
-  step_block "Does this change need a build?" | sed "s/\${{ github.event_name }}/${event}/g" > "${ROOT}/flags.sh"
+  step_block "Does this change need a build?" | sed "s/\${{ github.event_name }}/${event}/g; s/\${{ github.event.repository.default_branch }}/main/g" > "${ROOT}/flags.sh"
   : > "${ROOT}/output"
   GITHUB_OUTPUT="${ROOT}/output" bash -eo pipefail "${ROOT}/flags.sh" >/dev/null 2>&1
   cat "${ROOT}/output"
@@ -85,9 +90,22 @@ flags() { # <branch> <event> <file>... : a merge commit of the branch into main,
 # A source file renamed into docs/ still shows its old path.
 git checkout --quiet -B r main; git mv src/A.cs docs/Moved.md; git commit --quiet -m rename
 git checkout --quiet -B merge-r main; git merge --quiet --no-ff --no-edit r >/dev/null
-step_block "Does this change need a build?" | sed 's/${{ github.event_name }}/pull_request/g' > "${ROOT}/flags.sh"
+step_block "Does this change need a build?" | sed 's/${{ github.event_name }}/pull_request/g; s/${{ github.event.repository.default_branch }}/main/g' > "${ROOT}/flags.sh"
 : > "${ROOT}/output"; GITHUB_OUTPUT="${ROOT}/output" bash -eo pipefail "${ROOT}/flags.sh" >/dev/null 2>&1
 [[ "$(cat "${ROOT}/output")" == "build=true" ]] && pass "source file renamed to a document: build=true" || fail "rename"
+
+# A docs PR stacked on an unmerged code branch: merged into that branch, built all the same.
+git checkout --quiet -B base-code main; echo x > src/C.cs; git add -A; git commit --quiet -m code
+git checkout --quiet -B stacked; echo x > docs/c.md; git add -A; git commit --quiet -m docs
+git checkout --quiet -B merge-stacked base-code; git merge --quiet --no-ff --no-edit stacked >/dev/null
+step_block "Does this change need a build?" | sed 's/${{ github.event_name }}/pull_request/g; s/${{ github.event.repository.default_branch }}/main/g' > "${ROOT}/flags.sh"
+: > "${ROOT}/output"; GITHUB_OUTPUT="${ROOT}/output" bash -eo pipefail "${ROOT}/flags.sh" >/dev/null 2>&1
+[[ "$(cat "${ROOT}/output")" == "build=true" ]] && pass "docs PR stacked on a code branch: build=true" || fail "stacked"
+
+# No pull request may skip CI Complete: a job skipped by its condition counts as passed.
+conditions="$(grep -E '^    if: "\$\{\{ (always\(\) && )?!' "${CIYML}")"
+[[ "$(wc -l <<< "${conditions}")" -eq 2 ]] && ! grep -qE "pull_request|merge_group|head_ref|actions\[bot\]" <<< "${conditions}" \
+  && grep -q "ci: bump ApplicationVersion" <<< "${conditions}" && pass "no pull request is exempt from the flags or CI Complete" || fail "exemptions: ${conditions}"
 
 gate() { # <flags result> <build> <test result> <other jobs' result>; exit code of the gate
   step_block "Check CI status" | sed \
