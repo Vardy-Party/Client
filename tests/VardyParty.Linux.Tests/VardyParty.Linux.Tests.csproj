@@ -25,6 +25,7 @@
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxRenderPolicy.cs" Link="LinuxRenderPolicy.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileDialogPolicy.cs" Link="LinuxVpnProfileDialogPolicy.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxSingleInstanceGuard.cs" Link="LinuxSingleInstanceGuard.cs" />
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxRefusedStartNotice.cs" Link="LinuxRefusedStartNotice.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxHlsPlaylistRewriter.cs" Link="LinuxHlsPlaylistRewriter.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxHlsLocalProxy.cs" Link="LinuxHlsLocalProxy.cs" />
     <!-- Test-only TIKTIKPX PNG writer shared with Streaming.Tests. -->
