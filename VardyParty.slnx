@@ -40,6 +40,7 @@
   <Project Path="tests/VardyParty.Playback.Tests/VardyParty.Playback.Tests.csproj" />
   <Project Path="tests/VardyParty.Presentation.Tests/VardyParty.Presentation.Tests.csproj" />
   <Project Path="tests/VardyParty.HomeUi.Tests/VardyParty.HomeUi.Tests.csproj" />
+  <Project Path="tests/VardyParty.Linux.Dialogs.Tests/VardyParty.Linux.Dialogs.Tests.csproj" />
   <Project Path="tests/VardyParty.Linux.Tests/VardyParty.Linux.Tests.csproj" />
   <Project Path="tests/VardyParty.Hosting.Tests/VardyParty.Hosting.Tests.csproj" />
   <Project Path="tests/VardyParty.SvgTextOutliner.Tests/VardyParty.SvgTextOutliner.Tests.csproj" />

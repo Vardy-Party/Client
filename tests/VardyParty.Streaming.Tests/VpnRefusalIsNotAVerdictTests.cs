@@ -215,7 +215,95 @@ public class VpnRefusalIsNotAVerdictTests
         }
     }
 
+    // ---------- Client#303: only the last pass says how the search ended ----------
+
+    [Theory]
+    [InlineData(StreamDeferReason.VpnRefused, StreamDeferReason.LocalService, false)]
+    [InlineData(StreamDeferReason.LocalService, StreamDeferReason.VpnRefused, true)]
+    public async Task Orchestrator_TheOutcomeComesFromTheLastPass_NotAnEarlierRefusal(
+        StreamDeferReason firstPass, StreamDeferReason laterPasses, bool vpnRefused)
+    {
+        // Arrange
+        var streams = Enumerable.Range(1, 3).Select(CreateStream).ToArray();
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.SetupGet(s => s.UsesRemoteCompute).Returns(false);
+        lan.SetupGet(s => s.LastRemoteComputeError).Returns((string?)null);
+        lan.Setup(s => s.IsAvailableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(streams.Select(s => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, s).Create()).ToList());
+        _fixture.Inject<IStreamSwitchingService>(_fixture.Create<StreamSwitchingService>());
+        var passes = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(It.IsAny<List<StreamModel>>(), It.IsAny<int>(),
+                It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> all, int _, CancellationToken _, Action<int>? _) =>
+                Deferred(all, Interlocked.Increment(ref passes) == 1 ? firstPass : laterPasses));
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = async (_, ct) => { ct.ThrowIfCancellationRequested(); await Task.Yield(); };
+        sut.CdnRecheckDelayAsync = (_, _) => Task.CompletedTask;
+        var game = _fixture.Build<Game>().With(g => g.IsFinished, true).Create();
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object);
+
+        // Assert
+        Assert.Equal(vpnRefused, outcome.VpnRefused);
+        Assert.Equal(!vpnRefused, outcome.LocalServiceUnavailable);
+    }
+
+    [Fact]
+    public async Task Search_RefusedWhileTheExitWasConnecting_ThenTimedOut_SaysTheServiceIsUnavailable()
+    {
+        // Arrange: the real resolver and orchestrator; only the local service is scripted.
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.SetupGet(s => s.UsesRemoteCompute).Returns(false);
+        lan.SetupGet(s => s.LastRemoteComputeError).Returns((string?)null);
+        lan.Setup(s => s.IsAvailableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
+        var stream = CreateStream(1);
+        var asks = 0;
+        lan.Setup(s => s.ResolveM3U8UrlAsync(stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(() => throw new LocalServiceUnavailableException(
+                Interlocked.Increment(ref asks) == 1
+                    ? LocalServiceUnavailableReason.VpnRefused
+                    : LocalServiceUnavailableReason.CallTimeout,
+                "no answer"));
+        var resolver = _fixture.Create<StreamResolver>();
+        resolver.DelayAsync = (_, _) => Task.CompletedTask;
+        _fixture.Inject<IStreamResolver>(resolver);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns([_fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, stream).Create()]);
+        _fixture.Inject<IStreamSwitchingService>(_fixture.Create<StreamSwitchingService>());
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = async (_, ct) => { ct.ThrowIfCancellationRequested(); await Task.Yield(); };
+        sut.CdnRecheckDelayAsync = (_, _) => Task.CompletedTask;
+        var game = _fixture.Build<Game>().With(g => g.IsFinished, true).Create();
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object);
+
+        // Assert
+        Assert.True(asks > 1);
+        Assert.False(outcome.VpnRefused);
+        Assert.True(outcome.LocalServiceUnavailable);
+    }
+
     // ---------- helpers ----------
+
+    private static async IAsyncEnumerable<EnrichedStream> Deferred(List<StreamModel> all, StreamDeferReason reason)
+    {
+        foreach (var s in all)
+        {
+            await Task.Yield();
+            yield return new EnrichedStream { Stream = s, Status = StreamResolutionStatus.Deferred, DeferReason = reason };
+        }
+    }
 
     private StreamModel CreateStream(int n) =>
         _fixture.Build<StreamModel>().With(s => s.Url, $"https://streams.example.test/{n}").With(s => s.Channel, $"lshls {n}").Create();
