@@ -317,15 +317,18 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 }
 
                 Stream upstream;
+                using var dialTimeout = new CancellationTokenSource(DialTimeout);
                 try
                 {
-                    using var dialCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                    dialCts.CancelAfter(DialTimeout);
+                    using var dialCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, dialTimeout.Token);
                     upstream = await _dialer.DialAsync(host, port, dialCts.Token).ConfigureAwait(false);
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
-                    await WriteAsync(ssl, "HTTP/1.1 502 Bad Gateway\r\n\r\n").ConfigureAwait(false);
+                    // Pass the reason on, so the adopting device can report it (local-service#49).
+                    var reason = VpnOpenFailure.From(ex, dialTimeout.IsCancellationRequested);
+                    var named = reason is null ? "" : $"{VpnOpenFailure.HeaderName}: {reason}\r\n";
+                    await WriteAsync(ssl, $"HTTP/1.1 502 Bad Gateway\r\n{named}\r\n").ConfigureAwait(false);
                     await CloseGracefullyAsync(ssl).ConfigureAwait(false);
                     return;
                 }
