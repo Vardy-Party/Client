@@ -54,13 +54,13 @@ public sealed class NoRealTunnelDialsInTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             logger: NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing)
         {
             RouteProbeBackoff = TimeSpan.Zero,
         };
-        sut._activeLocalTunnelPort = RealWireProxyPort;
+        sut.State.ActiveLocalTunnelPort = RealWireProxyPort;
         sut.SetEnabledFlag(true, "this device's tunnel is up");
 
         // Act

@@ -36,7 +36,28 @@ public interface IVpnClientTransport
     Task<Stream> ConnectAsync(string host, int port, CancellationToken cancellationToken);
 }
 
-public sealed class VpnClientTransport : IVpnClientTransport
+/// <summary>
+/// The control side of the client route: <see cref="VpnCoordinator"/> installs and clears the dialer every
+/// Client connection uses. <see cref="IVpnClientTransport"/> is the dialling side of the same object.
+/// </summary>
+public interface IVpnClientRoute
+{
+    /// <summary>A dialer (a tunnel, or the blocking one) is installed: nothing goes direct.</summary>
+    bool IsActive { get; }
+
+    /// <summary>The installed dialer; null when connections go direct.</summary>
+    IVpnDialer? CurrentDialer { get; }
+
+    event Action<Exception>? ConnectFailed;
+
+    event Action? ConnectSucceeded;
+
+    void Use(IVpnDialer dialer);
+
+    void Clear();
+}
+
+public sealed class VpnClientTransport : IVpnClientTransport, IVpnClientRoute
 {
     private readonly object _gate = new();
     private IVpnDialer? _dialer;
@@ -52,8 +73,8 @@ public sealed class VpnClientTransport : IVpnClientTransport
         }
     }
 
-    /// <summary>The dialer connections currently use (null when direct). For tests.</summary>
-    internal IVpnDialer? CurrentDialer
+    /// <inheritdoc />
+    public IVpnDialer? CurrentDialer
     {
         get
         {

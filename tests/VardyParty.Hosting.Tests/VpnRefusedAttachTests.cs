@@ -61,9 +61,9 @@ public sealed class VpnRefusedAttachTests
             exit,
             carrier.Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 

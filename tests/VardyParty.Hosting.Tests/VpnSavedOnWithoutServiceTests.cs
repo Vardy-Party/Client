@@ -530,9 +530,9 @@ public sealed class VpnSavedOnWithoutServiceTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(canSupply),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             profiles,
             usePreferences: preferences,
             ownRouteDialerFactory: TestOwnRoute.Refusing);

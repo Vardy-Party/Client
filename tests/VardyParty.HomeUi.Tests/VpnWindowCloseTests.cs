@@ -112,9 +112,9 @@ public sealed class VpnWindowCloseTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             profiles,
             usePreferences: new InMemoryVpnUsePreferencesStore(),
             ownRouteDialerFactory: _ => new RefusingDialer());

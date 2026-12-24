@@ -478,9 +478,9 @@ public sealed class VpnProfileSwitchTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             profiles,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         var rig = new Rig(sut, service, transport, profiles);
