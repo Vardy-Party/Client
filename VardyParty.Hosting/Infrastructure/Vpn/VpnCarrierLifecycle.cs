@@ -751,10 +751,10 @@ internal sealed class VpnCarrierLifecycle
                 throw new InvalidOperationException("local-service did not provide a tunnel token.");
             }
 
-            _exit.UseToken(enabled.TunnelToken);
+            _exit.UseToken(claimToken);
             _state.ExitDialer = exitDialer;
-            await StartCarrierAsync(binding.Host, binding.Port, enabled.TunnelToken, cancellationToken, binding.CertSha256, exitDialer).ConfigureAwait(false);
-            var exitReady = await _directory.MarkReadyAsync(true, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
+            await StartCarrierAsync(binding.Host, binding.Port, claimToken, cancellationToken, binding.CertSha256, exitDialer).ConfigureAwait(false);
+            var exitReady = await _directory.MarkReadyAsync(true, claimToken, cancellationToken).ConfigureAwait(false);
             if (!exitReady)
             {
                 throw new InvalidOperationException("VPN exit is not ready.");
