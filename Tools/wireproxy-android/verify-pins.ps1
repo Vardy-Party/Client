@@ -1,8 +1,9 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-  Rebuilds libwireproxy.so for every Android ABI and checks each SHA-256
-  against the ExpectedSha256 pins in Directory.WireProxy.targets.
+  Rebuilds wireproxy for every target (Android ABIs, Windows, Linux), checks
+  each SHA-256 against the ExpectedSha256 pins in Directory.WireProxy.targets,
+  then runs the build for this host against a local tunnel (smoke.ps1).
 
 .DESCRIPTION
   Used by the ci.yml wireproxy-android job on ubuntu-latest (the release host)
@@ -28,17 +29,17 @@ foreach ($group in $targets.Project.PropertyGroup) {
 }
 
 $version = $props["WireProxyVersion"]
-$sourceSha = $props["WireProxyAndroidSourceSha256"]
+$sourceSha = $props["WireProxySourceSha256"]
 if ([string]::IsNullOrWhiteSpace($version) -or [string]::IsNullOrWhiteSpace($sourceSha)) {
-    throw "WireProxyVersion / WireProxyAndroidSourceSha256 missing from $targetsPath"
+    throw "WireProxyVersion / WireProxySourceSha256 missing from $targetsPath"
 }
 
 $pins = [ordered]@{}
-foreach ($spec in $targets.SelectNodes("//_WireProxySpec[Kind='AndroidNative']")) {
-    $pins[$spec.Abi.Trim()] = $spec.ExpectedSha256.Trim().ToUpperInvariant()
+foreach ($spec in $targets.SelectNodes("//_WireProxySpec")) {
+    $pins[$spec.BuildTarget.Trim()] = $spec.ExpectedSha256.Trim().ToUpperInvariant()
 }
 if ($pins.Count -eq 0) {
-    throw "No AndroidNative pins found in $targetsPath"
+    throw "No wireproxy pins found in $targetsPath"
 }
 
 if ([string]::IsNullOrWhiteSpace($CacheRoot)) {
@@ -69,4 +70,10 @@ if ($failed) {
     exit 1
 }
 
-Write-Host "All Android wireproxy pins match on $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription)."
+Write-Host "All wireproxy pins match on $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription)."
+
+$hostTarget = if ($IsWindows) { "win-x64" } elseif ($IsLinux) { "linux-x64" } else { $null }
+if ($hostTarget) {
+    $binary = ($built | Where-Object { $_.Abi -eq $hostTarget } | Select-Object -First 1).Path
+    & (Join-Path $scriptDir "smoke.ps1") -WireProxy $binary
+}
