@@ -828,13 +828,11 @@ public sealed class V2HarvestSessionTests
         Assert.False(seed.IsCompleted);
 
         // Act - a 45s clock after a clear at 20s is still under the 90s cap.
-        // Signal wakes the seed so it can re-arm; yield until that new timer
+        // Signal wakes the seed so it can re-arm; wait until that new timer
         // (t+65) is registered, then fire it. Do not spin AdvanceToNext while
         // no timer is due: that exits and leaves the seed waiting forever.
         var due = Start + TimeSpan.FromSeconds(65);
-        for (var i = 0; i < 50 && !seed.IsCompleted && clock.NextDue != due; i++)
-            await Task.Yield();
-        Assert.Equal(due, clock.NextDue);
+        await clock.WaitForNextDueAsync(due).WaitAsync(TimeSpan.FromSeconds(10));
         clock.AdvanceToNext();
         var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => seed);
 
@@ -856,9 +854,7 @@ public sealed class V2HarvestSessionTests
 
         // Act - a fresh 45s clock would end at 65s, but the 50s cap wins (t+50).
         var due = Start + TimeSpan.FromSeconds(50);
-        for (var i = 0; i < 50 && !seed.IsCompleted && clock.NextDue != due; i++)
-            await Task.Yield();
-        Assert.Equal(due, clock.NextDue);
+        await clock.WaitForNextDueAsync(due).WaitAsync(TimeSpan.FromSeconds(10));
         clock.AdvanceToNext();
         var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => seed);
 
