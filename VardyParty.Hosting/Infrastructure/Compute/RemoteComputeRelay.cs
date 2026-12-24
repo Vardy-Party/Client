@@ -153,9 +153,9 @@ public sealed class RemoteComputePlayClient(
                 if (useMp)
                 {
                     method = "POST";
-                    // Legacy route: the paired host's capabilities are unknown here, so a host on
-                    // LocalService 1.2+ (/v2 only) is not reached yet (Vardy-Party/Client issue 194).
-                    path = V2PageUrl.EndpointLegacyMp;
+                    // The relay has no capability exchange: ask for the current route, and fall back to
+                    // the legacy one only when the paired host refuses it (below).
+                    path = V2PageUrl.EndpointV2;
                     body = JsonSerializer.Serialize(new
                     {
                         pageUrl = streamUrl,
@@ -186,10 +186,23 @@ public sealed class RemoteComputePlayClient(
                     timeout.CancelAfter(V2Timeout);
                     try
                     {
+                        var refused = session.ExpectRouteRefusal(id);
                         await session.SendAsync(new { t = "rpc", id, cid = correlationId, method, path, headers, body }, cancellationToken)
                             .ConfigureAwait(false);
 
-                        var first = await harvest.WaitForAsync(playerStreamName, timeout.Token).ConfigureAwait(false);
+                        var waiting = harvest.WaitForAsync(playerStreamName, timeout.Token);
+                        if (await Task.WhenAny(waiting, refused).ConfigureAwait(false) == refused)
+                        {
+                            logger.LogInformation("[RemoteCompute] {CorrelationId} the paired host has no /v2; asking /mp", correlationId);
+                            id = Guid.NewGuid().ToString("N");
+                            path = V2PageUrl.EndpointLegacyMp;
+                            // Same harvest under the new id: callers already waiting on it stay with it.
+                            session.Rearm(id, harvest);
+                            await session.SendAsync(new { t = "rpc", id, cid = correlationId, method, path, headers, body }, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        var first = await waiting.ConfigureAwait(false);
                         if (first is null || string.IsNullOrWhiteSpace(first.Url))
                         {
                             var miss = DirectChannelClose.EmptyHarvestFault(
@@ -483,6 +496,7 @@ public sealed class RemoteComputePlayClient(
         private readonly SemaphoreSlim _send = new(1, 1);
         private readonly ConcurrentDictionary<string, TaskCompletionSource<(int Status, string Body)>> _pending = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, V2HarvestSession> _harvests = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, TaskCompletionSource> _routeRefusals = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<int, TcpClient> _clients = new();
         private readonly CancellationTokenSource _stop = new();
         private readonly object _directGate = new();
@@ -524,6 +538,20 @@ public sealed class RemoteComputePlayClient(
             _harvests[id] = harvest;
             return harvest;
         }
+
+        /// <summary>Completes if the host refuses the route of call <paramref name="id"/>; its harvest is then left open.</summary>
+        public Task ExpectRouteRefusal(string id)
+        {
+            var refusal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _routeRefusals[id] = refusal;
+            return refusal.Task;
+        }
+
+        public void Rearm(string id, V2HarvestSession harvest) => _harvests[id] = harvest;
+
+        // An older host answers 400 with this text, or passes the route to a local-service without it (404).
+        private static bool IsRouteRefusal(int status, string body) =>
+            status == 404 || (status == 400 && ErrorText(body) == "path is not a compute call");
 
         public async Task ReceiveAsync(CancellationToken cancellationToken)
         {
@@ -694,11 +722,19 @@ public sealed class RemoteComputePlayClient(
 
             if (kind == "rpc-result")
             {
-                Interlocked.Exchange(ref _resultSeen, 1);
-                _dropGrace?.Cancel();
                 var id = frame.TryGetProperty("id", out var idEl) ? idEl.ToString().Trim('"') : "";
                 var status = frame.TryGetProperty("status", out var statusEl) ? statusEl.GetInt32() : 500;
                 var body = frame.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() ?? "" : "";
+                // A refused route is not the result: the call is asked again on the other one.
+                if (_routeRefusals.TryRemove(id, out var refusal) && IsRouteRefusal(status, body))
+                {
+                    _harvests.TryRemove(id, out _);
+                    refusal.TrySetResult();
+                    return;
+                }
+
+                Interlocked.Exchange(ref _resultSeen, 1);
+                _dropGrace?.Cancel();
                 if (_pending.TryGetValue(id, out var pending))
                 {
                     pending.TrySetResult((status, body));
