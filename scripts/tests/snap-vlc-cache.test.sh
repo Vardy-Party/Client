@@ -62,6 +62,9 @@ check "both run it after the app part" test "$(count '^              after: \[ap
 check "both check the built snap for plugins.dat" test "$(count "grep -q 'vlc/plugins/plugins.dat")" -eq 2
 check "that check only warns" test "$(count '::warning::The .* snap has no libvlc plugins.dat')" -eq 2
 
+# An edit once cut the file's last line to "shell: bas", which only a release would have found.
+check "every step shell in cd.yml is a real one" \
+  test -z "$(tr -d '\r' < "${CD}" | grep -E '^ +shell:' | grep -vE 'shell: (bash|pwsh|powershell)$')"
 # ---- e2e: each job's override-prime, as written
 mkdir -p "${ROOT}/bin"
 printf '#!/usr/bin/env bash\necho "$*" >> "%s/craftctl"\n' "${ROOT}" > "${ROOT}/bin/craftctl"
