@@ -33,6 +33,9 @@ public class App : Application
             Height = 800,
         };
         WireForegroundState(window);
+        // First, so sound stops before the VPN release makes the closing window wait (Client#300).
+        var player = _services.GetService<VardyParty.Playback.INativeVideoPlayerService>() as Services.LinuxVideoPlayerService;
+        window.StopPlaybackOnClose(() => player?.StopPlayback());
         window.ReleaseVpnOnClose(_services.GetService<VardyParty.Ports.IVpnCoordinator>());
         return window;
     }

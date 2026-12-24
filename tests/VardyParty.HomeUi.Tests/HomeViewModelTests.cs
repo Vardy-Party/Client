@@ -707,7 +707,15 @@ public sealed class HomeViewModelTests : IDisposable
         var matchEvent = Assert.Single(delivered);
         Assert.Equal(MatchEventKind.Goal, matchEvent.Kind);
         Assert.NotNull(_sut.Toast.Current);
-        Assert.Equal("GOAL — Home United 1–0 Away City", _sut.Toast.Current!.Headline);
+        // The scoring team and the minute the goal was seen at (23), from score change to alert text.
+        Assert.Equal("GOAL! Home United scored (23') — Home United 1–0 Away City", _sut.Toast.Current!.Headline);
+        Assert.Equal("GOAL 23'", _sut.Toast.Current.KindLabel);
+        // The view draws FixtureText: only the team that scored is coloured.
+        var spans = _sut.Toast.Current.FixtureText.Spans;
+        Assert.Equal("Home United 1–0 Away City", string.Concat(spans.Select(s => s.Text)));
+        var coloured = Assert.Single(spans, s => s.TextColor != null);
+        Assert.Equal("Home United", coloured.Text);
+        Assert.Equal(Microsoft.Maui.Graphics.Color.FromArgb(MatchEventPresenter.ScorerHighlightColor), coloured.TextColor);
         Assert.Equal("League Alpha", _sut.Toast.Current.LeagueName);
     }
 
