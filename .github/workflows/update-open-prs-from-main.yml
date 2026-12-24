@@ -67,6 +67,8 @@ jobs:
     # Only ever main: a manual run from another ref must not touch other bases.
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    # Holds UPDATE_PRS_TOKEN; deploys from main only (Client#337).
+    environment: pr-updates
     timeout-minutes: 20
     permissions:
       contents: write   # push the merge commit to the PR branch
