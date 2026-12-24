@@ -16,56 +16,22 @@ env:
 # branches). Push is main-only so a PR push does not also fire a duplicate
 # branch-push workflow.
 #
-# Version.props-only bot bump PRs used to skip this workflow (paths allowlist).
-# Feature branches no longer bump ApplicationVersion (Client#235), so Version.props
-# is not in the allowlist. Job-level skip still covers leftover
-# ci/increment-application-version-* / "ci: auto-increment" PRs.
-# Housekeeping-only changes under .github/workflows/** or scripts/** start no CI.
-# Workflows and scripts that build, package or release the app still do (re-included
-# at the end of `paths`; table in .github/CI-CD-SETUP.md, Client#242).
-# scripts/update-open-prs-from-main.sh mirrors this `paths` list in needs_ci();
-# keep the two in step. That job also starts this workflow with workflow_dispatch
-# on heads it updated (GITHUB_TOKEN pushes start no pull_request run).
+# Every pull request starts this workflow, with no `paths` filter, so
+# "CI Complete" can be a required check (Client#304): a filtered-out workflow
+# would leave it pending for ever. "Resolve CI Flags" reads the changed files
+# with scripts/ci-needs-build.sh and skips the build and test jobs when every
+# one is documentation (table in .github/CI-CD-SETUP.md).
+# scripts/update-open-prs-from-main.sh uses the same script, and starts this
+# workflow with workflow_dispatch on heads it updated (GITHUB_TOKEN pushes
+# start no pull_request run; a dispatched run's checks do not satisfy a
+# required check, Client#284).
+# No pull request is exempt by title, branch or author: a skipped "CI Complete" counts as
+# passed. Only the version-bump commit on main ("ci: bump ApplicationVersion") is skipped.
 on:
   push:
     branches:
       - main
   pull_request:
-    paths:
-      - "**/*.sln"
-      - "**/*.slnx"
-      - "**/*.csproj"
-      - "**/*.cs"
-      - "**/*.xaml"
-      - "**/*.axaml"
-      - "**/*.resx"
-      - "**/*.yml"
-      - "**/*.yaml"
-      - "Directory.Build.props"
-      - "Directory.Build.targets"
-      - "Directory.Packages.props"
-      - "Directory.WireProxy.targets"
-      - "Tools/wireproxy-android/**"
-      - "**/AndroidManifest.xml"
-      - "**/*.plist"
-      - "VardyParty/appsettings.json"
-      - "VardyParty.Linux/appsettings.json"
-      - "VardyParty/Resources/**"
-      - "tests/**"
-      # Housekeeping workflows and scripts start no CI (Client#242): carve them out of
-      # the allowlist above. GitHub applies the LAST matching pattern, so the negations
-      # come first and the build-affecting files are re-included after them.
-      - "!.github/workflows/**"
-      - "!scripts/**"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/cd.yml"
-      - ".github/workflows/release.yml"
-      - ".github/workflows/increment-build-version.yml"
-      - ".github/workflows/bump-display-version.yml"
-      - "scripts/merge-appsettings-secrets.sh"
-      - "scripts/install-msix.ps1"
-      - "scripts/sync-application-version.sh"
-      - "scripts/dispatch-cd-for-release.sh"
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -81,14 +47,37 @@ concurrency:
 jobs:
   resolve-flags:
     name: Resolve CI Flags
-    # Product CI only. Skip github-actions[bot] / ci/increment-application-version-*
-    # / "ci: auto-increment*" PRs, and version commits already on main.
-    if: "${{ !((github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'github-actions[bot]' || startsWith(github.head_ref, 'ci/increment-application-version-') || startsWith(github.event.pull_request.title, 'ci: auto-increment'))) || (github.event_name == 'merge_group' && startsWith(github.head_ref, 'ci/increment-application-version-')) || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'ci: auto-increment') || startsWith(github.event.head_commit.message, 'ci: bump')))) }}"
+    # Skip only the version-bump commit already on main.
+    if: "${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: bump ApplicationVersion')) }}"
     runs-on: ubuntu-latest
     outputs:
       skip_unittests: ${{ steps.flags.outputs.skip_unittests }}
       skip_codequality: ${{ steps.flags.outputs.skip_codequality }}
+      build: ${{ steps.changes.outputs.build }}
     steps:
+      # Changes are listed against the default branch, not the PR's base: a docs PR stacked on
+      # an unmerged branch is built, so retargeting it to main leaves no unbuilt green result.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Only a pull request is ever narrowed; push, merge_group and workflow_dispatch build.
+      # Anything that goes wrong here builds too.
+      - name: Does this change need a build?
+        id: changes
+        shell: bash
+        run: |
+          build="build=true"
+          if [[ "${{ github.event_name }}" == "pull_request" && -f scripts/ci-needs-build.sh ]]; then
+            if files="$(git -c core.quotePath=false diff --name-only --no-renames "origin/${{ github.event.repository.default_branch }}...HEAD")"; then
+              if [[ "$(printf '%s\n' "${files}" | bash scripts/ci-needs-build.sh)" == "build=false" ]]; then
+                build="build=false"
+              fi
+            fi
+          fi
+          echo "${build}"
+          echo "${build}" >> "$GITHUB_OUTPUT"
       - id: flags
         shell: bash
         run: |
@@ -99,7 +88,7 @@ jobs:
     name: Run Unit Tests
     runs-on: ubuntu-latest
     needs: resolve-flags
-    if: ${{ needs.resolve-flags.outputs.skip_unittests != 'true' }}
+    if: ${{ needs.resolve-flags.outputs.build == 'true' && needs.resolve-flags.outputs.skip_unittests != 'true' }}
     env:
       # Flows into HomeUi as an MSBuild property (not stripped on ProjectReference).
       HomeUiTargetFrameworks: net11.0
@@ -144,7 +133,7 @@ jobs:
     needs:
       - resolve-flags
       - test
-    if: ${{ needs.resolve-flags.outputs.skip_codequality != 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    if: ${{ needs.resolve-flags.outputs.build == 'true' && needs.resolve-flags.outputs.skip_codequality != 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v7
       - name: Setup .NET 11
@@ -209,6 +198,12 @@ jobs:
     if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
     steps:
       - uses: actions/checkout@v7
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -257,15 +252,16 @@ jobs:
           retention-days: 5
 
   wireproxy-android:
-    name: Android wireproxy pins
-    # The Android libwireproxy.so for every ABI (arm64 pure Go, armeabi-v7a
-    # with the patched Go runtime, x86_64 cgo) is built on ubuntu-latest, the
-    # host cd.yml package-android releases from, and checked against the
-    # ExpectedSha256 pins in Directory.WireProxy.targets. build-android only
-    # builds arm64 and Code Quality skips the bundle, so this is the only
-    # pre-merge check of the cgo ABIs and the Linux build path.
+    name: Wireproxy pins
+    # Every wireproxy build (Android arm64 pure Go, armeabi-v7a with the patched
+    # Go runtime, x86_64 cgo; Windows x64; Linux x64 and arm64) is built on
+    # ubuntu-latest, checked against the ExpectedSha256 pins in
+    # Directory.WireProxy.targets, and the Linux x64 one is run against a local
+    # tunnel. build-android only builds arm64 Android and Code Quality skips the
+    # bundle, so this is the only pre-merge check of the other builds on Linux.
     runs-on: ubuntu-latest
     needs: resolve-flags
+    if: ${{ needs.resolve-flags.outputs.build == 'true' }}
     steps:
       - uses: actions/checkout@v7
       - name: Setup Go
@@ -279,7 +275,7 @@ jobs:
         with:
           ndk-version: r27c
           link-to-sdk: true
-      - name: Build every ABI and verify the pins
+      - name: Build every target and verify the pins
         shell: pwsh
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -366,243 +362,6 @@ jobs:
             !VardyParty.Hosting/obj/
           retention-days: 5
 
-  build-ios:
-    name: Build iOS
-    # .NET 11 GA Apple workloads (27.2.11039, workload set 11.0.100.1)
-    # require Xcode 27.2. The xcode-27 image includes that app at
-    # /Applications/Xcode_27.2.app; its default is still 27.1, and 27.0
-    # remains installed. macos-26 only has Xcode 26.6.
-    # xcode-27 is arm64-only, so the simulator RID matches the host.
-    # Workload installs are pinned to 11.0.100.1 so a later set cannot
-    # float to a newer Xcode than the image has.
-    runs-on: xcode-27
-    # Apple builds are not released yet. No job-level continue-on-error: it still
-    # draws the job red. Instead every step below is continue-on-error and a final
-    # step warns, so a failure shows as a warning on a green check.
-    needs:
-      - resolve-flags
-      - test
-      - code-quality
-    if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
-    steps:
-      - uses: actions/checkout@v7
-        id: checkout
-        continue-on-error: true
-      - name: Select Xcode 27.2
-        id: select-xcode
-        if: ${{ steps.checkout.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app
-          xcodebuild -version
-          xcodebuild -version | grep -q '^Xcode 27.2'
-      - name: Setup .NET 11
-        id: setup-dotnet
-        if: ${{ steps.select-xcode.outcome == 'success' }}
-        continue-on-error: true
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-          source-url: https://nuget.pkg.github.com/Vardy-Party/index.json
-        env:
-          NUGET_AUTH_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
-      - name: Install MAUI workloads
-        id: install-workloads
-        if: ${{ steps.setup-dotnet.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
-          dotnet workload install ios --version 11.0.100.1 --ignore-failed-sources
-      - name: Restore core dependencies
-        id: restore-core
-        if: ${{ steps.install-workloads.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
-          dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
-      - name: Restore app dependencies
-        id: restore-app
-        if: ${{ steps.restore-core.outcome == 'success' }}
-        continue-on-error: true
-        run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }} --ignore-failed-sources -p:TargetFramework=net11.0-ios -r iossimulator-arm64
-      # Same re-restore dance as the Android job: the head restore's global
-      # TargetFramework/RID poison the assets of every project that keeps
-      # TargetFramework negotiation (NETSDK1005 'no target for net11.0').
-      # HomeUi must be re-restored too — its ProjectReference deliberately
-      # keeps TargetFramework (cross-targeting protocol), so the head restore
-      # left it with ios-only assets while the build consumes it as net11.0.
-      - name: Restore domain libraries without iOS TFM/RID
-        id: restore-domain
-        if: ${{ steps.restore-app.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
-          dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
-          dotnet restore VardyParty.HomeUi/VardyParty.HomeUi.csproj --ignore-failed-sources
-      - name: Build iOS app
-        id: build
-        if: ${{ steps.restore-domain.outcome == 'success' }}
-        continue-on-error: true
-        run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-ios -r iossimulator-arm64 --no-restore
-      - name: Upload artifact
-        id: upload
-        if: ${{ steps.build.outcome == 'success' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-ios
-          path: |
-            VardyParty/
-            VardyParty.Catalog/
-            VardyParty.Streaming/
-            VardyParty.Auth/
-            VardyParty.Kernel/
-            VardyParty.Ports/
-            VardyParty.Playback/
-            VardyParty.Presentation/
-            VardyParty.Hosting/
-            !VardyParty/bin/
-            !VardyParty/obj/
-            !VardyParty.Catalog/bin/
-            !VardyParty.Catalog/obj/
-            !VardyParty.Streaming/bin/
-            !VardyParty.Streaming/obj/
-            !VardyParty.Auth/bin/
-            !VardyParty.Auth/obj/
-            !VardyParty.Kernel/bin/
-            !VardyParty.Kernel/obj/
-            !VardyParty.Ports/bin/
-            !VardyParty.Ports/obj/
-            !VardyParty.Playback/bin/
-            !VardyParty.Playback/obj/
-            !VardyParty.Presentation/bin/
-            !VardyParty.Presentation/obj/
-            !VardyParty.Hosting/bin/
-            !VardyParty.Hosting/obj/
-          retention-days: 5
-      # Final verdict. The risky steps above are step-level continue-on-error, so
-      # the job itself concludes success (no red check) while this step surfaces
-      # any failure as a visible warning annotation.
-      - name: Warn that Build iOS is non-blocking
-        if: ${{ always() && contains(steps.*.outcome, 'failure') }}
-        shell: bash
-        run: echo "::warning title=Build iOS failed (non-blocking)::Build iOS failed, but Apple builds are not released yet, so the check stays green. Open the failed step in this job's log."
-
-  build-macos:
-    name: Build macOS
-    # Same Xcode 27.2 and workload-set pin as Build iOS. xcode-27 is arm64-only.
-    runs-on: xcode-27
-    # Apple builds are not released yet. No job-level continue-on-error: it still
-    # draws the job red. Instead every step below is continue-on-error and a final
-    # step warns, so a failure shows as a warning on a green check.
-    needs:
-      - resolve-flags
-      - test
-      - code-quality
-    if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
-    steps:
-      - uses: actions/checkout@v7
-        id: checkout
-        continue-on-error: true
-      - name: Select Xcode 27.2
-        id: select-xcode
-        if: ${{ steps.checkout.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app
-          xcodebuild -version
-          xcodebuild -version | grep -q '^Xcode 27.2'
-      - name: Setup .NET 11
-        id: setup-dotnet
-        if: ${{ steps.select-xcode.outcome == 'success' }}
-        continue-on-error: true
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-          source-url: https://nuget.pkg.github.com/Vardy-Party/index.json
-        env:
-          NUGET_AUTH_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
-      - name: Install MAUI workloads
-        id: install-workloads
-        if: ${{ steps.setup-dotnet.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
-          dotnet workload install maccatalyst --version 11.0.100.1 --ignore-failed-sources
-      - name: Restore core dependencies
-        id: restore-core
-        if: ${{ steps.install-workloads.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
-          dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
-      - name: Restore app dependencies
-        id: restore-app
-        if: ${{ steps.restore-core.outcome == 'success' }}
-        continue-on-error: true
-        run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }} --ignore-failed-sources -p:TargetFramework=net11.0-maccatalyst -r maccatalyst-arm64
-      # Same re-restore dance as the Android/iOS jobs (see the iOS job note):
-      # projects that keep TargetFramework negotiation — HomeUi above all —
-      # must be re-restored plain after the TFM/RID-pinned head restore, and
-      # the build must run --no-restore so the implicit restore cannot poison
-      # them again.
-      - name: Restore domain libraries without macCatalyst TFM/RID
-        id: restore-domain
-        if: ${{ steps.restore-app.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
-          dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
-          dotnet restore VardyParty.HomeUi/VardyParty.HomeUi.csproj --ignore-failed-sources
-      - name: Build macOS app
-        id: build
-        if: ${{ steps.restore-domain.outcome == 'success' }}
-        continue-on-error: true
-        run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-maccatalyst -r maccatalyst-arm64 --no-restore
-      - name: Upload artifact
-        id: upload
-        if: ${{ steps.build.outcome == 'success' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-macos
-          path: |
-            VardyParty/
-            VardyParty.Catalog/
-            VardyParty.Streaming/
-            VardyParty.Auth/
-            VardyParty.Kernel/
-            VardyParty.Ports/
-            VardyParty.Playback/
-            VardyParty.Presentation/
-            VardyParty.Hosting/
-            !VardyParty/bin/
-            !VardyParty/obj/
-            !VardyParty.Catalog/bin/
-            !VardyParty.Catalog/obj/
-            !VardyParty.Streaming/bin/
-            !VardyParty.Streaming/obj/
-            !VardyParty.Auth/bin/
-            !VardyParty.Auth/obj/
-            !VardyParty.Kernel/bin/
-            !VardyParty.Kernel/obj/
-            !VardyParty.Ports/bin/
-            !VardyParty.Ports/obj/
-            !VardyParty.Playback/bin/
-            !VardyParty.Playback/obj/
-            !VardyParty.Presentation/bin/
-            !VardyParty.Presentation/obj/
-            !VardyParty.Hosting/bin/
-            !VardyParty.Hosting/obj/
-          retention-days: 5
-      # Final verdict. The risky steps above are step-level continue-on-error, so
-      # the job itself concludes success (no red check) while this step surfaces
-      # any failure as a visible warning annotation.
-      - name: Warn that Build macOS is non-blocking
-        if: ${{ always() && contains(steps.*.outcome, 'failure') }}
-        shell: bash
-        run: echo "::warning title=Build macOS failed (non-blocking)::Build macOS failed, but Apple builds are not released yet, so the check stays green. Open the failed step in this job's log."
-
   # Linux head (VardyParty.Linux): the shared MAUI XAML homepage
   # (VardyParty.HomeUi) drawn by Avalonia on the .NET 11 SDK. See
   # docs/architecture/homepage-maui-avalonia.md.
@@ -618,6 +377,12 @@ jobs:
     if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
     steps:
       - uses: actions/checkout@v7
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -654,6 +419,12 @@ jobs:
     needs: build-linux
     steps:
       - uses: actions/checkout@v7
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -702,44 +473,43 @@ jobs:
     name: CI Complete
     runs-on: ubuntu-latest
     needs:
+      - resolve-flags
       - test
       - code-quality
       - build-windows
       - build-android
       - wireproxy-android
-      - build-ios
-      - build-macos
       - build-linux
       - linux-runtime-smoke
-    if: "${{ always() && !((github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'github-actions[bot]' || startsWith(github.head_ref, 'ci/increment-application-version-') || startsWith(github.event.pull_request.title, 'ci: auto-increment'))) || (github.event_name == 'merge_group' && startsWith(github.head_ref, 'ci/increment-application-version-')) || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, 'ci: auto-increment') || startsWith(github.event.head_commit.message, 'ci: bump')))) }}"
+    if: "${{ always() && !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: bump ApplicationVersion')) }}"
     steps:
-      # Apple builds (iOS, macOS) are not released yet, so they never gate CI.
-      # Apple builds (iOS, macOS) are not released yet, so they never gate CI. Their
-      # jobs end `success` by design (step-level continue-on-error); the last step of
-      # each job warns about a real failure. This step therefore only reports an Apple
-      # job that was skipped or cancelled. It stays quiet when the test job did not
-      # succeed (the gate below is red and the warnings would only add noise).
-      - name: Warn about non-blocking Apple builds
-        if: ${{ needs.test.result == 'success' }}
-        env:
-          IOS_RESULT: ${{ needs.build-ios.result }}
-          MACOS_RESULT: ${{ needs.build-macos.result }}
-        run: |
-          for pair in "Build iOS=${IOS_RESULT}" "Build macOS=${MACOS_RESULT}"; do
-            if [[ "${pair#*=}" != "success" ]]; then
-              echo "::warning title=${pair%%=*} ${pair#*=} (non-blocking)::${pair%%=*} ended '${pair#*=}'. Apple builds are not released yet, so this alone does not fail CI."
-            fi
-          done
-        shell: bash
+      # iOS and macOS build in their own, non-required workflows (build-ios.yml, build-macos.yml),
+      # so this check never waits for an Apple runner (Client#310).
       - name: Check CI status
         run: |
+          # Without the flags nothing below can be trusted to have been skipped on purpose.
+          if [[ "${{ needs.resolve-flags.result }}" != "success" ]]; then
+            echo "❌ Resolve CI Flags ended '${{ needs.resolve-flags.result }}'"
+            exit 1
+          fi
+
+          # Documentation only: every job is skipped, and none may have failed or been cancelled.
+          if [[ "${{ needs.resolve-flags.outputs.build }}" == "false" ]]; then
+            results=" ${{ join(needs.*.result, ' ') }} "
+            if [[ "${results}" == *" failure "* || "${results}" == *" cancelled "* ]]; then
+              echo "❌ CI pipeline failed"
+              exit 1
+            fi
+            echo "✅ Documentation-only change: nothing to build"
+            exit 0
+          fi
+
           if [[ "${{ needs.test.result }}" == "skipped" || "${{ needs.code-quality.result }}" == "skipped" ]]; then
             echo "Tasks skipped"
             exit 1
           fi
 
           # A cancelled non-Apple job (runner cancelled mid-run, a superseded run) is as red as a failed one.
-          # Apple jobs are not listed here on purpose: they never gate CI.
           if [[ "${{ needs.test.result }}" == "failure" || "${{ needs.test.result }}" == "cancelled" || \
                 "${{ needs.code-quality.result }}" == "failure" || "${{ needs.code-quality.result }}" == "cancelled" || \
                 "${{ needs.build-windows.result }}" == "failure" || "${{ needs.build-windows.result }}" == "cancelled" || \

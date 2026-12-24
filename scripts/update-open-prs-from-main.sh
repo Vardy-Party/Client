@@ -3,18 +3,24 @@
 # is behind it. Run by .github/workflows/update-open-prs-from-main.yml from a full,
 # DISPOSABLE clone whose origin is this repository, with GH_TOKEN set.
 #
-# Never rebases, never force-pushes, never fails the run because one PR could not be
-# updated: conflicts, merge failures and rejected pushes are listed in the run summary.
+# Never rebases, never rewrites a branch, never resolves a conflict. Every PR is
+# attempted and listed in the run summary; the run then fails if a merge, push or CI
+# dispatch failed (or the pull requests could not be listed). A conflict only warns.
 #
 # Env
 #   BASE         branch whose open PRs are updated (default: main)
 #   DISPATCH_CI  true|false (default true): start "CI - Build & Test" on each updated
-#                head that changes product files (see docs/VERSION_MANAGEMENT.md)
+#                head that is not documentation only (see docs/VERSION_MANAGEMENT.md)
+#   UPDATE_PRS_TOKEN  optional (Client#284). When set, the push uses it, so the pull
+#                request's own CI run starts from the push and nothing is dispatched.
 #   GITHUB_REPOSITORY, GH_TOKEN, GITHUB_STEP_SUMMARY: set by Actions
 set -uo pipefail
 
 BASE="${BASE:-main}"
 DISPATCH_CI="${DISPATCH_CI:-true}"
+# Taken out of the environment at once: no child process but git push gets it.
+push_token="${UPDATE_PRS_TOKEN:-}"
+unset UPDATE_PRS_TOKEN
 REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +33,7 @@ git fetch --quiet origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
 base_sha="$(git rev-parse --short "origin/${BASE}")"
 
 rows=()
-updated=0 conflicts=0 failed=0 skipped=0 rejected=0
+updated=0 conflicts=0 failed=0 skipped=0 rejected=0 dispatch_failed=0
 
 # File names and git output are controlled by PR authors: neutralise them before they
 # reach a workflow command or a Markdown table cell.
@@ -36,29 +42,16 @@ esc_cell() { local s="$1"; s="${s//$'\r'/ }"; s="${s//$'\n'/ }"; s="${s//'|'/'/'
 
 add_row() { rows+=("| #$1 | \`$(esc_cell "$2")\` | $3 | $4 |"); }
 
-# Product files, exactly the pull_request `paths` allowlist of ci.yml. A head that
-# changes none of them would not start CI on an ordinary push, so do not dispatch it
-# either. KEEP IN STEP WITH ci.yml.
-needs_ci() {
-  local f
-  while IFS= read -r f; do
-    case "${f}" in
-      # Mirror of ci.yml's carve-outs. GitHub applies the LAST matching pattern; case
-      # applies the FIRST, so the build-affecting re-includes come before the skip.
-      .github/workflows/ci.yml|.github/workflows/cd.yml|.github/workflows/release.yml) return 0 ;;
-      .github/workflows/increment-build-version.yml|.github/workflows/bump-display-version.yml) return 0 ;;
-      scripts/merge-appsettings-secrets.sh|scripts/install-msix.ps1) return 0 ;;
-      scripts/sync-application-version.sh|scripts/dispatch-cd-for-release.sh) return 0 ;;
-      .github/workflows/*|scripts/*) continue ;;
-      *.sln|*.slnx|*.csproj|*.cs|*.xaml|*.axaml|*.resx|*.yml|*.yaml) return 0 ;;
-      Directory.Build.props|Directory.Build.targets|Directory.Packages.props|Directory.WireProxy.targets) return 0 ;;
-      Tools/wireproxy-android/*|AndroidManifest.xml|*/AndroidManifest.xml|*.plist) return 0 ;;
-      VardyParty/appsettings.json|VardyParty.Linux/appsettings.json|VardyParty/Resources/*|tests/*) return 0 ;;
-    esac
-  done < <(git diff --name-only "origin/${BASE}...HEAD")
-  return 1
-}
+# The rule ci.yml applies to a pull request: build unless every changed file is documentation.
+# Sourced now, from main: the clone later checks out pull request branches.
+# shellcheck source=ci-needs-build.sh
+source "${HERE}/ci-needs-build.sh"
 
+needs_ci() {
+  local files
+  files="$(git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE}...HEAD")" || return 0  # unknown: build
+  ci_needs_build <<< "${files}"
+}
 # Bot-made PRs only: the display-version bump PR is squash-merged within seconds and
 # must not be touched. A human PR titled "ci: ..." is a normal PR and is updated.
 is_automation() {
@@ -66,12 +59,35 @@ is_automation() {
   [[ "${user_type}" == "Bot" || "${ref}" == ci/increment-application-version-* || "${ref}" == ci/bump-display-version-* ]]
 }
 
+# The push credential travels in the environment of that one git command, so it is in no
+# argument list, remote URL or config file. The empty value drops the header that
+# actions/checkout stored for GITHUB_TOKEN.
+# The lease names the tip that was merged, which HEAD descends from, so this can only
+# fast-forward. It refuses a branch that moved, was rewound or was deleted meanwhile;
+# a plain push would re-create a deleted one.
+push_branch() (
+  if [[ -n "${push_token}" ]]; then
+    header_key="http.https://github.com/.extraheader"
+    GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${push_token}" | base64 | tr -d '\n')"
+    export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0="${header_key}" GIT_CONFIG_VALUE_0="" \
+      GIT_CONFIG_KEY_1="${header_key}" GIT_CONFIG_VALUE_1
+  fi
+  git push --force-with-lease="refs/heads/$1:$2" origin "HEAD:refs/heads/$1" 2>&1
+)
+
 # Fetch, merge, push once. Sets: result (updated|uptodate|conflict|failed|rejected|skipped),
 # detail, old_sha, new_sha.
 merge_and_push() {
-  local ref="$1" code out
-  git fetch --quiet origin "+refs/heads/${ref}:refs/remotes/origin/${ref}" || { result=skipped; detail="could not fetch the branch"; return; }
-  old_sha="$(git rev-parse --short "origin/${ref}")"
+  local ref="$1" code out tip
+  if ! git fetch --quiet origin "+refs/heads/${ref}:refs/remotes/origin/${ref}"; then
+    # ls-remote exits 2 only when the branch is not there.
+    git ls-remote --exit-code --heads origin "refs/heads/${ref}" >/dev/null 2>&1
+    if [[ $? -eq 2 ]]; then result=skipped; detail="the branch no longer exists"
+    else result=failed; detail="could not fetch the branch"; conflict_raw="${detail}"; fi
+    return
+  fi
+  tip="$(git rev-parse "origin/${ref}")"
+  old_sha="$(git rev-parse --short "${tip}")"
   out="$("${HERE}/merge-base-into-branch.sh" "${ref}" "${BASE}" 2>/dev/null)"; code=$?
   case "${code}" in
     0) ;;
@@ -80,16 +96,21 @@ merge_and_push() {
     12) result=failed; detail="merge failed without a conflict: ${out}"; conflict_raw="${out}"; return ;;
     *) result=failed; detail="merge script exit ${code}"; conflict_raw="${detail}"; return ;;
   esac
-  # Plain push, no --force: refused if the branch moved since the fetch.
-  if push_out="$(git push origin "HEAD:refs/heads/${ref}" 2>&1)"; then
+  if push_out="$(push_branch "${ref}" "${tip}")"; then
     result=updated; new_sha="$(git rev-parse --short HEAD)"
   else
-    result=rejected; detail="${push_out##*$'\n'}"
+    result=rejected
+    # Keep the reason ("! [remote rejected] ... (...)"), not only git's last line.
+    detail="$(grep -E 'rejected|^remote:' <<< "${push_out}" | tail -n 3 | tr '\n' ' ')"
+    detail="${detail:-${push_out##*$'\n'}}"
   fi
 }
 
-prs="$(gh api --paginate "repos/${REPO}/pulls?state=open&base=${BASE}&per_page=100" \
-  --jq '.[] | [.number, .head.ref, .draft, (.head.repo.full_name // ""), .user.type] | @tsv')"
+if ! prs="$(gh api --paginate "repos/${REPO}/pulls?state=open&base=${BASE}&per_page=100" \
+  --jq '.[] | [.number, .head.ref, .draft, (.head.repo.full_name // ""), .user.type] | @tsv')"; then
+  echo "::error::Could not list the open pull requests."
+  exit 1
+fi
 
 while IFS=$'\t' read -r number ref draft head_repo user_type; do
   [[ -z "${number}" ]] && continue
@@ -116,22 +137,25 @@ while IFS=$'\t' read -r number ref draft head_repo user_type; do
       conflicts=$((conflicts+1)) ;;
     failed)
       add_row "${number}" "${ref}" "**merge failed**" "$(esc_cell "${detail}")"
-      echo "::warning title=PR #${number} could not be merged::$(esc_cmd "${ref}: ${conflict_raw}")"
+      echo "::error title=PR #${number} could not be merged::$(esc_cmd "${ref}: ${conflict_raw}")"
       failed=$((failed+1)) ;;
     rejected)
       add_row "${number}" "${ref}" "**push rejected**" "$(esc_cell "${detail}")"
-      echo "::warning title=PR #${number} push rejected::$(esc_cmd "${ref}: ${detail}")"
+      echo "::error title=PR #${number} push rejected::$(esc_cmd "${ref}: ${detail}")"
       rejected=$((rejected+1)) ;;
     updated)
-      ci_note="CI not needed (no product files)"
-      if [[ "${DISPATCH_CI}" != "true" ]]; then
+      ci_note="CI not needed (documentation only)"
+      if [[ -n "${push_token}" ]]; then
+        ci_note="CI starts from the push"
+      elif [[ "${DISPATCH_CI}" != "true" ]]; then
         ci_note="CI dispatch disabled"
       elif needs_ci; then
         if gh workflow run ci.yml --repo "${REPO}" --ref "${ref}" >/dev/null 2>&1; then
           ci_note="CI dispatched"
         else
           ci_note="**CI dispatch failed** (run CI manually)"
-          echo "::warning title=PR #${number}::could not dispatch CI on $(esc_cmd "${ref}")"
+          dispatch_failed=$((dispatch_failed+1))
+          echo "::error title=PR #${number} CI dispatch failed::could not dispatch CI on $(esc_cmd "${ref}")"
         fi
       fi
       add_row "${number}" "${ref}" "updated" "\`${old_sha}\` → \`${new_sha}\`; ${ci_note}"
@@ -153,4 +177,6 @@ done <<< "${prs}"
   fi
 } | tee -a "${SUMMARY}"
 
-exit 0
+# Every pull request has been tried; now say whether any of them was left without its
+# update or its CI.
+[[ $((failed + rejected + dispatch_failed)) -eq 0 ]]

@@ -1,3 +1,4 @@
+using VardyParty.HomeUi;
 using VardyParty.Streaming;
 
 namespace VardyParty.Linux;
@@ -32,6 +33,7 @@ public class App : Application
             Height = 800,
         };
         WireForegroundState(window);
+        window.ReleaseVpnOnClose(_services.GetService<VardyParty.Ports.IVpnCoordinator>());
         return window;
     }
 

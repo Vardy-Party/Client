@@ -497,9 +497,11 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
             return;
         }
 
-        using var openCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        openCts.CancelAfter(ConnectTimeout);
+        // Its own source, so a timeout is told apart from a close or a shutdown.
+        using var openTimeout = new CancellationTokenSource(ConnectTimeout);
+        using var openCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, openTimeout.Token);
         pendingOpens[id] = openCts;
+        var dialling = false;
 
         Stream? stream = null;
         IDisposable? dialSlot = null;
@@ -508,6 +510,8 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
             // Bounded dials: a page that opens dozens of hosts at once queues here (inside its
             // own open timeout) instead of starving the device's CPU.
             dialSlot = await RelayGuard.EnterDialAsync(host, openCts.Token).ConfigureAwait(false);
+            // Running out of time while still queued says nothing about the host.
+            dialling = true;
             for (var attempt = 1; ; attempt++)
             {
                 try
@@ -564,7 +568,11 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
                     "[VpnCarrier] relay {Host}:{Port} failed through the exit: {Error} ({Counts})",
                     host, port, VpnRelayHostStats.Describe(ex), counts);
                 LogCountsIfDue();
-                await TrySendTextAsync(socket, send, new { t = "open-failed", id }, cancellationToken).ConfigureAwait(false);
+                var reason = VpnOpenFailure.From(ex, dialling && openTimeout.IsCancellationRequested);
+                object answer = reason is null
+                    ? new { t = "open-failed", id }
+                    : new { t = "open-failed", id, reason };
+                await TrySendTextAsync(socket, send, answer, cancellationToken).ConfigureAwait(false);
             }
 
             return;

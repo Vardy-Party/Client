@@ -49,6 +49,12 @@ jobs:
         shell: bash
         run: echo "RELEASE_ASSET_TAG=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
       
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -128,122 +134,6 @@ jobs:
           asset_name: VardyParty-android-${{ env.RELEASE_ASSET_TAG }}.apk
           asset_content_type: application/vnd.android.package-archive
 
-  build-ios-release:
-    name: Build & Package iOS (IPA)
-    if: always() && (github.event_name == 'push' || inputs.linux_only != true) && (github.event_name == 'workflow_dispatch' || needs.create-release.result == 'success')
-    # .NET 11 GA Apple workloads (27.2.11039, workload set 11.0.100.1)
-    # require Xcode 27.2. The xcode-27 image includes that app at
-    # /Applications/Xcode_27.2.app. Workload installs are pinned to 11.0.100.1.
-    runs-on: xcode-27
-    # Apple builds are not released yet: a failure here is informational.
-    continue-on-error: true
-    needs: create-release
-    steps:
-      - uses: actions/checkout@v7
-      - name: Artifact tag
-        shell: bash
-        run: echo "RELEASE_ASSET_TAG=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
-
-      - name: Select Xcode 27.2
-        run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app
-          xcodebuild -version
-          xcodebuild -version | grep -q '^Xcode 27.2'
-      
-      - name: Setup .NET 11
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-          source-url: https://nuget.pkg.github.com/Vardy-Party/index.json
-        env:
-          NUGET_AUTH_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
-      
-      - name: Install MAUI workloads
-        run: |
-          dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
-          dotnet workload install ios --version 11.0.100.1 --ignore-failed-sources
-
-      - name: Restore dependencies
-        run: dotnet restore
-      
-      - name: Publish iOS app
-        run: dotnet publish VardyParty/VardyParty.csproj -c Release -f net11.0-ios /p:ArchiveOnBuild=true -o ./output/ios
-      
-      - name: Upload iOS Release Asset
-        if: github.event_name == 'push'
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ./output/ios/VardyParty.ipa
-          asset_name: VardyParty-ios-${{ env.RELEASE_ASSET_TAG }}.ipa
-          asset_content_type: application/octet-stream
-      - name: Warn that Build & Package iOS (IPA) is non-blocking
-        if: ${{ failure() }}
-        run: echo "::warning title=Build & Package iOS (IPA) failed (non-blocking)::Build & Package iOS (IPA) failed, but Apple builds are not released yet, so this does not fail the workflow."
-        shell: bash
-
-  build-macos-release:
-    name: Build & Package macOS
-    if: always() && (github.event_name == 'push' || inputs.linux_only != true) && (github.event_name == 'workflow_dispatch' || needs.create-release.result == 'success')
-    # Same Xcode 27.2 and workload-set pin as the iOS release job.
-    runs-on: xcode-27
-    # Apple builds are not released yet: a failure here is informational.
-    continue-on-error: true
-    needs: create-release
-    steps:
-      - uses: actions/checkout@v7
-      - name: Artifact tag
-        shell: bash
-        run: echo "RELEASE_ASSET_TAG=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
-
-      - name: Select Xcode 27.2
-        run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app
-          xcodebuild -version
-          xcodebuild -version | grep -q '^Xcode 27.2'
-      
-      - name: Setup .NET 11
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-          source-url: https://nuget.pkg.github.com/Vardy-Party/index.json
-        env:
-          NUGET_AUTH_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
-      
-      - name: Install MAUI workloads
-        run: |
-          dotnet workload install maui --version 11.0.100.1 --ignore-failed-sources
-          dotnet workload install maccatalyst --version 11.0.100.1 --ignore-failed-sources
-
-      - name: Restore dependencies
-        run: dotnet restore
-      
-      - name: Publish macOS app
-        run: dotnet publish VardyParty/VardyParty.csproj -c Release -f net11.0-maccatalyst -r maccatalyst-arm64 /p:ArchiveOnBuild=true -o ./output/macos
-      
-      - name: Package macOS
-        run: |
-          cd output/macos
-          zip -r "VardyParty-macos-${{ env.RELEASE_ASSET_TAG }}.zip" VardyParty.app
-          cd ../..
-      
-      - name: Upload macOS Release Asset
-        if: github.event_name == 'push'
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ./output/macos/VardyParty-macos-${{ env.RELEASE_ASSET_TAG }}.zip
-          asset_name: VardyParty-macos-${{ env.RELEASE_ASSET_TAG }}.zip
-          asset_content_type: application/zip
-      - name: Warn that Build & Package macOS is non-blocking
-        if: ${{ failure() }}
-        run: echo "::warning title=Build & Package macOS failed (non-blocking)::Build & Package macOS failed, but Apple builds are not released yet, so this does not fail the workflow."
-        shell: bash
-
   build-linux-release:
     name: Build & Package Linux
     if: always() && (github.event_name == 'workflow_dispatch' || needs.create-release.result == 'success')
@@ -259,6 +149,12 @@ jobs:
         shell: bash
         run: echo "RELEASE_ASSET_TAG=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_ENV"
       
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:

@@ -9,7 +9,14 @@
     <PackageReference Include="Avalonia.Headless" Version="12.1.4" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4" />
     <ProjectReference Include="..\..\VardyParty.Ports\VardyParty.Ports.csproj" />
-    <!-- The dialog is Avalonia only; the Linux head itself (a MAUI/Avalonia exe) is not referenced. -->
+    <!-- The real validator, as the app wires it. -->
+    <ProjectReference Include="..\..\VardyParty.Hosting\VardyParty.Hosting.csproj" />
+    <!-- The profile box and its dialog are Avalonia only; the Linux head itself (a MAUI/Avalonia exe) is not referenced. -->
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileBox.cs" Link="LinuxVpnProfileBox.cs" />
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfilePresenter.cs" Link="LinuxVpnProfilePresenter.cs" />
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileTextBox.cs" Link="LinuxVpnProfileTextBox.cs" />
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileRedaction.cs" Link="LinuxVpnProfileRedaction.cs" />
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileChooser.cs" Link="LinuxVpnProfileChooser.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileDialog.cs" Link="LinuxVpnProfileDialog.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileDialogPolicy.cs" Link="LinuxVpnProfileDialogPolicy.cs" />
   </ItemGroup>

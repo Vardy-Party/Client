@@ -91,6 +91,13 @@ sudo apt install vlc libvlc-dev xvfb
 
 `xvfb` is only needed for headless runs (step 7).
 
+The build compiles the bundled tunnel program (`wireproxy`) from source, so it
+also needs `git`, [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux)
+(`pwsh`) and [Go](https://go.dev/doc/install) 1.21 or later, which fetches the
+pinned 1.26.0 toolchain itself. To build without them, pass
+`-p:BundleWireProxy=false` and put your own `wireproxy` on `PATH` (its VPN
+open-failure reasons will then be missing).
+
 ## 6. Restore, build and run
 
 Always pass `-p:HomeUiTargetFrameworks=net11.0` on **each** command so the

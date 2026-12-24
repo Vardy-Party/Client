@@ -2,12 +2,14 @@ using System.Net;
 using System.Reactive.Linq;
 using System.Reactive.Subjects;
 using Microsoft.Extensions.Logging;
+using VardyParty.Ports;
 
 namespace VardyParty.Streaming;
 
 public sealed class LocalLanServiceAvailabilityMonitor(
     ILocalLanPlayService localLanPlayService,
-    ILogger<LocalLanServiceAvailabilityMonitor> logger) : ILocalLanServiceAvailabilityMonitor, IDisposable
+    ILogger<LocalLanServiceAvailabilityMonitor> logger,
+    ILocalServiceTrust? trust = null) : ILocalLanServiceAvailabilityMonitor, IDisposable
 {
     private static readonly TimeSpan VerificationInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan UnavailableFastInterval = TimeSpan.FromSeconds(5);
@@ -71,6 +73,10 @@ public sealed class LocalLanServiceAvailabilityMonitor(
         return unavailableFor < UnavailableFastWindow ? UnavailableFastInterval : UnavailableNormalInterval;
     }
 
+    /// <summary>The reset item exists only while a certificate is pinned, so only then is it named.</summary>
+    private static string RefusedWarning(string refusal, bool pinned) =>
+        pinned ? refusal + " Menu > Reset trusted local-service." : refusal;
+
     private async Task<bool> VerifyAndPublishAsync(CancellationToken cancellationToken)
     {
         try
@@ -97,6 +103,8 @@ public sealed class LocalLanServiceAvailabilityMonitor(
                     "Local service requires authentication. Sign in to enable local stream playback.",
                 HttpStatusCode.Forbidden =>
                     "Local service access denied. Stream viewer permission required.",
+                // Client#294: it is there but was refused (certificate changed, plain HTTP only): say that.
+                _ when trust?.LastRefusal is { } refusal => RefusedWarning(refusal, trust.IsPinned),
                 _ =>
                     "Local service unavailable. Ensure VardyParty Local Service is running on your LAN."
             };

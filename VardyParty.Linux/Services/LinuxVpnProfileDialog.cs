@@ -21,14 +21,7 @@ internal static class LinuxVpnProfileDialog
     public static LinuxVpnProfileDialogParts Create(IVpnProfileValidator? validator)
     {
         var note = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap, MinHeight = 20 };
-        var box = new TextBox
-        {
-            AcceptsReturn = true,
-            IsUndoEnabled = false,
-            TextWrapping = Avalonia.Media.TextWrapping.NoWrap,
-            Height = 260,
-            PlaceholderText = "Paste the WireGuard file here ([Interface] and [Peer]), or choose a file or QR image.",
-        };
+        var box = LinuxVpnProfileBox.Create(note, validator);
         var chooseFile = new Button { Content = "Choose file…" };
         var use = new Button { Content = "Use profile" };
         var cancel = new Button { Content = "Cancel", IsCancel = true };

@@ -1,0 +1,66 @@
+The HTTP proxy answers a failed dial with 502 and, when it knows why, an
+X-Vardy-Open-Failed header: dns, refused, timeout or no-route (local-service#49).
+Applied by build.ps1 for every platform.
+
+diff --git a/http.go b/http.go
+index fc80b1e..d089329 100644
+--- a/http.go
++++ b/http.go
+@@ -5,6 +5,7 @@ import (
+ 	"bytes"
+ 	"crypto/tls"
+ 	"encoding/base64"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"log"
+@@ -15,6 +16,41 @@ import (
+ 
+ const proxyAuthHeaderKey = "Proxy-Authorization"
+ 
++// openFailedHeader tells the caller why a dial through the tunnel failed.
++const openFailedHeader = "X-Vardy-Open-Failed"
++
++// openFailureReason is "dns", "refused", "timeout" or "no-route", or "" when
++// the error is none of those. The tunnel's TCP stack reports its failures as
++// plain text, so those are matched on the text.
++func openFailureReason(err error) string {
++	var dnsErr *net.DNSError
++	if errors.As(err, &dnsErr) {
++		return "dns"
++	}
++	msg := err.Error()
++	switch {
++	case strings.Contains(msg, "connection was refused"), strings.Contains(msg, "connection refused"):
++		return "refused"
++	case strings.Contains(msg, "no route to host"), strings.Contains(msg, "network is unreachable"):
++		return "no-route"
++	case strings.Contains(msg, "i/o timeout"), strings.Contains(msg, "operation timed out"):
++		return "timeout"
++	}
++	return ""
++}
++
++// writeOpenFailure answers a failed dial with 502 and, when known, the reason.
++// Only the fixed reason is written, never the error text.
++func writeOpenFailure(conn net.Conn, err error) {
++	response := "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n"
++	if reason := openFailureReason(err); reason != "" {
++		response += openFailedHeader + ": " + reason + "\r\n"
++	}
++	_, _ = conn.Write([]byte(response + "\r\n"))
++	// Upstream leaves a failed connection open; close it so the caller sees the end.
++	_ = conn.Close()
++}
++
+ type HTTPServer struct {
+ 	config *HTTPConfig
+ 
+@@ -125,6 +161,7 @@ func (s *HTTPServer) serve(conn net.Conn) {
+ 	}
+ 	if err != nil {
+ 		log.Printf("dial proxy failed: %s\n", err)
++		writeOpenFailure(conn, err)
+ 		return
+ 	}
+ 	if peer == nil {

@@ -65,6 +65,8 @@ sequenceDiagram
 
 While the profile is **enabled** (or a live exit is ready), LocalService refuses another Client's `PUT /vpn/profile` with `409` and `{error:"exit profile is in use", exitDevice}` unless `takeover: true`. `POST /vpn/enable` refuses only while `exitReady` (so the exit owner can rotate listen host/token after a tunnel restart). Clients probe `GET /vpn` before starting `wireproxy`: adopt a live exit, or wait fail-closed if enabled but not ready — never start a second tunnel process on a claimed profile. Caller-cancelled CONNECTs (handler rotate / request abort) must not latch the reconnecting toast.
 
+Picking a different profile on the device that runs the live exit switches it at once (Client#268): the device blocks its own traffic, stops its tunnel, starts it on the new profile and re-claims with `takeover: true` (its own claim). Another device's live exit is still adopted, never taken. The new profile is saved only once its tunnel is up. If it will not start, the previous profile stays saved and is restarted, with traffic blocked in between, and the status says the new one was not applied. If the previous one does not restart either, Use VPN stays on, traffic stays blocked and the poll retries; nothing goes direct until the viewer turns Use VPN off. If the pick cannot be applied at all (service silent or sign-in refused, or another device taking the claim), the running exit is left as it is and the status says why.
+
 ## API
 
 The local-service checks the Auth0 JWT locally, the same way it checks `/play` and `/mp` (`StreamViewerAuthorization`). It does not call Auth0 again on each VPN request.
@@ -127,7 +129,7 @@ DNS-over-HTTPS stays off for tunneled connections. Hostnames are sent directly o
 
 Fail closed has one rule, stated once:
 
-> Fail closed applies to the **exit owner** and to any device that has **routed through the exit in this process** (an *adopted* device). A device that has never adopted an exit stays direct, does not turn Use VPN on, and shows `VPN exit is not available.`
+> Fail closed applies to the **exit owner** and to any device that has **routed through the exit in this process** (an *adopted* device). A device that has never adopted an exit stays direct, does not turn Use VPN on, and shows `VPN exit is not available.` A saved or switched **On** is blocked all the same (see the end of this section).
 
 The code keeps this as one latch, `_hasAdoptedExit` in `VpnCoordinator`. It is set where the route is installed (a watcher installs the remote exit dialer, or an owner finishes supplying) and reset when VPN is turned off, an authoritative `enabled: false` snapshot arrives, or the exit is cleared. A displaced owner (another device became the exit) keeps the latch, so a device that was routing through the VPN exit never silently goes direct.
 
@@ -150,7 +152,9 @@ stateDiagram-v2
 | Tunnel process dies (owner) | Not applicable | Blocked while it restarts (`VPN is reconnecting.`), with backoff of 1s, 2s, 4s and up to 30s before every attempt. The failure streak resets only after the process stayed up for 30s. |
 | Another device becomes the exit (owner displaced) | Not applicable | A device that does not keep the key is blocked, then routed through the new exit when its snapshot is complete. A focused Android that keeps the key keeps its own tunnel (LocalService state never stops it) and takes the claim back, unless the live claim's owner also keeps the key (first holder wins; the later device stands down). |
 
-**Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
+**Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but unless **On** is saved (below), HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
+
+**A saved or switched On holds the block (Client#309, owner decision 23 Dec 2026).** With **Use VPN** saved as On, or once the viewer switches it on, nothing goes direct until a route is up or the switch is turned off, on every device and whether or not it has adopted an exit. The block is installed when the app starts, before the first poll, so the startup window above and the never-adopted rule do not apply to a saved **On**. No local-service, an error from it, another device's claim that is not ready, a tunnel that fails to start, no profile anywhere and a cancelled profile choice all leave the switch on and traffic blocked. First-party API calls still follow the policy above.
 
 ## Use VPN default
 
@@ -299,10 +303,11 @@ Off is **per-Client**, not household. This single shared profile is a stop-gap u
 
 The tunnel program is a pinned, SHA-256-verified `wireproxy` build (a fork of the upstream project). `Directory.WireProxy.targets` obtains it at build time into `%TEMP%/vardyparty-wireproxy-v<version>` and packages it with the Windows MSIX, the Linux package and snap, and the Android APK.
 
-- **Windows / Linux:** download the windtf release archive for that OS/arch and verify its SHA-256.
-- **Android:** do **not** ship the Linux ELF renamed as `libwireproxy.so`. That binary calls Landlock at startup; Android seccomp kills it with `SIGSYS` (exit 2), so Use VPN as exit fails. Instead `Tools/wireproxy-android/build.ps1` builds windtf/wireproxy at the pinned tag with `GOOS=android` and a drop-sandbox patch (skip Landlock / pledge on Android). `armeabi-v7a` and `x86_64` need the Android NDK (cgo); `arm64-v8a` is pure Go. On 32-bit Android (API ≤ 10) the Go 1.26 runtime must also avoid `futex_time64` — app seccomp kills that with exit 159 instead of returning ENOSYS (`golang/go#83366`); the build script patches a private GOROOT for those ABIs. Output SHA-256 values are pinned in `Directory.WireProxy.targets` — bump them together when the tag, patch, Go toolchain, or NDK changes.
+- **Every platform** builds windtf/wireproxy from the pinned, SHA-256-verified source archive with `Tools/wireproxy-android/build.ps1` (Windows x64, Linux x64/arm64 and the three Android ABIs) and checks each built file against its pin.
+- **Open-failure reason (local-service#49):** `0003-open-failure-reason.patch` makes the HTTP proxy answer a failed dial with `502` and `X-Vardy-Open-Failed: dns|refused|timeout|no-route` (no header when it is none of those). The exit proxy passes the header on, and the carrier adds it as `reason` on `open-failed`; only those four values are ever sent. `smoke.ps1` checks the built program against a tunnel on the same machine.
+- **Android:** do **not** ship the Linux ELF renamed as `libwireproxy.so`. That binary calls Landlock at startup; Android seccomp kills it with `SIGSYS` (exit 2), so Use VPN as exit fails. The build for `GOOS=android` adds a drop-sandbox patch (skip Landlock / pledge on Android). `armeabi-v7a` and `x86_64` need the Android NDK (cgo); `arm64-v8a` is pure Go. On 32-bit Android (API ≤ 10) the Go 1.26 runtime must also avoid `futex_time64` — app seccomp kills that with exit 159 instead of returning ENOSYS (`golang/go#83366`); the build script patches a private GOROOT for those ABIs. Output SHA-256 values are pinned in `Directory.WireProxy.targets` — bump them together when the tag, patch, Go toolchain, or NDK changes.
 - The version and per-platform SHA-256 values are pinned together in `Directory.WireProxy.targets`. Bump them in the same change and refresh every hash.
-- Extraction (Windows/Linux) needs `tar` on the build machine. Android builds need `go` on `PATH` (and an NDK under `%LOCALAPPDATA%\Android\Sdk\ndk` or `ANDROID_NDK_HOME` for cgo ABIs).
+- Building needs `pwsh`, `git`, `tar` and Go (on `PATH` or in the default install folder) on the build machine; Go fetches toolchain 1.26.0 itself. Android cgo ABIs also need an NDK under `%LOCALAPPDATA%\Android\Sdk\ndk` or `ANDROID_NDK_HOME`.
 - Pass `-p:BundleWireProxy=false` for an offline build. The app then resolves the program from `VARDY_WIREPROXY`, beside the app, or on `PATH`.
 - At runtime the config (which holds the private key) is written to a per-run folder named `vardy-vpn-<process id>-<guid>` with owner-only permissions on Unix. On Windows the Job Object (kill on close) takes the process tree down with the app, even after a crash. A start sweeps folders left behind by processes that no longer exist. On Android API 28 the binary is staged under app private storage before exec; API 29+ W^X may later require exec from `nativeLibraryDir` instead.
 
@@ -378,7 +383,14 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
   and the exit role not suspended (not in the background) starts this device's exit like the toggle
   does. It stays fail-closed until traffic is proven through the route. A failed start keeps Use VPN on,
   shows "VPN is on, but this device's exit could not start. Retrying." and retries on the 30 s
-  `AutoStartRetry` pause. Nothing new is saved.
+  `AutoStartRetry` pause. Nothing new is saved. Traffic stays blocked through the failed start and its
+  pause (Client#293).
+- A saved On with its own stored profile does not need LocalService (Client#294): after two polls in which
+  nothing answers, or its certificate is refused, this device starts its own tunnel (standalone) and attaches
+  when the service is back. A restart also takes back its own unready claim at once, without the 30 s grace.
+- When LocalService refuses to store the profile (403, Client#298), this device keeps its own tunnel, and a
+  search the service refuses says the service's reason. A search refused outright ends after its two
+  retries without sweeping every catalog page again.
 - The header (`X-Vardy-Vpn`), the chip and the Menu switch all follow the choice: wants VPN and no exit
   is `Reconnecting`, never `Off`.
 - A 503 `vpn exit is offline`, `no vpn profile on this local-service` or `vpn egress not verified` on

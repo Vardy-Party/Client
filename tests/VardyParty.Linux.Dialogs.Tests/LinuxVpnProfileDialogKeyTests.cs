@@ -108,6 +108,8 @@ public class LinuxVpnProfileDialogKeyTests
         {
             var sut = await OpenAsync(validator.Object);
             sut.Box.Text = Profile;
+            // The box validates as its text changes (its summary line): count only what the keys ask for.
+            validator.Invocations.Clear();
 
             // Act - auto-repeat: more key events reach the box before the window is gone.
             for (var i = 0; i < 3; i++)
