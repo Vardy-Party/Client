@@ -137,19 +137,19 @@ public class EnrichedGameServiceTests
             });
 
         using var svc = CreateService(api, bbc, bbcRefreshSeconds: 1);
-        var shown = new List<(int? Minute, int? AwayScore, bool AfterOlderPage)>();
+        var shown = new ConcurrentQueue<(int? Minute, int? AwayScore, bool AfterOlderPage)>();
         using var subscription = svc.GamesStream.Subscribe(board =>
         {
             if (board is { Count: > 0 })
             {
                 var game = board[league][0];
-                shown.Add((game.Minute, game.AwayScore, Volatile.Read(ref olderPageServed) > 0));
+                shown.Enqueue((game.Minute, game.AwayScore, Volatile.Read(ref olderPageServed) > 0));
             }
         });
 
         // Act
         svc.StartBackgroundPolling();
-        for (var i = 0; i < 100 && !shown.Exists(s => s.AfterOlderPage); i++)
+        for (var i = 0; i < 100 && !shown.Any(s => s.AfterOlderPage); i++)
         {
             await Task.Delay(100);
         }
@@ -610,7 +610,7 @@ public class EnrichedGameServiceTests
             // Assert
             Assert.True(HasClearedAfterBanner(errors.ToList()), "banner must clear on the next successful fetch");
             Assert.All(boards, b => Assert.True(b == null || GameCount(b) > 0));
-            Assert.NotEmpty(boards.Where(static b => b != null));
+            Assert.Contains(boards, static b => b != null);
         }
         finally
         {

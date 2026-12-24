@@ -110,6 +110,7 @@ internal sealed class MilestoneClock : TimeProvider
             due = _timers.Where(t => t.Due <= _now).OrderBy(t => t.Due).ThenBy(t => t.Seq).ToList();
             foreach (var t in due)
                 _timers.Remove(t);
+            SignalWaiters();
         }
 
         foreach (var t in due)
