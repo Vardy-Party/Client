@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.WebSockets;
 using System.Text;
@@ -129,6 +130,86 @@ public class RemoteComputeRelaySocketTests
         Assert.Equal(Playlist, second?.Url);
         Assert.Equal(2, connects);
     }
+
+    [Fact]
+    public async Task Rule_AHostThatServesV2_IsAskedOnce()
+    {
+        // Arrange - LocalService 1.2+ takes /v2 and refuses /mp.
+        var asked = new List<string>();
+        var sut = CreateClient((authorization, relay, cancellationToken) =>
+            Task.FromResult<WebSocket>(new ScriptedGuestSocket { OnText = Host(asked, serves: "/v2") }));
+
+        // Act
+        var result = await sut.ResolveAsync(useMp: true, Page, playerStreamName: null, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(Playlist, result?.Url);
+        Assert.Equal(["/v2"], asked);
+    }
+
+    [Theory]
+    [InlineData(400, """{"error":"path is not a compute call"}""")]
+    [InlineData(404, "")]
+    public async Task Rule_AnOlderHost_IsAskedAgainOnMp(int status, string body)
+    {
+        // Arrange - the host refuses /v2 and serves /mp.
+        var asked = new List<string>();
+        var sut = CreateClient((authorization, relay, cancellationToken) =>
+            Task.FromResult<WebSocket>(new ScriptedGuestSocket { OnText = Host(asked, serves: "/mp", status, body) }));
+
+        // Act
+        var result = await sut.ResolveAsync(useMp: true, Page, playerStreamName: null, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(Playlist, result?.Url);
+        Assert.Equal(["/v2", "/mp"], asked);
+    }
+
+    [Fact]
+    public async Task Rule_AFailureThatIsNotARefusedRoute_IsNotAskedAgain()
+    {
+        // Arrange
+        var asked = new List<string>();
+        var sut = CreateClient((authorization, relay, cancellationToken) =>
+            Task.FromResult<WebSocket>(new ScriptedGuestSocket
+            {
+                OnText = Host(asked, serves: "/none", 503, """{"error":"busy"}""")
+            }));
+
+        // Act
+        var result = await sut.ResolveAsync(useMp: true, Page, playerStreamName: null, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Null(result);
+        Assert.Equal(["/v2"], asked);
+    }
+
+    /// <summary>A paired host that answers a chip on the route it serves and refuses the rest.</summary>
+    private static Action<ScriptedGuestSocket, string> Host(
+        List<string> asked, string serves, int refusalStatus = 400,
+        string refusalBody = """{"error":"path is not a compute call"}""")
+        => (socket, json) =>
+        {
+            if (!TryReadRpcId(json, out var id))
+            {
+                return;
+            }
+
+            using var doc = JsonDocument.Parse(json);
+            var path = doc.RootElement.GetProperty("path").GetString()!;
+            asked.Add(path);
+            if (path == serves)
+            {
+                ReplyWithChip(socket, json);
+            }
+            else
+            {
+                socket.PushText(JsonSerializer.Serialize(new { t = "rpc-result", id, status = refusalStatus, body = refusalBody }));
+            }
+        };
 
     private static RemoteComputePlayClient CreateClient(GuestSocketConnect connect)
     {
