@@ -541,13 +541,7 @@ public class GameMatcher(ILogger<GameMatcher> logger) : IGameMatcher
         if (f.IsHalfTime) return "HT";
         if (f.Minute.HasValue)
         {
-            if (f.Minute.Value >= 1000)
-            {
-                var baseMin = f.Minute.Value / 100;
-                var extra = f.Minute.Value % 100;
-                return $"{baseMin}+{extra}'";
-            }
-            return $"{f.Minute}'";
+            return Game.FormatMinute(f.Minute.Value);
         }
         if (f.IsInProgress) return string.IsNullOrEmpty(f.Status) ? "Live" : f.Status;
         return string.IsNullOrEmpty(f.Status) ? string.Empty : f.Status;
