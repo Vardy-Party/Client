@@ -5,12 +5,11 @@ namespace VardyParty.Catalog;
 /// <summary>
 /// Stops a live match going backwards (Client#296). Each BBC poll can be answered with an older copy of the page,
 /// so a reading from an earlier point of the match than one already shown is dropped whole: minute, score and
-/// status stay as they were. A score that falls while the clock does not (a disallowed goal) is kept. A source
-/// that goes on reporting an earlier point for <see cref="HoldLimit"/> is believed: the later reading was wrong.
+/// status stay as they were, for the rest of the match. A score that falls while the clock does not (a disallowed
+/// goal) is kept.
 /// </summary>
 public sealed class LiveReadingGuard
 {
-    public static readonly TimeSpan HoldLimit = TimeSpan.FromMinutes(10);
 
     // Positions order the points of a match: minute * 1000 plus stoppage, with half time, a shoot-out and full
     // time around them.
@@ -21,13 +20,13 @@ public sealed class LiveReadingGuard
 
     private readonly Dictionary<string, Shown> _shown = new(StringComparer.OrdinalIgnoreCase);
 
-    private sealed record Shown(BbcFixture Fixture, int Position, DateTime? EarlierSinceUtc = null);
+    private sealed record Shown(BbcFixture Fixture, int Position);
 
     /// <summary>The fixtures to show for this poll.</summary>
-    public List<BbcFixture> Apply(IReadOnlyList<BbcFixture> fixtures, DateTime nowUtc) =>
-        fixtures.Select(f => Apply(f, nowUtc)).ToList();
+    public List<BbcFixture> Apply(IReadOnlyList<BbcFixture> fixtures) =>
+        fixtures.Select(Apply).ToList();
 
-    private BbcFixture Apply(BbcFixture reading, DateTime nowUtc)
+    private BbcFixture Apply(BbcFixture reading)
     {
         // Keyed by the teams alone: a page read without its kick-off time must still meet what was shown.
         var key = GameMatcher.BuildFixtureKey(reading.Home, reading.Away);
@@ -40,14 +39,7 @@ public sealed class LiveReadingGuard
 
         if (shown is not null && IsEarlier(reading, position, shown))
         {
-            var since = shown.EarlierSinceUtc ?? nowUtc;
-            if (nowUtc - since < HoldLimit)
-            {
-                _shown[key] = shown with { EarlierSinceUtc = since };
-                return shown.Fixture;
-            }
-
-            shown = null;
+            return shown.Fixture;
         }
 
         if (position is null && shown is not null && !IsPostponed(reading))

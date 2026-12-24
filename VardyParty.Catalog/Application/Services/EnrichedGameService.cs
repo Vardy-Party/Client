@@ -203,7 +203,7 @@ public class EnrichedGameService(
             var fixtures = await bbc.GetRollingWindowFixturesAsync();
             lock (_stateLock)
             {
-                _latestBbcFixtures = _liveReadings.Apply(fixtures, DateTime.UtcNow);
+                _latestBbcFixtures = _liveReadings.Apply(fixtures);
             }
 
             fetched = true;
