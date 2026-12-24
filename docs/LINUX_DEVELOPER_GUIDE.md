@@ -171,20 +171,38 @@ export HomeUiTargetFrameworks=net11.0   # only in a throwaway shell for tests
 find tests -name '*Tests.csproj' -print0 | xargs -0 -n1 -I{} dotnet test "{}" -c Release
 ```
 
-Code Quality (the same sequence as the `code-quality` job). It needs the
-Android workload too, builds every non-test project with warnings as errors
-(this also restores them), restores the test projects, and only then runs the
-format check with `--no-restore`:
+Code Quality (the same sequence as the `code-quality` job) builds every non-test
+project with warnings as errors (this also restores them), restores the test
+projects, and only then runs the format check with `--no-restore`.
+
+On Linux the `VardyParty` head targets `net11.0-android`, so this needs the
+Android workload, a JDK (17) and the Android SDK. GitHub's `ubuntu-latest` image
+already has the last two; a machine set up with steps 2 to 5 does not. Once per
+machine, from the repository root:
 
 ```bash
-dotnet workload install maui-android maui-tizen --version 11.0.100.1
+dotnet workload install maui-android maui-tizen --version 11.0.100.1 --ignore-failed-sources
 
+sudo apt install openjdk-17-jdk
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+export ANDROID_HOME="$HOME/android-sdk"
+
+# Downloads the SDK parts the head needs and accepts their licences
+dotnet build VardyParty/VardyParty.csproj -t:InstallAndroidDependencies -f net11.0-android \
+  "-p:AndroidSdkDirectory=$ANDROID_HOME" "-p:JavaSdkDirectory=$JAVA_HOME" \
+  -p:AcceptAndroidSDKLicenses=true
+```
+
+Keep the two `export` lines in your shell profile, or repeat them in each new
+shell. Then:
+
+```bash
 # 1. Analyzers: warnings as errors (excludes tests, HomeUi and Linux, like CI)
 find . -name '*.csproj' -not -name '*Tests.csproj' \
   -not -name 'VardyParty.HomeUi.csproj' -not -name 'VardyParty.Linux.csproj' \
   -type f -print0 | while IFS= read -r -d '' proj; do
     dotnet build "$proj" -c Release \
-      /p:TreatWarningsAsErrors=true /p:EnforceCodeStyleInBuild=true /p:AndroidKeyStore=false
+      /p:TreatWarningsAsErrors=true /p:EnforceCodeStyleInBuild=true /p:AndroidKeyStore=false /p:BundleWireProxy=false
   done
 
 # 2. Restore the test projects so format can check them
