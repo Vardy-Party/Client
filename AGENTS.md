@@ -119,6 +119,13 @@ Do not assume a failure is "just CI" without comparing to a known-green run
 and identifying the cause. Do not "fix CI" (workflow or runner changes)
 unless asked.
 
+### Open PRs follow main
+
+`update-open-prs-from-main.yml` merges `main` into every open, non-draft PR
+branch after each push to `main`, and CI runs on the merged head. Fetch the
+branch before pushing to it. Merge `origin/main` by hand only when the run
+summary lists your PR. Details: `docs/VERSION_MANAGEMENT.md`.
+
 ### Skip-CI tokens (builds on `main` depend on this)
 
 `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` or `[actions skip]`
