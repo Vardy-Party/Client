@@ -134,9 +134,10 @@ idle WSL2 Ubuntu 24.04 box: about 10 s cold, 2.7 s warm, 1.75 s with a cache. A 
 stream probes) takes longer, and the old 15 s cut-off then disabled playback for the whole run
 (Vardy-Party/Client#252). What the Client does about it:
 
-- Shipping a `plugins.dat` in the snap (a `vlc-cache-gen` step in the `cd.yml` snap jobs) is a
-  separate, not yet validated proposal; the snap does not have one today. It is unproven on a built
-  snap (x64 or arm64), so it is not part of this change.
+- Both snap jobs in `cd.yml` write a `plugins.dat` into the snap (part `vlc-plugin-cache`,
+  `scripts/snap-vlc-cache.sh`, Client#262). It only speeds up the start, so a missing or failing
+  generator warns and the build carries on; each job then warns if the built snap has no cache.
+  Not yet proven on a snap built by CD, x64 or arm64.
 - `LinuxVideoPlayerService` starts libvlc in the background at app start (`WarmUp`) and waits for
   a slow start (hard cap 120 s) instead of abandoning it at 15 s. If it still cannot start, the
   player result is `Video player unavailable: ...` and the stream flow stops (no retries, no
