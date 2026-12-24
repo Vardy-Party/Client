@@ -343,6 +343,10 @@
                                 TextColor="White"
                                 CornerRadius="6"
                                 Padding="16,8" />
+                        <VerticalStackLayout x:Name="ReportReasonsPanel"
+                                             IsVisible="False"
+                                             Padding="16,0,0,0"
+                                             Spacing="4" />
                         <Button x:Name="FullscreenMenuButton"
                                 Text="Fullscreen"
                                 Clicked="OnFullscreenMenuClicked"

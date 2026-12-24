@@ -189,7 +189,7 @@ public class PlaybackChromePresenterTests
         var sut = new PlaybackChromePresenter();
 
         // Act
-        await sut.ReportBadStreamAsync();
+        await sut.ReportBadStreamAsync(StreamReportReason.DoesntPlay);
 
         // Assert
         Assert.Equal(PlaybackReportUiState.Unavailable, sut.ReportState);
@@ -209,10 +209,10 @@ public class PlaybackChromePresenterTests
             });
 
         // Act
-        await sut.ReportBadStreamAsync();
+        await sut.ReportBadStreamAsync(StreamReportReason.DoesntPlay);
 
         // Assert
-        Assert.Equal("User reported bad stream", reason);
+        Assert.Equal("Doesn't play", reason);
         Assert.Equal(PlaybackReportUiState.Succeeded, sut.ReportState);
         Assert.Equal("Stream reported", sut.ReportStatusText);
     }
@@ -225,7 +225,7 @@ public class PlaybackChromePresenterTests
             reportBadStream: (_, _) => throw new InvalidOperationException("boom"));
 
         // Act
-        await sut.ReportBadStreamAsync();
+        await sut.ReportBadStreamAsync(StreamReportReason.DoesntPlay);
 
         // Assert
         Assert.Equal(PlaybackReportUiState.Failed, sut.ReportState);
