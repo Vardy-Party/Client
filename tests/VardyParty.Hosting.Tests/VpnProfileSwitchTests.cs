@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -453,6 +454,45 @@ public sealed class VpnProfileSwitchTests
 
     private static string Conf(string name) => "# Device: " + name + "\n[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
 
+    // ---- Client#333: a failed first attach turns its own claim off ----
+
+    [Fact]
+    public async Task AFirstAttachThatFailsAfterEnable_LeavesTheClaimOff_AndThisDevicesVpnOn()
+    {
+        // Arrange
+        var rig = NewRig();
+        rig.Service.RefuseReady = true;
+        // Its result would replace the status line under test.
+        rig.Service.SelfTestGate = new TaskCompletionSource().Task;
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+
+        // Assert
+        Assert.False(rig.Service.Enabled);
+        Assert.Equal(1, rig.Service.Releases);
+        Assert.True(rig.Sut.Enabled);
+        Assert.StartsWith("VPN is on (this device).", rig.Sut.Status, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AFailedAttach_NeverEndsAClaimAnotherDeviceHasTakenSince()
+    {
+        // Arrange
+        var rig = NewRig();
+        rig.Service.RefuseReady = true;
+        rig.Service.OnReadyRefused = () => rig.Service.RunByAnotherDevice("Famed Toucan", "192.0.2.30", 48800);
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(Conf("First Possum"));
+
+        // Assert
+        Assert.True(rig.Service.Enabled);
+        Assert.Equal("Famed Toucan", rig.Service.Device);
+        Assert.Equal("other-token", rig.Service.Token);
+        Assert.Equal(0, rig.Service.Releases);
+    }
+
     private Rig NewRig()
     {
         var service = new FakeLocalService();
@@ -540,6 +580,14 @@ public sealed class VpnProfileSwitchTests
 
         public bool RefuseProfile { get; set; }
 
+        /// <summary>The attach fails after <c>/vpn/enable</c>, as when the service cannot connect to the exit.</summary>
+        public bool RefuseReady { get; set; }
+
+        public Action? OnReadyRefused { get; set; }
+
+        private bool OwnsClaim(HttpRequestMessage request) =>
+            request.Headers.TryGetValues(VpnProtocol.TunnelTokenHeader, out var sent) && sent.Contains(Token);
+
         public Func<string>? SelfTestPlace { get; set; }
 
         public Task SelfTestGate { get; set; } = Task.CompletedTask;
@@ -590,9 +638,14 @@ public sealed class VpnProfileSwitchTests
                     _listenPort = json.RootElement.GetProperty("listenPort").GetInt32();
                     (Enabled, Token) = (true, "token-" + ++_tokens);
                     break;
+                case "POST /vpn/ready" when RefuseReady:
+                    OnReadyRefused?.Invoke();
+                    return Reply(HttpStatusCode.Conflict, new { error = "exit is not reachable" });
                 case "POST /vpn/ready":
                     ExitReady = json!.RootElement.GetProperty("ready").GetBoolean();
                     break;
+                case "POST /vpn/disable" when Enabled && !OwnsClaim(request) && !json!.RootElement.GetProperty("takeover").GetBoolean():
+                    return Reply(HttpStatusCode.Conflict, new { error = "exit profile is in use", exitDevice = Device });
                 case "POST /vpn/disable":
                     Releases++;
                     (Enabled, ExitReady, Token) = (false, false, null);
