@@ -41,6 +41,8 @@
                      logo then costs nothing (no double gap). -->
                 <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="0" InputTransparent="True">
                     <Label Text="{Binding Current.KindLabel}"
+                           MaxLines="1"
+                           LineBreakMode="TailTruncation"
                            FontSize="{Binding Layout.AggregateFontSize}"
                            FontAttributes="Bold"
                            TextColor="White"
@@ -96,7 +98,7 @@
                     </Grid>
 
                     <Label Grid.Column="1"
-                           Text="{Binding Current.Fixture}"
+                           FormattedText="{Binding Current.FixtureText}"
                            FontSize="{Binding Layout.TeamFontSize}"
                            FontAttributes="Bold"
                            TextColor="White"
