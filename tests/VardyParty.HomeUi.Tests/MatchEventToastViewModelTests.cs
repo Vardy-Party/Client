@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using VardyParty.HomeUi;
 using VardyParty.Kernel;
 using VardyParty.Presentation;
@@ -22,7 +23,7 @@ public sealed class MatchEventToastViewModelTests
     {
         var presented = new List<MatchEventToastItem>();
         _sut.Presented += presented.Add;
-        var item = Item("Jablonec", "Rangers");
+        var item = Item("Northvale", "Eastmere");
 
         _sut.Publish(item);
 
@@ -176,14 +177,18 @@ public sealed class MatchEventToastViewModelTests
     [Fact]
     public void Item_CarriesHeadlineLeagueAndGameKey()
     {
-        var item = Item("Jablonec", "Rangers", homeScore: 2, awayScore: 1);
+        // Arrange
+        // Act
+        var item = Item("Northvale", "Eastmere", homeScore: 2, awayScore: 1);
 
-        Assert.Equal("GOAL — Jablonec 2–1 Rangers", item.Headline);
+        // Assert
+        Assert.Equal("GOAL! Northvale scored — Northvale 2–1 Eastmere", item.Headline);
         Assert.Equal("GOAL", item.KindLabel);
-        Assert.Equal("Jablonec 2–1 Rangers", item.Fixture);
+        Assert.Equal("Northvale 2–1 Eastmere", item.Fixture);
+        Assert.Equal(item.Fixture, string.Concat(item.FixtureText.Spans.Select(s => s.Text)));
         Assert.Equal("Cup Alpha", item.LeagueName);
-        Assert.Equal("J", item.HomeInitial);
-        Assert.Equal("R", item.AwayInitial);
+        Assert.Equal("N", item.HomeInitial);
+        Assert.Equal("E", item.AwayInitial);
         Assert.False(item.HasLeagueIcon);
         Assert.True(item.NoHomeBadge);
         Assert.True(item.NoAwayBadge);
