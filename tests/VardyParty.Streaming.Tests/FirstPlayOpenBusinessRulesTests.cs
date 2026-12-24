@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using AutoFixture;
 using Moq;
 using VardyParty.Kernel;
+using VardyParty.Ports;
 using VardyParty.Playback;
 using VardyParty.Ports;
 using VardyParty.Streaming;
@@ -25,7 +26,8 @@ public class FirstPlayOpenBusinessRulesTests
     private const string PageUrl = "https://streams.example.com/match.html";
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly StreamSwitchingService _switching;
-    private readonly WarmPlaybackUrlCache _warm = new();
+    private readonly LocalServiceConnection _connection = new();
+    private readonly WarmPlaybackUrlCache _warm;
     private readonly ScriptedResolver _resolver = new();
     private readonly ResolverRaceThrottle _throttle = new();
     private readonly Game _game;
@@ -47,6 +49,8 @@ public class FirstPlayOpenBusinessRulesTests
                 It.IsAny<string?>(),
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync((M3U8Response?)null);
+        _fixture.Inject(_connection);
+        _warm = new WarmPlaybackUrlCache(_connection);
         _switching = _fixture.Create<StreamSwitchingService>();
         _fixture.Inject<IStreamSwitchingService>(_switching);
         _fixture.Inject(_warm);
@@ -217,6 +221,35 @@ public class FirstPlayOpenBusinessRulesTests
                 It.IsAny<string?>(),
                 It.IsAny<CancellationToken>()),
             Times.Never);
+        await start.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Rule_ResolvedBeforeAUseVpnFlip_FirstPlayResolvesAgain()
+    {
+        // Arrange - a probe-ready URL minted on the direct route; Use VPN is on by the time it plays.
+        var oldUrl = $"https://cdn.example.com/old.m3u8?e={DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()}";
+        var freshUrl = $"https://cdn.example.com/fresh.m3u8?e={DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()}";
+        var mp = V2Healthy("Channel MP Alpha", oldUrl);
+        mp.ResolvedUnderVpn = false;
+        _connection.WantsVpn = true;
+        Candidates(mp);
+        ResolverYields(_ => _resolver.Yield(mp));
+        FreshPlay(mp, () => Task.FromResult<M3U8Response?>(new M3U8Response { Url = freshUrl, ResolvedUnderVpn = true }));
+        var played = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var player = Player((url, _) =>
+        {
+            played.TrySetResult(url);
+            return Task.FromResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+
+        // Act
+        var start = sut.StartAsync(_game, player.Object);
+        var url = await played.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(freshUrl, url);
         await start.WaitAsync(TimeSpan.FromSeconds(5));
     }
 

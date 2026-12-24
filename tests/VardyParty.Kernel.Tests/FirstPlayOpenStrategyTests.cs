@@ -15,6 +15,40 @@ public class FirstPlayOpenStrategyTests
 
     // --- PlanStart -----------------------------------------------------------
 
+    [Theory]
+    [InlineData("https://cdn.example.com/a.m3u8?e=1893456000")]
+    [InlineData("http://oak-lane.m3u8")]
+    public void PlanStart_ResolvedUnderTheOtherRoute_IsNotReused(string url)
+    {
+        // Arrange - one URL it would reuse, one it would play as the probed link.
+        var row = V2Harvest("Channel MP Alpha", url);
+        row.ResolvedUnderVpn = false;
+
+        // Act
+        var plan = FirstPlayOpenStrategy.PlanStart(row, [row], Now, currentWantsVpn: true);
+
+        // Assert
+        Assert.Equal(FirstPlayOpenStrategy.StartKind.ResolveRecommendedOpenFirst, plan.Kind);
+    }
+
+    [Theory]
+    [InlineData(false, FirstPlayOpenStrategy.NextPrepareKind.ClearAndResolveFresh)]
+    [InlineData(true, FirstPlayOpenStrategy.NextPrepareKind.ApplyWarmUnused)]
+    public void PlanNextPrepare_ResolvedUnderTheOtherRoute_NeverAttachesTheOldUrl(
+        bool warmReady, FirstPlayOpenStrategy.NextPrepareKind expected)
+    {
+        // Arrange - unused and long-lived, so it would attach as it is on the same route.
+        var next = V2Harvest("Channel MP Beta", M3u8TokenExpiryTests.UzhiUrl);
+        next.UnusedResolvedUrl = true;
+        next.ResolvedUnderVpn = true;
+
+        // Act
+        var kind = FirstPlayOpenStrategy.PlanNextPrepare(next, Now, warmReady, currentWantsVpn: false);
+
+        // Assert
+        Assert.Equal(expected, kind);
+    }
+
     [Fact]
     public void PlanStart_ReusableRecommended_UseExisting()
     {

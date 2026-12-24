@@ -94,12 +94,15 @@ public static class FirstPlayOpenStrategy
         EnrichedStream recommended,
         IReadOnlyList<EnrichedStream> healthy,
         DateTimeOffset now,
-        Func<EnrichedStream, bool>? isWarmOrInFlight = null)
+        Func<EnrichedStream, bool>? isWarmOrInFlight = null,
+        bool? currentWantsVpn = null)
     {
         ArgumentNullException.ThrowIfNull(recommended);
         ArgumentNullException.ThrowIfNull(healthy);
 
-        if (!PlaybackRacePolicy.NeedsFreshPlay(recommended, now))
+        // A URL minted under the other VPN route is not reused: it can be bound to the old exit.
+        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(recommended, currentWantsVpn);
+        if (!otherRoute && !PlaybackRacePolicy.NeedsFreshPlay(recommended, now))
         {
             return new StartPlan(
                 StartKind.UseExisting,
@@ -115,7 +118,7 @@ public static class FirstPlayOpenStrategy
                 Reason: "recommended already warm or pre-resolving");
         }
 
-        if (CanPlayProbedLink(recommended, now))
+        if (!otherRoute && CanPlayProbedLink(recommended, now))
         {
             return new StartPlan(
                 StartKind.PlayProbedLink,
@@ -248,9 +251,13 @@ public static class FirstPlayOpenStrategy
     public static NextPrepareKind PlanNextPrepare(
         EnrichedStream next,
         DateTimeOffset now,
-        bool warmEntryReady)
+        bool warmEntryReady,
+        bool? currentWantsVpn = null)
     {
         ArgumentNullException.ThrowIfNull(next);
+
+        if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(next, currentWantsVpn))
+            return warmEntryReady ? NextPrepareKind.ApplyWarmUnused : NextPrepareKind.ClearAndResolveFresh;
 
         if (next.UnusedResolvedUrl && !string.IsNullOrWhiteSpace(next.ResolvedM3U8Url))
             return NextPrepareKind.AttachAsIs;
