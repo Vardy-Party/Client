@@ -235,6 +235,55 @@ public sealed class VpnDirectoryEndpointRecoveryTests
         return new VpnHttpDirectory(factory.Object, lan, tokens.Object, _fixture.Create<LocalServiceConnection>());
     }
 
+    // ---- end to end: a different service on the LAN, then a trust reset (scenarios 2 and 4) ----
+
+    [Fact]
+    public async Task ADifferentCertificateOnTheLan_IsRefused_AndAfterATrustResetTheVpnCallsReachItByThemselves()
+    {
+        // Arrange — the pinned service is gone; another answers on a new address with another certificate.
+        var pinned = new string('a', 64);
+        var other = new string('b', 64);
+        var store = new InMemoryLocalServiceTrustStore();
+        store.Save(new LocalServicePin(pinned, "box", DateTimeOffset.UnixEpoch));
+        var trust = new LocalServiceTrust(store);
+        var announcements = new StaticLocalServiceAnnouncementSource();
+        announcements.Set(new LocalServiceAnnouncement("192.0.2.77", $$"""
+            {"type":"{{VardyParty.LocalService.Client.Discovery.DiscoveryProtocol.ResponseType}}","httpPort":5019,"httpsPort":8756,"certSha256":"{{other}}","instanceId":"box","capabilities":["play.stream"],"version":"1.2.0"}
+            """));
+        var lan = new LocalLanPlayService(
+            new HttpClient(new StubHandler(_ => throw new InvalidOperationException("not used"))),
+            Options.Create(new GamesApiSettings { CallTimeoutSeconds = 5, MaxRetries = 0, RefreshSchedule = 60, M3U8CallTimeoutSeconds = 5 }),
+            Array.Empty<IPlaybackTransportPlugin>(),
+            NullLogger<LocalLanPlayService>.Instance,
+            localServiceTrust: trust,
+            announcements: announcements)
+        {
+            DelayAsync = (_, _) => Task.CompletedTask,
+            ProbeCertificate = (_, _, _) => Task.FromResult<string?>(other),
+        };
+        var asked = new System.Collections.Generic.List<string>();
+        var sut = NewSut(lan, request =>
+        {
+            asked.Add(request.RequestUri!.GetLeftPart(UriPartial.Authority));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(SnapshotJson) });
+        });
+
+        // Act — while it is refused, then after the user resets trust.
+        var refused = await Record.ExceptionAsync(() => sut.GetAsync(CancellationToken.None));
+        var pinWhileRefused = trust.Pin?.Sha256;
+        var askedWhileRefused = asked.Count;
+        trust.Reset();
+        var recovered = await sut.GetAsync(CancellationToken.None);
+
+        // Assert — a refusal reads as "no local service" (nothing sent, pin kept), and does not latch.
+        Assert.True(VpnLocalServiceReachability.IsUnreachable(refused!));
+        Assert.Equal(pinned, pinWhileRefused);
+        Assert.Equal(0, askedWhileRefused);
+        Assert.NotNull(recovered);
+        Assert.Equal(new[] { NewUrl }, asked);
+        Assert.Equal(other, trust.Pin?.Sha256);
+    }
+
     private static LocalLanPlayService NewRealLan(Func<string?> discover)
     {
         var lan = new LocalLanPlayService(

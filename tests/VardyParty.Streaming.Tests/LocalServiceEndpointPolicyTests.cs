@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -403,6 +405,84 @@ public class LocalServiceEndpointPolicyTests
         Assert.Null(store.Load());
     }
 
+    [Fact]
+    public async Task ARefusedCertificate_IsWarnedAboutOnce_NotOnEveryReply()
+    {
+        // Arrange
+        var (trust, _) = NewTrust(Pinned);
+        var logger = new LevelLogger();
+
+        // Act
+        for (var reply = 0; reply < 3; reply++)
+        {
+            await LocalServiceEndpointPolicy.ChooseAsync(
+                "192.0.2.20", 5019, 5020, Other, "box", trust, (_, _, _) => Presents(Other), logger, CancellationToken.None);
+        }
+
+        // Assert
+        Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Equal(2, logger.Entries.Count(e => e.Level == LogLevel.Debug));
+        Assert.Equal(Pinned, trust.Pin?.Sha256);
+    }
+
+    [Fact]
+    public async Task ARefusalAfterTheHostWasAcceptedAgain_IsWarnedAboutAgain()
+    {
+        // Arrange
+        var (trust, _) = NewTrust(Pinned);
+        var logger = new LevelLogger();
+        Task<string?> Reply(string presented) => LocalServiceEndpointPolicy.ChooseAsync(
+            "192.0.2.20", 5019, 5020, null, "box", trust, (_, _, _) => Presents(presented), logger, CancellationToken.None);
+
+        // Act
+        await Reply(Other);
+        await Reply(Pinned);
+        await Reply(Other);
+
+        // Assert
+        Assert.Equal(2, logger.Entries.Count(e => e.Level == LogLevel.Warning));
+    }
+
+    [Fact]
+    public async Task AMissingService_IsLoggedOnce_UntilItIsFoundAndLostAgain()
+    {
+        // Arrange
+        var (trust, _) = NewTrust(Pinned);
+        var logger = new LevelLogger();
+        var service = NewService(trust, logger);
+        service.DelayAsync = (_, _) => Task.CompletedTask;
+        string? answer = null;
+        service.DiscoverOverrideForTests = _ => Task.FromResult(answer);
+        int Said() => logger.Entries.Count(e => e.Level >= LogLevel.Information && e.Message.Contains("found no local service"));
+
+        // Act
+        await service.RediscoverAsync();
+        var first = Said();
+        await service.RediscoverAsync();
+        var repeated = Said();
+        answer = "https://192.0.2.20:5020";
+        await service.RediscoverAsync();
+        answer = null;
+        await service.RediscoverAsync();
+
+        // Assert
+        Assert.True(first > 0);
+        Assert.Equal(first, repeated);
+        Assert.Equal(first * 2, Said());
+    }
+
+    private sealed class LevelLogger : ILogger<LocalLanPlayService>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Entries.Add((logLevel, formatter(state, exception)));
+    }
+
     private static LocalServiceAnnouncement Announce(string host, int httpsPort, string sha) =>
         new(host, $$"""
             {"type":"{{VardyParty.LocalService.Client.Discovery.DiscoveryProtocol.ResponseType}}","httpPort":5019,"httpsPort":{{httpsPort}},"certSha256":"{{sha}}","instanceId":"box","capabilities":["play.stream"],"version":"1.2.0"}
@@ -423,7 +503,7 @@ public class LocalServiceEndpointPolicyTests
             localServiceTrust: trust,
             announcements: announcements);
 
-    private static LocalLanPlayService NewService(ILocalServiceTrust trust) =>
+    private static LocalLanPlayService NewService(ILocalServiceTrust trust, ILogger<LocalLanPlayService>? logger = null) =>
         new(
             new HttpClient(),
             Options.Create(new GamesApiSettings
@@ -434,6 +514,6 @@ public class LocalServiceEndpointPolicyTests
                 M3U8CallTimeoutSeconds = 5
             }),
             Array.Empty<IPlaybackTransportPlugin>(),
-            NullLogger<LocalLanPlayService>.Instance,
+            logger ?? NullLogger<LocalLanPlayService>.Instance,
             localServiceTrust: trust);
 }

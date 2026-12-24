@@ -812,6 +812,33 @@ public sealed class VpnCoordinatorTests
 
     [Fact]
     [Trait("Protocol", "CLI-IND-01")]
+    public async Task Refresh_WhenTheReattachIsRefused_LeavesNoExitListenerRunning()
+    {
+        // Arrange — claim released, then local-service refuses the profile on the re-attach.
+        var time = new ManualTimeProvider();
+        var ctx = await SupplyExitAsync(time);
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Snapshot(enabled: false, token: null));
+        await ctx.Sut.RefreshAsync();
+        ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
+            .ThrowsAsync(new InvalidOperationException("403 not running as its service account"));
+        var running = 0;
+        ctx.Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback(() => running = 1)
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, TestPin));
+        ctx.Exit.Setup(e => e.StopAsync()).Callback(() => running = 0).Returns(Task.CompletedTask);
+
+        // Act
+        await ctx.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(ctx.Sut._attachedToLocalService);
+        ctx.Exit.Verify(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        Assert.Equal(0, running);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-IND-01")]
     public async Task SupplyProfile_WhenTheLocalServiceAttachFails_KeepsTheOwnTunnelOn()
     {
         // Arrange — this device's tunnel starts; local-service rejects enable.
