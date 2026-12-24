@@ -14,6 +14,9 @@ internal sealed class SharedLocalServiceState
     private readonly object _gate = new();
     private string? _instance;
     private int _epoch;
+    /// <summary>The last discovery found no service, and that has been logged (Client#215).</summary>
+    public volatile bool DiscoveryMissing;
+
     private bool _trustResetsKnown;
     private long _trustResetsSeen;
 
