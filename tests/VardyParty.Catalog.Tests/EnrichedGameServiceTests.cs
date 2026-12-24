@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Net.Http;
 using System.Reactive.Linq;
@@ -49,10 +51,10 @@ public class EnrichedGameServiceTests
 
         var svc = CreateService(api, bbc);
 
-        var emissions = new List<Dictionary<string, List<Game>>>();
+        var emissions = new ConcurrentQueue<Dictionary<string, List<Game>>>();
         Exception? streamError = null;
         var subscription = svc.GamesStream.Subscribe(
-            g => { if (g != null && g.Count > 0) emissions.Add(g); },
+            g => { if (g != null && g.Count > 0) emissions.Enqueue(g); },
             ex => streamError = ex
         );
 
@@ -71,7 +73,7 @@ public class EnrichedGameServiceTests
 
             // Assert
             Assert.NotEmpty(emissions);
-            var result = emissions[0];
+            var result = emissions.First();
 
             Assert.NotEmpty(result);
             Assert.True(result.ContainsKey(league), $"Expected '{league}' key but got: {string.Join(", ", result.Keys)}");
@@ -200,11 +202,11 @@ public class EnrichedGameServiceTests
 
         var svc = CreateService(api, bbc);
 
-        var emissions = new List<Dictionary<string, List<Game>>>();
+        var emissions = new ConcurrentQueue<Dictionary<string, List<Game>>>();
         var subscription = svc.GamesStream.Subscribe(g =>
         {
             if (g != null && g.Count > 0)
-                emissions.Add(g);
+                emissions.Enqueue(g);
         });
 
         try
@@ -263,11 +265,11 @@ public class EnrichedGameServiceTests
 
         var svc = CreateService(api, bbc, apiRefreshSeconds: 1);
 
-        var emissions = new List<Dictionary<string, List<Game>>>();
+        var emissions = new ConcurrentQueue<Dictionary<string, List<Game>>>();
         var subscription = svc.GamesStream.Subscribe(g =>
         {
             if (g != null && g.Count > 0)
-                emissions.Add(g);
+                emissions.Enqueue(g);
         });
 
         try
@@ -326,11 +328,11 @@ public class EnrichedGameServiceTests
 
         var svc = CreateService(api, bbc);
 
-        var emissions = new List<Dictionary<string, List<Game>>>();
+        var emissions = new ConcurrentQueue<Dictionary<string, List<Game>>>();
         var subscription = svc.GamesStream.Subscribe(g =>
         {
             if (g != null && g.Count > 0)
-                emissions.Add(g);
+                emissions.Enqueue(g);
         });
 
         try
@@ -347,8 +349,8 @@ public class EnrichedGameServiceTests
 
             // Assert
             Assert.NotEmpty(emissions);
-            Assert.True(emissions[0].ContainsKey(league));
-            Assert.Single(emissions[0][league]);
+            Assert.True(emissions.First().ContainsKey(league));
+            Assert.Single(emissions.First()[league]);
         }
         finally
         {
@@ -383,11 +385,11 @@ public class EnrichedGameServiceTests
 
         var svc = CreateService(api, bbc, valve: valve);
 
-        var emissions = new List<Dictionary<string, List<Game>>>();
+        var emissions = new ConcurrentQueue<Dictionary<string, List<Game>>>();
         var subscription = svc.GamesStream.Subscribe(g =>
         {
             if (g != null && g.Count > 0)
-                emissions.Add(g);
+                emissions.Enqueue(g);
         });
 
         try
@@ -403,8 +405,8 @@ public class EnrichedGameServiceTests
 
             // Assert
             Assert.NotEmpty(emissions);
-            Assert.True(emissions[0].ContainsKey(league));
-            Assert.Single(emissions[0][league]);
+            Assert.True(emissions.First().ContainsKey(league));
+            Assert.Single(emissions.First()[league]);
         }
         finally
         {
@@ -426,9 +428,9 @@ public class EnrichedGameServiceTests
             .ReturnsAsync([]);
 
         var svc = CreateService(api, bbc);
-        var boards = new List<Dictionary<string, List<Game>>?>();
+        var boards = new ConcurrentQueue<Dictionary<string, List<Game>>?>();
         var unauthorized = 0;
-        using var gamesSub = svc.GamesStream.Subscribe(boards.Add);
+        using var gamesSub = svc.GamesStream.Subscribe(boards.Enqueue);
         using var authSub = svc.CatalogUnauthorized.Subscribe(_ => Interlocked.Increment(ref unauthorized));
 
         try
@@ -513,17 +515,17 @@ public class EnrichedGameServiceTests
             .ReturnsAsync([]);
 
         var svc = CreateService(api, bbc);
-        var boards = new List<Dictionary<string, List<Game>>?>();
-        var errors = new List<string?>();
-        using var gamesSub = svc.GamesStream.Subscribe(boards.Add);
-        using var errorSub = svc.ErrorStream.Subscribe(errors.Add);
+        var boards = new ConcurrentQueue<Dictionary<string, List<Game>>?>();
+        var errors = new ConcurrentQueue<string?>();
+        using var gamesSub = svc.GamesStream.Subscribe(boards.Enqueue);
+        using var errorSub = svc.ErrorStream.Subscribe(errors.Enqueue);
 
         try
         {
             // Act
             svc.StartBackgroundPolling();
 
-            for (var i = 0; i < 50 && !errors.Exists(static e => e != null); i++)
+            for (var i = 0; i < 50 && !errors.Any(static e => e != null); i++)
                 await Task.Delay(100);
 
             // Assert
@@ -549,17 +551,17 @@ public class EnrichedGameServiceTests
             .ReturnsAsync([]);
 
         var svc = CreateService(api, bbc);
-        var boards = new List<Dictionary<string, List<Game>>?>();
-        var errors = new List<string?>();
-        using var gamesSub = svc.GamesStream.Subscribe(boards.Add);
-        using var errorSub = svc.ErrorStream.Subscribe(errors.Add);
+        var boards = new ConcurrentQueue<Dictionary<string, List<Game>>?>();
+        var errors = new ConcurrentQueue<string?>();
+        using var gamesSub = svc.GamesStream.Subscribe(boards.Enqueue);
+        using var errorSub = svc.ErrorStream.Subscribe(errors.Enqueue);
 
         try
         {
             // Act
             svc.StartBackgroundPolling();
 
-            for (var i = 0; i < 50 && !errors.Exists(static e => e != null); i++)
+            for (var i = 0; i < 50 && !errors.Any(static e => e != null); i++)
                 await Task.Delay(100);
 
             // Assert
@@ -592,23 +594,23 @@ public class EnrichedGameServiceTests
             .ReturnsAsync([]);
 
         var svc = CreateService(api, bbc, apiRefreshSeconds: 1);
-        var boards = new List<Dictionary<string, List<Game>>?>();
-        var errors = new List<string?>();
-        using var gamesSub = svc.GamesStream.Subscribe(boards.Add);
-        using var errorSub = svc.ErrorStream.Subscribe(errors.Add);
+        var boards = new ConcurrentQueue<Dictionary<string, List<Game>>?>();
+        var errors = new ConcurrentQueue<string?>();
+        using var gamesSub = svc.GamesStream.Subscribe(boards.Enqueue);
+        using var errorSub = svc.ErrorStream.Subscribe(errors.Enqueue);
 
         try
         {
             // Act
             svc.StartBackgroundPolling();
 
-            for (var i = 0; i < 150 && !HasClearedAfterBanner(errors); i++)
+            for (var i = 0; i < 150 && !HasClearedAfterBanner(errors.ToList()); i++)
                 await Task.Delay(100);
 
             // Assert
-            Assert.True(HasClearedAfterBanner(errors), "banner must clear on the next successful fetch");
+            Assert.True(HasClearedAfterBanner(errors.ToList()), "banner must clear on the next successful fetch");
             Assert.All(boards, b => Assert.True(b == null || GameCount(b) > 0));
-            Assert.NotEmpty(boards.FindAll(static b => b != null));
+            Assert.NotEmpty(boards.Where(static b => b != null));
         }
         finally
         {
@@ -659,7 +661,7 @@ public class EnrichedGameServiceTests
 
         var logger = new BbcFailureLogger();
         var svc = CreateService(api, bbc, apiRefreshSeconds: 3600, bbcRefreshSeconds: 1, logger: logger);
-        var boards = new List<Dictionary<string, List<Game>>>();
+        var boards = new ConcurrentQueue<Dictionary<string, List<Game>>>();
         var firstBoard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var afterFailureBoard = new TaskCompletionSource<Dictionary<string, List<Game>>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var failureSeen = false;
@@ -669,7 +671,7 @@ public class EnrichedGameServiceTests
                 return;
             lock (boards)
             {
-                boards.Add(b);
+                boards.Enqueue(b);
                 if (failureSeen)
                     afterFailureBoard.TrySetResult(b);
             }
