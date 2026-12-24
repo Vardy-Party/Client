@@ -183,6 +183,8 @@ job="$(sed -n '/^  update:/,/^  script-tests:/p' "${WORKFLOW}" | tr -d '\r')"
 grep -qF 'token: ${{ github.token }}' <<< "${job}" && ! grep -qF 'token: ${{ secrets.' <<< "${job}" \
   && pass "checkout stores only GITHUB_TOKEN" || fail "checkout token"
 grep -qF 'UPDATE_PRS_TOKEN: ${{ secrets.UPDATE_PRS_TOKEN }}' <<< "${job}" && pass "the script gets the secret" || fail "token wiring"
+grep -qxF '    environment: pr-updates' <<< "${job}" \
+  && pass "the update job reads the main-only environment" || fail "environment"
 
 steps() { grep -E '^        run: ' <<< "${job}" | sed 's/^        run: //'; }
 
