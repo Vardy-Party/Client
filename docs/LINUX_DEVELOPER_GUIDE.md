@@ -202,7 +202,7 @@ find . -name '*.csproj' -not -name '*Tests.csproj' \
   -not -name 'VardyParty.HomeUi.csproj' -not -name 'VardyParty.Linux.csproj' \
   -type f -print0 | while IFS= read -r -d '' proj; do
     dotnet build "$proj" -c Release \
-      /p:TreatWarningsAsErrors=true /p:EnforceCodeStyleInBuild=true /p:AndroidKeyStore=false
+      /p:TreatWarningsAsErrors=true /p:EnforceCodeStyleInBuild=true /p:AndroidKeyStore=false /p:BundleWireProxy=false
   done
 
 # 2. Restore the test projects so format can check them
