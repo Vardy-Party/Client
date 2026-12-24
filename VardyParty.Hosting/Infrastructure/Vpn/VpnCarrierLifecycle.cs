@@ -673,19 +673,28 @@ internal sealed class VpnCarrierLifecycle
         // still Enabled. PUT would 409 (in use). Only rotate listen + token.
         var reattach = _c._weAreExit && _c._attachedToLocalService && !takeover;
         VpnSnapshot storedSnapshot;
-        if (reattach)
-        {
-            storedSnapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false)
-                ?? new VpnSnapshot(true, true, false, null, null, null, null, null);
-        }
-        else
-        {
-            storedSnapshot = await _c._directory.StoreAsync(conf, cancellationToken, takeover).ConfigureAwait(false);
-        }
-
         VpnSnapshot enabled;
         try
         {
+            if (reattach)
+            {
+                storedSnapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false)
+                    ?? new VpnSnapshot(true, true, false, null, null, null, null, null);
+            }
+            else
+            {
+                try
+                {
+                    storedSnapshot = await _c._directory.StoreAsync(conf, cancellationToken, takeover).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Nothing was stored, so there is nothing to disable.
+                    await StopHalfAttachedExitAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+
             enabled = await _c._directory.EnableAsync(
                     binding.Host,
                     binding.Port,
@@ -712,12 +721,18 @@ internal sealed class VpnCarrierLifecycle
         {
             // Another Client holds the live exit. Do not Disable — that would
             // tear down their WireGuard session. Caller adopts instead.
+            if (!reattach)
+            {
+                await StopHalfAttachedExitAsync().ConfigureAwait(false);
+            }
+
             throw;
         }
         catch
         {
             if (!reattach)
             {
+                await StopHalfAttachedExitAsync().ConfigureAwait(false);
                 try
                 {
                     await _c._directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
@@ -732,6 +747,13 @@ internal sealed class VpnCarrierLifecycle
         }
 
         return (binding, storedSnapshot, enabled);
+    }
+
+    /// <summary>A failed attach leaves no exit listener or carrier behind (Client#215).</summary>
+    private async Task StopHalfAttachedExitAsync()
+    {
+        await _c._exit.StopAsync().ConfigureAwait(false);
+        await _c._carrier.StopAsync().ConfigureAwait(false);
     }
 
     /// <summary>
