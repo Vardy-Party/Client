@@ -47,6 +47,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .ConfigureHttpClient(client => client.Timeout = VpnHttpDirectory.RequestTimeout);
         services.TryAddSingleton<VpnClientTransport>();
         services.TryAddSingleton<IVpnClientTransport>(sp => sp.GetRequiredService<VpnClientTransport>());
+        services.TryAddSingleton<IVpnClientRoute>(sp => sp.GetRequiredService<VpnClientTransport>());
         services.TryAddSingleton<IVpnProfileStore, InMemoryVpnProfileStore>();
         services.TryAddSingleton<IVpnUsePreferencesStore, InMemoryVpnUsePreferencesStore>();
         services.TryAddSingleton<IVpnSupplyGate>(_ => new FixedVpnSupplyGate(true));

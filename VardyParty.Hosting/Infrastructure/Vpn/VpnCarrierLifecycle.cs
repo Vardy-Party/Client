@@ -7,16 +7,57 @@ namespace VardyParty.Hosting;
 /// <summary>
 /// Carrier lifecycle for <see cref="VpnCoordinator"/>: the directory refresh and probe, attaching this
 /// device's exit to LocalService, adopting or watching another device's live exit, becoming the exit,
-/// and starting the carrier / detaching on reconnect. Moved verbatim out of the coordinator, which keeps
-/// the shared state and the <see cref="IVpnCoordinator"/> surface and is reached through <c>_c</c>.
+/// and starting the carrier / detaching on reconnect. The coordinator keeps
+/// the <see cref="IVpnCoordinator"/> surface. Shared
+/// state is in <see cref="VpnState"/>; the coordinator is reached only through narrow contracts.
 /// </summary>
 internal sealed class VpnCarrierLifecycle
 {
-    private readonly VpnCoordinator _c;
+    private readonly IVpnDirectory _directory;
+    private readonly IVpnExitHost _exit;
+    private readonly IVpnCarrierHost _carrier;
+    private readonly IVpnTunnelProgram _tunnel;
+    private readonly IVpnSupplyGate _supply;
+    private readonly IVpnProfileStore _profileStore;
+    private readonly ILocalServiceTrust? _localServiceTrust;
+    private readonly ILogger<VpnCoordinator> _logger;
+    private readonly TimeProvider _time;
+    private readonly VpnStatusPublisher _publisher;
+    private readonly VpnState _state;
+    private readonly IVpnStatusSink _status;
+    private readonly IVpnRouteControl _route;
+    private readonly IVpnExitControl _exits;
 
-    public VpnCarrierLifecycle(VpnCoordinator coordinator)
+    public VpnCarrierLifecycle(
+        IVpnDirectory directory,
+        IVpnExitHost exit,
+        IVpnCarrierHost carrier,
+        IVpnTunnelProgram tunnel,
+        IVpnSupplyGate supply,
+        IVpnProfileStore profileStore,
+        ILocalServiceTrust? localServiceTrust,
+        ILogger<VpnCoordinator> logger,
+        TimeProvider time,
+        VpnStatusPublisher publisher,
+        VpnState state,
+        IVpnStatusSink status,
+        IVpnRouteControl route,
+        IVpnExitControl exits)
     {
-        _c = coordinator;
+        _directory = directory;
+        _exit = exit;
+        _carrier = carrier;
+        _tunnel = tunnel;
+        _supply = supply;
+        _profileStore = profileStore;
+        _localServiceTrust = localServiceTrust;
+        _logger = logger;
+        _time = time;
+        _publisher = publisher;
+        _state = state;
+        _status = status;
+        _route = route;
+        _exits = exits;
     }
 
     internal Task RefreshAsync(CancellationToken cancellationToken = default) =>
@@ -31,51 +72,51 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal async Task ProbeForExitAsync(CancellationToken cancellationToken)
     {
-        var before = _c._publisher.ChangeCount;
+        var before = _publisher.ChangeCount;
         try
         {
             await RefreshCoreAsync(userRequestedOn: true, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _c._logger.LogDebug(ex, "VPN probe from a device that cannot supply failed");
-            _c.SetStatus("VPN exit is not available.");
-            _c.ScheduleSelfTestDiagnostics();
+            _logger.LogDebug(ex, "VPN probe from a device that cannot supply failed");
+            _status.SetStatus("VPN exit is not available.");
+            _status.ScheduleSelfTestDiagnostics();
         }
 
-        if (_c._publisher.ChangeCount == before)
+        if (_publisher.ChangeCount == before)
         {
-            _c._publisher.Raise();
+            _publisher.Raise();
         }
     }
 
     internal async Task RefreshCoreAsync(bool userRequestedOn, CancellationToken cancellationToken)
     {
-        await _c._gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             // Paused in the background: do not start a tunnel, adopt, or
             // become the exit. SetForegroundAsync resumes.
-            if (_c._exitRoleSuspended)
+            if (_state.ExitRoleSuspended)
             {
                 return;
             }
 
             // Standalone mode (this device is running local wireproxy without local-service):
             // keep local VPN active, and attach to local-service if it appears on the LAN.
-            if (_c._weAreExit && !_c._attachedToLocalService)
+            if (_state.IsOwner && !_state.AttachedToLocalService)
             {
-                if (_c._useVpnChoice is null && !_c.OwnTunnelHoldsTheDefault())
+                if (_state.UseVpnChoice is null && !_route.OwnTunnelHoldsTheDefault())
                 {
                     // The unsaved default started this tunnel and it never carried traffic.
-                    _c._logger.LogWarning("VPN default turned off: this device's tunnel did not verify traffic (no saved choice)");
-                    await _c.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
+                    _logger.LogWarning("VPN default turned off: this device's tunnel did not verify traffic (no saved choice)");
+                    await _exits.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
-                if (_c._time.GetUtcNow() < _c._nextDeferredAttachUtc
-                    || string.IsNullOrWhiteSpace(_c._conf)
-                    || _c._activeLocalTunnelPort <= 0)
+                if (_time.GetUtcNow() < _state.NextDeferredAttachUtc
+                    || string.IsNullOrWhiteSpace(_state.Conf)
+                    || _state.ActiveLocalTunnelPort <= 0)
                 {
                     return;
                 }
@@ -97,16 +138,16 @@ internal sealed class VpnCarrierLifecycle
                 VpnSnapshot? current;
                 try
                 {
-                    current = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
-                    _c._lastSnapshot = current;
+                    current = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+                    _state.LastSnapshot = current;
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
                 {
-                    _c._nextDeferredAttachUtc = _c._time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
+                    _state.NextDeferredAttachUtc = _time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
                     return;
                 }
 
-                var keepsKey = _c.KeepsKeyWhileFocused;
+                var keepsKey = _exits.KeepsKeyWhileFocused;
                 // First holder keeps the key: a second focused Android that
                 // sees another key holder's live claim stands down instead of
                 // taking over. A key holder still takes the claim back from a
@@ -115,32 +156,32 @@ internal sealed class VpnCarrierLifecycle
                 // serving: wait StaleClaimGrace, then take over (same rule
                 // as SupplyProfileAsync and the watcher branch). A no-takeover
                 // attach would be refused and would retry forever.
-                if (VpnCoordinator.HasLiveExit(current) && (!keepsKey || _c.IsOtherKeyHolder(current)))
+                if (VpnCoordinator.HasLiveExit(current) && (!keepsKey || _exits.IsOtherKeyHolder(current)))
                 {
-                    _c.ClearStaleClaimClock();
+                    _exits.ClearStaleClaimClock();
                     await StandDownForLiveExitAsync(current!, cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
                 bool reclaimOwn;
-                if (_c.IsOtherKeyHolder(current) && !VpnCoordinator.HasLiveExit(current))
+                if (_exits.IsOtherKeyHolder(current) && !VpnCoordinator.HasLiveExit(current))
                 {
-                    _c.NoteStaleClaim();
-                    if (!_c.ShouldTakeOverStaleClaim())
+                    _exits.NoteStaleClaim();
+                    if (!_exits.ShouldTakeOverStaleClaim())
                     {
                         return;
                     }
 
-                    _c._logger.LogInformation(
+                    _logger.LogInformation(
                         "VPN standalone: stale key-holder claim by {ExitDevice}; taking over as exit",
                         current!.ExitDevice);
                     reclaimOwn = true;
                 }
                 else
                 {
-                    _c.ClearStaleClaimClock();
-                    reclaimOwn = _c.IsOwnClaim(current)
-                        || (keepsKey && current is { Enabled: true } && !_c.IsOtherKeyHolder(current));
+                    _exits.ClearStaleClaimClock();
+                    reclaimOwn = _exits.IsOwnClaim(current)
+                        || (keepsKey && current is { Enabled: true } && !_exits.IsOtherKeyHolder(current));
                 }
 
                 // Reserve before attaching so a failure backs off instead of
@@ -148,25 +189,25 @@ internal sealed class VpnCarrierLifecycle
                 // A focused key holder is entitled to the claim, so a failed
                 // attach retries on the next 5s poll, never past StaleClaimGrace
                 // (otherwise another device takes the claim at 30s).
-                _c._nextDeferredAttachUtc = keepsKey
+                _state.NextDeferredAttachUtc = keepsKey
                     ? DateTimeOffset.MinValue
-                    : _c._time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
+                    : _time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
                 try
                 {
                     var (binding, storedSnapshot, enabled) = await AttachExitToLocalServiceAsync(
-                        _c._conf,
-                        _c._activeLocalTunnelPort,
+                        _state.Conf,
+                        _state.ActiveLocalTunnelPort,
                         cancellationToken,
                         reclaimOwn).ConfigureAwait(false);
-                    _c._nextDeferredAttachUtc = DateTimeOffset.MinValue;
-                    _c._lastAttachFailure = null;
-                    _c._profileRefusal = null;
-                    _c._attachedToLocalService = true;
-                    _c._exitHost = binding.Host;
-                    _c._exitPort = binding.Port;
-                    _c._tunnelToken = enabled.TunnelToken;
-                    _c._exitCertSha256 = binding.CertSha256;
-                    _c.SetEnabledState(true, VpnCoordinator.ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
+                    _state.NextDeferredAttachUtc = DateTimeOffset.MinValue;
+                    _state.LastAttachFailure = null;
+                    _state.ProfileRefusal = null;
+                    _state.AttachedToLocalService = true;
+                    _state.ExitHost = binding.Host;
+                    _state.ExitPort = binding.Port;
+                    _state.TunnelToken = enabled.TunnelToken;
+                    _state.ExitCertSha256 = binding.CertSha256;
+                    _status.SetEnabledState(true, VpnCoordinator.ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
                 {
@@ -174,14 +215,14 @@ internal sealed class VpnCarrierLifecycle
                     // The service answered (the probe above reached it), so say it is reconnecting, not missing,
                     // and log a refusal once per change, not on every retry.
                     var failure = ex.GetType().Name + ": " + ex.Message;
-                    if (!string.Equals(_c._lastAttachFailure, failure, StringComparison.Ordinal))
+                    if (!string.Equals(_state.LastAttachFailure, failure, StringComparison.Ordinal))
                     {
-                        _c._lastAttachFailure = failure;
-                        _c._logger.LogWarning("Deferred attach to local-service did not succeed; staying in standalone VPN mode: {Failure}", VpnLogText.Clean(failure));
+                        _state.LastAttachFailure = failure;
+                        _logger.LogWarning("Deferred attach to local-service did not succeed; staying in standalone VPN mode: {Failure}", VpnLogText.Clean(failure));
                     }
 
-                    _c.NoteProfileRefusal(ex);
-                    _c.SetStatus(_c.OwnTunnelOnlyStatus());
+                    _status.NoteProfileRefusal(ex);
+                    _status.SetStatus(_status.OwnTunnelOnlyStatus());
                 }
 
                 return;
@@ -190,12 +231,12 @@ internal sealed class VpnCarrierLifecycle
             VpnSnapshot? snapshot;
             try
             {
-                snapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
+                snapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (VpnLocalServiceReachability.IsUnreachable(ex)
-                && _c._weAreExit
-                && _c._attachedToLocalService
-                && !_c._carrier.IsConnected)
+                && _state.IsOwner
+                && _state.AttachedToLocalService
+                && !_carrier.IsConnected)
             {
                 // Nothing answered (not found, refused, reset, timed out; never an HTTP status, sign-in or
                 // certificate refusal: those are answers) and the link this device relays through the service
@@ -204,8 +245,8 @@ internal sealed class VpnCarrierLifecycle
                 // this the attached flag stayed set for as long as the service was gone and the chip stayed
                 // Reconnecting although the device's own tunnel was verified. Two misses in a row (about 10 s)
                 // are required, so a service restart that the carrier reconnects through does not flap the exit.
-                _c._localServiceUnreachable = true;
-                if (++_c._localServiceMisses < 2)
+                _state.LocalServiceUnreachable = true;
+                if (++_state.LocalServiceMisses < 2)
                 {
                     return;
                 }
@@ -222,22 +263,22 @@ internal sealed class VpnCarrierLifecycle
                 // certificate was refused, so nothing is sent there). Standalone: run this device's own tunnel.
                 // Two polls in a row, so a service that is just restarting is not raced for the key.
                 if (++_savedOnMisses < 2
-                    || string.IsNullOrWhiteSpace(await _c._profileStore.LoadAsync(cancellationToken).ConfigureAwait(false)))
+                    || string.IsNullOrWhiteSpace(await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false)))
                 {
                     throw;
                 }
 
                 _savedOnMisses = 0;
-                await _c.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
+                await _exits.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             _savedOnMisses = 0;
-            _c._localServiceUnreachable = false;
-            _c._localServiceMisses = 0;
-            _c._lastSnapshot = snapshot;
+            _state.LocalServiceUnreachable = false;
+            _state.LocalServiceMisses = 0;
+            _state.LastSnapshot = snapshot;
 
-            if (_c._useVpnChoice is null && snapshot is not null)
+            if (_state.UseVpnChoice is null && snapshot is not null)
             {
                 // No choice made yet: on only while the profile is known to work (a live exit
                 // is up, or this device's own tunnel is), never merely because one is stored.
@@ -247,58 +288,58 @@ internal sealed class VpnCarrierLifecycle
                 // shows it as a ready exit the moment it attaches); another device's exit by
                 // the snapshot.
                 var autoOn = snapshot.HasProfile
-                    && (_c._weAreExit
-                        ? _c.Enabled && _c.OwnTunnelHoldsTheDefault()
+                    && (_state.IsOwner
+                        ? _status.Enabled && _route.OwnTunnelHoldsTheDefault()
                         : VpnCoordinator.HasLiveExit(snapshot));
-                if (autoOn && !_c._useVpn)
+                if (autoOn && !_state.UseVpn)
                 {
-                    _c._useVpn = true;
-                    _c._directory.SetUseVpn(true);
+                    _state.UseVpn = true;
+                    _directory.SetUseVpn(true);
                 }
-                else if (!autoOn && _c._useVpn)
+                else if (!autoOn && _state.UseVpn)
                 {
-                    _c._logger.LogWarning("VPN default turned off: the exit is no longer available or its traffic is not verified (no saved choice)");
-                    await _c.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
+                    _logger.LogWarning("VPN default turned off: the exit is no longer available or its traffic is not verified (no saved choice)");
+                    await _exits.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
                     return;
                 }
                 else if (!autoOn
                     && snapshot.HasProfile
-                    && _c.CanSupply
-                    && !_c._weAreExit
-                    && !_c._exitRoleSuspended
-                    && !(snapshot.Enabled && !_c.IsOwnClaim(snapshot))
-                    && _c._time.GetUtcNow() >= _c._nextAutoStartUtc)
+                    && _supply.CanSupply
+                    && !_state.IsOwner
+                    && !_state.ExitRoleSuspended
+                    && !(snapshot.Enabled && !_exits.IsOwnClaim(snapshot))
+                    && _time.GetUtcNow() >= _state.NextAutoStartUtc)
                 {
                     // Nothing is live and this device can supply it: try to start it, exactly as
                     // an explicit On would. Known to work = the start succeeded; otherwise back to
                     // direct, retried after a pause, and nothing is saved.
-                    await _c.TryAutoStartExitAsync(cancellationToken).ConfigureAwait(false);
+                    await _exits.TryAutoStartExitAsync(cancellationToken).ConfigureAwait(false);
                     return;
                 }
             }
-            else if (_c._useVpnChoice is null && _c._weAreExit && _c.Enabled && !_c.OwnTunnelHoldsTheDefault())
+            else if (_state.UseVpnChoice is null && _state.IsOwner && _status.Enabled && !_route.OwnTunnelHoldsTheDefault())
             {
                 // No local-service snapshot to judge by, and the own tunnel never verified.
-                _c._logger.LogWarning("VPN default turned off: this device's tunnel did not verify traffic (no saved choice)");
-                await _c.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
+                _logger.LogWarning("VPN default turned off: this device's tunnel did not verify traffic (no saved choice)");
+                await _exits.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            if (!_c._useVpn)
+            if (!_state.UseVpn)
             {
                 // This device opted out (persisted). Do not adopt the exit and
                 // do not tear anything down — stay off. Still read the
                 // snapshot so the status can say that a profile is available
                 // to use, instead of the bare "VPN is off.".
-                _c._lastError = null;
-                _c.ClearWantedButNoExit();
-                _c.SetEnabledState(false, VpnCoordinator.OffStatus(snapshot));
+                _state.LastError = null;
+                _exits.ClearWantedButNoExit();
+                _status.SetEnabledState(false, VpnCoordinator.OffStatus(snapshot));
                 return;
             }
 
             if (snapshot is null || !snapshot.Enabled)
             {
-                if (_c._weAreExit)
+                if (_state.IsOwner)
                 {
                     // This device runs its own WireGuard tunnel and its playback
                     // goes through it, not through local-service. local-service
@@ -319,9 +360,9 @@ internal sealed class VpnCarrierLifecycle
                 // the exit itself instead of going off: Use VPN is per device.
                 // Never after this device's own Off (_useVpn) or a failed start
                 // (Enabled is false then), so it cannot spin re-enabling.
-                var reclaimReleasedClaim = _c._useVpn
-                    && _c.CanSupply
-                    && (_c._staleClaimSinceUtc is not null || _c.Enabled);
+                var reclaimReleasedClaim = _state.UseVpn
+                    && _supply.CanSupply
+                    && (_state.StaleClaimSinceUtc is not null || _status.Enabled);
 
                 // A saved On, found again after a restart: Use VPN is on but this device has no exit
                 // and nobody holds one. Start it exactly as the switch does (the unsaved default and
@@ -329,43 +370,43 @@ internal sealed class VpnCarrierLifecycle
                 // after the viewer's own Off (_useVpn is then false and the poll returned above),
                 // never from the background, never when a live exit exists (that branch adopts it),
                 // and a failed start backs off instead of spinning.
-                if (!reclaimReleasedClaim && _c._useVpnChoice == true && _c._useVpn && !_c.Enabled)
+                if (!reclaimReleasedClaim && _state.UseVpnChoice == true && _state.UseVpn && !_status.Enabled)
                 {
                     // (A suspended exit role never reaches here: the poll returns at its first line.)
-                    _c.LogSavedOnDecision(snapshot);
-                    if (_c.CanSupply)
+                    _status.LogSavedOnDecision(snapshot);
+                    if (_supply.CanSupply)
                     {
                         // Client#309: with no exit to start (no profile, say) this device still must not go direct.
-                        _c.HoldRouteBlock();
+                        _route.HoldRouteBlock();
                     }
 
-                    var why = !_c.CanSupply
+                    var why = !_supply.CanSupply
                         ? "this device cannot supply a profile"
                         : snapshot is null
                             ? "local-service not found"
                             : !snapshot.HasProfile
                                 ? "local-service holds no profile"
-                                : _c._time.GetUtcNow() < _c._nextAutoStartUtc
+                                : _time.GetUtcNow() < _state.NextAutoStartUtc
                                     ? "waiting out the retry pause after a failed start"
                                     : null;
                     if (why is null)
                     {
-                        _c.ClearStaleClaimClock();
-                        await _c.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
+                        _exits.ClearStaleClaimClock();
+                        await _exits.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
                         return;
                     }
                 }
 
-                _c.ClearStaleClaimClock();
-                if (reclaimReleasedClaim && _c._exitRoleSuspended)
+                _exits.ClearStaleClaimClock();
+                if (reclaimReleasedClaim && _state.ExitRoleSuspended)
                 {
                     // In the background: never become the exit. Keep Use VPN
                     // and block traffic until the app is back in front, when
                     // this poll reclaims a still-free exit.
-                    await _c._carrier.StopAsync().ConfigureAwait(false);
-                    _c.ForgetRemoteExit();
-                    _c.UseRoute(FailClosedDialer.Instance);
-                    _c.SetEnabledState(true, "VPN is on. Waiting for an exit while the app is in the background; traffic is blocked.");
+                    await _carrier.StopAsync().ConfigureAwait(false);
+                    _route.ForgetRemoteExit();
+                    _route.UseRoute(FailClosedDialer.Instance);
+                    _status.SetEnabledState(true, "VPN is on. Waiting for an exit while the app is in the background; traffic is blocked.");
                     return;
                 }
 
@@ -379,39 +420,39 @@ internal sealed class VpnCarrierLifecycle
                     {
                         // Another device claimed the exit first; the next poll
                         // adopts it. Use VPN stays on.
-                        _c._logger.LogInformation(ex, "VPN become-exit: another device claimed the exit first");
-                        _c.SetStatus("VPN exit is in use on another device; reconnecting.");
+                        _logger.LogInformation(ex, "VPN become-exit: another device claimed the exit first");
+                        _status.SetStatus("VPN exit is in use on another device; reconnecting.");
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
                     {
-                        _c._logger.LogInformation(ex, "VPN become-exit after released claim failed");
-                        _c.SetEnabledState(false, ex.Message);
-                        _c.ScheduleSelfTestDiagnostics();
+                        _logger.LogInformation(ex, "VPN become-exit after released claim failed");
+                        _status.SetEnabledState(false, ex.Message);
+                        _status.ScheduleSelfTestDiagnostics();
                     }
 
                     return;
                 }
 
-                await _c.StopLocalTunnelAsync().ConfigureAwait(false);
-                _c.ClearExit();
-                _c.ClearRemoteTransport();
-                var noExitStatus = _c._lastError ?? VpnCoordinator.NoExitAvailableStatus(snapshot);
-                _c.SetEnabledState(false, noExitStatus);
-                _c.NoteWantedButNoExit(noExitStatus);
+                await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+                _state.ResetExit();
+                _route.ClearRemoteTransport();
+                var noExitStatus = _state.LastError ?? VpnCoordinator.NoExitAvailableStatus(snapshot);
+                _status.SetEnabledState(false, noExitStatus);
+                _exits.NoteWantedButNoExit(noExitStatus);
                 return;
             }
 
-            _c._lastError = null;
+            _state.LastError = null;
 
-            var stillOurExit = _c._weAreExit
-                && _c._attachedToLocalService
-                && _c._exitPort is not null
-                && !string.IsNullOrWhiteSpace(_c._exitHost)
-                && !string.IsNullOrWhiteSpace(_c._tunnelToken)
-                && string.Equals(_c._exitHost, snapshot.ListenHost, StringComparison.Ordinal)
-                && _c._exitPort == snapshot.ListenPort;
+            var stillOurExit = _state.IsOwner
+                && _state.AttachedToLocalService
+                && _state.ExitPort is not null
+                && !string.IsNullOrWhiteSpace(_state.ExitHost)
+                && !string.IsNullOrWhiteSpace(_state.TunnelToken)
+                && string.Equals(_state.ExitHost, snapshot.ListenHost, StringComparison.Ordinal)
+                && _state.ExitPort == snapshot.ListenPort;
 
-            var wasExitOwner = _c._weAreExit;
+            var wasExitOwner = _state.IsOwner;
             if (wasExitOwner && !stillOurExit)
             {
                 if (!VpnCoordinator.HasLiveExit(snapshot))
@@ -428,9 +469,9 @@ internal sealed class VpnCarrierLifecycle
                     return;
                 }
 
-                if (_c.KeepsKeyWhileFocused)
+                if (_exits.KeepsKeyWhileFocused)
                 {
-                    if (_c.IsOtherKeyHolder(snapshot))
+                    if (_exits.IsOtherKeyHolder(snapshot))
                     {
                         // First holder keeps the key: this device lost a race
                         // or is the later focused Android, so stand down.
@@ -455,29 +496,29 @@ internal sealed class VpnCarrierLifecycle
 
             if (stillOurExit)
             {
-                _c.RestoreOwnerRouteIfBlocked();
+                _route.RestoreOwnerRouteIfBlocked();
                 var healthy = snapshot.ExitReady
                     && snapshot.CarrierConnected != false
-                    && _c._carrier.IsConnected
-                    && _c._carrier.Serves(_c._exitHost!, _c._exitPort!.Value, _c._exitCertSha256);
+                    && _carrier.IsConnected
+                    && _carrier.Serves(_state.ExitHost!, _state.ExitPort!.Value, _state.ExitCertSha256);
                 if (healthy)
                 {
-                    _c.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
+                    _status.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
                     return;
                 }
 
-                await _c._carrier.StopAsync().ConfigureAwait(false);
-                await StartCarrierAsync(_c._exitHost!, _c._exitPort!.Value, _c._tunnelToken!, cancellationToken, _c._exitCertSha256, _c._exitDialer).ConfigureAwait(false);
-                var ready = await _c._directory.MarkReadyAsync(true, _c._tunnelToken!, cancellationToken).ConfigureAwait(false);
+                await _carrier.StopAsync().ConfigureAwait(false);
+                await StartCarrierAsync(_state.ExitHost!, _state.ExitPort!.Value, _state.TunnelToken!, cancellationToken, _state.ExitCertSha256, _state.ExitDialer).ConfigureAwait(false);
+                var ready = await _directory.MarkReadyAsync(true, _state.TunnelToken!, cancellationToken).ConfigureAwait(false);
                 if (!ready)
                 {
                     // Our local tunnel is up and routed; only the directory
                     // announcement is still pending, so stay "on".
-                    _c.SetEnabledState(true, "VPN is on. Exit is not ready yet.");
+                    _status.SetEnabledState(true, "VPN is on. Exit is not ready yet.");
                     return;
                 }
 
-                _c.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
+                _status.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
                 return;
             }
 
@@ -486,12 +527,12 @@ internal sealed class VpnCarrierLifecycle
                 || snapshot.ListenPort is null
                 || string.IsNullOrWhiteSpace(snapshot.ExitCertSha256))
             {
-                _c.NoteStaleClaim();
+                _exits.NoteStaleClaim();
                 // This device's own claim (left by a restart) is not waited out: nobody else runs that exit.
-                if (_c._useVpn && _c.CanSupply && !_c._exitRoleSuspended
-                    && (_c.IsOwnClaim(snapshot) || _c.ShouldTakeOverStaleClaim()))
+                if (_state.UseVpn && _supply.CanSupply && !_state.ExitRoleSuspended
+                    && (_exits.IsOwnClaim(snapshot) || _exits.ShouldTakeOverStaleClaim()))
                 {
-                    _c._logger.LogInformation(
+                    _logger.LogInformation(
                         "VPN poll: stale claim by {ExitDevice}; taking over as exit",
                         snapshot.ExitDevice);
                     try
@@ -500,75 +541,75 @@ internal sealed class VpnCarrierLifecycle
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException or VpnExitInUseException)
                     {
-                        _c._logger.LogInformation(ex, "VPN stale-claim takeover failed");
-                        _c.UseRoute(FailClosedDialer.Instance);
-                        _c.SetEnabledState(true, "VPN is on. Exit takeover failed; traffic is blocked.");
-                        _c.ScheduleSelfTestDiagnostics();
+                        _logger.LogInformation(ex, "VPN stale-claim takeover failed");
+                        _route.UseRoute(FailClosedDialer.Instance);
+                        _status.SetEnabledState(true, "VPN is on. Exit takeover failed; traffic is blocked.");
+                        _status.ScheduleSelfTestDiagnostics();
                     }
 
                     return;
                 }
 
-                await _c._carrier.StopAsync().ConfigureAwait(false);
-                if (_c._hasAdoptedExit)
+                await _carrier.StopAsync().ConfigureAwait(false);
+                if (_state.HasAdoptedExit)
                 {
                     // A device that already routes through the exit must not
                     // go direct because the exit is momentarily unreachable.
                     // Swap the route straight to the blocking dialer: clearing
                     // it first would leave a moment with no route (direct).
-                    _c.ForgetRemoteExit();
-                    _c.UseRoute(FailClosedDialer.Instance);
+                    _route.ForgetRemoteExit();
+                    _route.UseRoute(FailClosedDialer.Instance);
                     // A device that can take the exit over shows the countdown to that takeover; one that can not keeps the plain text.
-                    var supplierWaiting = _c._useVpn && _c.CanSupply && !_c._exitRoleSuspended;
-                    _c.SetEnabledState(
+                    var supplierWaiting = _state.UseVpn && _supply.CanSupply && !_state.ExitRoleSuspended;
+                    _status.SetEnabledState(
                         true,
                         supplierWaiting
-                            ? _c.WaitingForExitStatus()
+                            ? _status.WaitingForExitStatus()
                             : string.IsNullOrWhiteSpace(snapshot.ExitCertSha256)
                                 ? "VPN is on. Waiting for a tunnel token; traffic is blocked."
                                 : VpnCoordinator.WaitingForExitToBeReadyStatus);
-                    _c.ScheduleSelfTestDiagnostics();
+                    _status.ScheduleSelfTestDiagnostics();
                 }
                 else
                 {
                     // Never adopted: nothing was routed, so stay direct and say why.
-                    _c.ClearRemoteTransport();
-                    _c.SetEnabledState(false, "VPN exit is not available.");
-                    _c.ScheduleSelfTestDiagnostics();
+                    _route.ClearRemoteTransport();
+                    _status.SetEnabledState(false, "VPN exit is not available.");
+                    _status.ScheduleSelfTestDiagnostics();
                 }
 
                 return;
             }
 
-            _c.ClearStaleClaimClock();
+            _exits.ClearStaleClaimClock();
             await WatchLiveExitAsync(snapshot, cancellationToken).ConfigureAwait(false);
         }
         catch (VpnAuthException ex)
         {
-            _c._localServiceMisses = 0;
+            _state.LocalServiceMisses = 0;
             _savedOnMisses = 0;
             // GET /vpn still 401 after a token refresh: this device's sign-in,
             // not the exit, is the problem. Keep whatever route is installed
             // (never go direct, never fail closed on top of a working tunnel),
             // do not run the tunnel self-test, and retry on the next tick.
-            _c._logger.LogInformation(ex, "VPN directory poll unauthorised after token refresh; keeping the current route");
-            if (!_c._useVpn && !_c._weAreExit)
+            _logger.LogInformation(ex, "VPN directory poll unauthorised after token refresh; keeping the current route");
+            if (!_state.UseVpn && !_state.IsOwner)
             {
-                _c.SetEnabledState(false, "VPN is off.");
+                _status.SetEnabledState(false, "VPN is off.");
             }
-            else if (_c.Enabled)
+            else if (_status.Enabled)
             {
-                _c.SetStatus("VPN is on. Refreshing sign-in with local-service (retrying).");
+                _status.SetStatus("VPN is on. Refreshing sign-in with local-service (retrying).");
             }
             else
             {
-                _c.SetStatus(ex.Message);
+                _status.SetStatus(ex.Message);
             }
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
             // Not a detach-worthy miss: the misses must be consecutive.
-            _c._localServiceMisses = 0;
+            _state.LocalServiceMisses = 0;
 
             // An answer between two saved-On misses starts the count again (Client#303). A first miss is
             // rethrown to here itself, so it must not clear its own count.
@@ -580,42 +621,42 @@ internal sealed class VpnCarrierLifecycle
             // A transient directory or carrier error must never send a device
             // that routes through an exit direct. Only an authoritative "off"
             // snapshot or the user's own Off clears the route.
-            if (!_c._useVpn && !_c._weAreExit)
+            if (!_state.UseVpn && !_state.IsOwner)
             {
                 // Opted out by choice: a directory hiccup is not news here. The
                 // profile text stays "off" either way.
-                _c.SetEnabledState(false, "VPN is off.");
+                _status.SetEnabledState(false, "VPN is off.");
             }
-            else if (_c._weAreExit || _c._remoteExitHost is not null)
+            else if (_state.IsOwner || _state.RemoteExitHost is not null)
             {
                 // Exit owner (keeps its tunnel dialer) or adopted watcher
                 // (keeps its last route): status only.
-                _c.SetStatus($"VPN is on. {ex.Message} (retrying)");
-                _c.ScheduleSelfTestDiagnostics();
+                _status.SetStatus($"VPN is on. {ex.Message} (retrying)");
+                _status.ScheduleSelfTestDiagnostics();
             }
-            else if (_c._hasAdoptedExit)
+            else if (_state.HasAdoptedExit)
             {
                 // Adopted, but the route was dropped (incomplete snapshot or an
                 // earlier failure). Fail closed until the exit answers again.
-                _c.UseRoute(FailClosedDialer.Instance);
+                _route.UseRoute(FailClosedDialer.Instance);
                 // Drop the cached remote route so the next successful poll
                 // reinstalls the real dialer instead of early-returning.
-                _c._remoteExitHost = null;
-                _c._remoteExitPort = null;
-                _c._remoteTunnelToken = null;
-                _c.SetEnabledState(true, "VPN is on. Exit check failed; traffic is blocked.");
-                _c.ScheduleSelfTestDiagnostics();
+                _state.RemoteExitHost = null;
+                _state.RemoteExitPort = null;
+                _state.RemoteTunnelToken = null;
+                _status.SetEnabledState(true, "VPN is on. Exit check failed; traffic is blocked.");
+                _status.ScheduleSelfTestDiagnostics();
             }
             else
             {
                 // Never adopted: stay direct, report the reason, leave Enabled alone.
-                _c.SetStatus(ex.Message);
-                _c.ScheduleSelfTestDiagnostics();
+                _status.SetStatus(ex.Message);
+                _status.ScheduleSelfTestDiagnostics();
             }
         }
         finally
         {
-            _c._gate.Release();
+            _state.Gate.Release();
         }
     }
 
@@ -630,29 +671,29 @@ internal sealed class VpnCarrierLifecycle
 
     private bool MayStartSavedOnWithoutService(Exception exception) =>
         IsNoServiceAnswer(exception)
-        && _c._useVpnChoice == true
-        && _c._useVpn
-        && _c.CanSupply
-        && !_c.Enabled
-        && !_c._weAreExit
-        && !_c._hasAdoptedExit
-        && !_c._exitRoleSuspended
-        && _c._time.GetUtcNow() >= _c._nextAutoStartUtc;
+        && _state.UseVpnChoice == true
+        && _state.UseVpn
+        && _supply.CanSupply
+        && !_status.Enabled
+        && !_state.IsOwner
+        && !_state.HasAdoptedExit
+        && !_state.ExitRoleSuspended
+        && _time.GetUtcNow() >= _state.NextAutoStartUtc;
 
     internal async Task<bool> TryProbeLocalServiceAsync(CancellationToken cancellationToken)
     {
         try
         {
-            await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false);
-            var found = !string.IsNullOrWhiteSpace(_c._directory.ServiceBaseUrl);
-            _c._localServiceUnreachable = !found;
-            _c._localServiceMisses = 0;
+            await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+            var found = !string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl);
+            _state.LocalServiceUnreachable = !found;
+            _state.LocalServiceMisses = 0;
             return found;
         }
         catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException)
         {
             // Only "nothing answered" is no local service; a refusal means it is there.
-            _c._localServiceUnreachable = VpnLocalServiceReachability.IsUnreachable(ex);
+            _state.LocalServiceUnreachable = VpnLocalServiceReachability.IsUnreachable(ex);
             return false;
         }
     }
@@ -663,29 +704,29 @@ internal sealed class VpnCarrierLifecycle
         CancellationToken cancellationToken,
         bool takeover = false)
     {
-        var exitDialer = _c.CreateOwnTunnelDialer(boundPort);
-        var binding = await _c._exit.StartAsync(
+        var exitDialer = _route.CreateOwnTunnelDialer(boundPort);
+        var binding = await _exit.StartAsync(
             exitDialer,
-            _c._directory.ServiceBaseUrl!,
+            _directory.ServiceBaseUrl!,
             cancellationToken).ConfigureAwait(false);
 
         // Re-attach after our own tunnel restart: profile is already stored and
         // still Enabled. PUT would 409 (in use). Only rotate listen + token.
-        var reattach = _c._weAreExit && _c._attachedToLocalService && !takeover;
+        var reattach = _state.IsOwner && _state.AttachedToLocalService && !takeover;
         VpnSnapshot storedSnapshot;
         VpnSnapshot enabled;
         try
         {
             if (reattach)
             {
-                storedSnapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false)
+                storedSnapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false)
                     ?? new VpnSnapshot(true, true, false, null, null, null, null, null);
             }
             else
             {
                 try
                 {
-                    storedSnapshot = await _c._directory.StoreAsync(conf, cancellationToken, takeover).ConfigureAwait(false);
+                    storedSnapshot = await _directory.StoreAsync(conf, cancellationToken, takeover).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -695,12 +736,12 @@ internal sealed class VpnCarrierLifecycle
                 }
             }
 
-            enabled = await _c._directory.EnableAsync(
+            enabled = await _directory.EnableAsync(
                     binding.Host,
                     binding.Port,
                     cancellationToken,
                     takeover,
-                    ownerKeepsKey: _c.KeepsKeyWhileFocused,
+                    ownerKeepsKey: _exits.KeepsKeyWhileFocused,
                     exitCertSha256: binding.CertSha256)
                 .ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(enabled.TunnelToken))
@@ -708,10 +749,10 @@ internal sealed class VpnCarrierLifecycle
                 throw new InvalidOperationException("local-service did not provide a tunnel token.");
             }
 
-            _c._exit.UseToken(enabled.TunnelToken);
-            _c._exitDialer = exitDialer;
+            _exit.UseToken(enabled.TunnelToken);
+            _state.ExitDialer = exitDialer;
             await StartCarrierAsync(binding.Host, binding.Port, enabled.TunnelToken, cancellationToken, binding.CertSha256, exitDialer).ConfigureAwait(false);
-            var exitReady = await _c._directory.MarkReadyAsync(true, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
+            var exitReady = await _directory.MarkReadyAsync(true, enabled.TunnelToken, cancellationToken).ConfigureAwait(false);
             if (!exitReady)
             {
                 throw new InvalidOperationException("VPN exit is not ready.");
@@ -735,7 +776,7 @@ internal sealed class VpnCarrierLifecycle
                 await StopHalfAttachedExitAsync().ConfigureAwait(false);
                 try
                 {
-                    await _c._directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
+                    await _directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (InvalidOperationException)
                 {
@@ -755,8 +796,8 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     private async Task StopHalfAttachedExitAsync()
     {
-        await _c._exit.StopAsync().ConfigureAwait(false);
-        await _c._carrier.StopAsync().ConfigureAwait(false);
+        await _exit.StopAsync().ConfigureAwait(false);
+        await _carrier.StopAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -765,22 +806,22 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal async Task AdoptLiveExitAsync(VpnSnapshot snapshot, CancellationToken cancellationToken)
     {
-        if (_c.IsThisDevicesLiveExit(snapshot))
+        if (_exits.IsThisDevicesLiveExit(snapshot))
         {
             // The live exit is the one this device just became (a second flow, e.g. the profile
             // supply racing the poll, read it back). Adopting it would stop this device's own
             // tunnel and then route through its now-closed listener: keep running it.
-            _c._logger.LogInformation(
+            _logger.LogInformation(
                 "VPN live exit at {ListenHost}:{ListenPort} is this device's own; keeping it",
                 snapshot.ListenHost,
                 snapshot.ListenPort);
             return;
         }
 
-        await _c.StopLocalTunnelAsync().ConfigureAwait(false);
-        _c.ClearExit();
-        _c._weAreExit = false;
-        _c._attachedToLocalService = false;
+        await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+        _state.ResetExit();
+        _state.StepDownAsOwner();
+        _state.AttachedToLocalService = false;
 
         var pin = snapshot.ExitCertSha256 ?? "";
         await StartCarrierAsync(
@@ -789,17 +830,17 @@ internal sealed class VpnCarrierLifecycle
             snapshot.TunnelToken,
             cancellationToken,
             pin).ConfigureAwait(false);
-        _c.UseRemoteTransportIfChanged(
+        _route.UseRemoteTransportIfChanged(
             snapshot.ListenHost!,
             snapshot.ListenPort.Value,
             pin);
-        _c._hasAdoptedExit = true;
-        _c.ReleaseRouteBlock();
-        _c.SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
-        _c._logger.LogInformation(
+        _state.Adopt();
+        _route.ReleaseRouteBlock();
+        _status.SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
+        _logger.LogInformation(
             "VPN exit adopted; profile in use by {ExitDevice}",
             snapshot.ExitDevice);
-        _c.SetStatus(VpnCoordinator.ExitStatus(snapshot.ExitDevice));
+        _status.SetStatus(VpnCoordinator.ExitStatus(snapshot.ExitDevice));
     }
 
     /// <summary>
@@ -811,16 +852,16 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal async Task StandDownForLiveExitAsync(VpnSnapshot snapshot, CancellationToken cancellationToken)
     {
-        _c._logger.LogWarning(
+        _logger.LogWarning(
             "VPN exit displaced: {ExitDevice} at {ListenHost}:{ListenPort} is the live exit; stopping this device's tunnel",
             snapshot.ExitDevice,
             snapshot.ListenHost,
             snapshot.ListenPort);
-        _c.UseRoute(FailClosedDialer.Instance);
-        await _c.StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
-        _c.ClearExit();
-        _c._hasAdoptedExit = true;
-        _c.ClearStaleClaimClock();
+        _route.UseRoute(FailClosedDialer.Instance);
+        await _exits.StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
+        _state.ResetExit();
+        _state.Adopt();
+        _exits.ClearStaleClaimClock();
         await WatchLiveExitAsync(snapshot, cancellationToken).ConfigureAwait(false);
     }
 
@@ -831,18 +872,18 @@ internal sealed class VpnCarrierLifecycle
         var listenPort = snapshot.ListenPort!.Value;
         var tunnelToken = snapshot.TunnelToken ?? "";
         var pin = snapshot.ExitCertSha256 ?? "";
-        var sameSocket = _c._carrier.IsConnected
-            && _c._carrier.Serves(listenHost, listenPort, pin)
+        var sameSocket = _carrier.IsConnected
+            && _carrier.Serves(listenHost, listenPort, pin)
             && snapshot.CarrierConnected != false;
         if (!sameSocket)
         {
-            await _c._carrier.StopAsync().ConfigureAwait(false);
+            await _carrier.StopAsync().ConfigureAwait(false);
             await StartCarrierAsync(listenHost, listenPort, tunnelToken, cancellationToken, pin).ConfigureAwait(false);
         }
 
-        _c.UseRemoteTransportIfChanged(listenHost, listenPort, pin);
-        _c.EnsureAdopterProof();
-        _c.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
+        _route.UseRemoteTransportIfChanged(listenHost, listenPort, pin);
+        _route.EnsureAdopterProof();
+        _status.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
     }
 
     /// <summary>
@@ -851,21 +892,21 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal async Task WaitForClaimedExitAsync(VpnSnapshot snapshot, CancellationToken cancellationToken)
     {
-        _c.NoteStaleClaim();
-        await _c.StopLocalTunnelAsync().ConfigureAwait(false);
-        _c.ClearExit();
-        _c._weAreExit = false;
-        _c._attachedToLocalService = false;
-        _c._hasAdoptedExit = true;
-        _c.UseRoute(FailClosedDialer.Instance);
+        _exits.NoteStaleClaim();
+        await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+        _state.ResetExit();
+        _state.StepDownAsOwner();
+        _state.AttachedToLocalService = false;
+        _state.Adopt();
+        _route.UseRoute(FailClosedDialer.Instance);
         // The exit's name is the WireGuard identity every Client shares, not a device: it stays in the log
         // only, and the user sees a plain wait with its bound.
-        _c.SetEnabledFlag(true, "waiting for the exit to be released");
-        _c._logger.LogInformation(
+        _status.SetEnabledFlag(true, "waiting for the exit to be released");
+        _logger.LogInformation(
             "VPN profile claimed by {ExitDevice}; waiting for exit ready (takeover after {Grace}s if it stays unready)",
             snapshot.ExitDevice,
             (int)VpnCoordinator.StaleClaimGrace.TotalSeconds);
-        _c.SetStatus(_c.WaitingForExitStatus());
+        _status.SetStatus(_status.WaitingForExitStatus());
         _ = cancellationToken;
     }
 
@@ -875,50 +916,49 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal async Task BecomeExitWhileHoldingGateAsync(CancellationToken cancellationToken, bool takeover = false)
     {
-        if (string.IsNullOrWhiteSpace(_c._conf))
+        if (string.IsNullOrWhiteSpace(_state.Conf))
         {
-            _c._conf = await _c._profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            _state.Conf = await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (string.IsNullOrWhiteSpace(_c._conf))
+        if (string.IsNullOrWhiteSpace(_state.Conf))
         {
-            _c._conf = await _c._profileSupply.FetchProfileFromServiceAsync(cancellationToken).ConfigureAwait(false);
+            _state.Conf = await _exits.FetchProfileFromServiceAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (string.IsNullOrWhiteSpace(_c._conf))
+        if (string.IsNullOrWhiteSpace(_state.Conf))
         {
-            _c.SetEnabledState(false, "Choose a WireGuard profile.");
-            if (_c._supply.CanPromptForProfile)
+            _status.SetEnabledState(false, "Choose a WireGuard profile.");
+            if (_supply.CanPromptForProfile)
             {
-                _c.RaiseProfileRequested();
+                _status.RaiseProfileRequested();
             }
 
             return;
         }
 
-        await _c.StopLocalTunnelAsync().ConfigureAwait(false);
-        _c.ClearExit();
-        _c.ClearRemoteTransport();
+        await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+        _state.ResetExit();
+        _route.ClearRemoteTransport();
 
-        _c.SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
-        _c.SetTunnelStage(VpnPhase.BringingTunnelUp);
-        await _c._tunnel.StartAsync(_c._conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
-        var boundPort = _c._tunnel.HttpPort > 0 ? _c._tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
-        _c._activeLocalTunnelPort = boundPort;
-        _c.StartTunnelStageMonitor();
-        await _c._profileStore.SaveAsync(_c._conf, cancellationToken).ConfigureAwait(false);
+        _status.SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
+        _status.SetTunnelStage(VpnPhase.BringingTunnelUp);
+        await _tunnel.StartAsync(_state.Conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+        var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
+        _state.ActiveLocalTunnelPort = boundPort;
+        _status.StartTunnelStageMonitor();
+        await _profileStore.SaveAsync(_state.Conf, cancellationToken).ConfigureAwait(false);
         // Fire and forget on purpose: the probe never faults, and awaiting it here would hold the gate for seconds.
-        _ = _c.UseOwnTunnelRoute(boundPort);
+        _ = _route.UseOwnTunnelRoute(boundPort);
 
         if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
         {
-            _c.ClearStaleClaimClock();
-            _c._weAreExit = true;
-            _c._reportedExitStageKey = -1;
-            _c._hasAdoptedExit = true;
-            _c._attachedToLocalService = false;
-            _c.SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
-            _c.SetStatus("VPN is on (this device).");
+            _exits.ClearStaleClaimClock();
+            _state.BecomeOwner();
+            _state.ResetStageReport();
+            _state.AttachedToLocalService = false;
+            _status.SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
+            _status.SetStatus("VPN is on (this device).");
             return;
         }
 
@@ -926,7 +966,7 @@ internal sealed class VpnCarrierLifecycle
         try
         {
             attached = await AttachExitToLocalServiceAsync(
-                    _c._conf,
+                    _state.Conf,
                     boundPort,
                     cancellationToken,
                     takeover)
@@ -936,8 +976,8 @@ internal sealed class VpnCarrierLifecycle
         {
             // Another device runs the exit on this Mullvad key: do not run a
             // second WireGuard session on the same key. The caller decides.
-            await _c.StopLocalTunnelAsync().ConfigureAwait(false);
-            _c.ClearExit();
+            await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+            _state.ResetExit();
             throw;
         }
         catch (Exception ex) when (VpnCoordinator.IsLocalServiceAttachFailure(ex))
@@ -947,22 +987,21 @@ internal sealed class VpnCarrierLifecycle
         }
 
         var (binding, storedSnapshot, enabled) = attached;
-        _c._profileRefusal = null;
-        _c.ClearStaleClaimClock();
-        _c._weAreExit = true;
-        _c._reportedExitStageKey = -1;
-        _c._hasAdoptedExit = true;
-        _c._attachedToLocalService = true;
-        _c._exitHost = binding.Host;
-        _c._exitPort = binding.Port;
-        _c._tunnelToken = enabled.TunnelToken;
-        _c._exitCertSha256 = binding.CertSha256;
-        _c.SetEnabledFlag(true, "this device became the local-service exit");
-        _c._logger.LogInformation(
+        _state.ProfileRefusal = null;
+        _exits.ClearStaleClaimClock();
+        _state.BecomeOwner();
+        _state.ResetStageReport();
+        _state.AttachedToLocalService = true;
+        _state.ExitHost = binding.Host;
+        _state.ExitPort = binding.Port;
+        _state.TunnelToken = enabled.TunnelToken;
+        _state.ExitCertSha256 = binding.CertSha256;
+        _status.SetEnabledFlag(true, "this device became the local-service exit");
+        _logger.LogInformation(
             "VPN exit is {ExitDevice} via {ServerLabel}",
             enabled.ExitDevice ?? storedSnapshot.ExitDevice,
             enabled.ServerLabel ?? storedSnapshot.ServerLabel);
-        _c.SetStatus(VpnCoordinator.ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
+        _status.SetStatus(VpnCoordinator.ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
     }
 
     internal async Task StartCarrierAsync(
@@ -973,7 +1012,7 @@ internal sealed class VpnCarrierLifecycle
         string? exitCertSha256 = null,
         IVpnDialer? localExit = null)
     {
-        if (string.IsNullOrWhiteSpace(_c._directory.ServiceBaseUrl))
+        if (string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl))
         {
             throw new InvalidOperationException("local-service was not found.");
         }
@@ -983,7 +1022,7 @@ internal sealed class VpnCarrierLifecycle
             throw new InvalidOperationException("This device has no tunnel token.");
         }
 
-        var access = await _c._directory.AccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        var access = await _directory.AccessTokenAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(access))
         {
             throw new InvalidOperationException("Not signed in.");
@@ -991,24 +1030,24 @@ internal sealed class VpnCarrierLifecycle
 
         // New clients are HTTPS-only: the access token goes on the websocket upgrade, so a
         // plain-HTTP LocalService base is refused (tests that do not wire trust may still use ws).
-        var secure = _c._directory.ServiceBaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
-        if (_c._localServiceTrust is not null && !secure)
+        var secure = _directory.ServiceBaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        if (_localServiceTrust is not null && !secure)
         {
             throw new LocalServiceDowngradeException(LocalServiceTls.DowngradeMessage);
         }
 
-        var uri = new UriBuilder(_c._directory.ServiceBaseUrl) { Scheme = secure ? "wss" : "ws", Path = "/vpn/tunnel" }.Uri;
-        await _c._carrier.StartAsync(
+        var uri = new UriBuilder(_directory.ServiceBaseUrl) { Scheme = secure ? "wss" : "ws", Path = "/vpn/tunnel" }.Uri;
+        await _carrier.StartAsync(
             new VpnCarrierRequest(
                 uri,
                 access,
-                _c._directory.ConnectionId,
+                _directory.ConnectionId,
                 listenHost,
                 listenPort,
                 tunnelToken ?? "",
                 ExitCertSha256: exitCertSha256,
-                AccessTokenProvider: _c._directory.AccessTokenAsync,
-                LocalServicePinSha256: _c._localServiceTrust?.Pin?.Sha256,
+                AccessTokenProvider: _directory.AccessTokenAsync,
+                LocalServicePinSha256: _localServiceTrust?.Pin?.Sha256,
                 LocalExit: localExit),
             cancellationToken).ConfigureAwait(false);
     }
@@ -1022,28 +1061,28 @@ internal sealed class VpnCarrierLifecycle
         string reason,
         string status = "VPN is on (this device). Reconnecting to local-service (retrying).")
     {
-        var wasAttached = _c._attachedToLocalService;
+        var wasAttached = _state.AttachedToLocalService;
         if (wasAttached)
         {
-            await _c._exit.StopAsync().ConfigureAwait(false);
-            await _c._carrier.StopAsync().ConfigureAwait(false);
+            await _exit.StopAsync().ConfigureAwait(false);
+            await _carrier.StopAsync().ConfigureAwait(false);
         }
 
-        _c.ClearStaleClaimClock();
-        _c._attachedToLocalService = false;
-        _c._hasAdoptedExit = true;
-        _c._exitHost = null;
-        _c._exitPort = null;
-        _c._tunnelToken = null;
-        _c._exitCertSha256 = null;
-        _c._nextDeferredAttachUtc = DateTimeOffset.MinValue;
-        _c.RestoreOwnerRouteIfBlocked();
+        _exits.ClearStaleClaimClock();
+        _state.AttachedToLocalService = false;
+        _state.Adopt();
+        _state.ExitHost = null;
+        _state.ExitPort = null;
+        _state.TunnelToken = null;
+        _state.ExitCertSha256 = null;
+        _state.NextDeferredAttachUtc = DateTimeOffset.MinValue;
+        _route.RestoreOwnerRouteIfBlocked();
         if (wasAttached)
         {
-            _c._logger.LogWarning("VPN local-service exit detached ({Reason}); this device's tunnel stays up", reason);
+            _logger.LogWarning("VPN local-service exit detached ({Reason}); this device's tunnel stays up", reason);
         }
 
-        _c.SetEnabledState(true, status);
+        _status.SetEnabledState(true, status);
     }
 
     /// <summary>
@@ -1053,25 +1092,24 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal async Task StayOnOwnTunnelAfterAttachFailureAsync(Exception ex)
     {
-        await _c._exit.StopAsync().ConfigureAwait(false);
-        await _c._carrier.StopAsync().ConfigureAwait(false);
-        _c.ClearStaleClaimClock();
-        _c._weAreExit = true;
-        _c._reportedExitStageKey = -1;
-        _c._hasAdoptedExit = true;
-        _c._attachedToLocalService = false;
-        _c._exitHost = null;
-        _c._exitPort = null;
-        _c._tunnelToken = null;
-        _c._exitCertSha256 = null;
-        _c._nextDeferredAttachUtc = _c._time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
-        _c._logger.LogWarning(ex, "VPN local-service exit attach failed; this device's tunnel stays up");
-        _c.NoteProfileRefusal(ex);
-        _c.SetEnabledState(true, _c.OwnTunnelOnlyStatus());
+        await _exit.StopAsync().ConfigureAwait(false);
+        await _carrier.StopAsync().ConfigureAwait(false);
+        _exits.ClearStaleClaimClock();
+        _state.BecomeOwner();
+        _state.ResetStageReport();
+        _state.AttachedToLocalService = false;
+        _state.ExitHost = null;
+        _state.ExitPort = null;
+        _state.TunnelToken = null;
+        _state.ExitCertSha256 = null;
+        _state.NextDeferredAttachUtc = _time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
+        _logger.LogWarning(ex, "VPN local-service exit attach failed; this device's tunnel stays up");
+        _status.NoteProfileRefusal(ex);
+        _status.SetEnabledState(true, _status.OwnTunnelOnlyStatus());
         // A service that refused the profile has nothing to test against, and its result would replace the reason.
-        if (_c._profileRefusal is null)
+        if (_state.ProfileRefusal is null)
         {
-            _c.ScheduleSelfTestDiagnostics();
+            _status.ScheduleSelfTestDiagnostics();
         }
     }
 }

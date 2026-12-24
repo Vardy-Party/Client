@@ -1,0 +1,159 @@
+using VardyParty.Ports;
+
+namespace VardyParty.Hosting;
+
+/// <summary>What this device is to the household's VPN exit.</summary>
+internal enum VpnRole
+{
+    /// <summary>Never committed to an exit in this process: traffic is direct until it is.</summary>
+    None,
+
+    /// <summary>
+    /// Committed to another device's exit: it routed through it, or waited for it blocked. Outages fail closed.
+    /// </summary>
+    Watcher,
+
+    /// <summary>This device runs the exit (or its own tunnel with no local-service).</summary>
+    Owner
+}
+
+/// <summary>
+/// The state <see cref="VpnCoordinator"/> shares with <see cref="VpnProfileSupply"/> and
+/// <see cref="VpnCarrierLifecycle"/>. <see cref="Role"/> and the stage report key change only through the
+/// methods here. Callers hold <see cref="Gate"/> where they did before the state moved out of the coordinator.
+/// </summary>
+internal sealed class VpnState
+{
+    private volatile bool _localServiceUnreachable;
+    private volatile int _activeLocalTunnelPort;
+    private int _reportedExitStageKey = -1;
+
+    public SemaphoreSlim Gate { get; } = new(1, 1);
+
+    /// <summary>
+    /// The role is per process: after a restart a device is <see cref="VpnRole.None"/> until it supplies or
+    /// adopts an exit.
+    /// </summary>
+    public VpnRole Role { get; private set; }
+
+    public bool IsOwner => Role == VpnRole.Owner;
+
+    /// <summary>The device is committed to an exit, its own or another's.</summary>
+    public bool HasAdoptedExit => Role != VpnRole.None;
+
+    public void BecomeOwner() => Role = VpnRole.Owner;
+
+    /// <summary>Commit to an exit; an owner stays the owner.</summary>
+    public void Adopt()
+    {
+        if (Role == VpnRole.None)
+        {
+            Role = VpnRole.Watcher;
+        }
+    }
+
+    /// <summary>Give up the exit claim but stay committed, so nothing goes direct.</summary>
+    public void StepDownAsOwner()
+    {
+        if (Role == VpnRole.Owner)
+        {
+            Role = VpnRole.Watcher;
+        }
+    }
+
+    /// <summary>Forget the exit entirely: the role and everything known about the exit and local tunnel.</summary>
+    public void ResetExit()
+    {
+        Role = VpnRole.None;
+        AttachedToLocalService = false;
+        LocalServiceUnreachable = false;
+        LocalServiceMisses = 0;
+        LastAttachFailure = null;
+        ActiveLocalTunnelPort = 0;
+        ExitHost = null;
+        ExitPort = null;
+        TunnelToken = null;
+        ExitCertSha256 = null;
+        ExitDialer = null;
+    }
+
+    /// <summary>True for the first report of this stage key; repeats are not sent again.</summary>
+    public bool ClaimStageReport(int key) => Interlocked.Exchange(ref _reportedExitStageKey, key) != key;
+
+    /// <summary>The report of <paramref name="key"/> did not get through, so the next one is sent.</summary>
+    public void ReleaseStageReport(int key) => Interlocked.CompareExchange(ref _reportedExitStageKey, -1, key);
+
+    public void ResetStageReport() => _reportedExitStageKey = -1;
+
+    public bool UseVpn { get; set; }
+
+    /// <summary>
+    /// The user's own choice; null until they make one. While null, "Use VPN" follows whether the account
+    /// has a VPN profile (a device without one is never routed through a VPN).
+    /// </summary>
+    public bool? UseVpnChoice { get; set; }
+
+    public string? Conf { get; set; }
+
+    public bool AttachedToLocalService { get; set; }
+
+    /// <summary>The last poll or probe could not reach local-service. Says nothing about this device's own tunnel.</summary>
+    public bool LocalServiceUnreachable
+    {
+        get => _localServiceUnreachable;
+        set => _localServiceUnreachable = value;
+    }
+
+    /// <summary>Consecutive polls in which nothing answered while this device was attached; detaching needs two.</summary>
+    public int LocalServiceMisses { get; set; }
+
+    /// <summary>The last attach refusal that was logged, so a repeated refusal is logged once, not on every retry.</summary>
+    public string? LastAttachFailure { get; set; }
+
+    /// <summary>Why LocalService last refused to store the profile, until an attach succeeds or Use VPN goes off.</summary>
+    public string? ProfileRefusal { get; set; }
+
+    public int ActiveLocalTunnelPort
+    {
+        get => _activeLocalTunnelPort;
+        set => _activeLocalTunnelPort = value;
+    }
+
+    public string? ExitHost { get; set; }
+
+    public int? ExitPort { get; set; }
+
+    public string? TunnelToken { get; set; }
+
+    public string? ExitCertSha256 { get; set; }
+
+    public IVpnDialer? ExitDialer { get; set; }
+
+    public DateTimeOffset NextAutoStartUtc { get; set; } = DateTimeOffset.MinValue;
+
+    public string? RemoteExitHost { get; set; }
+
+    public int? RemoteExitPort { get; set; }
+
+    public string? RemoteTunnelToken { get; set; }
+
+    public string? LastError { get; set; }
+
+    /// <summary>Next time a standalone device may retry a deferred exit attach (60s backoff).</summary>
+    public DateTimeOffset NextDeferredAttachUtc { get; set; } = DateTimeOffset.MinValue;
+
+    /// <summary>Last directory snapshot this process read (for diagnostic wording only).</summary>
+    public VpnSnapshot? LastSnapshot { get; set; }
+
+    /// <summary>
+    /// The app is not in the foreground (Android: no started activity). This device must not be, or become,
+    /// the local-service exit; its own tunnel and Use VPN stay as the user set them.
+    /// </summary>
+    public bool ExitRoleSuspended { get; set; }
+
+    /// <summary>
+    /// First time this process saw LocalService Enabled without a live exit while Use VPN is on. After
+    /// <see cref="VpnCoordinator.StaleClaimGrace"/> a CanSupply device takeover-enables instead of waiting forever.
+    /// </summary>
+    public DateTimeOffset? StaleClaimSinceUtc { get; set; }
+}

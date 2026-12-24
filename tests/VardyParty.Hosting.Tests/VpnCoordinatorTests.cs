@@ -71,6 +71,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -118,6 +119,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -164,6 +166,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -199,6 +202,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -239,9 +243,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -289,9 +293,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act: the poll routes through the exit first, then the profile
@@ -328,6 +332,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -463,13 +468,13 @@ public sealed class VpnCoordinatorTests
 
         // Act
         await ctx.Sut.RefreshAsync();
-        var afterFirstMiss = ctx.Sut._attachedToLocalService;
+        var afterFirstMiss = ctx.Sut.State.AttachedToLocalService;
         await ctx.Sut.RefreshAsync();
 
         // Assert — one miss changes nothing; the second detaches and the chip follows this device's own proof.
         Assert.True(afterFirstMiss);
-        Assert.False(ctx.Sut._attachedToLocalService);
-        Assert.True(ctx.Sut._weAreExit);
+        Assert.False(ctx.Sut.State.AttachedToLocalService);
+        Assert.True(ctx.Sut.State.IsOwner);
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         Assert.False(ctx.Sut.LocalServiceReachable);
         Assert.Equal(VpnCoordinator.NoLocalServiceStatus, ctx.Sut.Status);
@@ -494,7 +499,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert — the outer handler only reports the failure; the attach is kept.
         Assert.Contains("(retrying)", ctx.Sut.Status, StringComparison.Ordinal);
-        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.State.AttachedToLocalService);
         Assert.True(ctx.Sut.LocalServiceReachable);
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
     }
@@ -529,7 +534,7 @@ public sealed class VpnCoordinatorTests
         var second = await Record.ExceptionAsync(() => ctx.Sut.RefreshAsync());
 
         // Assert — still attached, still the 6 Dec rule (reachable service, carrier down = Reconnecting).
-        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.State.AttachedToLocalService);
         Assert.True(ctx.Sut.LocalServiceReachable);
         Assert.NotEqual(VpnCoordinator.NoLocalServiceStatus, ctx.Sut.Status);
         Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
@@ -559,7 +564,7 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.RefreshAsync();
 
         // Assert
-        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.State.AttachedToLocalService);
         ctx.Exit.Verify(e => e.StopAsync(), Times.Never);
     }
 
@@ -583,7 +588,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         Assert.IsAssignableFrom<OperationCanceledException>(first);
         Assert.IsAssignableFrom<OperationCanceledException>(second);
-        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.State.AttachedToLocalService);
         Assert.True(ctx.Sut.LocalServiceReachable);
     }
 
@@ -603,7 +608,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(ctx.Sut.IsRouteVerified);
-        Assert.False(ctx.Sut._attachedToLocalService);
+        Assert.False(ctx.Sut.State.AttachedToLocalService);
         Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
     }
 
@@ -620,7 +625,7 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.RefreshAsync();
 
         // Assert
-        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.State.AttachedToLocalService);
         Assert.True(ctx.Sut.LocalServiceReachable);
         Assert.Equal(VpnConnectionState.Reconnecting, ctx.Sut.ConnectionState);
     }
@@ -687,7 +692,7 @@ public sealed class VpnCoordinatorTests
         var reachable = new List<bool>();
 
         // Act — ticks across the backoff until it accepts.
-        for (var tick = 0; tick < 6 && !ctx.Sut._attachedToLocalService; tick++)
+        for (var tick = 0; tick < 6 && !ctx.Sut.State.AttachedToLocalService; tick++)
         {
             await ctx.Sut.RefreshAsync();
             statuses.Add(ctx.Sut.Status);
@@ -701,7 +706,7 @@ public sealed class VpnCoordinatorTests
         Assert.All(statuses.Take(2), status => Assert.Equal("VPN is on (this device). Reconnecting to local-service (retrying).", status));
         Assert.All(reachable, Assert.True);
         Assert.Equal(1, logger.Warnings.Count(w => w.Contains("Deferred attach", StringComparison.Ordinal)));
-        Assert.True(ctx.Sut._attachedToLocalService);
+        Assert.True(ctx.Sut.State.AttachedToLocalService);
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
         ctx.Tunnel.Verify(t => t.StopAsync(), Times.Never);
     }
@@ -833,7 +838,7 @@ public sealed class VpnCoordinatorTests
         await ctx.Sut.RefreshAsync();
 
         // Assert
-        Assert.False(ctx.Sut._attachedToLocalService);
+        Assert.False(ctx.Sut.State.AttachedToLocalService);
         ctx.Exit.Verify(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
         Assert.Equal(0, running);
     }
@@ -867,9 +872,9 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             time: new ManualTimeProvider(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -916,9 +921,9 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             profileStore,
             time: new ManualTimeProvider(),
             usePreferences: OnPrefs(),
@@ -1136,6 +1141,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1164,9 +1170,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             usePreferences: OnPrefs(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1258,9 +1264,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -1286,9 +1292,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1315,9 +1321,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1347,9 +1353,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1378,9 +1384,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1419,9 +1425,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1455,9 +1461,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1502,9 +1508,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1639,9 +1645,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: new InMemoryVpnUsePreferencesStore(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1664,9 +1670,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1694,9 +1700,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(canSupply: true, canPromptForProfile: true, keepsKeyWhileFocused: false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1729,9 +1735,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(canSupply: true, canPromptForProfile: false, keepsKeyWhileFocused: true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1767,9 +1773,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1803,9 +1809,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1832,9 +1838,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -1873,6 +1879,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             usePreferences: OnPrefs(),
@@ -1904,6 +1911,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1927,6 +1935,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -1972,9 +1981,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         var changed = 0;
         sut.Changed += () => changed++;
@@ -2004,6 +2013,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -2030,6 +2040,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -2055,9 +2066,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -2080,6 +2091,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -2188,9 +2200,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             profileStore,
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -2646,9 +2658,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -2691,9 +2703,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -2918,9 +2930,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             profileStore,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -2955,9 +2967,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -2991,6 +3003,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -3033,6 +3046,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             time: time,
@@ -3078,6 +3092,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: new InMemoryVpnProfileStore(),
@@ -3118,6 +3133,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             time: time,
@@ -3168,9 +3184,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -3208,9 +3224,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.RefreshAsync();
         Assert.True(sut.Enabled);
@@ -3245,6 +3261,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             pollInterval: TimeSpan.FromMilliseconds(20),
@@ -3281,6 +3298,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -3319,9 +3337,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             profileStore,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         sut.ProfileRequested += () => prompted = true;
@@ -3354,6 +3372,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: profileStore,
@@ -3384,6 +3403,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true, false),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: profileStore,
@@ -3427,6 +3447,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             // TV-style: no picker, so self-test is allowed without a local conf.
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
@@ -3493,6 +3514,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -3542,6 +3564,7 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -3584,6 +3607,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true, canPromptForProfile: true),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: profileStore,
@@ -3637,9 +3661,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             profileStore: new InMemoryVpnProfileStore(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
@@ -3718,9 +3742,9 @@ public sealed class VpnCoordinatorTests
         var (idle, _) = await NewHangingWatcherAsync(time, new CapturingLogger(), new VpnSnapshot(false, false, false, null, null, null, null, null));
 
         // Act
-        adopter._hasAdoptedExit = false;
-        owner._weAreExit = true;
-        cleared.ClearExit();
+        adopter.State.ResetExit();
+        owner.State.BecomeOwner();
+        cleared.State.ResetExit();
 
         // Assert
         Assert.False(adopter.UsesRemoteExit);
@@ -3875,9 +3899,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             profileStore: new InMemoryVpnProfileStore(),
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
@@ -3959,9 +3983,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
         sut.MarkRouteVerified(); // a dial got through the route
@@ -4005,9 +4029,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -4053,9 +4077,9 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -4087,9 +4111,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             profileStore: new InMemoryVpnProfileStore(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         var secret = Convert.ToBase64String(new byte[32]);
@@ -4161,6 +4185,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: profileStore,
@@ -4228,6 +4253,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: profileStore,
@@ -4297,6 +4323,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: profileStore,
@@ -4351,6 +4378,7 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profileStore: profileStore,
@@ -4977,9 +5005,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         Assert.Equal("VPN is on (this device).", sut.Status);
@@ -5090,9 +5118,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             profileStore: profileStore,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
@@ -5161,9 +5189,9 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (sut, directory, tunnel, transport);
     }
@@ -5190,9 +5218,9 @@ public sealed class VpnCoordinatorTests
             fixture.GetMock<IVpnExitHost>().Object,
             fixture.GetMock<IVpnCarrierHost>().Object,
             fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             logger,
-            new VpnClientTransport(),
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SetEnabledAsync(true);
@@ -5251,9 +5279,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -5499,9 +5527,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         var log = new StateLog(sut);
 
@@ -5583,9 +5611,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
         sut.MarkRouteVerified(); // a dial got through the route
@@ -5870,9 +5898,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -5905,9 +5933,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             usePreferences: OnPrefs(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
@@ -5938,9 +5966,9 @@ public sealed class VpnCoordinatorTests
             _fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
 
         // Act
@@ -6099,9 +6127,9 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             supply ?? new FixedVpnSupplyGate(true),
             logger ?? NullLogger<VpnCoordinator>.Instance,
-            transport,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         await sut.SupplyProfileAsync(conf);
@@ -6137,9 +6165,9 @@ public sealed class VpnCoordinatorTests
             fixture.GetMock<IVpnExitHost>().Object,
             carrier.Object,
             fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             usePreferences: usePreferences ?? OnPrefs(),
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (sut, transport, directory, carrier);
@@ -6669,9 +6697,9 @@ public sealed class VpnCoordinatorTests
             exit.Object,
             carrier.Object,
             tunnel.Object,
+            transport,
             supply,
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (sut, transport, tunnel, conf);

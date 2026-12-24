@@ -39,13 +39,13 @@ public sealed class VpnRouteProofTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            transport,
             logger: logger ?? NullLogger<VpnCoordinator>.Instance,
-            transport: transport,
             ownRouteDialerFactory: ownRoute)
         {
             RouteProbeBackoff = TimeSpan.Zero,
         };
-        sut._activeLocalTunnelPort = Port;
+        sut.State.ActiveLocalTunnelPort = Port;
         sut.SetEnabledFlag(true, "this device's tunnel is up");
         return sut;
     }
@@ -339,7 +339,7 @@ public sealed class VpnRouteProofTests
         // Act
         await sut.SetEnabledAsync(false);
         var verifiedWhileOff = sut.IsRouteVerified;
-        sut._activeLocalTunnelPort = Port;
+        sut.State.ActiveLocalTunnelPort = Port;
         sut.SetEnabledFlag(true, "this device's tunnel is up again");
         sut.UseRoute(ReachableDialer().Object);
         release.SetResult();

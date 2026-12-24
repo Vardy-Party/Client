@@ -24,10 +24,11 @@ public sealed class VpnCarrierLifecycleTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(canSupply, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
-        return (coordinator, new VpnCarrierLifecycle(coordinator));
+        return (coordinator, coordinator.CreateCarrierLifecycle());
     }
 
     private static VpnSnapshot EmptySnapshot() => new(false, false, false, null, null, null, null, null);
@@ -92,7 +93,7 @@ public sealed class VpnCarrierLifecycleTests
         // Arrange
         var (coordinator, sut) = NewSut(canSupply: true);
         using var _ = coordinator;
-        coordinator._exitRoleSuspended = true;
+        coordinator.State.ExitRoleSuspended = true;
 
         // Act
         await sut.RefreshAsync(CancellationToken.None);
@@ -181,12 +182,12 @@ public sealed class VpnCarrierLifecycleTests
         // Arrange
         var (coordinator, sut) = NewSut();
         using var _ = coordinator;
-        await coordinator._gate.WaitAsync();
+        await coordinator.State.Gate.WaitAsync();
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
 
         // Act
         var ex = await Record.ExceptionAsync(() => sut.RefreshAsync(cts.Token));
-        coordinator._gate.Release();
+        coordinator.State.Gate.Release();
 
         // Assert
         Assert.IsAssignableFrom<OperationCanceledException>(ex);
@@ -229,11 +230,11 @@ public sealed class VpnCarrierLifecycleTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
-        var sut = new VpnCarrierLifecycle(coordinator);
+        var sut = coordinator.CreateCarrierLifecycle();
         var live = new VpnSnapshot(
             true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
             ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
@@ -265,11 +266,11 @@ public sealed class VpnCarrierLifecycleTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            transport,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
-        var sut = new VpnCarrierLifecycle(coordinator);
+        var sut = coordinator.CreateCarrierLifecycle();
         var live = new VpnSnapshot(
             true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
             ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
