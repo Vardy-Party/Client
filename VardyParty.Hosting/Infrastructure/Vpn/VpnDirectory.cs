@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using VardyParty.Auth;
+using VardyParty.Kernel;
 using VardyParty.Ports;
 using VardyParty.Streaming;
 
@@ -78,14 +79,14 @@ public sealed record VpnSelfTestReport(
     IReadOnlyList<VpnSelfTestHop> Hops);
 
 /// <summary>
-/// LocalService refused store/enable because another Client already holds the live WireGuard exit.
-/// </summary>
-/// <summary>
 /// LocalService would not store the VPN profile (403 on <c>PUT /vpn/profile</c>). <see cref="Exception.Message"/> is
 /// the service's own reason, which says what to do, so it is shown to the viewer (Client#298).
 /// </summary>
 public sealed class VpnProfileRefusedException(string reason) : InvalidOperationException(reason);
 
+/// <summary>
+/// LocalService refused store/enable because another Client already holds the live WireGuard exit.
+/// </summary>
 public sealed class VpnExitInUseException : InvalidOperationException
 {
     public string? ExitDevice { get; }
@@ -128,20 +129,6 @@ public static class VpnLocalServiceReachability
     }
 
     public static bool IsUnreachable(Exception exception) => exception.Data.Contains(Key);
-
-    /// <summary>True for a connect-level failure that proves nothing answered; a TLS or pin refusal is an answer.</summary>
-    internal static bool IsTransportFailure(Exception exception) => exception switch
-    {
-        HttpRequestException http when http.HttpRequestError is HttpRequestError.SecureConnectionError
-            or HttpRequestError.InvalidResponse or HttpRequestError.UserAuthenticationError
-            or HttpRequestError.ProxyTunnelError or HttpRequestError.ExtendedConnectNotSupported
-            or HttpRequestError.VersionNegotiationError or HttpRequestError.HttpProtocolError => false,
-        HttpRequestException http when http.InnerException is System.Security.Authentication.AuthenticationException => false,
-        HttpRequestException http => http.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError
-            || http.InnerException is System.Net.Sockets.SocketException,
-        IOException io => io.InnerException is System.Net.Sockets.SocketException,
-        _ => false,
-    };
 }
 
 public interface IVpnDirectory
@@ -579,7 +566,7 @@ public sealed class VpnHttpDirectory(
                 lan.ReportTransportFailure(baseUrl, timedOut);
                 throw timedOut;
             }
-            catch (Exception ex) when (VpnLocalServiceReachability.IsTransportFailure(ex))
+            catch (Exception ex) when (LocalServiceNoAnswer.IsNoAnswer(ex, cancellationToken))
             {
                 // Nothing answered (refused, reset, no route). A TLS or pin refusal is not marked: that is an answer.
                 VpnLocalServiceReachability.MarkUnreachable(ex);

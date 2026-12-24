@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using VardyParty.Ports;
 
@@ -19,6 +20,40 @@ internal static class LocalServiceEndpointPolicy
 {
     public delegate Task<string?> CertificateProbe(string host, int port, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Refusals already warned about, per trust store. A refused service answers every discovery, so without
+    /// this the same warning repeats every few seconds (Client#215). A host that is accepted is forgotten, and
+    /// the set is bounded so replies inventing new certificates cannot grow it.
+    /// </summary>
+    private static readonly ConditionalWeakTable<object, HashSet<string>> Warned = new();
+
+    private const int MaxRemembered = 32;
+
+    private static LogLevel RefusalLevel(object scope, string host, string refusal)
+    {
+        var warned = Warned.GetValue(scope, _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        lock (warned)
+        {
+            if (warned.Count >= MaxRemembered)
+            {
+                warned.Clear();
+            }
+
+            return warned.Add($"{host}|{refusal}") ? LogLevel.Warning : LogLevel.Debug;
+        }
+    }
+
+    private static void ForgetRefusals(object scope, string host)
+    {
+        if (Warned.TryGetValue(scope, out var warned))
+        {
+            lock (warned)
+            {
+                warned.RemoveWhere(entry => entry.StartsWith(host + "|", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+    }
+
     public static async Task<string?> ChooseAsync(
         string host,
         int httpPort,
@@ -35,7 +70,8 @@ internal static class LocalServiceEndpointPolicy
             // New clients never use the deprecated plain-HTTP listener, pinned or not.
             // Discovery keeps reading so a later HTTPS responder can still be chosen.
             trust?.NoteRefusal(LocalServiceTls.HttpOnlyMessage);
-            logger.LogWarning(
+            logger.Log(
+                RefusalLevel((object?)trust ?? logger, host, "http-only"),
                 "[LocalLanPlay] Ignored {Host}: it offers plain HTTP only. This client is HTTPS-only; update the local-service.",
                 host);
             return null;
@@ -49,7 +85,10 @@ internal static class LocalServiceEndpointPolicy
         var presented = await probe(host, httpsPort, cancellationToken).ConfigureAwait(false);
         if (presented is null)
         {
-            logger.LogWarning("[LocalLanPlay] No TLS handshake with {Host}:{Port}; ignoring this responder", host, httpsPort);
+            logger.Log(
+                RefusalLevel(trust, host, "no-handshake"),
+                "[LocalLanPlay] No TLS handshake with {Host}:{Port}; ignoring this responder",
+                host, httpsPort);
             return null;
         }
 
@@ -57,6 +96,7 @@ internal static class LocalServiceEndpointPolicy
         {
             if (string.Equals(pin.Sha256, presented, StringComparison.OrdinalIgnoreCase))
             {
+                ForgetRefusals(trust, host);
                 trust.RememberHost(host);
                 trust.NoteAccepted();
                 return $"https://{host}:{httpsPort}";
@@ -64,7 +104,8 @@ internal static class LocalServiceEndpointPolicy
 
             trust.NoteRefusal(
                 "The local-service certificate changed. If you reinstalled the local-service, reset trust in settings.");
-            logger.LogWarning(
+            logger.Log(
+                RefusalLevel(trust, host, $"changed|{presented}|{pin.Sha256}"),
                 "[LocalLanPlay] {Host} presented certificate {Presented}, not the trusted {Trusted}; refusing it",
                 host, presented, pin.Sha256);
             return null;
@@ -74,7 +115,8 @@ internal static class LocalServiceEndpointPolicy
             && !string.Equals(advertisedSha256, presented, StringComparison.OrdinalIgnoreCase))
         {
             trust.NoteRefusal("The local-service certificate does not match the fingerprint it announced; not trusting it.");
-            logger.LogWarning(
+            logger.Log(
+                RefusalLevel(trust, host, $"mismatch|{advertisedSha256}|{presented}"),
                 "[LocalLanPlay] {Host} announced certificate {Advertised} but presented {Presented}; not pinning",
                 host, advertisedSha256, presented);
             return null;
@@ -90,6 +132,7 @@ internal static class LocalServiceEndpointPolicy
         // Another discovery may have won the race to pin a different certificate.
         if (trust.Pin is { } now && string.Equals(now.Sha256, presented, StringComparison.OrdinalIgnoreCase))
         {
+            ForgetRefusals(trust, host);
             trust.RememberHost(host);
             trust.NoteAccepted();
             return $"https://{host}:{httpsPort}";

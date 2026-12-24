@@ -32,7 +32,7 @@ public sealed class VpnCoordinatorScenarioTests
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
-    private static string Conf()
+    internal static string Conf()
     {
         var privateKey = Convert.ToBase64String(new byte[32]);
         var publicKey = Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray());
@@ -59,7 +59,7 @@ public sealed class VpnCoordinatorScenarioTests
         new(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, token, ExitCertSha256: Pin);
 
     /// <summary>A LocalService whose state survives between calls, like the real one.</summary>
-    private sealed class FakeLocalService : IVpnDirectory
+    internal sealed class FakeLocalService : IVpnDirectory
     {
         public VpnSnapshot? Current { get; set; } = Blank();
 
@@ -99,6 +99,9 @@ public sealed class VpnCoordinatorScenarioTests
         public int TakeoverEnables { get; private set; }
 
         public int Disables { get; private set; }
+
+        /// <summary>Whether the last release was sent from a thread-pool thread.</summary>
+        public bool? DisabledOnPoolThread { get; private set; }
 
         public int Gets { get; private set; }
 
@@ -194,6 +197,7 @@ public sealed class VpnCoordinatorScenarioTests
         public Task DisableAsync(CancellationToken cancellationToken, bool takeover = false)
         {
             Disables++;
+            DisabledOnPoolThread = Thread.CurrentThread.IsThreadPoolThread;
             if (DisableHangs)
             {
                 return Task.Delay(Timeout.Infinite, cancellationToken);
@@ -233,7 +237,7 @@ public sealed class VpnCoordinatorScenarioTests
             Task.FromResult(AccessToken);
     }
 
-    private sealed class LogCapture : ILogger<VpnCoordinator>
+    internal sealed class LogCapture : ILogger<VpnCoordinator>
     {
         public List<string> Informations { get; } = [];
 
@@ -255,7 +259,7 @@ public sealed class VpnCoordinatorScenarioTests
         }
     }
 
-    private sealed class Rig : IDisposable
+    internal sealed class Rig : IDisposable
     {
         public Rig(IFixture fixture, bool canSupply = true, IVpnUsePreferencesStore? prefs = null, IVpnProfileStore? store = null, FakeTimeProvider? time = null, FakeLocalService? service = null, Func<int, IVpnDialer>? ownRoute = null, ILogger<VpnCoordinator>? logger = null, TimeSpan? closeBudget = null)
         {
@@ -348,7 +352,7 @@ public sealed class VpnCoordinatorScenarioTests
     }
 
     /// <summary>An own-tunnel dialer factory whose dialers connect (or all fail with <c>failure</c>) and count every dial: one dial is one route probe.</summary>
-    private sealed class OwnRoute
+    internal sealed class OwnRoute
     {
         private int _dials;
         private readonly TaskCompletionSource _attemptsMade = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -405,7 +409,7 @@ public sealed class VpnCoordinatorScenarioTests
         };
     }
 
-    private sealed class StateLog
+    internal sealed class StateLog
     {
         private readonly object _gate = new();
         private readonly List<VpnConnectionState> _seen = [];
@@ -2039,6 +2043,37 @@ public sealed class VpnCoordinatorScenarioTests
         // Assert
         Assert.Equal(0, rig.Service.Disables);
         Assert.True(rig.Service.Current!.Enabled);
+    }
+
+    [Fact]
+    public async Task Dispose_WhenNoThreadCanBeStartedForTheRelease_StillStopsTheTunnel()
+    {
+        // Arrange
+        var rig = new Rig(_fixture);
+        await rig.Sut.SupplyProfileAsync(Conf());
+        rig.Sut.StartCloseRelease = _ => throw new TaskSchedulerException("no thread");
+
+        // Act
+        var closing = Record.Exception(rig.Dispose);
+
+        // Assert
+        Assert.Null(closing);
+        Assert.Equal(0, rig.Service.Disables);
+        rig.Tunnel.Verify(t => t.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task Dispose_SendsTheReleaseFromItsOwnThread_NotThePool()
+    {
+        // Arrange
+        var rig = new Rig(_fixture);
+        await rig.Sut.SupplyProfileAsync(Conf());
+
+        // Act
+        rig.Dispose();
+
+        // Assert
+        Assert.False(rig.Service.DisabledOnPoolThread);
     }
 
     [Fact]

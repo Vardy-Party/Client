@@ -333,6 +333,12 @@ internal sealed class VpnCarrierLifecycle
                 {
                     // (A suspended exit role never reaches here: the poll returns at its first line.)
                     _c.LogSavedOnDecision(snapshot);
+                    if (_c.CanSupply)
+                    {
+                        // Client#309: with no exit to start (no profile, say) this device still must not go direct.
+                        _c.HoldRouteBlock();
+                    }
+
                     var why = !_c.CanSupply
                         ? "this device cannot supply a profile"
                         : snapshot is null
@@ -540,6 +546,7 @@ internal sealed class VpnCarrierLifecycle
         catch (VpnAuthException ex)
         {
             _c._localServiceMisses = 0;
+            _savedOnMisses = 0;
             // GET /vpn still 401 after a token refresh: this device's sign-in,
             // not the exit, is the problem. Keep whatever route is installed
             // (never go direct, never fail closed on top of a working tunnel),
@@ -562,6 +569,13 @@ internal sealed class VpnCarrierLifecycle
         {
             // Not a detach-worthy miss: the misses must be consecutive.
             _c._localServiceMisses = 0;
+
+            // An answer between two saved-On misses starts the count again (Client#303). A first miss is
+            // rethrown to here itself, so it must not clear its own count.
+            if (!IsNoServiceAnswer(ex))
+            {
+                _savedOnMisses = 0;
+            }
 
             // A transient directory or carrier error must never send a device
             // that routes through an exit direct. Only an authoritative "off"
@@ -608,10 +622,14 @@ internal sealed class VpnCarrierLifecycle
     /// <summary>Polls in a row that found no local-service while a saved On waited to start.</summary>
     private int _savedOnMisses;
 
+    /// <summary>Nothing answered, or the certificate was refused so nothing was sent.</summary>
+    private static bool IsNoServiceAnswer(Exception exception) =>
+        VpnLocalServiceReachability.IsUnreachable(exception)
+        || exception is HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
+        || exception is HttpRequestException { InnerException: System.Security.Authentication.AuthenticationException };
+
     private bool MayStartSavedOnWithoutService(Exception exception) =>
-        (VpnLocalServiceReachability.IsUnreachable(exception)
-            || exception is HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
-            || exception is HttpRequestException { InnerException: System.Security.Authentication.AuthenticationException })
+        IsNoServiceAnswer(exception)
         && _c._useVpnChoice == true
         && _c._useVpn
         && _c.CanSupply
@@ -655,19 +673,28 @@ internal sealed class VpnCarrierLifecycle
         // still Enabled. PUT would 409 (in use). Only rotate listen + token.
         var reattach = _c._weAreExit && _c._attachedToLocalService && !takeover;
         VpnSnapshot storedSnapshot;
-        if (reattach)
-        {
-            storedSnapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false)
-                ?? new VpnSnapshot(true, true, false, null, null, null, null, null);
-        }
-        else
-        {
-            storedSnapshot = await _c._directory.StoreAsync(conf, cancellationToken, takeover).ConfigureAwait(false);
-        }
-
         VpnSnapshot enabled;
         try
         {
+            if (reattach)
+            {
+                storedSnapshot = await _c._directory.GetAsync(cancellationToken).ConfigureAwait(false)
+                    ?? new VpnSnapshot(true, true, false, null, null, null, null, null);
+            }
+            else
+            {
+                try
+                {
+                    storedSnapshot = await _c._directory.StoreAsync(conf, cancellationToken, takeover).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Nothing was stored, so there is nothing to disable.
+                    await StopHalfAttachedExitAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+
             enabled = await _c._directory.EnableAsync(
                     binding.Host,
                     binding.Port,
@@ -694,12 +721,18 @@ internal sealed class VpnCarrierLifecycle
         {
             // Another Client holds the live exit. Do not Disable — that would
             // tear down their WireGuard session. Caller adopts instead.
+            if (!reattach)
+            {
+                await StopHalfAttachedExitAsync().ConfigureAwait(false);
+            }
+
             throw;
         }
         catch
         {
             if (!reattach)
             {
+                await StopHalfAttachedExitAsync().ConfigureAwait(false);
                 try
                 {
                     await _c._directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
@@ -714,6 +747,16 @@ internal sealed class VpnCarrierLifecycle
         }
 
         return (binding, storedSnapshot, enabled);
+    }
+
+    /// <summary>
+    /// A failed attach leaves no exit listener or carrier behind (Client#215). Not called for the re-attach after
+    /// a tunnel restart, which keeps them while this device still counts as attached.
+    /// </summary>
+    private async Task StopHalfAttachedExitAsync()
+    {
+        await _c._exit.StopAsync().ConfigureAwait(false);
+        await _c._carrier.StopAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -751,6 +794,7 @@ internal sealed class VpnCarrierLifecycle
             snapshot.ListenPort.Value,
             pin);
         _c._hasAdoptedExit = true;
+        _c.ReleaseRouteBlock();
         _c.SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
         _c._logger.LogInformation(
             "VPN exit adopted; profile in use by {ExitDevice}",

@@ -499,6 +499,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
             _transport.ConnectFailed += OnTransportConnectFailed;
             _transport.ConnectSucceeded += OnTransportConnectSucceeded;
         }
+
+        // Client#309: a saved On is blocked from the start, before any poll and whatever the polls then find.
+        if (_useVpnChoice == true)
+        {
+            HoldRouteBlock();
+        }
     }
 
     public bool Enabled { get; private set; }
@@ -985,6 +991,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal TimeSpan CloseReleaseBudget { get; set; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>Starts the close-time release on a thread of its own (Client#312). Replaceable in tests.</summary>
+    internal Func<Func<Task>, Task> StartCloseRelease { get; set; } = release =>
+        Task.Factory.StartNew(release, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+
     /// <summary>
     /// A clean close by the exit owner releases its claim at once with its token, so adopters are not left
     /// waiting out the service's owner-gone grace (reserved for an unclean loss: crash, network drop). Same order
@@ -1019,7 +1029,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         try
         {
             using var budget = new CancellationTokenSource(CloseReleaseBudget);
-            var release = Task.Run(() => _directory.DisableOwnClaimAsync(token, budget.Token));
+            // On its own thread, not the pool: the close blocks while it waits, and a loaded device may
+            // have no free pool thread, which would use up the budget before the release was ever sent.
+            var release = StartCloseRelease(() => _directory.DisableOwnClaimAsync(token, budget.Token));
             _ = release.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             if (release.Wait(CloseReleaseBudget))
             {
@@ -1032,8 +1044,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
         }
         catch (AggregateException ex)
         {
-            // Task.Run wraps every failure (including a synchronous throw), so this is the only type that can arrive.
+            // The task wraps every failure of the release, a synchronous throw included.
             _logger.LogWarning(ex.GetBaseException(), "VPN claim release on close did not reach the local-service; its owner-gone grace applies");
+        }
+        catch (TaskSchedulerException ex)
+        {
+            // No thread could be started. The close still has to stop the tunnel, exit and carrier.
+            _logger.LogWarning(ex, "VPN claim release on close could not be started; the local-service owner-gone grace applies");
         }
     }
     /// <summary>
@@ -1151,8 +1168,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     /// </summary>
     internal async Task TryStartSavedOnExitAsync(CancellationToken cancellationToken)
     {
-        _blockHeld = true;
-        UseRoute(FailClosedDialer.Instance);
+        HoldRouteBlock();
         try
         {
             await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
@@ -1183,7 +1199,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (Enabled && _weAreExit)
         {
-            _blockHeld = false;
+            ReleaseRouteBlock();
             _nextAutoStartUtc = DateTimeOffset.MinValue;
             return;
         }
@@ -1887,10 +1903,28 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
     internal volatile bool _switchBlockHeld;
 
     /// <summary>
-    /// Client#293: set when a saved On starts this device's exit, until it is up or Use VPN is turned off.
-    /// A start that fails, and the polls in its retry pause, must leave traffic blocked, never direct.
+    /// Client#293 and #309: set when the app starts with a saved On and when the viewer switches Use VPN on; held
+    /// until a route is up or Use VPN is turned off. A start that fails, and the polls that follow it, must leave
+    /// traffic blocked, never direct.
     /// </summary>
     private volatile bool _blockHeld;
+
+    /// <summary>Block traffic now, unless a real route is already installed, and keep it blocked (see <see cref="_blockHeld"/>).</summary>
+    internal void HoldRouteBlock()
+    {
+        _blockHeld = true;
+        if (!_realRouteInstalled)
+        {
+            UseRoute(FailClosedDialer.Instance);
+        }
+    }
+
+    /// <summary>The route has settled: a later teardown follows the ordinary rules again.</summary>
+    internal void ReleaseRouteBlock()
+    {
+        _switchBlockHeld = false;
+        _blockHeld = false;
+    }
 
     private void ClearRoute()
     {
@@ -2084,19 +2118,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IDisposable
 
         if (string.Equals(hop, "egress.probe", StringComparison.Ordinal)
             && report.ViaVpn
-            && IsRateLimitedProbeError(report.Error))
+            && VpnSelfTestStatus.IsRateLimited(report.Error))
         {
             return false;
         }
 
         return true;
     }
-
-    private static bool IsRateLimitedProbeError(string? error) =>
-        !string.IsNullOrWhiteSpace(error)
-        && (error.Contains("429", StringComparison.Ordinal)
-            || error.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
-            || error.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase));
 
     internal static string ExitStatus(string? device) =>
         string.IsNullOrWhiteSpace(device) ? "VPN is on." : "VPN is on. Exit is " + device + ".";

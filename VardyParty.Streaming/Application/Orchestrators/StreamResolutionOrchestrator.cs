@@ -566,6 +566,10 @@ public class StreamResolutionOrchestrator(
                 {
                     var retry = deferred.ToList();
                     deferred.Clear();
+                    // Only the last pass' answers say how the search ended (Client#303): a refusal while the exit
+                    // was still connecting says nothing once later asks get through.
+                    vpnRefusedSeen = false;
+                    vpnRefusalText = null;
                     logger.LogInformation(
                         "[StreamResolution] Re-queueing {Count} stream(s) deferred by local-service unavailability (pass {Pass}/{Max}) in {Delay}s",
                         retry.Count, pass + 1, DeferredRequeueDelays.Length, DeferredRequeueDelays[pass].TotalSeconds);

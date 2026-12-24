@@ -21,6 +21,7 @@ namespace VardyParty.Hosting.Tests;
 /// Client#294 / Client#293: a saved "Use VPN: On" with its own profile starts this device's tunnel although no
 /// local-service answers, and until that tunnel is up nothing goes direct, in the retry pause included.
 /// </summary>
+[Collection(nameof(StarvedThreadPoolCollection))]
 public sealed class VpnSavedOnWithoutServiceTests
 {
     private const string Host = "192.0.2.20";
@@ -81,6 +82,44 @@ public sealed class VpnSavedOnWithoutServiceTests
 
         // Assert
         Assert.Empty(rig.TunnelStarts);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    public async Task TwoMissesWithAnAnswerBetweenThem_DoNotStartTheTunnel(HttpStatusCode answer)
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: true);
+        rig.Service.Absent = true;
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        rig.Service.Absent = false;
+        rig.Service.FailsWith = answer;
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        rig.Service.Absent = true;
+
+        // Act
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.Empty(rig.TunnelStarts);
+    }
+
+    [Fact]
+    public async Task TwoMissesInARow_AfterAnAnswer_StillStartTheTunnel()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: true);
+        rig.Service.FailsWith = HttpStatusCode.InternalServerError;
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        rig.Service.Absent = true;
+
+        // Act
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.Single(rig.TunnelStarts);
     }
 
     [Fact]
@@ -192,6 +231,218 @@ public sealed class VpnSavedOnWithoutServiceTests
         Assert.True(rig.Sut.Enabled);
     }
 
+    // ---- Client#309: a failed switch-on stays On and blocked ----
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SwitchingOn_WhenTheTunnelFails_StaysOnBlockedAndSaysWhy(bool serviceAway)
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: true);
+        rig.Service.Absent = serviceAway;
+        rig.FailTunnel = true;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+        // The error, or the self-test line that names the failed hop; never a plain "off".
+        Assert.DoesNotContain("VPN is off", rig.Sut.Status);
+        Assert.Contains("fail", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task AfterAFailedSwitchOn_WithNoProfileAnywhere_PollsNeverGoDirect()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: false);
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.NotEmpty(routes);
+        Assert.DoesNotContain(null, routes);
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task ASavedOn_FoundWithNoProfileAtTheService_IsBlockedOnADeviceThatCanSupply()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: false);
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task SwitchingOn_OnADeviceThatCannotSupply_WithNoExit_IsBlockedThroughThePolls()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: false, canSupply: false);
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task AfterAFailedSwitchOn_SwitchingOff_GoesDirect()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: true);
+        rig.FailTunnel = true;
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.False(rig.Sut.WantsVpn);
+        Assert.False(rig.Transport.IsActive);
+    }
+
+    [Fact]
+    public async Task AfterAFailedSwitchOn_WhenTheTunnelLaterStarts_TheBlockIsReplacedByTheRoute()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: true);
+        rig.FailTunnel = true;
+        await rig.Sut.SetEnabledAsync(true);
+        rig.FailTunnel = false;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.True(rig.Sut.Enabled);
+        Assert.True(rig.Transport.IsActive);
+        Assert.IsNotType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    // ---- Client#309: after a restart, a saved On is blocked ----
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AfterARestart_ASavedOn_IsBlockedBeforeTheFirstPoll(bool canSupply)
+    {
+        // Arrange
+        // Act
+        var rig = await NewRig(savedOn: true, profile: false, canSupply: canSupply);
+
+        // Assert
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task AfterARestart_WithoutASavedOn_TrafficStaysDirect(bool? savedOn)
+    {
+        // Arrange
+        var rig = await NewRig(savedOn, profile: false);
+        rig.Service.Absent = true;
+
+        // Act
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.False(rig.Transport.IsActive);
+    }
+
+    [Theory]
+    [InlineData("no service and no profile")]
+    [InlineData("another device's unready claim")]
+    [InlineData("the service answers with an error")]
+    public async Task AfterARestart_ASavedOn_StaysBlockedThroughThePolls(string found)
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: false);
+        rig.Service.Absent = found == "no service and no profile";
+        if (found == "another device's unready claim")
+            rig.Service.ClaimedButNotReady("192.0.2.90");
+        if (found == "the service answers with an error")
+            rig.Service.FailsWith = HttpStatusCode.InternalServerError;
+
+        // Act
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task PickingAProfileWhileUseVpnIsOff_WhenTheTunnelFails_IsBlocked()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: false);
+        rig.FailTunnel = true;
+
+        // Act
+        await rig.Sut.SupplyProfileAsync("[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n");
+
+        // Assert
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task OnceAnotherDevicesExitIsAdopted_TheStartupBlockIsReleased()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: false);
+        rig.Service.LiveExitAt("192.0.2.90");
+        await rig.Sut.SupplyProfileAsync("[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n");
+
+        // Act: the next teardown follows the ordinary rules again.
+        rig.Sut.ClearRemoteTransport();
+
+        // Assert
+        Assert.False(rig.Transport.IsActive);
+    }
+
+    // ---- e2e: a request through the app's HTTP handler after a failed switch-on ----
+
+    [Fact]
+    public async Task AfterAFailedSwitchOn_ARequestIsRefused_AndNeverResolvedForADirectDial()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: false);
+        var resolver = _fixture.GetMock<IHostNameResolver>();
+        resolver.Setup(r => r.ResolveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("would have dialled direct"));
+        using var http = new HttpClient(DualStackSocketsHttpHandler.CreateSwitchable(
+            hostNameResolver: resolver.Object, vpnTransport: rig.Transport));
+        await rig.Sut.SetEnabledAsync(true);
+        await rig.Sut.RefreshAsync();
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => http.GetAsync("http://blue-heron.example/live.m3u8"));
+
+        // Assert
+        Assert.NotNull(failure);
+        resolver.Verify(r => r.ResolveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     // ---- Client#298: the service refuses the profile ----
 
     [Fact]
@@ -225,7 +476,30 @@ public sealed class VpnSavedOnWithoutServiceTests
         Assert.Null(rig.Sut.ProfileRefusalText);
     }
 
-    private async Task<Rig> NewRig(bool savedOn, bool profile)
+    // ---- Client#312: closing on a loaded device ----
+
+    [Fact]
+    public async Task Closing_WhenNoPoolThreadIsFree_ReleasesTheClaimAtTheService()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: false, profile: true);
+        await rig.Sut.SetEnabledAsync(true);
+        var claimedBeforeClose = rig.Service.Claimed;
+        var closing = new Thread(rig.Sut.Dispose);
+
+        // Act
+        using (new StarvedThreadPool())
+        {
+            closing.Start();
+            closing.Join();
+        }
+
+        // Assert
+        Assert.True(claimedBeforeClose);
+        Assert.False(rig.Service.Claimed);
+    }
+
+    private async Task<Rig> NewRig(bool? savedOn, bool profile, bool canSupply = true)
     {
         var service = new FakeService();
         var lan = _fixture.GetMock<ILocalLanPlayService>();
@@ -249,13 +523,14 @@ public sealed class VpnSavedOnWithoutServiceTests
         if (profile)
             await profiles.SaveAsync("[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n");
         var preferences = new InMemoryVpnUsePreferencesStore();
-        preferences.SaveUseVpn(savedOn);
+        if (savedOn is { } choice)
+            preferences.SaveUseVpn(choice);
         var sut = new VpnCoordinator(
             directory,
             exit.Object,
             carrier.Object,
             tunnel.Object,
-            new FixedVpnSupplyGate(true),
+            new FixedVpnSupplyGate(canSupply),
             NullLogger<VpnCoordinator>.Instance,
             transport,
             profiles,
@@ -295,13 +570,20 @@ public sealed class VpnSavedOnWithoutServiceTests
 
         public bool Absent { get; set; }
 
+        public bool Claimed => _enabled;
+
         public bool RefusedCertificate { get; set; }
 
         public bool StoredProfile { get; set; }
 
         public bool RefusesProfile { get; set; }
 
+        public HttpStatusCode? FailsWith { get; set; }
+
         public bool ExitReady { get; private set; }
+
+        public void LiveExitAt(string host) =>
+            (_enabled, ExitReady, _listenHost, _listenPort, _token) = (true, true, host, 48732, "token");
 
         public void ClaimedButNotReady(string host) =>
             (_enabled, ExitReady, _listenHost, _listenPort) = (true, false, host, 48732);
@@ -310,6 +592,9 @@ public sealed class VpnSavedOnWithoutServiceTests
         {
             if (RefusedCertificate)
                 throw new HttpRequestException(HttpRequestError.SecureConnectionError, "certificate refused");
+
+            if (FailsWith is { } status)
+                return new HttpResponseMessage(status);
 
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             using var json = string.IsNullOrEmpty(body) ? null : JsonDocument.Parse(body);
@@ -332,6 +617,9 @@ public sealed class VpnSavedOnWithoutServiceTests
                     _listenHost = json!.RootElement.GetProperty("listenHost").GetString();
                     _listenPort = json.RootElement.GetProperty("listenPort").GetInt32();
                     (_enabled, _token) = (true, "token");
+                    break;
+                case "POST /vpn/disable":
+                    (_enabled, ExitReady, _token) = (false, false, null);
                     break;
                 case "POST /vpn/ready":
                     ExitReady = json!.RootElement.GetProperty("ready").GetBoolean();
