@@ -1016,9 +1016,9 @@ public class LocalLanPlayService(
             logger.LogInformation(ex, "[LocalLanPlay] Health check request failed for {Url}. " +
                 "Unable to connect to discovered local service endpoint.",
                 healthUrl);
-            // Only "no HTTP response" counts: a refused connection, or our 3s
+            // Only "nothing answered" counts: a refused connection, or our 3s
             // timeout with nothing back. A bad health body is still a response.
-            if (ex is OperationCanceledException || IsConnectionFailure(ex))
+            if (LocalServiceNoAnswer.IsNoAnswer(ex))
                 RecordConnectionFailure(baseUrl, ex);
             return false;
         }
@@ -1557,7 +1557,8 @@ public class LocalLanPlayService(
         {
             logger.LogInformation(ex, "[LocalLanPlay] Could not connect to local service {BaseUrl} for POST {Path} {StreamUrl}",
                 baseUrl, path, streamUrl);
-            RecordConnectionFailure(baseUrl, ex);
+            if (LocalServiceNoAnswer.IsNoAnswer(ex))
+                RecordConnectionFailure(baseUrl, ex);
             harvest.Fail(new LocalServiceUnavailableException(
                 LocalServiceUnavailableReason.ConnectionFailed,
                 $"Connection to local service failed during POST {path}", ex));
@@ -1811,7 +1812,8 @@ public class LocalLanPlayService(
         {
             logger.LogInformation(ex, "[LocalLanPlay] Could not connect to local service endpoint {BaseUrl} for {StreamUrl}",
                 baseUrl, streamUrl);
-            RecordConnectionFailure(baseUrl, ex);
+            if (LocalServiceNoAnswer.IsNoAnswer(ex))
+                RecordConnectionFailure(baseUrl, ex);
             throw new LocalServiceUnavailableException(
                 LocalServiceUnavailableReason.ConnectionFailed,
                 "Connection to local service failed", ex);
