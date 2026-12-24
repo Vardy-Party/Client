@@ -133,6 +133,19 @@ namespace VardyParty.Platforms.Android
                     : global::Android.Views.ViewStates.Gone;
             }
 
+            if (_reportReasonsPanel != null)
+            {
+                var show = _chrome.IsReportReasonListVisible;
+                var appearing = show && _reportReasonsPanel.Visibility != global::Android.Views.ViewStates.Visible;
+                var leaving = !show && wantMenu && _reportReasonsPanel.HasFocus;
+                _reportReasonsPanel.Visibility = show
+                    ? global::Android.Views.ViewStates.Visible
+                    : global::Android.Views.ViewStates.Gone;
+                // A remote lands on the first reason, and back on "Report stream" when they close.
+                if (appearing) _reportReasonsPanel.GetChildAt(0)?.RequestFocus();
+                if (leaving) _reportButton?.RequestFocus();
+            }
+
             if (wantMenu && !_isMenuVisible)
                 _videoInfoButton?.Post(() => _videoInfoButton.RequestFocus());
 
@@ -297,6 +310,7 @@ namespace VardyParty.Platforms.Android
         private global::Android.Views.View? _menuBackdrop;
         private TextView? _reportStatusView;
         private global::Android.Widget.Button? _reportButton;
+        private LinearLayout? _reportReasonsPanel;
         private global::Android.Widget.Button? _videoInfoButton;
         private FrameLayout? _scoresTickerContainer;
         private LinearLayout? _tickerTrack;
@@ -637,19 +651,34 @@ namespace VardyParty.Platforms.Android
 
             inPlayScoresButton.Click += (_, __) => EnsureChrome().ToggleScores();
 
-            reportButton.Click += async (_, __) =>
+            reportButton.Click += (_, __) => EnsureChrome().ToggleReportReasons();
+
+            var reasons = new LinearLayout(this)
             {
-                var chrome = EnsureChrome();
-                await chrome.ReportBadStreamAsync();
-                try { await Task.Delay(PlaybackChromePresenter.ReportStatusLinger); }
-                catch (Exception ex) { LogIgnored("ReportStatusDelay", ex); }
-                chrome.ClearReportStatus();
-                chrome.HideMenu();
+                Orientation = Orientation.Vertical,
+                Visibility = global::Android.Views.ViewStates.Gone
             };
+            _reportReasonsPanel = reasons;
+            foreach (var reason in StreamReportReason.All)
+            {
+                var reasonButton = new global::Android.Widget.Button(this) { Text = reason };
+                ApplyTvMenuFocusStyling(reasonButton);
+                reasonButton.Click += async (_, __) =>
+                {
+                    var chrome = EnsureChrome();
+                    await chrome.ReportBadStreamAsync(reason);
+                    try { await Task.Delay(PlaybackChromePresenter.ReportStatusLinger); }
+                    catch (Exception ex) { LogIgnored("ReportStatusDelay", ex); }
+                    chrome.ClearReportStatus();
+                    chrome.HideMenu();
+                };
+                reasons.AddView(reasonButton);
+            }
 
             _menuPanel.AddView(videoInfoButton);
             _menuPanel.AddView(inPlayScoresButton);
             _menuPanel.AddView(reportButton);
+            _menuPanel.AddView(reasons);
             _menuPanel.AddView(_reportStatusView);
 
             var menuPanelParams = new FrameLayout.LayoutParams(
