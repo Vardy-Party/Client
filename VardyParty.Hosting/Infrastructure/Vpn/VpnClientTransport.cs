@@ -253,10 +253,13 @@ internal static class HttpConnectTunnel
             var request = Encoding.ASCII.GetBytes(builder.ToString());
             await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
 
-            var statusLine = await ReadStatusLineAndDrainHeadersAsync(stream, cancellationToken).ConfigureAwait(false);
+            var header = await ReadResponseHeaderAsync(stream, cancellationToken).ConfigureAwait(false);
+            var statusLine = StatusLineOf(header);
             if (!IsSuccessStatusLine(statusLine))
             {
-                throw new IOException($"WireGuard tunnel rejected the connection ({statusLine.Trim()}).");
+                throw new VpnTunnelRefusedException(
+                    $"WireGuard tunnel rejected the connection ({statusLine.Trim()}).",
+                    VpnOpenFailure.FromResponseHeader(header));
             }
 
             return new OwnedTcpStream(stream, client);
@@ -268,7 +271,16 @@ internal static class HttpConnectTunnel
         }
     }
 
-    internal static async Task<string> ReadStatusLineAndDrainHeadersAsync(Stream stream, CancellationToken cancellationToken)
+    internal static async Task<string> ReadStatusLineAndDrainHeadersAsync(Stream stream, CancellationToken cancellationToken) =>
+        StatusLineOf(await ReadResponseHeaderAsync(stream, cancellationToken).ConfigureAwait(false));
+
+    private static string StatusLineOf(string header)
+    {
+        var lineEnd = header.IndexOf("\r\n", StringComparison.Ordinal);
+        return lineEnd >= 0 ? header[..lineEnd] : header;
+    }
+
+    private static async Task<string> ReadResponseHeaderAsync(Stream stream, CancellationToken cancellationToken)
     {
         var header = new byte[MaxHeaderBytes];
         var single = new byte[1];
@@ -304,9 +316,7 @@ internal static class HttpConnectTunnel
             throw new IOException("WireGuard tunnel closed before completing CONNECT.");
         }
 
-        var text = Encoding.ASCII.GetString(header, 0, length);
-        var lineEnd = text.IndexOf("\r\n", StringComparison.Ordinal);
-        return lineEnd >= 0 ? text[..lineEnd] : text;
+        return Encoding.ASCII.GetString(header, 0, length);
     }
 
     private static bool IsSuccessStatusLine(string statusLine)

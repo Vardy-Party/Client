@@ -198,6 +198,12 @@ jobs:
     if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
     steps:
       - uses: actions/checkout@v7
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -246,13 +252,13 @@ jobs:
           retention-days: 5
 
   wireproxy-android:
-    name: Android wireproxy pins
-    # The Android libwireproxy.so for every ABI (arm64 pure Go, armeabi-v7a
-    # with the patched Go runtime, x86_64 cgo) is built on ubuntu-latest, the
-    # host cd.yml package-android releases from, and checked against the
-    # ExpectedSha256 pins in Directory.WireProxy.targets. build-android only
-    # builds arm64 and Code Quality skips the bundle, so this is the only
-    # pre-merge check of the cgo ABIs and the Linux build path.
+    name: Wireproxy pins
+    # Every wireproxy build (Android arm64 pure Go, armeabi-v7a with the patched
+    # Go runtime, x86_64 cgo; Windows x64; Linux x64 and arm64) is built on
+    # ubuntu-latest, checked against the ExpectedSha256 pins in
+    # Directory.WireProxy.targets, and the Linux x64 one is run against a local
+    # tunnel. build-android only builds arm64 Android and Code Quality skips the
+    # bundle, so this is the only pre-merge check of the other builds on Linux.
     runs-on: ubuntu-latest
     needs: resolve-flags
     if: ${{ needs.resolve-flags.outputs.build == 'true' }}
@@ -269,7 +275,7 @@ jobs:
         with:
           ndk-version: r27c
           link-to-sdk: true
-      - name: Build every ABI and verify the pins
+      - name: Build every target and verify the pins
         shell: pwsh
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -371,6 +377,12 @@ jobs:
     if: ${{ always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.resolve-flags.outputs.skip_unittests == 'true')) && (needs.code-quality.result == 'success' || (needs.code-quality.result == 'skipped' && needs.resolve-flags.outputs.skip_codequality == 'true')) }}
     steps:
       - uses: actions/checkout@v7
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -407,6 +419,12 @@ jobs:
     needs: build-linux
     steps:
       - uses: actions/checkout@v7
+      # Wireproxy is built from source (Directory.WireProxy.targets).
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
