@@ -32,7 +32,7 @@ public class FirstPlayOpenStrategyTests
     }
 
     [Theory]
-    [InlineData(false, FirstPlayOpenStrategy.NextPrepareKind.ClearAndResolveFresh)]
+    [InlineData(false, FirstPlayOpenStrategy.NextPrepareKind.ResolveFreshOnAttach)]
     [InlineData(true, FirstPlayOpenStrategy.NextPrepareKind.ApplyWarmUnused)]
     public void PlanNextPrepare_ResolvedUnderTheOtherRoute_NeverAttachesTheOldUrl(
         bool warmReady, FirstPlayOpenStrategy.NextPrepareKind expected)
@@ -47,6 +47,21 @@ public class FirstPlayOpenStrategyTests
 
         // Assert
         Assert.Equal(expected, kind);
+    }
+
+    [Fact]
+    public void PlanNextPrepare_OtherRouteWithNoUrl_ResolvesFresh()
+    {
+        // Arrange
+        var next = Plain("https://cdn.example.com/a.m3u8");
+        next.ResolvedM3U8Url = null;
+        next.ResolvedUnderVpn = true;
+
+        // Act
+        var kind = FirstPlayOpenStrategy.PlanNextPrepare(next, Now, warmEntryReady: false, currentWantsVpn: false);
+
+        // Assert
+        Assert.Equal(FirstPlayOpenStrategy.NextPrepareKind.ClearAndResolveFresh, kind);
     }
 
     [Fact]

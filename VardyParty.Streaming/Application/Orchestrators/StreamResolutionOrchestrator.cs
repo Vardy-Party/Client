@@ -1309,6 +1309,13 @@ public class StreamResolutionOrchestrator(
             if (warmUrls is null || !warmUrls.IsWarmOrInFlight(nextStream))
                 prewarmer?.Kick();
         }
+        else if (nextPlan == FirstPlayOpenStrategy.NextPrepareKind.ResolveFreshOnAttach)
+        {
+            logger.LogInformation("[StreamResolution] Next onto {Channel} resolved under the other VPN route - player resolves on attach",
+                nextStream.Stream.Channel);
+            if (warmUrls is null || !warmUrls.IsWarmOrInFlight(nextStream))
+                prewarmer?.Kick();
+        }
         else if (string.IsNullOrEmpty(nextStream.ResolvedM3U8Url))
         {
             _status = "Switch requested - resolving stream URL...";

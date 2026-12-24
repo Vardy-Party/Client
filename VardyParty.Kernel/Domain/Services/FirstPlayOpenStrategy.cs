@@ -84,6 +84,8 @@ public static class FirstPlayOpenStrategy
         /// via TryTake-before-wait).
         /// </summary>
         ClearAndResolveFresh,
+        /// <summary>The row's URL is from the other VPN route: keep it, and let the player resolve on attach.</summary>
+        ResolveFreshOnAttach
     }
 
     /// <summary>
@@ -257,7 +259,16 @@ public static class FirstPlayOpenStrategy
         ArgumentNullException.ThrowIfNull(next);
 
         if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(next, currentWantsVpn))
-            return warmEntryReady ? NextPrepareKind.ApplyWarmUnused : NextPrepareKind.ClearAndResolveFresh;
+        {
+            if (warmEntryReady)
+                return NextPrepareKind.ApplyWarmUnused;
+
+            // The URL stays on the row: the player's route gate resolves it again on attach, and a
+            // blank URL would leave the player with nothing to switch to.
+            return string.IsNullOrWhiteSpace(next.ResolvedM3U8Url)
+                ? NextPrepareKind.ClearAndResolveFresh
+                : NextPrepareKind.ResolveFreshOnAttach;
+        }
 
         if (next.UnusedResolvedUrl && !string.IsNullOrWhiteSpace(next.ResolvedM3U8Url))
             return NextPrepareKind.AttachAsIs;
