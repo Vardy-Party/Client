@@ -783,7 +783,7 @@ public class LocalLanPlayService(
         _usedRemote = true;
         logger.LogInformation("[LocalLanPlay] No LAN service; resolving {Url} via paired compute host", streamUrl);
         var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, PairedHostAssumedCapabilities);
-        return remoteCompute.ResolveAsync(useMp, streamUrl, playerStreamName, cancellationToken);
+        return StampRouteAsync(remoteCompute.ResolveAsync(useMp, streamUrl, playerStreamName, cancellationToken), CurrentWantsVpn);
     }
 
     /// <summary>
@@ -1232,6 +1232,14 @@ public class LocalLanPlayService(
     /// only sent when it does not, so no connection means the default: on).
     /// </summary>
     private bool CurrentWantsVpn => connection?.WantsVpn != false;
+
+    private static async Task<M3U8Response?> StampRouteAsync(Task<M3U8Response?> resolving, bool askedUnderVpn)
+    {
+        var response = await resolving.ConfigureAwait(false);
+        if (response is not null)
+            response.ResolvedUnderVpn = askedUnderVpn;
+        return response;
+    }
 
     /// <summary>
     /// Records the instance id of the announcement the endpoint policy accepted (LocalService advertises

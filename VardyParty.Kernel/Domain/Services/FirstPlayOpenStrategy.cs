@@ -84,6 +84,8 @@ public static class FirstPlayOpenStrategy
         /// via TryTake-before-wait).
         /// </summary>
         ClearAndResolveFresh,
+        /// <summary>The row's URL is from the other VPN route: keep it, and let the player resolve on attach.</summary>
+        ResolveFreshOnAttach
     }
 
     /// <summary>
@@ -94,12 +96,15 @@ public static class FirstPlayOpenStrategy
         EnrichedStream recommended,
         IReadOnlyList<EnrichedStream> healthy,
         DateTimeOffset now,
-        Func<EnrichedStream, bool>? isWarmOrInFlight = null)
+        Func<EnrichedStream, bool>? isWarmOrInFlight = null,
+        bool? currentWantsVpn = null)
     {
         ArgumentNullException.ThrowIfNull(recommended);
         ArgumentNullException.ThrowIfNull(healthy);
 
-        if (!PlaybackRacePolicy.NeedsFreshPlay(recommended, now))
+        // A URL minted under the other VPN route is not reused: it can be bound to the old exit.
+        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(recommended, currentWantsVpn);
+        if (!otherRoute && !PlaybackRacePolicy.NeedsFreshPlay(recommended, now))
         {
             return new StartPlan(
                 StartKind.UseExisting,
@@ -115,7 +120,7 @@ public static class FirstPlayOpenStrategy
                 Reason: "recommended already warm or pre-resolving");
         }
 
-        if (CanPlayProbedLink(recommended, now))
+        if (!otherRoute && CanPlayProbedLink(recommended, now))
         {
             return new StartPlan(
                 StartKind.PlayProbedLink,
@@ -248,9 +253,22 @@ public static class FirstPlayOpenStrategy
     public static NextPrepareKind PlanNextPrepare(
         EnrichedStream next,
         DateTimeOffset now,
-        bool warmEntryReady)
+        bool warmEntryReady,
+        bool? currentWantsVpn = null)
     {
         ArgumentNullException.ThrowIfNull(next);
+
+        if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(next, currentWantsVpn))
+        {
+            if (warmEntryReady)
+                return NextPrepareKind.ApplyWarmUnused;
+
+            // The URL stays on the row: the player's route gate resolves it again on attach, and a
+            // blank URL would leave the player with nothing to switch to.
+            return string.IsNullOrWhiteSpace(next.ResolvedM3U8Url)
+                ? NextPrepareKind.ClearAndResolveFresh
+                : NextPrepareKind.ResolveFreshOnAttach;
+        }
 
         if (next.UnusedResolvedUrl && !string.IsNullOrWhiteSpace(next.ResolvedM3U8Url))
             return NextPrepareKind.AttachAsIs;
