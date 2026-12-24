@@ -1958,6 +1958,9 @@ public class LocalLanPlayService(
 
             if (!string.IsNullOrWhiteSpace(url) || attempt >= DiscoveryRetryDelays.Length)
             {
+                // Said once, then quiet until a service is found again (Client#215).
+                _mp.Service.DiscoveryMissing = string.IsNullOrWhiteSpace(url);
+
                 if (!string.IsNullOrWhiteSpace(url)
                     && localServiceTrust is { } known
                     && Uri.TryCreate(url, UriKind.Absolute, out var chosen))
@@ -1968,11 +1971,13 @@ public class LocalLanPlayService(
                 return url;
             }
 
-            logger.LogInformation("[LocalLanPlay] Discovery attempt {Attempt} found no local service; retrying in {Delay}s",
+            logger.Log(MissingServiceLogLevel, "[LocalLanPlay] Discovery attempt {Attempt} found no local service; retrying in {Delay}s",
                 attempt + 1, DiscoveryRetryDelays[attempt].TotalSeconds);
             await DelayAsync(DiscoveryRetryDelays[attempt], cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private LogLevel MissingServiceLogLevel => _mp.Service.DiscoveryMissing ? LogLevel.Debug : LogLevel.Information;
 
     private async Task<string?> LookupServiceBaseUrlOnceAsync(CancellationToken cancellationToken)
     {
@@ -2198,7 +2203,7 @@ public class LocalLanPlayService(
                 return loopbackUrl;
             }
 
-            logger.LogInformation("[LocalLanPlay] UDP discovery timed out after {Timeout}ms across ports {Ports}. " +
+            logger.Log(MissingServiceLogLevel, "[LocalLanPlay] UDP discovery timed out after {Timeout}ms across ports {Ports}. " +
                 "Ensure VardyParty.LocalService is running on a machine on your local network.",
                 DiscoveryTimeout.TotalMilliseconds, string.Join(",", probePorts));
             return null;
