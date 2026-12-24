@@ -20,6 +20,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Moq;
 using VardyParty.Hosting;
+using LocalServiceNoAnswer = VardyParty.Kernel.LocalServiceNoAnswer;
 using VardyParty.Ports;
 using VardyParty.TestSupport;
 
@@ -766,7 +767,7 @@ public sealed class VpnCoordinatorTests
         var expected = nothingAnswered;
 
         // Act
-        var transport = VpnLocalServiceReachability.IsTransportFailure(failure);
+        var transport = LocalServiceNoAnswer.IsNoAnswer(failure);
 
         // Assert
         Assert.Equal(expected, transport);
