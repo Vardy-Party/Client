@@ -749,7 +749,10 @@ internal sealed class VpnCarrierLifecycle
         return (binding, storedSnapshot, enabled);
     }
 
-    /// <summary>A failed attach leaves no exit listener or carrier behind (Client#215).</summary>
+    /// <summary>
+    /// A failed attach leaves no exit listener or carrier behind (Client#215). Not called for the re-attach after
+    /// a tunnel restart, which keeps them while this device still counts as attached.
+    /// </summary>
     private async Task StopHalfAttachedExitAsync()
     {
         await _c._exit.StopAsync().ConfigureAwait(false);
