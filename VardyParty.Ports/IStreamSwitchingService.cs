@@ -168,7 +168,7 @@ public interface IStreamSwitchingService
     /// <see cref="PlaybackUrlReusePolicy.PlanSwitch"/> so a URL minted under the other route is
     /// not reused (it can be bound to the exit IP).
     /// </summary>
-    bool? CurrentWantsVpn => null;
+    bool? CurrentWantsVpn { get; }
 
     // Next, Previous, auto-advance and GetUpcoming walk channel numbers in order
     // (docs/PROBE_SCHEDULING_RULES.md rule 11). Tiers do not change that order.

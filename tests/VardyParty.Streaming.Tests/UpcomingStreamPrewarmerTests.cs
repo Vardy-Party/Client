@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using VardyParty.Kernel;
 using VardyParty.Playback;
+using VardyParty.Ports;
 using VardyParty.Streaming;
 using Xunit;
 using static VardyParty.Streaming.Tests.WarmPlaybackUrlCacheTests;
@@ -56,6 +57,26 @@ public class UpcomingStreamPrewarmerTests
         Assert.Equal(new[] { next.Stream.Url }, _resolved);
         Assert.Equal(UzhiUrl, _cache.Peek(next)!.Response.Url);
         Assert.Null(_cache.Peek(current));
+    }
+
+    [Fact]
+    public async Task TickAsync_AnAnswerFromTheOtherVpnRoute_IsDropped()
+    {
+        // Arrange - the VPN is off; the answer was asked for while it was on.
+        var pool = new StreamSwitchingService(connection: new LocalServiceConnection { WantsVpn = false });
+        pool.Initialize("northgate-league", "Oak Lane", "Northgate");
+        var next = SoakRow("next");
+        pool.AddHealthyStream(SoakRow("current"));
+        pool.AddHealthyStream(next);
+        _api.Setup(a => a.GetM3U8UrlAsync(next.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new M3U8Response { Url = UzhiUrl, ResolvedUnderVpn = true });
+        var sut = new UpcomingStreamPrewarmer(_api.Object, pool, _cache, NullLogger<UpcomingStreamPrewarmer>.Instance, _time);
+
+        // Act
+        await sut.TickAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Null(_cache.Peek(next));
     }
 
     [Fact]

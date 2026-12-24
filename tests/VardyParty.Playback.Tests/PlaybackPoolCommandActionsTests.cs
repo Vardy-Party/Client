@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using AutoFixture;
 using VardyParty.Kernel;
 using VardyParty.Playback;
+using VardyParty.Ports;
 using Xunit;
 using VardyParty.TestSupport;
 
@@ -335,6 +336,61 @@ public class PlaybackPoolCommandActionsTests
         Assert.True(applies[0].CloseSession || applies[0].RemoveCurrentFromPool);
     }
 
+    [Fact]
+    public async Task NextAfterAVpnFlip_OntoARowThatIsNotOneShot_PreparesAndStillSwitches()
+    {
+        // Arrange - an API-path row (no headers) resolved with the VPN on; the VPN is now off.
+        var row = CreateOakLane("http://oak-lane-old-route.m3u8");
+        row.RequestHeaders = null;
+        row.Referer = null;
+        row.ResolvedUnderVpn = true;
+        var (pool, actions, attaches, _, _, _) = CreateSut(
+            row, freshUrl: "http://oak-lane-fresh.m3u8", wantsVpn: false);
+
+        // Act - what the orchestrator does to the row on Next, then what the player does.
+        var plan = FirstPlayOpenStrategy.PlanNextPrepare(row, DateTimeOffset.UtcNow, warmEntryReady: false, pool.CurrentWantsVpn);
+        if (plan == FirstPlayOpenStrategy.NextPrepareKind.ClearAndResolveFresh)
+            row.ResolvedM3U8Url = null;
+        var switched = await actions.SwitchToCurrentAsync(force: false, showStatus: null, revert => revert());
+
+        // Assert
+        Assert.True(switched);
+        Assert.Equal(new[] { "http://oak-lane-fresh.m3u8" }, attaches);
+    }
+
+    [Theory]
+    [InlineData(true, "http://oak-lane-fresh.m3u8")]
+    [InlineData(false, null)]
+    public async Task AttachCurrentFromPoolAsync_UrlFromTheOtherRoute_IsNeverAttached(bool resolveSucceeds, string? expected)
+    {
+        // Arrange - resolved with the VPN on; the VPN is now off.
+        var row = CreateOakLane("http://oak-lane-old-route.m3u8");
+        row.ResolvedUnderVpn = true;
+        var (_, actions, attaches, _, _, _) = CreateSut(
+            row, freshUrl: resolveSucceeds ? "http://oak-lane-fresh.m3u8" : null, wantsVpn: false);
+
+        // Act
+        await actions.AttachCurrentFromPoolAsync();
+
+        // Assert
+        Assert.Equal(expected is null ? [] : new[] { expected }, attaches);
+    }
+
+    [Fact]
+    public async Task AttachCurrentFromPoolAsync_UrlFromTheOtherRoute_AndNoResolver_IsNotAttached()
+    {
+        // Arrange
+        var row = CreateOakLane("http://oak-lane-old-route.m3u8");
+        row.ResolvedUnderVpn = true;
+        var (_, actions, attaches, _, _, _) = CreateSut(row, omitResolver: true, wantsVpn: false);
+
+        // Act
+        await actions.AttachCurrentFromPoolAsync();
+
+        // Assert
+        Assert.Empty(attaches);
+    }
+
     private EnrichedStream CreateOakLane(string? resolvedUrl)
         => _fixture.Build<EnrichedStream>()
             .With(stream => stream.Stream, _fixture.Build<Stream>()
@@ -366,9 +422,12 @@ public class PlaybackPoolCommandActionsTests
             string? freshUrl = null,
             PlaybackSessionController? session = null,
             Exception? resolveException = null,
-            bool omitResolver = false)
+            bool omitResolver = false,
+            bool? wantsVpn = null)
     {
-        var pool = new StreamSwitchingService();
+        var pool = wantsVpn is { } wants
+            ? new StreamSwitchingService(connection: new LocalServiceConnection { WantsVpn = wants })
+            : new StreamSwitchingService();
         pool.Initialize("northgate-league", "Oak Lane", "Northgate");
         pool.AddHealthyStream(current);
         if (extra != null)
