@@ -51,6 +51,25 @@ public sealed class VpnWindowCloseTests
     }
 
     [Fact]
+    public async Task ClosingTheWindow_StopsPlaybackWhileTheClaimIsStillHeld()
+    {
+        // Arrange - wired as the Linux head is (Client#300): sound must not last through the release.
+        var (sut, service, _) = await NewCoordinator();
+        await sut.SetEnabledAsync(true);
+        var window = new Window();
+        var claimedWhenStopped = false;
+        window.StopPlaybackOnClose(() => claimedWhenStopped = service.Claimed);
+        window.ReleaseVpnOnClose(sut);
+
+        // Act
+        ((IWindow)window).Destroying();
+
+        // Assert
+        Assert.True(claimedWhenStopped, sut.Status);
+        Assert.False(service.Claimed);
+    }
+
+    [Fact]
     public async Task ClosingAWindowThatIsNotTheExit_SendsNoRelease()
     {
         // Arrange
