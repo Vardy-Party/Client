@@ -13,15 +13,16 @@ namespace VardyParty.Linux.Services;
 
 /// <summary>
 /// The dialog's profile box (Client#301, #320). A profile holds a PrivateKey, so the box draws the keys as dots,
-/// whether they were typed, pasted or read from a file, and will not copy or cut anything out. The rest of the
-/// profile is shown as written. The line under it says which profile is loaded. Avalonia only, so it is tested
-/// headless.
+/// whether they were typed, pasted or read from a file, will not copy or cut anything out, and keeps them from
+/// screen readers and input methods (Client#323).
+/// The rest of the profile is shown as written. The line under it says which profile is loaded. Avalonia only, so it
+/// is tested headless.
 /// </summary>
 public static class LinuxVpnProfileBox
 {
     public static TextBox Create(TextBlock note, IVpnProfileValidator? validator)
     {
-        var box = new TextBox
+        var box = new LinuxVpnProfileTextBox
         {
             AcceptsReturn = true,
             IsUndoEnabled = false,
