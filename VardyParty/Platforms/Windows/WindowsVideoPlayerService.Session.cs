@@ -92,6 +92,7 @@ namespace VardyParty.Platforms.Windows
             private WinButton alwaysOnTopButton = null!;
             private WinButton reportStreamButton = null!;
             private Microsoft.UI.Xaml.Controls.TextBlock reportStatusText = null!;
+            private Microsoft.UI.Xaml.Controls.StackPanel reportReasonsPanel = null!;
             private Microsoft.UI.Xaml.Controls.Border dismissSurface = null!;
             private Microsoft.UI.Xaml.Controls.Grid infoPanel = null!;
             private Microsoft.UI.Xaml.Controls.TextBlock infoGameTitleText = null!;
@@ -376,6 +377,25 @@ namespace VardyParty.Platforms.Windows
                     menuPanel.Children.Add(sameLeagueTickerButton);
                     menuPanel.Children.Add(alwaysOnTopButton);
                     menuPanel.Children.Add(reportStreamButton);
+                    reportReasonsPanel = new Microsoft.UI.Xaml.Controls.StackPanel
+                    {
+                        Margin = new WinThickness(16, 0, 0, 0),
+                        Visibility = Microsoft.UI.Xaml.Visibility.Collapsed
+                    };
+                    foreach (var reason in StreamReportReason.All)
+                    {
+                        var reasonButton = MakeMenuItem(reason);
+                        reasonButton.Click += async (_, __) =>
+                        {
+                            await chrome.ReportBadStreamAsync(reason);
+                            try { await Task.Delay(PlaybackChromePresenter.ReportStatusLinger); } catch { }
+                            chrome.ClearReportStatus();
+                            chrome.HideMenu();
+                        };
+                        reportReasonsPanel.Children.Add(reasonButton);
+                    }
+
+                    menuPanel.Children.Add(reportReasonsPanel);
                     menuPanel.Children.Add(reportStatusText);
 
                     scoresTickerBorder = new Microsoft.UI.Xaml.Controls.Border
@@ -630,13 +650,7 @@ namespace VardyParty.Platforms.Windows
                         chrome.HideMenu();
                     };
 
-                    reportStreamButton.Click += async (_, __) =>
-                    {
-                        await chrome.ReportBadStreamAsync();
-                        try { await Task.Delay(PlaybackChromePresenter.ReportStatusLinger); } catch { }
-                        chrome.ClearReportStatus();
-                        chrome.HideMenu();
-                    };
+                    reportStreamButton.Click += (_, __) => chrome.ToggleReportReasons();
 
                     infoPanel.PointerPressed += (_, e) =>
                     {

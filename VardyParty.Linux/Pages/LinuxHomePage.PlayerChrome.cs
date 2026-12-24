@@ -296,6 +296,8 @@ public partial class LinuxHomePage
         PlayerMenuButton.InputTransparent = !(chromeRevealed || menuVisible);
         PlayerMenuButton.IsEnabled = chromeRevealed || menuVisible;
         PlayerMenuPanel.IsVisible = menuVisible;
+        BuildReportReasons();
+        ReportReasonsPanel.IsVisible = chrome?.IsReportReasonListVisible == true;
         ReportStreamStatusLabel.Text = chrome?.ReportStatusText ?? string.Empty;
         ReportStreamStatusLabel.IsVisible = reportVisible;
 
@@ -612,12 +614,38 @@ public partial class LinuxHomePage
         TogglePlaybackFullscreen();
     }
 
-    private async void OnReportStreamClicked(object? sender, EventArgs e)
+    private void OnReportStreamClicked(object? sender, EventArgs e)
+    {
+        _playbackChrome?.ToggleReportReasons();
+        ApplyPlayerChromeVisuals();
+    }
+
+    private void BuildReportReasons()
+    {
+        if (ReportReasonsPanel.Children.Count > 0)
+            return;
+
+        foreach (var reason in StreamReportReason.All)
+        {
+            var button = new Button
+            {
+                Text = reason,
+                BackgroundColor = ReportStreamMenuButton.BackgroundColor,
+                TextColor = ReportStreamMenuButton.TextColor,
+                CornerRadius = ReportStreamMenuButton.CornerRadius,
+                Padding = ReportStreamMenuButton.Padding
+            };
+            button.Clicked += async (_, _) => await ReportStreamAsync(reason);
+            ReportReasonsPanel.Children.Add(button);
+        }
+    }
+
+    private async Task ReportStreamAsync(string reason)
     {
         if (_playbackChrome is null)
             return;
 
-        await _playbackChrome.ReportBadStreamAsync();
+        await _playbackChrome.ReportBadStreamAsync(reason);
         ApplyPlayerChromeVisuals();
         _reportStatusTimer ??= CreateReportStatusTimer();
         _reportStatusTimer.Stop();

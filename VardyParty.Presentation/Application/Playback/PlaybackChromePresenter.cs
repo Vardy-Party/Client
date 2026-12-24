@@ -290,6 +290,7 @@ public sealed class PlaybackChromePresenter
     public void ToggleMenu()
     {
         IsMenuVisible = !IsMenuVisible;
+        IsReportReasonListVisible = false;
         RaiseStateChanged();
     }
 
@@ -297,6 +298,7 @@ public sealed class PlaybackChromePresenter
     {
         if (!IsMenuVisible) return;
         IsMenuVisible = false;
+        IsReportReasonListVisible = false;
         RaiseStateChanged();
     }
 
@@ -345,7 +347,18 @@ public sealed class PlaybackChromePresenter
         RaiseStateChanged();
     }
 
-    public async Task ReportBadStreamAsync(CancellationToken ct = default)
+    /// <summary>True while the menu is asking why the stream is being reported.</summary>
+    public bool IsReportReasonListVisible { get; private set; }
+
+    /// <summary>"Report stream": show or hide the reasons. Nothing is sent until one is picked.</summary>
+    public void ToggleReportReasons()
+    {
+        IsReportReasonListVisible = IsMenuVisible && !IsReportReasonListVisible;
+        RaiseStateChanged();
+    }
+
+    /// <param name="reason">One of <see cref="StreamReportReason.All"/>.</param>
+    public async Task ReportBadStreamAsync(string reason, CancellationToken ct = default)
     {
         HideMenu();
         if (_reportBadStream is null)
@@ -362,7 +375,7 @@ public sealed class PlaybackChromePresenter
 
         try
         {
-            await _reportBadStream("User reported bad stream", ct).ConfigureAwait(false);
+            await _reportBadStream(reason, ct).ConfigureAwait(false);
             ReportState = PlaybackReportUiState.Succeeded;
             ReportStatusText = "Stream reported";
         }
@@ -408,10 +421,17 @@ public sealed class PlaybackChromePresenter
 
     /// <summary>
     /// Dismiss top chrome layer. Returns false when the host should Exit.
-    /// Order: menu → video info → scores.
+    /// Order: report reasons → menu → video info → scores.
     /// </summary>
     public bool TryDismissLayer()
     {
+        if (IsReportReasonListVisible)
+        {
+            IsReportReasonListVisible = false;
+            RaiseStateChanged();
+            return true;
+        }
+
         if (IsMenuVisible)
         {
             HideMenu();
@@ -437,6 +457,7 @@ public sealed class PlaybackChromePresenter
     public void Exit()
     {
         IsMenuVisible = false;
+        IsReportReasonListVisible = false;
         IsVideoInfoVisible = false;
         IsScoresVisible = false;
         ContentState = PlaybackChromeContentState.Playing;
