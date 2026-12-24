@@ -17,6 +17,7 @@ internal sealed class MilestoneClock : TimeProvider
 {
     private readonly object _gate = new();
     private readonly List<ClockTimer> _timers = new();
+    private readonly List<(DateTimeOffset Due, TaskCompletionSource Waiter)> _waiters = new();
     private DateTimeOffset _now;
     private long _seq;
 
@@ -59,6 +60,33 @@ internal sealed class MilestoneClock : TimeProvider
         }
     }
 
+    /// <summary>
+    /// Completes once <see cref="NextDue"/> is <paramref name="due"/>: how a test waits for code on another
+    /// thread to re-arm its timer. Counting <c>Task.Yield</c> calls does not guarantee that it has run.
+    /// </summary>
+    public Task WaitForNextDueAsync(DateTimeOffset due)
+    {
+        lock (_gate)
+        {
+            if (NextDue == due)
+                return Task.CompletedTask;
+            var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiters.Add((due, waiter));
+            return waiter.Task;
+        }
+    }
+
+    private void SignalWaiters()
+    {
+        lock (_gate)
+        {
+            var next = NextDue;
+            foreach (var (_, waiter) in _waiters.Where(w => w.Due == next))
+                waiter.TrySetResult();
+            _waiters.RemoveAll(w => w.Due == next);
+        }
+    }
+
     /// <summary>Moves the clock forward without firing timers that are not yet due.</summary>
     public void Advance(TimeSpan by)
     {
@@ -82,6 +110,7 @@ internal sealed class MilestoneClock : TimeProvider
             due = _timers.Where(t => t.Due <= _now).OrderBy(t => t.Due).ThenBy(t => t.Seq).ToList();
             foreach (var t in due)
                 _timers.Remove(t);
+            SignalWaiters();
         }
 
         foreach (var t in due)
@@ -97,13 +126,17 @@ internal sealed class MilestoneClock : TimeProvider
             timer.Due = due;
             timer.Seq = ++_seq;
             _timers.Add(timer);
+            SignalWaiters();
         }
     }
 
     private void Unschedule(ClockTimer timer)
     {
         lock (_gate)
+        {
             _timers.Remove(timer);
+            SignalWaiters();
+        }
     }
 
     private sealed class ClockTimer(MilestoneClock clock, TimerCallback callback, object? state) : ITimer
