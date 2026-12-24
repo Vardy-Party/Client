@@ -34,6 +34,25 @@ public class LinuxVpnProfileRedactionTests
     }
 
     [Theory]
+    [InlineData("# {0} is my private key")]
+    [InlineData("# old {0} (PrivateKey)")]
+    [InlineData("{0} # privatekey")]
+    [InlineData("{0} PrivateKey")]
+    [InlineData("{0} preshared key")]
+    public void AKeyWrittenBeforeTheWords_IsDots(string template)
+    {
+        // Arrange
+        var line = string.Format(template, Key);
+
+        // Act
+        var drawn = LinuxVpnProfileRedaction.Redact(line);
+
+        // Assert
+        Assert.DoesNotContain(Key[..8], drawn);
+        Assert.Equal(line.Length, drawn.Length);
+    }
+
+    [Theory]
     [InlineData("PrivateKey = a", "PrivateKey = •")]
     [InlineData("PresharedKey = abc", "PresharedKey = •••")]
     [InlineData("PrivateKey abc", "PrivateKey •••")]

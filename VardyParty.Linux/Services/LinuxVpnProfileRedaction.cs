@@ -57,10 +57,13 @@ public static partial class LinuxVpnProfileRedaction
             }
 
             Hide(drawn, offset, line, value, line.Length);
-        }
 
-        if (name.Success)
-        {
+            // A whole key can also be written before its name.
+            foreach (Match run in KeyLikeRun().Matches(line[..name.Index]))
+            {
+                Hide(drawn, offset, line, run.Index, run.Index + run.Length);
+            }
+
             return;
         }
 
