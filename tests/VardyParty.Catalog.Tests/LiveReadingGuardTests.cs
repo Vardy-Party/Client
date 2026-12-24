@@ -11,7 +11,7 @@ namespace VardyParty.Catalog.Tests;
 /// <summary>Client#296: what a later BBC poll is allowed to change on a live match.</summary>
 public class LiveReadingGuardTests
 {
-    private static readonly DateTime Now = new(2030, 3, 2, 15, 30, 0, DateTimeKind.Utc);
+    private static readonly DateTime MatchDay = new(2030, 3, 2, 15, 30, 0, DateTimeKind.Utc);
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly LiveReadingGuard _sut = new();
@@ -21,7 +21,7 @@ public class LiveReadingGuardTests
         {
             Home = home,
             Away = "South Wanderers",
-            KickoffUtc = Now.Date.AddHours(15),
+            KickoffUtc = MatchDay.Date.AddHours(15),
             Status = "",
             IsFinished = false,
             IsInProgress = true,
@@ -47,8 +47,7 @@ public class LiveReadingGuardTests
     private BbcFixture Shootout(int? home = null, int? away = null) =>
         Live(null, away: 1) with { Status = "Penalties", PenaltyHomeScore = home, PenaltyAwayScore = away };
 
-    private BbcFixture Poll(BbcFixture reading, int minutesLater = 0) =>
-        _sut.Apply([reading], Now.AddMinutes(minutesLater)).Single();
+    private BbcFixture Poll(BbcFixture reading) => _sut.Apply([reading]).Single();
 
     [Fact]
     public void AnOlderCopyOfThePage_ChangesNeitherTheMinuteNorTheScore()
@@ -57,7 +56,7 @@ public class LiveReadingGuardTests
         var shown = Poll(Live(28, away: 1));
 
         // Act
-        var result = Poll(Live(25), minutesLater: 1);
+        var result = Poll(Live(25));
 
         // Assert
         Assert.Same(shown, result);
@@ -75,7 +74,7 @@ public class LiveReadingGuardTests
         Poll(Live(first));
 
         // Act
-        var result = Poll(Live(second), minutesLater: 1);
+        var result = Poll(Live(second));
 
         // Assert
         Assert.Equal(expected, result.Minute);
@@ -90,7 +89,7 @@ public class LiveReadingGuardTests
         Poll(Live(28, away: 1));
 
         // Act
-        var result = Poll(Live(minute), minutesLater: 1);
+        var result = Poll(Live(minute));
 
         // Assert
         Assert.Equal(0, result.AwayScore);
@@ -103,8 +102,8 @@ public class LiveReadingGuardTests
         Poll(Live(4503));
 
         // Act
-        var interval = Poll(HalfTime(), minutesLater: 1);
-        var restart = Poll(Live(46), minutesLater: 16);
+        var interval = Poll(HalfTime());
+        var restart = Poll(Live(46));
 
         // Assert
         Assert.True(interval.IsHalfTime);
@@ -120,7 +119,7 @@ public class LiveReadingGuardTests
         Poll(Live(minute));
 
         // Act
-        var result = Poll(HalfTime(), minutesLater: 1);
+        var result = Poll(HalfTime());
 
         // Assert
         Assert.False(result.IsHalfTime);
@@ -134,7 +133,7 @@ public class LiveReadingGuardTests
         Poll(HalfTime());
 
         // Act
-        var result = Poll(Live(44), minutesLater: 1);
+        var result = Poll(Live(44));
 
         // Assert
         Assert.True(result.IsHalfTime);
@@ -147,7 +146,7 @@ public class LiveReadingGuardTests
         Poll(Live(105));
 
         // Act
-        var result = Poll(HalfTime(), minutesLater: 1);
+        var result = Poll(HalfTime());
 
         // Assert
         Assert.True(result.IsHalfTime);
@@ -160,8 +159,8 @@ public class LiveReadingGuardTests
         Poll(Live(88));
 
         // Act
-        var finished = Poll(FullTime(), minutesLater: 2);
-        var after = Poll(Live(88), minutesLater: 3);
+        var finished = Poll(FullTime());
+        var after = Poll(Live(88));
 
         // Assert
         Assert.True(finished.IsFinished);
@@ -175,7 +174,7 @@ public class LiveReadingGuardTests
         Poll(Live(12, away: 1));
 
         // Act
-        var result = Poll(NotStarted(), minutesLater: 1);
+        var result = Poll(NotStarted());
 
         // Assert
         Assert.Equal(12, result.Minute);
@@ -189,7 +188,7 @@ public class LiveReadingGuardTests
         Poll(Live(30));
 
         // Act
-        var result = Poll(NotStarted() with { Status = "Postponed" }, minutesLater: 1);
+        var result = Poll(NotStarted() with { Status = "Postponed" });
 
         // Assert
         Assert.Equal("Postponed", result.Status);
@@ -204,7 +203,7 @@ public class LiveReadingGuardTests
         Poll(Live(120, away: 1));
 
         // Act
-        var result = Poll(Live(null, away: 1) with { Status = status }, minutesLater: 1);
+        var result = Poll(Live(null, away: 1) with { Status = status });
 
         // Assert
         Assert.Equal(status, result.Status);
@@ -218,10 +217,10 @@ public class LiveReadingGuardTests
     {
         // Arrange
         Poll(Live(105));
-        Poll(Live(null) with { Status = status }, minutesLater: 1);
+        Poll(Live(null) with { Status = status });
 
         // Act
-        var result = Poll(Live(88), minutesLater: 2);
+        var result = Poll(Live(88));
 
         // Assert
         Assert.Equal(status, result.Status);
@@ -234,7 +233,7 @@ public class LiveReadingGuardTests
         Poll(Shootout(3, 2));
 
         // Act
-        var result = Poll(Shootout(2, 2), minutesLater: 1);
+        var result = Poll(Shootout(2, 2));
 
         // Assert
         Assert.Equal(3, result.PenaltyHomeScore);
@@ -245,10 +244,10 @@ public class LiveReadingGuardTests
     {
         // Arrange
         Poll(Live(105));
-        Poll(HalfTime(), minutesLater: 1);
+        Poll(HalfTime());
 
         // Act
-        var result = Poll(Live(70), minutesLater: 2);
+        var result = Poll(Live(70));
 
         // Assert
         Assert.True(result.IsHalfTime);
@@ -261,7 +260,7 @@ public class LiveReadingGuardTests
         Poll(Live(95));
 
         // Act
-        var result = Poll(HalfTime(), minutesLater: 1);
+        var result = Poll(HalfTime());
 
         // Assert
         Assert.Equal(95, result.Minute);
@@ -274,7 +273,7 @@ public class LiveReadingGuardTests
         Poll(Live(60));
 
         // Act
-        var result = Poll(Live(20) with { KickoffUtc = DateTime.MinValue }, minutesLater: 1);
+        var result = Poll(Live(20) with { KickoffUtc = DateTime.MinValue });
 
         // Assert
         Assert.Equal(60, result.Minute);
@@ -287,41 +286,38 @@ public class LiveReadingGuardTests
         Poll(Live(90));
 
         // Act
-        var result = Poll(Live(3) with { KickoffUtc = Now.Date.AddDays(1) }, minutesLater: 1);
+        var result = Poll(Live(3) with { KickoffUtc = MatchDay.Date.AddDays(1) });
 
         // Assert
         Assert.Equal(3, result.Minute);
     }
 
     [Fact]
-    public void ASourceThatGoesOnReportingTheEarlierMinute_IsBelievedAfterTheHoldLimit()
+    public void ASourceThatGoesOnReportingAnEarlierMinute_IsIgnoredForTheRestOfTheMatch()
     {
         // Arrange
-        Poll(Live(90));
-        Poll(Live(25), minutesLater: 1);
+        var shown = Poll(Live(60, away: 1));
 
         // Act
-        var held = Poll(Live(33), minutesLater: 9);
-        var believed = Poll(Live(35), minutesLater: 11);
+        var results = Enumerable.Range(25, 30).Select(minute => Poll(Live(minute))).ToList();
 
         // Assert
-        Assert.Equal(90, held.Minute);
-        Assert.Equal(35, believed.Minute);
+        Assert.All(results, result => Assert.Same(shown, result));
     }
 
     [Fact]
-    public void OneOlderCopyAfterALongGapWithNoPolls_IsNotBelieved()
+    public void AfterAHeldReading_TheNextLaterOneIsShown()
     {
         // Arrange
         Poll(Live(60));
+        Poll(Live(25));
 
         // Act
-        var result = Poll(Live(25), minutesLater: 30);
+        var result = Poll(Live(61));
 
         // Assert
-        Assert.Equal(60, result.Minute);
+        Assert.Equal(61, result.Minute);
     }
-
     [Fact]
     public void EachMatchIsHeldOnItsOwn()
     {
@@ -330,7 +326,7 @@ public class LiveReadingGuardTests
         Poll(Live(70));
 
         // Act
-        var result = Poll(Live(5, home: other), minutesLater: 1);
+        var result = Poll(Live(5, home: other));
 
         // Assert
         Assert.Equal(5, result.Minute);

@@ -1123,7 +1123,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public async Task Refresh_WhenTheTunnelTokenIsMissing_AndNeverAdopted_StaysDirect()
+    public async Task Refresh_WhenTheTunnelTokenIsMissing_AndOnIsSaved_StaysBlocked()
     {
         // Arrange
         var directory = _fixture.GetMock<IVpnDirectory>();
@@ -1145,8 +1145,8 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.RefreshAsync();
 
-        // Assert — a device that never routed through the exit is not blocked.
-        Assert.False(transport.IsActive);
+        // Assert — the saved On is blocked, though this device never routed through the exit (Client#309).
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
         Assert.False(sut.Enabled);
         Assert.Equal("VPN exit is not available.", sut.Status);
         carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -1954,10 +1954,11 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.SetEnabledAsync(true);
 
-        // Assert — Changed is raised even though Enabled stayed false, so the
-        // two-way-bound switch resets.
+        // Assert — Changed is raised even though Enabled stayed false. The switch
+        // stays on and traffic is blocked (Client#309).
         Assert.False(sut.Enabled);
-        Assert.False(transport.IsActive);
+        Assert.True(sut.WantsVpn);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
         Assert.Equal("No WireGuard profile available from the local-service.", sut.Status);
         Assert.True(changed > 0);
     }
@@ -2036,7 +2037,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(sut.Enabled);
-        Assert.False(transport.IsActive);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
         Assert.Equal("local-service was not found.", sut.Status);
     }
 
@@ -5887,8 +5888,8 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.False(sut.Enabled);
-        Assert.False(transport.IsActive);
-        // Saved On with no usable exit: not Off. Play calls are refused while this holds.
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+        // Saved On with no usable exit: not Off. Traffic is blocked while this holds.
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         Assert.Equal("VPN exit is not available.", sut.Status);
         carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
