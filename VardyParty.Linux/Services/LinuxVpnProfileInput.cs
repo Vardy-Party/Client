@@ -18,7 +18,7 @@ namespace VardyParty.Linux.Services;
 /// <summary>
 /// Linux has no MAUI file picker, so Choose WireGuard profile opens a dialog that takes the
 /// profile either from a file (Avalonia storage provider, when the desktop offers one) or
-/// pasted as text. The text sits only in the dialog's box, which never draws it: it is not bound, not logged and
+/// pasted as text. The text sits only in the dialog's box, which never draws the keys in it: it is not bound, not logged and
 /// has no undo history, and the box is emptied when the dialog closes (best effort: .NET
 /// strings are immutable, so copies can linger until collected). An invalid paste is
 /// explained inside the dialog and kept, so it is not lost.
