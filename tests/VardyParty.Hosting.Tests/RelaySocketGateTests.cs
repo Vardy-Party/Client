@@ -8,6 +8,10 @@ namespace VardyParty.Hosting.Tests;
 
 public class RelaySocketGateTests
 {
+    // A guard against a hang, not a speed limit: the continuation waits for a pool thread, which a
+    // loaded runner can take seconds to give.
+    private static readonly TimeSpan HangGuard = TimeSpan.FromSeconds(10);
+
     [Fact]
     public async Task Dispose_LetsTheNextCallerOpenASocket()
     {
@@ -20,7 +24,7 @@ public class RelaySocketGateTests
         await first.DisposeAsync();
 
         // Assert
-        var second = await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = await waiting.WaitAsync(HangGuard);
         await second.DisposeAsync();
     }
 
@@ -39,7 +43,7 @@ public class RelaySocketGateTests
         // Assert
         Assert.False(waiting.IsCompleted);
         harvestClosed.SetResult();
-        var second = await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = await waiting.WaitAsync(HangGuard);
         await second.DisposeAsync();
     }
 
@@ -55,7 +59,7 @@ public class RelaySocketGateTests
         first.HandOff(dropped);
 
         // Assert
-        var second = await gate.AcquireAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        var second = await gate.AcquireAsync(CancellationToken.None).WaitAsync(HangGuard);
         await second.DisposeAsync();
     }
 
@@ -76,11 +80,11 @@ public class RelaySocketGateTests
         await disposing;
         Assert.False(waiting.IsCompleted);
         harvestClosed.SetResult();
-        var second = await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = await waiting.WaitAsync(HangGuard);
         var third = gate.AcquireAsync(CancellationToken.None);
         Assert.False(third.IsCompleted);
         await second.DisposeAsync();
-        var released = await third.WaitAsync(TimeSpan.FromSeconds(2));
+        var released = await third.WaitAsync(HangGuard);
         await released.DisposeAsync();
     }
 }

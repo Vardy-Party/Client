@@ -280,7 +280,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
         using var invokerLifetime = new InvokerLifetime(() => callbackFreeInvoker);
         ConfigureSocket(socket, request);
         using var send = new VpnSocketSendGate();
-        var links = new ConcurrentDictionary<int, Stream>();
+        var links = new ConcurrentDictionary<int, VpnRelayLink>();
         var pendingOpens = new ConcurrentDictionary<int, CancellationTokenSource>();
         var tasks = new ConcurrentDictionary<int, Task>();
         var nextTaskId = 0;
@@ -346,17 +346,12 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
                         cancellationToken);
                 }
                 else if (VpnRelayFrames.TryDecodeData(bytes, out var streamId, out var payload)
-                         && links.TryGetValue(streamId, out var stream))
+                         && links.TryGetValue(streamId, out var link)
+                         && !link.TryQueue(payload))
                 {
-                    try
-                    {
-                        await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-                    {
-                        CloseLink(streamId, links, pendingOpens);
-                        TrySendCloseInBackground(socket, send, streamId);
-                    }
+                    logger?.LogWarning("[VpnCarrier] relay {Id} dropped: the exit is not taking its data", streamId);
+                    CloseLink(streamId, links, pendingOpens);
+                    TrySendCloseInBackground(socket, send, streamId);
                 }
             }
         }
@@ -383,9 +378,9 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
                 }
             }
 
-            foreach (var stream in links.Values)
+            foreach (var link in links.Values)
             {
-                stream.Dispose();
+                link.Dispose();
             }
 
             try
@@ -403,7 +398,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
         ClientWebSocket socket,
         VpnSocketSendGate send,
         VpnCarrierRequest request,
-        ConcurrentDictionary<int, Stream> links,
+        ConcurrentDictionary<int, VpnRelayLink> links,
         ConcurrentDictionary<int, CancellationTokenSource> pendingOpens,
         ConcurrentDictionary<int, Task> tasks,
         Func<int> allocateTaskId,
@@ -429,7 +424,8 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
         var name = kind.GetString();
         if (name == "close")
         {
-            CloseLink(id, links, pendingOpens);
+            // Data sent before the close is still written.
+            CloseLink(id, links, pendingOpens, finishWrites: true);
             return;
         }
 
@@ -463,7 +459,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
         ClientWebSocket socket,
         VpnSocketSendGate send,
         VpnCarrierRequest request,
-        ConcurrentDictionary<int, Stream> links,
+        ConcurrentDictionary<int, VpnRelayLink> links,
         ConcurrentDictionary<int, CancellationTokenSource> pendingOpens,
         int id,
         string? host,
@@ -585,7 +581,11 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
             return;
         }
 
-        links[id] = stream;
+        links[id] = new VpnRelayLink(stream, () =>
+        {
+            CloseLink(id, links, pendingOpens);
+            TrySendCloseInBackground(socket, send, id);
+        });
         RelayStats.Record(host, opened: true);
         RelayGuard.RecordSuccess(host);
         LogCountsIfDue();
@@ -606,8 +606,9 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
 
     private static void CloseLink(
         int id,
-        ConcurrentDictionary<int, Stream> links,
-        ConcurrentDictionary<int, CancellationTokenSource> pendingOpens)
+        ConcurrentDictionary<int, VpnRelayLink> links,
+        ConcurrentDictionary<int, CancellationTokenSource> pendingOpens,
+        bool finishWrites = false)
     {
         if (pendingOpens.TryRemove(id, out var openCts))
         {
@@ -623,7 +624,14 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
 
         if (links.TryRemove(id, out var closed))
         {
-            closed.Dispose();
+            if (finishWrites)
+            {
+                closed.Finish();
+            }
+            else
+            {
+                closed.Dispose();
+            }
         }
     }
 
@@ -633,7 +641,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
     private static async Task CopyToSocketAsync(
         ClientWebSocket socket,
         VpnSocketSendGate send,
-        ConcurrentDictionary<int, Stream> links,
+        ConcurrentDictionary<int, VpnRelayLink> links,
         int id,
         Stream stream,
         VpnRelayThrottle throttle,
