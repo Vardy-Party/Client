@@ -1,3 +1,7 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using Microsoft.Maui.Storage;
 using VardyParty.Hosting;
 
@@ -7,7 +11,7 @@ namespace VardyParty.MauiServices;
 /// Stores this device's Mullvad WireGuard configuration in OS-protected
 /// SecureStorage (Windows DPAPI / Android Keystore).
 /// </summary>
-public sealed class MauiVpnProfileStore : IVpnProfileStore
+public sealed class MauiVpnProfileStore(ILogger<MauiVpnProfileStore> logger) : IVpnProfileStore
 {
     private const string ProfileKey = "vardyparty_vpn_profile_conf";
 
@@ -19,8 +23,10 @@ public sealed class MauiVpnProfileStore : IVpnProfileStore
             var value = await SecureStorage.Default.GetAsync(ProfileKey).ConfigureAwait(false);
             return string.IsNullOrWhiteSpace(value) ? null : value;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // The type only: a message could quote what was stored.
+            logger.LogWarning("[VPN] the saved profile could not be read: {Error}", ex.GetType().Name);
             return null;
         }
     }
@@ -32,9 +38,10 @@ public sealed class MauiVpnProfileStore : IVpnProfileStore
         {
             await SecureStorage.Default.SetAsync(ProfileKey, conf).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Persistence failure must never stop an active tunnel.
+            logger.LogWarning("[VPN] the profile could not be saved: {Error}", ex.GetType().Name);
         }
     }
 
@@ -45,9 +52,9 @@ public sealed class MauiVpnProfileStore : IVpnProfileStore
         {
             SecureStorage.Default.Remove(ProfileKey);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Ignore cleanup failure.
+            logger.LogWarning("[VPN] the saved profile could not be removed: {Error}", ex.GetType().Name);
         }
 
         return Task.CompletedTask;
