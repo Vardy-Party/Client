@@ -117,6 +117,8 @@ pull request's own `CI - Build & Test` run, whose checks can satisfy a required 
 and nothing is dispatched (the manual `dispatch_ci` input then has no effect). The token
 reaches only the `git push` process, through its environment: it is not stored in git
 config and is never printed. The job runs `main`'s copy of the scripts, never a pull request's.
+The secret lives in the `pr-updates` environment, which deploys from `main` only, so a
+job on another branch cannot read it (Client#337).
 
 **Without the secret** the job behaves as follows.
 
