@@ -441,7 +441,7 @@ jobs:
             local tag="$1" name="$2" assets b f status detail
             shift 2
             if ! gh release view "$tag" >/dev/null 2>&1; then
-              if gh release create "$tag" "$@" --title "$name" --notes "Automated package release for $name"; then
+              if gh release create "$tag" "$@" --target "$(git rev-parse HEAD)" --title "$name" --notes "Automated package release for $name"; then
                 return 0
               fi
               echo "Release create failed (probably created by a parallel job, or an upload broke); checking assets."
@@ -714,7 +714,7 @@ jobs:
             local tag="$1" name="$2" assets b f status detail
             shift 2
             if ! gh release view "$tag" >/dev/null 2>&1; then
-              if gh release create "$tag" "$@" --title "$name" --notes "Automated package release for $name"; then
+              if gh release create "$tag" "$@" --target "$(git rev-parse HEAD)" --title "$name" --notes "Automated package release for $name"; then
                 return 0
               fi
               echo "Release create failed (probably created by a parallel job, or an upload broke); checking assets."
@@ -1019,7 +1019,7 @@ jobs:
             local tag="$1" name="$2" assets b f status detail
             shift 2
             if ! gh release view "$tag" >/dev/null 2>&1; then
-              if gh release create "$tag" "$@" --title "$name" --notes "Automated package release for $name"; then
+              if gh release create "$tag" "$@" --target "$(git rev-parse HEAD)" --title "$name" --notes "Automated package release for $name"; then
                 return 0
               fi
               echo "Release create failed (probably created by a parallel job, or an upload broke); checking assets."
@@ -1323,7 +1323,7 @@ jobs:
             local tag="$1" name="$2" assets b f status detail
             shift 2
             if ! gh release view "$tag" >/dev/null 2>&1; then
-              if gh release create "$tag" "$@" --title "$name" --notes "Automated package release for $name"; then
+              if gh release create "$tag" "$@" --target "$(git rev-parse HEAD)" --title "$name" --notes "Automated package release for $name"; then
                 return 0
               fi
               echo "Release create failed (probably created by a parallel job, or an upload broke); checking assets."
