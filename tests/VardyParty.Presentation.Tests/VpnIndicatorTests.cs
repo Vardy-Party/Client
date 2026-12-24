@@ -143,7 +143,7 @@ public class VpnIndicatorTests
     public void From_AnUndefinedState_NeverClaimsAConnection()
     {
         // Arrange
-        var undefined = (VpnConnectionState)_fixture.Create<int>();
+        var undefined = (VpnConnectionState)int.MaxValue;
         Assert.False(Enum.IsDefined(undefined));
 
         // Act
