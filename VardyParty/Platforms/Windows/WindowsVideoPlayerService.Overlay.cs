@@ -507,6 +507,9 @@ namespace VardyParty.Platforms.Windows
                 menuPanel.Visibility = chrome.IsMenuVisible
                     ? Microsoft.UI.Xaml.Visibility.Visible
                     : Microsoft.UI.Xaml.Visibility.Collapsed;
+                reportReasonsPanel.Visibility = chrome.IsReportReasonListVisible
+                    ? Microsoft.UI.Xaml.Visibility.Visible
+                    : Microsoft.UI.Xaml.Visibility.Collapsed;
 
                 if (chrome.IsVideoInfoVisible)
                 {
