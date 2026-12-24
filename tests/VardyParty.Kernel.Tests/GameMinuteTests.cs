@@ -70,4 +70,40 @@ public class GameMinuteTests
         // Assert
         Assert.True(laterThanEarlier);
     }
+
+    [Theory]
+    [InlineData(34, null, "34'")]
+    [InlineData(4502, null, "45+2'")]
+    [InlineData(9003, null, "90+3'")]
+    [InlineData(4500, null, "45+0'")]
+    [InlineData(null, "34'", "34'")]
+    [InlineData(null, "45+2'", "45+2'")]
+    [InlineData(null, "90+3", "90+3'")]
+    [InlineData(0, null, null)]
+    [InlineData(null, null, null)]
+    [InlineData(null, "HT", null)]
+    [InlineData(null, "Live", null)]
+    [InlineData(null, "0'", null)]
+    [InlineData(-3, "FT", null)]
+    [InlineData(0, "34'", "34'")]
+    [InlineData(null, "2nd Half", null)]
+    [InlineData(null, "Kick-off 19:45", null)]
+    [InlineData(null, "Half 2", null)]
+    [InlineData(null, "Extra time 98'", null)]
+    [InlineData(null, "1234'", null)]
+    [InlineData(null, "٣٤'", null)]
+    public void MinuteLabel_IsTheChipMinute_OrNullWhenUnknown(int? minute, string? status, string? expected)
+    {
+        // Arrange
+        var game = _fixture.Build<Game>()
+            .With(g => g.Minute, minute)
+            .With(g => g.StatusText, status ?? string.Empty)
+            .Create();
+
+        // Act
+        var label = game.MinuteLabel;
+
+        // Assert
+        Assert.Equal(expected, label);
+    }
 }
