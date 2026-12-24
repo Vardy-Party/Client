@@ -17,4 +17,8 @@
     <ProjectReference Include="..\..\VardyParty.Hosting\VardyParty.Hosting.csproj" />
     <ProjectReference Include="..\..\VardyParty.Kernel\VardyParty.Kernel.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The MAUI head cannot be referenced here. Without a device SecureStorage always throws, which is the path under test. -->
+    <Compile Include="..\..\VardyParty\Services\MauiVpnProfileStore.cs" Link="MauiVpnProfileStore.cs" />
+  </ItemGroup>
 </Project>
