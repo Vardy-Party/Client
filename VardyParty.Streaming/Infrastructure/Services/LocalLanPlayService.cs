@@ -762,10 +762,8 @@ public class LocalLanPlayService(
 
     /// <summary>
     /// Not a <c>/health</c> answer: the relay RPC carries no capability exchange with the paired
-    /// host, so V2 is assumed available there and the relay posts the legacy
-    /// <see cref="V2PageUrl.EndpointLegacyMp"/> route. A paired host on LocalService 1.2+ has no
-    /// <c>/mp</c>; choosing the route needs a host-side capability report (tracked in the
-    /// Vardy-Party/Client issue 194).
+    /// host, so V2 is assumed available there. The relay asks <see cref="V2PageUrl.EndpointV2"/> and
+    /// falls back to <see cref="V2PageUrl.EndpointLegacyMp"/> when the host refuses it.
     /// </summary>
     private static readonly string[] PairedHostAssumedCapabilities =
         ["play.stream", V2PageUrl.CapabilityMpChrome];
