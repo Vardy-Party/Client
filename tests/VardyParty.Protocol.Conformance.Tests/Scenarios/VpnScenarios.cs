@@ -217,7 +217,7 @@ public sealed class VpnScenarios
             var watcher = await rig.ClientAsync(platform);
             await watcher.SupplyAsync(Rig.SampleConf());
             await watcher.VpnAsync(true);
-            await watcher.WaitAsync("exitDevice", "Exit Device");
+            await watcher.WaitAsync("connection", "Connected");
 
             // VPN is wanted, so from here on the watcher's dialer is the Owner's Exit and never
             // direct (an earlier build cleared it while re-adopting the same Exit and fell back
