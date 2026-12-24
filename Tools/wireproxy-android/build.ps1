@@ -1,12 +1,14 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-  Builds windtf/wireproxy for Android (GOOS=android) with the Landlock sandbox
-  disabled, reproducibly on Windows, Linux and macOS hosts.
+  Builds the patched windtf/wireproxy for Android, Windows and Linux,
+  reproducibly on Windows, Linux and macOS hosts.
 
 .DESCRIPTION
-  Produces libwireproxy.so per ABI under the WireProxy cache root used by
-  Directory.WireProxy.targets, which checks each one against a pinned SHA-256.
+  Produces libwireproxy.so per Android ABI, and wireproxy(.exe) for the
+  win-x64, linux-x64 and linux-arm64 targets, under the WireProxy cache root
+  used by Directory.WireProxy.targets, which checks each one against a pinned
+  SHA-256.
   The output is the same on every build host: -trimpath, -buildvcs=false,
   an empty Go build id and -fno-ident for cgo C objects (the NDK clang on
   Windows and Linux otherwise stamp different .comment strings).
@@ -15,8 +17,11 @@
     0001-drop-sandbox.patch     wireproxy cmd/wireproxy/main.go (every ABI)
     0002-android32-time32.patch Go runtime, applied to a private GOROOT clone
                                 for 32-bit ABIs (armeabi-v7a, x86)
+    0003-open-failure-reason.patch
+                                wireproxy http.go (every target): says why a
+                                dial failed (local-service#49)
 
-  Requires go and git on PATH, and the Android NDK (r27c) for cgo ABIs
+  Requires git and go (on PATH, or in the default install folder), and the Android NDK (r27c) for cgo ABIs
   (armeabi-v7a, x86_64): ANDROID_NDK_HOME / ANDROID_NDK_ROOT, or ndk/<version>
   under ANDROID_HOME / ANDROID_SDK_ROOT / the default SDK folder for the OS.
 #>
@@ -42,18 +47,26 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sandboxPatch = Join-Path $scriptDir "0001-drop-sandbox.patch"
 $time32Patch = Join-Path $scriptDir "0002-android32-time32.patch"
+$reasonPatch = Join-Path $scriptDir "0003-open-failure-reason.patch"
 
 # windtf/wireproxy v1.1.3 go.mod needs this toolchain; pin so every host builds the same bytes.
 $GoToolchain = "go1.26.0"
 $GoExeName = if ($IsWindows) { "go.exe" } else { "go" }
 
+# Go's installers do not always reach the PATH of an already running shell or IDE.
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+    $goBin = if ($IsWindows) { "C:\Program Files\Go\bin", "C:\Go\bin" } else { "/usr/local/go/bin" }
+    $found = $goBin | Where-Object { Test-Path -LiteralPath (Join-Path $_ $GoExeName) } | Select-Object -First 1
+    if ($found) { $env:PATH = "$found$([System.IO.Path]::PathSeparator)$env:PATH" }
+}
+
 foreach ($tool in @("go", "git", "tar")) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        throw "'$tool' is required to build Android wireproxy and was not found on PATH."
+        throw "'$tool' is required to build wireproxy and was not found. Install it, or build with -p:BundleWireProxy=false."
     }
 }
 
-foreach ($patch in @($sandboxPatch, $time32Patch)) {
+foreach ($patch in @($sandboxPatch, $time32Patch, $reasonPatch)) {
     if (-not (Test-Path -LiteralPath $patch)) {
         throw "Missing patch file: $patch"
     }
@@ -80,7 +93,7 @@ function Read-Lf([string]$Path) {
 
 # Any change to this script, a patch, the tag or the source pin invalidates
 # cached trees and .so files (a stale cache would otherwise fail the pin check).
-$recipe = Get-TextSha256 ((Read-Lf $MyInvocation.MyCommand.Path) + (Read-Lf $sandboxPatch) + (Read-Lf $time32Patch) + $Version + $SourceSha256.ToUpperInvariant())
+$recipe = Get-TextSha256 ((Read-Lf $MyInvocation.MyCommand.Path) + (Read-Lf $sandboxPatch) + (Read-Lf $time32Patch) + (Read-Lf $reasonPatch) + $Version + $SourceSha256.ToUpperInvariant())
 
 function Test-Stamp([string]$StampPath) {
     return (Test-Path -LiteralPath $StampPath) -and ((Get-Content -LiteralPath $StampPath -Raw).Trim() -eq $recipe)
@@ -141,7 +154,9 @@ function Ensure-Source {
         Remove-Item -LiteralPath $extractDir -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-    tar -xzf $archivePath -C $extractDir
+    # A GNU tar earlier on PATH (Git Bash) reads "C:" as a remote host.
+    $tar = if ($IsWindows) { Join-Path $env:SystemRoot "System32/tar.exe" } else { "tar" }
+    & $tar -xzf $archivePath -C $extractDir
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to extract wireproxy source from $archivePath"
     }
@@ -154,11 +169,16 @@ function Ensure-Source {
     Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 
     Invoke-GitApply -TargetDir $repoDir -PatchPath $sandboxPatch
+    Invoke-GitApply -TargetDir $repoDir -PatchPath $reasonPatch
     Write-Stamp $stamp
 }
 
 function Get-GoArch([string]$Abi) {
     switch ($Abi) {
+        # Desktop: pure Go, the same as upstream's release builds.
+        "win-x64" { return @{ GOOS = "windows"; GOARCH = "amd64"; NeedsCgo = $false; OutDir = "win-x64"; OutName = "wireproxy.exe" } }
+        "linux-x64" { return @{ GOOS = "linux"; GOARCH = "amd64"; NeedsCgo = $false; OutDir = "linux-x64"; OutName = "wireproxy" } }
+        "linux-arm64" { return @{ GOOS = "linux"; GOARCH = "arm64"; NeedsCgo = $false; OutDir = "linux-arm64"; OutName = "wireproxy" } }
         # android/arm and android/amd64 need the NDK linker; arm64 is pure Go.
         # NeedsAndroid32TimePatch: Go 1.26 tries futex_time64 first on 32-bit; Android
         # app seccomp KILLs that (exit 159) instead of ENOSYS (golang/go#83366).
@@ -166,7 +186,7 @@ function Get-GoArch([string]$Abi) {
         "arm64-v8a" { return @{ GOARCH = "arm64"; GOARM = $null; NeedsCgo = $false; NeedsAndroid32TimePatch = $false; ClangTriple = $null } }
         "x86_64" { return @{ GOARCH = "amd64"; GOARM = $null; NeedsCgo = $true; NeedsAndroid32TimePatch = $false; ClangTriple = "x86_64-linux-android28" } }
         "x86" { return @{ GOARCH = "386"; GOARM = $null; NeedsCgo = $true; NeedsAndroid32TimePatch = $true; ClangTriple = "i686-linux-android28" } }
-        default { throw "Unsupported Android ABI: $Abi" }
+        default { throw "Unsupported wireproxy target: $Abi" }
     }
 }
 
@@ -284,9 +304,10 @@ if ($ndkHome) {
 $built = @()
 foreach ($abi in $Abis) {
     $arch = Get-GoArch $abi
-    $outDir = Join-Path $CacheRoot "android-$abi"
-    $outFile = Join-Path $outDir "libwireproxy.so"
-    $outStamp = Join-Path $outDir "libwireproxy.recipe"
+    $goos = if ($arch.GOOS) { $arch.GOOS } else { "android" }
+    $outDir = Join-Path $CacheRoot $(if ($arch.OutDir) { $arch.OutDir } else { "android-$abi" })
+    $outFile = Join-Path $outDir $(if ($arch.OutName) { $arch.OutName } else { "libwireproxy.so" })
+    $outStamp = Join-Path $outDir "wireproxy.recipe"
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
     if ((Test-Path -LiteralPath $outFile) -and (Test-Stamp $outStamp) -and -not $Force) {
@@ -297,12 +318,16 @@ foreach ($abi in $Abis) {
     }
 
     $saved = @{}
-    foreach ($name in @("GOOS", "GOARCH", "GOARM", "CGO_ENABLED", "CGO_CFLAGS", "CC", "CXX", "GOROOT", "GOTOOLCHAIN", "GOFLAGS")) {
+    foreach ($name in @("GOOS", "GOARCH", "GOARM", "CGO_ENABLED", "CGO_CFLAGS", "CC", "CXX", "GOROOT", "GOTOOLCHAIN", "GOFLAGS", "GOAMD64", "GOARM64", "GOEXPERIMENT")) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     }
 
     try {
-        $env:GOOS = "android"
+        $env:GOOS = $goos
+        # The host's own settings must not change the bytes.
+        $env:GOAMD64 = "v1"
+        $env:GOARM64 = "v8.0"
+        Remove-Item Env:GOEXPERIMENT -ErrorAction SilentlyContinue
         $env:GOARCH = $arch.GOARCH
         $env:GOFLAGS = ""
         if ($arch.GOARM) { $env:GOARM = $arch.GOARM } else { Remove-Item Env:GOARM -ErrorAction SilentlyContinue }
@@ -351,7 +376,7 @@ foreach ($abi in $Abis) {
         $env:GOTOOLCHAIN = "local"
         $goExe = Join-Path $goRoot "bin/$GoExeName"
 
-        Write-Host "[wireproxy-android] Building $abi (GOOS=android GOARCH=$($arch.GOARCH) CGO=$($env:CGO_ENABLED))"
+        Write-Host "[wireproxy-android] Building $abi (GOOS=$goos GOARCH=$($arch.GOARCH) CGO=$($env:CGO_ENABLED))"
         Push-Location $repoDir
         try {
             & $goExe build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o $outFile ./cmd/wireproxy
@@ -377,6 +402,10 @@ foreach ($abi in $Abis) {
     $hash = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash
     Write-Host "[wireproxy-android] Built $abi -> $outFile ($hash)"
     $built += [pscustomobject]@{ Abi = $abi; Path = $outFile; Sha256 = $hash }
+}
+
+if (-not $IsWindows) {
+    foreach ($row in $built) { & chmod +x $row.Path }
 }
 
 Write-Host "[wireproxy-android] Done."
