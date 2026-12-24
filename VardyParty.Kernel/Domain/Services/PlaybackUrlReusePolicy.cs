@@ -223,7 +223,11 @@ public static class PlaybackUrlReusePolicy
     /// no route source is not gated.
     /// </summary>
     public static bool ResolvedUnderOtherRoute(EnrichedStream? row, bool? currentWantsVpn)
-        => row?.ResolvedUnderVpn is { } resolvedUnder
+        => ResolvedUnderOtherRoute(row?.ResolvedUnderVpn, currentWantsVpn);
+
+    /// <inheritdoc cref="ResolvedUnderOtherRoute(EnrichedStream?, bool?)"/>
+    public static bool ResolvedUnderOtherRoute(bool? resolvedUnderVpn, bool? currentWantsVpn)
+        => resolvedUnderVpn is { } resolvedUnder
             && currentWantsVpn is { } now
             && resolvedUnder != now;
 

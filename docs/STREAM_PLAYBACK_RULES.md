@@ -523,8 +523,13 @@ across a Use VPN flip:
 Tests: `PlaybackUrlReusePolicyTests.PlanSwitch_*Route*` (Kernel),
 `RouteGateSwitchBusinessRulesTests` (Playback), `LocalLanPlayServiceMpInfrastructureTests`
 (`HarvestChip_IsStampedWith...`, `PlayResponse_IsStampedWith...`) and
-`RefererHandlingTests.Apply_CopiesTheRouteTheResponseWasMintedUnder` (Streaming). Not covered:
-the warm pre-resolve cache and `FirstPlayOpenStrategy` reuse decisions do not take the route yet.
+`RefererHandlingTests.Apply_CopiesTheRouteTheResponseWasMintedUnder` (Streaming).
+
+The same gate covers the other reuse paths: the warm pre-resolve cache drops an entry resolved under
+the other route, and first play, Next preparation and the orchestrator's cached-URL path resolve again.
+A bare URL from the API path is stamped with the route wanted when it was asked for. Tests:
+`WarmPlaybackUrlCacheTests.Route_*`, `FirstPlayOpenStrategyTests.*OtherRoute*`,
+`FirstPlayOpenBusinessRulesTests.Rule_ResolvedBeforeAUseVpnFlip_*`, `RouteGateContainerTests` (Hosting).
 
 ## First play open + early Next capacity (`FirstPlayOpenStrategy`)
 

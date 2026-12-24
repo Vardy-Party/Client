@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using VardyParty.Kernel;
+using VardyParty.Ports;
 using VardyParty.Streaming;
 using Xunit;
 
@@ -41,6 +42,45 @@ public class WarmPlaybackUrlCacheTests
         Assert.False(stored);
         Assert.True(cache.IsUnwarmable(row));
         Assert.Null(cache.Peek(row));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Route_AnEntryResolvedUnderTheOtherRoute_IsAsIfItWereNotThere(bool resolvedUnderVpn, bool wantsVpn)
+    {
+        // Arrange
+        var connection = new LocalServiceConnection { WantsVpn = resolvedUnderVpn };
+        var cache = new WarmPlaybackUrlCache(connection);
+        var row = SoakRow("oak-lane");
+        cache.Put(row, new M3U8Response { Url = UzhiUrl, ResolvedUnderVpn = resolvedUnderVpn }, Now);
+        var warmBefore = cache.IsWarmOrInFlight(row);
+
+        // Act
+        connection.WantsVpn = wantsVpn;
+
+        // Assert
+        Assert.True(warmBefore);
+        Assert.False(cache.IsWarmOrInFlight(row));
+        Assert.Null(cache.Peek(row));
+        Assert.False(cache.TryTake(row, Now, out _));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public void Route_AnEntryOnThisRouteOrWithNone_IsTaken(bool? resolvedUnderVpn)
+    {
+        // Arrange
+        var cache = new WarmPlaybackUrlCache(new LocalServiceConnection { WantsVpn = true });
+        var row = SoakRow("oak-lane");
+        cache.Put(row, new M3U8Response { Url = UzhiUrl, ResolvedUnderVpn = resolvedUnderVpn }, Now);
+
+        // Act
+        var taken = cache.TryTake(row, Now, out _);
+
+        // Assert
+        Assert.True(taken);
     }
 
     [Fact]

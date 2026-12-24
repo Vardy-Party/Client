@@ -2850,6 +2850,82 @@ public class StreamResolutionOrchestratorTests
     }
 
     [Fact]
+    public async Task Rule_NextAfterAVpnFlip_KeepsTheRowsUrl_AndTheUpcomingAnswerIsStampedWithTheRouteAskedUnder()
+    {
+        // Arrange - two rows that are not one-shot; the second was resolved with the VPN on, and it is now off.
+        var (game, first) = BuildGameAndHealthyStream();
+        first.RequestHeaders = null;
+        var second = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, _fixture.Build<StreamModel>()
+                .With(s => s.Url, "https://streams.example.com/south.html")
+                .With(s => s.Channel, "Channel South")
+                .Create())
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.com/live/south-old-route.m3u8")
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.UnusedResolvedUrl, false)
+            .Without(e => e.Referer)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Without(e => e.Health)
+            .Create();
+        second.ResolvedUnderVpn = true;
+        var firstYielded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switching = new StreamSwitchingService(connection: new VardyParty.Ports.LocalServiceConnection { WantsVpn = false });
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.Inject(new WarmPlaybackUrlCache());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(new List<StreamSelectionCandidate>
+            {
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, first.Stream).Create()
+            });
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> _, int _, CancellationToken ct, Action<int>? _) =>
+                YieldThenWait(first, second, firstYielded, releaseSecond.Task, ct));
+        var onNextCaptured = new TaskCompletionSource<Func<Task>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Callback<string, string, string, Func<Task>?, string?, string?, string?, IReadOnlyDictionary<string, string>?>(
+                (_, _, _, next, _, _, _, _) => onNextCaptured.TrySetResult(next))
+            .Returns(playbackGate.Task);
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new M3U8Response { Url = "https://cdn.example.com/live/north-fresh.m3u8" });
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.ResolveM3U8ForPlaybackAsync(It.IsAny<StreamModel>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("https://cdn.example.com/live/prefetched.m3u8");
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        await firstYielded.Task.WaitAsync(AsyncWait.HangGuard);
+        var onNext = await onNextCaptured.Task.WaitAsync(AsyncWait.HangGuard);
+        releaseSecond.TrySetResult();
+        Assert.True(await AsyncWait.UntilAsync(() => switching.GetHealthyStreams().Count == 2), "second row never joined the pool");
+        await onNext!();
+        var prefetched = await AsyncWait.UntilAsync(() => first.ResolvedUnderVpn is not null
+            && first.ResolvedM3U8Url == "https://cdn.example.com/live/prefetched.m3u8");
+        playbackGate.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        await startTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal("https://cdn.example.com/live/south-old-route.m3u8", second.ResolvedM3U8Url);
+        Assert.Same(second, switching.GetCurrentStream());
+        Assert.True(prefetched, "the upcoming row was never prefetched");
+        Assert.False(first.ResolvedUnderVpn);
+    }
+
+    [Fact]
     public async Task Sweep_ConfirmedEmptyV2Page_IsAskedOnce_AndStartAsyncEndsWithNoWorkingStreams()
     {
         // Arrange — one v2/MP page. LocalService loaded it cleanly and found no player and no chips.
