@@ -715,6 +715,7 @@ internal sealed class VpnCarrierLifecycle
         var reattach = _state.IsOwner && _state.AttachedToLocalService && !takeover;
         VpnSnapshot storedSnapshot;
         VpnSnapshot enabled;
+        string? claimToken = null;
         try
         {
             if (reattach)
@@ -744,7 +745,8 @@ internal sealed class VpnCarrierLifecycle
                     ownerKeepsKey: _exits.KeepsKeyWhileFocused,
                     exitCertSha256: binding.CertSha256)
                 .ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(enabled.TunnelToken))
+            claimToken = enabled.TunnelToken;
+            if (string.IsNullOrWhiteSpace(claimToken))
             {
                 throw new InvalidOperationException("local-service did not provide a tunnel token.");
             }
@@ -774,20 +776,38 @@ internal sealed class VpnCarrierLifecycle
             if (!reattach)
             {
                 await StopHalfAttachedExitAsync().ConfigureAwait(false);
-                try
-                {
-                    await _directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (InvalidOperationException)
-                {
-                    // The profile was not enabled.
-                }
+                await ReleaseFailedClaimAsync(claimToken).ConfigureAwait(false);
             }
 
             throw;
         }
 
         return (binding, storedSnapshot, enabled);
+    }
+
+    /// <summary>
+    /// Turns off the claim a failed attach made (Client#333). local-service ends an enabled claim only for its own
+    /// tunnel token or a takeover, so the release carries the token; one that another device has taken since keeps
+    /// that device's token and is refused. Never throws over the failure that brought us here.
+    /// </summary>
+    private async Task ReleaseFailedClaimAsync(string? claimToken)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(claimToken))
+            {
+                await _directory.DisableAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            else
+            {
+                await _directory.DisableOwnClaimAsync(claimToken, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+        {
+            // Without a token: nothing was enabled. With one: the claim is no longer ours, or local-service is gone.
+            _logger.LogInformation(ex, "VPN exit release after a failed attach did not apply");
+        }
     }
 
     /// <summary>

@@ -175,12 +175,13 @@ public sealed class VpnCoordinatorTests
         await sut.SupplyProfileAsync(conf);
 
         // Assert — local-service could not use this device as its exit, so
-        // that role is dropped (DisableAsync), but this device's own tunnel
-        // is up and Use VPN stays on; the poll retries the attach.
+        // its own claim is released with its token (Client#333), but this
+        // device's own tunnel is up and Use VPN stays on; the poll retries.
         Assert.True(sut.Enabled);
         Assert.StartsWith("VPN is on (this device).", sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain(secret, sut.Status, StringComparison.Ordinal);
-        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Once);
+        directory.Verify(d => d.DisableOwnClaimAsync("tunnel-token", It.IsAny<CancellationToken>()), Times.Once);
+        directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>()), Times.Never);
         carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
