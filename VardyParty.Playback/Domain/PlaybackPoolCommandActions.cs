@@ -196,7 +196,11 @@ public sealed class PlaybackPoolCommandActions(
         // so ShouldRetryFreshResolve can still fire once).
         // Expiry-aware reuse: a readable token with comfortable life left (and not a
         // known single-use source) plays now; a failed start still re-/plays once.
+        // A URL minted under the other VPN route can be bound to the old exit: never attached,
+        // neither as a reuse nor as the fallback below.
+        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(current, switching.CurrentWantsVpn);
         if (resolveFresh != null
+            && !otherRoute
             && (PlaybackUrlReusePolicy.CanReuseCached(current, DateTimeOffset.UtcNow)
                 || PlaybackUrlReusePolicy.CanTryProbedLink(current, DateTimeOffset.UtcNow)))
         {
@@ -226,7 +230,7 @@ public sealed class PlaybackPoolCommandActions(
             }
         }
 
-        if (string.IsNullOrWhiteSpace(url))
+        if (string.IsNullOrWhiteSpace(url) && !otherRoute)
         {
             url = current.ResolvedM3U8Url;
             usedCachedUrl = !string.IsNullOrWhiteSpace(url);

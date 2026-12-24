@@ -1,4 +1,5 @@
 using VardyParty.Kernel;
+using VardyParty.Ports;
 
 namespace VardyParty.Streaming;
 
@@ -7,8 +8,10 @@ namespace VardyParty.Streaming;
 /// reference. An entry is unplayed and therefore unburned; it is consumed once by
 /// <see cref="TryTake"/>. Only responses with a readable token expiry are stored
 /// (<see cref="M3u8TokenExpiry"/>), so a warm hit is never older than its token allows.
+/// An entry resolved under the other VPN route is dropped as if it were not there
+/// (<see cref="PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(bool?, bool?)"/>).
 /// </summary>
-public sealed class WarmPlaybackUrlCache
+public sealed class WarmPlaybackUrlCache(LocalServiceConnection? connection = null)
 {
     private readonly object _gate = new();
     private readonly Dictionary<EnrichedStream, Entry> _entries = new(ReferenceEqualityComparer.Instance);
@@ -60,7 +63,7 @@ public sealed class WarmPlaybackUrlCache
     {
         lock (_gate)
         {
-            return _entries.ContainsKey(stream) || _inFlight.ContainsKey(stream);
+            return LiveEntry(stream) is not null || _inFlight.ContainsKey(stream);
         }
     }
 
@@ -68,7 +71,7 @@ public sealed class WarmPlaybackUrlCache
     {
         lock (_gate)
         {
-            return _entries.TryGetValue(stream, out var entry) ? entry : null;
+            return LiveEntry(stream);
         }
     }
 
@@ -90,13 +93,24 @@ public sealed class WarmPlaybackUrlCache
         lock (_gate)
         {
             response = null!;
-            if (!_entries.Remove(stream, out var entry))
+            if (LiveEntry(stream) is null || !_entries.Remove(stream, out var entry))
                 return false;
             if (entry.Expiry - now <= PlaybackUrlReusePolicy.MinComfortableLife)
                 return false;
             response = entry.Response;
             return true;
         }
+    }
+
+    /// <summary>The row's entry, unless the route has changed since it was resolved. Call under the lock.</summary>
+    private Entry? LiveEntry(EnrichedStream stream)
+    {
+        if (!_entries.TryGetValue(stream, out var entry))
+            return null;
+        if (!PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(entry.Response.ResolvedUnderVpn, connection?.WantsVpn))
+            return entry;
+        _entries.Remove(stream);
+        return null;
     }
 
     /// <summary>Marks a pre-resolve as running for <paramref name="stream"/>. False if one already is.</summary>

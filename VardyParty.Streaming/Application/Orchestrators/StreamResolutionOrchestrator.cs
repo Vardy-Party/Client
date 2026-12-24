@@ -1034,8 +1034,11 @@ public class StreamResolutionOrchestrator(
             && !string.IsNullOrEmpty(enrichedStream.ResolvedM3U8Url);
         var oneShot = LocalServiceSoakTrust.RequiresFreshM3u8ForPlayback(enrichedStream)
             && !PlaybackUrlReusePolicy.CanReuseCached(enrichedStream, DateTimeOffset.UtcNow);
-        bool usedCachedUrl = racePlayReady
-            || (!oneShot && !string.IsNullOrEmpty(enrichedStream.ResolvedM3U8Url));
+        // A URL minted under the other VPN route can be bound to the old exit: resolve again.
+        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(
+            enrichedStream, streamSwitchingService.CurrentWantsVpn);
+        bool usedCachedUrl = !otherRoute
+            && (racePlayReady || (!oneShot && !string.IsNullOrEmpty(enrichedStream.ResolvedM3U8Url)));
         string? m3u8Url;
         if (usedCachedUrl)
         {
@@ -1284,7 +1287,8 @@ public class StreamResolutionOrchestrator(
         var warmReady = warmUrls is not null
             && warmUrls.Peek(nextStream) is { } peek
             && peek.Expiry - now > PlaybackUrlReusePolicy.MinComfortableLife;
-        var nextPlan = FirstPlayOpenStrategy.PlanNextPrepare(nextStream, now, warmReady);
+        var nextPlan = FirstPlayOpenStrategy.PlanNextPrepare(
+            nextStream, now, warmReady, streamSwitchingService.CurrentWantsVpn);
 
         if (nextPlan == FirstPlayOpenStrategy.NextPrepareKind.ApplyWarmUnused
             && warmUrls is not null
@@ -1305,12 +1309,20 @@ public class StreamResolutionOrchestrator(
             if (warmUrls is null || !warmUrls.IsWarmOrInFlight(nextStream))
                 prewarmer?.Kick();
         }
+        else if (nextPlan == FirstPlayOpenStrategy.NextPrepareKind.ResolveFreshOnAttach)
+        {
+            logger.LogInformation("[StreamResolution] Next onto {Channel} resolved under the other VPN route - player resolves on attach",
+                nextStream.Stream.Channel);
+            if (warmUrls is null || !warmUrls.IsWarmOrInFlight(nextStream))
+                prewarmer?.Kick();
+        }
         else if (string.IsNullOrEmpty(nextStream.ResolvedM3U8Url))
         {
             _status = "Switch requested - resolving stream URL...";
             PublishProgress();
 
             string? resolved;
+            var askedUnderVpn = streamSwitchingService.CurrentWantsVpn;
             try
             {
                 resolved = await apiService.ResolveM3U8ForPlaybackAsync(
@@ -1338,7 +1350,7 @@ public class StreamResolutionOrchestrator(
             }
 
             nextStream.ResolvedM3U8Url = resolved;
-            nextStream.ResolvedUnderVpn = null; // a bare URL carries no route
+            nextStream.ResolvedUnderVpn = askedUnderVpn;
             nextStream.UnusedResolvedUrl = true;
             logger.LogInformation("[StreamResolution] Resolved fresh M3U8 for next stream {Channel}",
                 nextStream.Stream.Channel);
@@ -1429,6 +1441,7 @@ public class StreamResolutionOrchestrator(
         {
             try
             {
+                var askedUnderVpn = streamSwitchingService.CurrentWantsVpn;
                 var resolved = await apiService.ResolveM3U8ForPlaybackAsync(stream, path, cancellationToken);
                 if (string.IsNullOrEmpty(resolved))
                 {
@@ -1443,7 +1456,7 @@ public class StreamResolutionOrchestrator(
                 if (stillUpcoming?.Stream == stream)
                 {
                     stillUpcoming.ResolvedM3U8Url = resolved;
-                    stillUpcoming.ResolvedUnderVpn = null; // a bare URL carries no route
+                    stillUpcoming.ResolvedUnderVpn = askedUnderVpn;
                     logger.LogInformation(
                         "[StreamResolution] Prefetched fresh M3U8 for upcoming stream {Channel}",
                         channel);
@@ -1631,7 +1644,7 @@ public class StreamResolutionOrchestrator(
             healthy = streamSwitchingService.GetHealthyStreams();
 
         var plan = FirstPlayOpenStrategy.PlanStart(
-            stream, healthy, now, warmUrls.IsWarmOrInFlight);
+            stream, healthy, now, warmUrls.IsWarmOrInFlight, streamSwitchingService.CurrentWantsVpn);
         if (plan.Kind == FirstPlayOpenStrategy.StartKind.UseExisting)
             return new RaceStart(false, null, null);
 

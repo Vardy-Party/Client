@@ -122,7 +122,11 @@ public sealed class UpcomingStreamPrewarmer(
                     return true;
                 }
 
-                if (cache.Put(target, response, _time.GetUtcNow()))
+                if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(response.ResolvedUnderVpn, switching.CurrentWantsVpn))
+                {
+                    logger.LogInformation("[Prewarm] {Channel} resolved as the VPN route changed - dropped", stream.Channel);
+                }
+                else if (cache.Put(target, response, _time.GetUtcNow()))
                 {
                     if (refreshingPlaying)
                     {
@@ -143,7 +147,7 @@ public sealed class UpcomingStreamPrewarmer(
                         logger.LogInformation(
                             "[Prewarm] Warm m3u8 ready for {Channel} (expires in {Seconds}s)",
                             stream.Channel,
-                            (int)(cache.Peek(target)!.Expiry - _time.GetUtcNow()).TotalSeconds);
+                            cache.Peek(target) is { } warm ? (int)(warm.Expiry - _time.GetUtcNow()).TotalSeconds : 0);
                     }
                 }
                 else
