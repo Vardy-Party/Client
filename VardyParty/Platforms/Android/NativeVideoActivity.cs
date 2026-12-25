@@ -825,6 +825,9 @@ namespace VardyParty.Platforms.Android
             root.AddView(_scoresTickerContainer, scoresParams);
 
             _scoresTickerContainer.Clickable = true;
+            // Clickable alone also makes it focusable: D-pad Down off the menu's last item would
+            // land on it, and OK would be swallowed there.
+            _scoresTickerContainer.Focusable = false;
             _scoresTickerContainer.Click += (_, __) =>
             {
                 if (!_isTvDevice)

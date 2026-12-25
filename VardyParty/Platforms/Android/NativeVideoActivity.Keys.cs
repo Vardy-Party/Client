@@ -337,7 +337,7 @@ namespace VardyParty.Platforms.Android
                         return true;
 
                     case global::Android.Views.Keycode.DpadDown:
-                        if (_isScoresTickerVisible)
+                        if (_isScoresTickerVisible && EnsureChrome().IsDpadDownFreeForScores)
                         {
                             CycleScoresTickerMode();
                             return true;
