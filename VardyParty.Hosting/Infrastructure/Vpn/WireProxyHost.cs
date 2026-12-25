@@ -323,6 +323,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         EnsureExecutableOnUnix(binary);
 
         var stderr = new StringBuilder(capacity: 512);
+        var startLog = new TunnelStartLog();
         var process = new Process
         {
             StartInfo = new ProcessStartInfo
@@ -347,6 +348,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             }
 
             OnTunnelOutput(e.Data);
+            startLog.Add(e.Data);
             if (ReadStage(e.Data) is not null
                 || e.Data.StartsWith("DEBUG:", StringComparison.Ordinal)
                 || e.Data.Contains("Health metric request", StringComparison.Ordinal))
@@ -364,7 +366,11 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 stderr.AppendLine(SanitizeTunnelOutput(e.Data));
             }
         };
-        process.OutputDataReceived += (_, e) => OnTunnelOutput(e.Data);
+        process.OutputDataReceived += (_, e) =>
+        {
+            OnTunnelOutput(e.Data);
+            startLog.Add(e.Data);
+        };
 
         if (!process.Start())
         {
@@ -384,6 +390,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         HttpPort = bindPort;
         InfoPort = infoPort;
 
+        var started = Stopwatch.StartNew();
         try
         {
             await WaitForListenerAsync(process, bindPort, () =>
@@ -394,13 +401,49 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 }
             }, cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
+            if (ex is not OperationCanceledException)
+            {
+                LogFailedStart(process, bindPort, started.Elapsed, startLog);
+            }
+
             await StopAsync().ConfigureAwait(false);
             throw;
         }
 
         StartWatchdog();
+    }
+
+    /// <summary>Client#364: whether the program left or hung, and what it printed, before it is stopped.</summary>
+    private void LogFailedStart(Process process, int port, TimeSpan waited, TunnelStartLog startLog)
+    {
+        string state;
+        try
+        {
+            if (process.HasExited)
+            {
+                // Lets the output readers finish before the lines are read.
+                process.WaitForExit();
+                state = DescribeExitCode(process.ExitCode, null, OperatingSystem.IsLinux() || OperatingSystem.IsAndroid());
+            }
+            else
+            {
+                state = "still running";
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Another caller stopped and disposed it while this start was waiting.
+            state = "stopped by another caller";
+        }
+
+        _logger.LogWarning(
+            "WireGuard tunnel program failed to start: {State} after {Seconds:0.0}s waiting for loopback port {Port}. Last output: {Output}",
+            state,
+            waited.TotalSeconds,
+            port,
+            startLog.ToString());
     }
 
     public async Task StopAsync()

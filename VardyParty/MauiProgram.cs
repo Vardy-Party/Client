@@ -302,7 +302,7 @@ public static class MauiProgram
         builder.Services.AddSingleton<VardyParty.Hosting.IVpnProfileStore, MauiVpnProfileStore>();
 #endif
 #if ANDROID
-        builder.Services.AddSingleton<VardyParty.Hosting.IVpnTunnelProgram>(_ =>
+        builder.Services.AddSingleton<VardyParty.Hosting.IVpnTunnelProgram>(provider =>
         {
             var context = global::Android.App.Application.Context;
             var nativeDir = context.ApplicationInfo?.NativeLibraryDir;
@@ -312,7 +312,8 @@ public static class MauiProgram
             // Stage the tunnel under FilesDir: Android SELinux lets the app exec
             // from private storage, not from the extracted native-library folder.
             var filesDir = context.FilesDir?.AbsolutePath;
-            return new VardyParty.Hosting.WireProxyHost(bundled, workRoot: filesDir);
+            var logger = provider.GetService<ILogger<VardyParty.Hosting.WireProxyHost>>();
+            return new VardyParty.Hosting.WireProxyHost(bundled, logger, filesDir);
         });
 #endif
         builder.Services.AddVardyPartyHttpClients(AllowIgnoreSslCertificateErrors(apiSettings));

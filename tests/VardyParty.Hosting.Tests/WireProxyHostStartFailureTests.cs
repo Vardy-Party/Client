@@ -1,0 +1,209 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using AutoFixture;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using VardyParty.TestSupport;
+using Xunit;
+
+namespace VardyParty.Hosting.Tests;
+
+/// <summary>
+/// Client#364: the tunnel program failed to become ready and the log did not say why. A failed start now logs
+/// whether the program left or hung and what it printed, without keys or addresses.
+/// </summary>
+public sealed class WireProxyHostStartFailureTests : IDisposable
+{
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "vardy-start-test-" + Guid.NewGuid().ToString("N"));
+    private readonly string _key = Convert.ToBase64String(new byte[32]);
+
+    public WireProxyHostStartFailureTests() => Directory.CreateDirectory(_root);
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_root, recursive: true);
+        }
+        catch (IOException)
+        {
+            // The killed script can hold its file a moment longer.
+        }
+    }
+
+    [Theory]
+    [InlineData("ERROR: dial udp 203.0.113.7:51820: unreachable", "203.0.113.7")]
+    [InlineData("DEBUG: endpoint [2001:db8::1]:51820", "2001:db8")]
+    [InlineData("lookup fixture-exit: no such host", "fixture-exit")]
+    [InlineData("could not reach exit.fixture.example:51820", "fixture.example")]
+    [InlineData("DEBUG: peer(AbCd…WxYz) - Sending handshake initiation", "AbCd")]
+    [InlineData("public_key=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef")]
+    [InlineData("PrivateKey = not-a-real-key", "not-a-real-key")]
+    [InlineData(@"open C:\Users\fixtureperson\AppData\wireproxy.conf: denied", "fixtureperson")]
+    public void Redact_RemovesKeysAddressesAndNames(string line, string secret)
+    {
+        // Arrange
+        // (the line and the part that must not survive are the case data)
+
+        // Act
+        var safe = TunnelStartLog.Redact(line);
+
+        // Assert
+        Assert.DoesNotContain(secret, safe, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Redact_KeepsTheReasonTimeAndFileName()
+    {
+        // Arrange
+        const string line = "12:30:05 open wireproxy.conf: access is denied";
+
+        // Act
+        var safe = TunnelStartLog.Redact(line);
+
+        // Assert
+        Assert.Equal(line, safe);
+    }
+
+    [Fact]
+    public void TheStartLog_KeepsOnlyTheLastLines()
+    {
+        // Arrange
+        var sut = new TunnelStartLog();
+        var lines = Enumerable.Range(0, 30).Select(i => $"line-{i:00}").ToList();
+
+        // Act
+        lines.ForEach(sut.Add);
+
+        // Assert
+        Assert.DoesNotContain("line-09", sut.ToString(), StringComparison.Ordinal);
+        Assert.Contains("line-10", sut.ToString(), StringComparison.Ordinal);
+        Assert.Contains("line-29", sut.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task AProgramThatNeverListens_IsLoggedAsStillRunningWithItsOutput()
+    {
+        // Arrange
+        var logger = new RecordingLogger();
+        using var sut = new WireProxyHost(HangingProgram("ERROR: bind refused for 203.0.113.7:51820"), logger, _root);
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), 0, CancellationToken.None));
+
+        // Assert
+        var warning = Assert.Single(logger.Warnings);
+        Assert.Contains("still running", warning, StringComparison.Ordinal);
+        Assert.Contains("ERROR: bind refused for [address]:51820", warning, StringComparison.Ordinal);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task AProgramThatExits_IsLoggedWithItsExitCodeAndOutput()
+    {
+        // Arrange
+        var logger = new RecordingLogger();
+        using var sut = new WireProxyHost(ExitingProgram("ERROR: unable to create TUN device"), logger, _root);
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), 0, CancellationToken.None));
+
+        // Assert
+        var warning = Assert.Single(logger.Warnings);
+        Assert.Contains("exit 3", warning, StringComparison.Ordinal);
+        Assert.Contains("unable to create TUN device", warning, StringComparison.Ordinal);
+    }
+
+    /// <summary>Business rule: the log that explains a failed start never carries the profile's key or server.</summary>
+    [Fact(Timeout = 60000)]
+    public async Task TheFailureLog_NeverCarriesTheProfilesKeyOrServer()
+    {
+        // Arrange
+        var logger = new RecordingLogger();
+        using var sut = new WireProxyHost(ExitingProgram($"ERROR: peer {_key} at 192.0.2.10:51820"), logger, _root);
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), 0, CancellationToken.None));
+
+        // Assert
+        var warning = Assert.Single(logger.Warnings);
+        Assert.DoesNotContain(_key, warning, StringComparison.Ordinal);
+        Assert.DoesNotContain("192.0.2.10", warning, StringComparison.Ordinal);
+    }
+
+    /// <summary>End to end: Use VPN's own supply path, the real tunnel host and a program that hangs.</summary>
+    [Fact(Timeout = 60000)]
+    public async Task SupplyingAProfileWhoseTunnelHangs_FailsAndLogsWhatTheProgramSaid()
+    {
+        // Arrange
+        var logger = new RecordingLogger();
+        using var tunnel = new WireProxyHost(HangingProgram("ERROR: waiting on the network"), logger, _root);
+        var factory = _fixture.GetMock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName)).Returns(() => new HttpClient());
+        using var sut = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel,
+            new VpnClientTransport(),
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sut.SupplyProfileAsync(Profile()));
+
+        // Assert
+        Assert.False(sut.Enabled);
+        Assert.Contains("did not become ready", error?.Message ?? sut.Status, StringComparison.Ordinal);
+        Assert.Contains(logger.Warnings, w => w.Contains("waiting on the network", StringComparison.Ordinal));
+    }
+
+    private string Profile() =>
+        $"[Interface]\nPrivateKey = {_key}\nAddress = 192.0.2.2/32\n\n"
+        + $"[Peer]\nPublicKey = {_key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.10:51820\n";
+
+    private string HangingProgram(string line) =>
+        FakeProgram($"echo {line}\r\nping -n 30 127.0.0.1 >nul\r\n", $"echo '{line}'\nexec sleep 30\n");
+
+    private string ExitingProgram(string line) =>
+        FakeProgram($"echo {line}\r\nexit 3\r\n", $"echo '{line}'\nexit 3\n");
+
+    private string FakeProgram(string windows, string unix)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var script = Path.Combine(_root, "tunnel.cmd");
+            File.WriteAllText(script, "@echo off\r\n" + windows);
+            return script;
+        }
+
+        var shell = Path.Combine(_root, "tunnel.sh");
+        File.WriteAllText(shell, "#!/bin/sh\n" + unix);
+        File.SetUnixFileMode(shell, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return shell;
+    }
+
+    private sealed class RecordingLogger : ILogger<WireProxyHost>
+    {
+        public List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                Warnings.Add(formatter(state, exception));
+            }
+        }
+    }
+}
