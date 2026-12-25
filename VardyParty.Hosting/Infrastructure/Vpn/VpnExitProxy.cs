@@ -131,12 +131,19 @@ public sealed class RoutedLanAddress(IVpnRouteTable routes, IVpnLanInterfaces? i
             // No default route (a LAN with no internet): the interface list decides.
         }
 
-        var lan = _interfaces.Read()
+        var found = _interfaces.Read();
+        var lan = found
             .Where(i => i.IsUp && i.HasGateway && IsLanType(i.Type) && IsPrivateV4(i.Address))
             .Select(i => i.Address)
             .ToList();
 
-        // With no list at all, the default route is the only evidence left.
+        // With no candidate (no list, or no gateway reported) the default route is the only
+        // evidence left, but not when it is a tunnel or another adapter that is no LAN.
+        if (lan.Count == 0 && found.Any(i => i.Address.Equals(routed) && !IsLanType(i.Type)))
+        {
+            throw new InvalidOperationException(MissingMessage);
+        }
+
         return lan.Count == 0 || (routed is not null && lan.Contains(routed))
             ? Choose(routed)
             : lan[0].ToString();

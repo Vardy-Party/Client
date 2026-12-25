@@ -102,6 +102,39 @@ public sealed class VpnSameMachineExitTests
     }
 
     [Fact]
+    public void Select_WhenOnlyAVpnAdapterHoldsTheDefaultRoute_Refuses()
+    {
+        // Arrange - the LAN has no gateway, so the tunnel is the default route.
+        var routes = _fixture.GetMock<IVpnRouteTable>();
+        routes.Setup(r => r.LocalAddressToward(It.IsAny<IPAddress>())).Returns(IPAddress.Parse("10.8.0.2"));
+        var interfaces = Interfaces(
+            Lan("10.8.0.2", NetworkInterfaceType.Tunnel),
+            Lan("192.168.55.20") with { HasGateway = false });
+        var sut = new RoutedLanAddress(routes.Object, interfaces);
+
+        // Act
+        var error = Assert.Throws<InvalidOperationException>(() => sut.Select(LoopbackService));
+
+        // Assert
+        Assert.Equal(RoutedLanAddress.MissingMessage, error.Message);
+    }
+
+    [Fact]
+    public void Select_WhenNoGatewayIsReported_UsesTheDefaultRoutesLanAddress()
+    {
+        // Arrange
+        var routes = _fixture.GetMock<IVpnRouteTable>();
+        routes.Setup(r => r.LocalAddressToward(It.IsAny<IPAddress>())).Returns(IPAddress.Parse("192.168.55.20"));
+        var sut = new RoutedLanAddress(routes.Object, Interfaces(Lan("192.168.55.20") with { HasGateway = false }));
+
+        // Act
+        var selected = sut.Select(LoopbackService);
+
+        // Assert
+        Assert.Equal("192.168.55.20", selected);
+    }
+
+    [Fact]
     public void Select_WhenThisDeviceHasNoPrivateAddress_Refuses()
     {
         // Arrange
