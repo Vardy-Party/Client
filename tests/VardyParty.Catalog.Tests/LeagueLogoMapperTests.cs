@@ -105,5 +105,46 @@ namespace VardyParty.Catalog.Tests
 
             Assert.True(string.IsNullOrEmpty(path));
         }
+
+        [Theory]
+        [InlineData("Italian Super Cup")]
+        [InlineData("italian super cup")]
+        [InlineData("Supercoppa Italiana")]
+        public void GetLogoForLeague_ItalianSuperCup_ReturnsItsOwnLogo(string league)
+        {
+            // Arrange
+            var game = _fixture.Build<Game>()
+                .With(g => g.League, league)
+                .With(g => g.BBCLeague, string.Empty)
+                .Create();
+
+            // Act
+            var path = LeagueLogoMapper.GetLogoForLeague(game);
+
+            // Assert
+            Assert.Equal("/images/leagues/supercoppa-italiana.svg", path);
+        }
+
+        [Theory]
+        [InlineData("Super Cup", "")]
+        [InlineData("Supercup", "")]
+        [InlineData("UEFA Super Cup", "")]
+        [InlineData("Serie A", "/images/leagues/serie-a-logo-brandlogos.net_hklrxdbdu.svg")]
+        [InlineData("Coppa Italia", "/images/leagues/Coppa_Italia-OFndl6WG7_brandlogos.net.svg")]
+        [InlineData("Spanish Supercopa", "/images/leagues/Supercopa_de_Espa~na-logo_brandlogos.net_8b74ed.svg")]
+        public void GetLogoForLeague_OtherCompetitions_NeverGetTheItalianSuperCupLogo(string league, string expected)
+        {
+            // Arrange
+            var game = _fixture.Build<Game>()
+                .With(g => g.League, league)
+                .With(g => g.BBCLeague, string.Empty)
+                .Create();
+
+            // Act
+            var path = LeagueLogoMapper.GetLogoForLeague(game);
+
+            // Assert
+            Assert.Equal(expected, path);
+        }
     }
 }

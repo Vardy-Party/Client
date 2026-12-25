@@ -36,6 +36,8 @@ public static class LeagueLogoMapper
             _ when Is("La Liga 2") || Is("Segunda") || Is("laliga-hypermotion") => "images/leagues/laliga-hypermotion-logo-brandlogos.net_dn0w6izjc.svg",
             _ when Is("La Liga") || Is("laliga") => "images/leagues/la-liga-2023-logo-brandlogos.net_fi7yd18xl.svg",
             _ when Is("Serie A") => "images/leagues/serie-a-logo-brandlogos.net_hklrxdbdu.svg",
+            // Before Coppa Italia: "Supercoppa Italiana" contains "coppa Italia".
+            _ when Is("Italian Super Cup") || Is("Supercoppa Italiana") => "images/leagues/supercoppa-italiana.svg",
             _ when Is("Coppa Italia") || Is("Coppa d'Italia") || Is("Coppa_Italia") => "images/leagues/Coppa_Italia-OFndl6WG7_brandlogos.net.svg",
             _ when Is("Ligue 1") => "images/leagues/ligue-1-mcdonalds-vertical-logo-brandlogos.net_e79ws96yb.svg",
             _ when Is("Ligue 2") => "images/leagues/ligue-2-bkt-logo-brandlogos.net_a3f5wr67g.svg",
