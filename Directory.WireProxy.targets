@@ -86,6 +86,17 @@
     </_WireProxySpec>
   </ItemGroup>
 
+  <!-- wireproxy's licence must travel with every package that carries the program. -->
+  <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND ('$(TargetFramework)' == 'net11.0-windows10.0.19041.0' OR '$(TargetFramework)' == 'net11.0-android')">
+    <MauiAsset Include="$(MSBuildThisFileDirectory)THIRD_PARTY_NOTICES.md" LogicalName="THIRD_PARTY_NOTICES.md" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BundleWireProxy)' == 'true' AND '$(AssemblyName)' == 'VardyPartyLinux'">
+    <None Include="$(MSBuildThisFileDirectory)THIRD_PARTY_NOTICES.md"
+          Link="THIRD_PARTY_NOTICES.md"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!-- Every platform: build from source, check the SHA-256 pin, attach. -->
   <Target Name="BundleWireProxy"
           BeforeTargets="BeforeBuild;AssignTargetPaths;GetCopyToOutputDirectoryItems;ComputeFilesToPublish;_ResolveLibraryProjectImports;_BuildApkEmbed"
