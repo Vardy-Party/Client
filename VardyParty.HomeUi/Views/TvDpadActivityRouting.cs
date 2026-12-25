@@ -62,8 +62,16 @@ public static class TvDpadActivityRouting
         bool isDirectionKey,
         bool menuTrapOpen,
         bool focusIsHeader,
-        bool focusInsideRows)
+        bool focusInsideRows,
+        bool isSelectKey = false)
     {
+        var strandedBehindMenu = menuTrapOpen && (focusIsHeader || focusInsideRows);
+        if (isTelevision && isSelectKey && strandedBehindMenu)
+        {
+            // OK on a card or the header behind the scrim would act on it unseen.
+            return Decision.SealMenuTrap;
+        }
+
         if (!isTelevision || !isDirectionKey || !(focusIsHeader || focusInsideRows))
         {
             return Decision.NotHandled;
