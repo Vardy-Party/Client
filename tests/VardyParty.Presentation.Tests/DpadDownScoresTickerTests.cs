@@ -58,4 +58,20 @@ public class DpadDownScoresTickerTests
         // Assert
         Assert.Contains("_isScoresTickerVisible && EnsureChrome().IsDpadDownFreeForScores", source);
     }
+
+    [Fact]
+    public void TheAndroidTicker_CannotTakeFocusFromTheMenu()
+    {
+        // Arrange
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "global.json")))
+            root = root.Parent;
+
+        // Act
+        var source = File.ReadAllText(
+            Path.Combine(root!.FullName, "VardyParty", "Platforms", "Android", "NativeVideoActivity.cs"));
+
+        // Assert
+        Assert.Contains("_scoresTickerContainer.Focusable = false;", source);
+    }
 }
