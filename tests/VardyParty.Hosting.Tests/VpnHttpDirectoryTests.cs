@@ -170,6 +170,19 @@ public sealed class VpnHttpDirectoryTests
     }
 
     [Fact]
+    public async Task RunSelfTestAsync_WhenTheSavedEndpointNoLongerAnswers_ReadsAsIncomplete()
+    {
+        // Arrange - local-service was stopped; its cached address refuses the connection.
+        var sut = NewSut(_ => throw new HttpRequestException("Connection refused"));
+
+        // Act
+        var text = VpnSelfTestStatus.Format(await sut.RunSelfTestAsync(CancellationToken.None));
+
+        // Assert
+        Assert.Equal(VpnSelfTestStatus.Incomplete, text);
+    }
+
+    [Fact]
     public async Task RunSelfTestAsync_WhenEndpointMissing_ReturnsClientSideConnectionFailure()
     {
         // Arrange — older LocalService without POST /vpn/self-test.

@@ -377,7 +377,7 @@ public sealed class VpnHttpDirectory(
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException)
             {
-                return ClientSideFailure("connection.http", "local-service self-test request failed");
+                return ClientSideFailure("connection.http", VpnSelfTestStatus.RequestFailedDetail);
             }
 
             if (statusCode != System.Net.HttpStatusCode.Unauthorized)

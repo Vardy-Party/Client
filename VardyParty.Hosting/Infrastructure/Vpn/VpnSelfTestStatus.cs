@@ -14,6 +14,20 @@ public static class VpnSelfTestStatus
     /// <summary>The line's lead-in when a profile name or endpoint is known.</summary>
     public const string ForPrefix = "VPN self-test for ";
 
+    /// <summary>
+    /// The line when no local-service answered, so nothing was tested through it (Client#359).
+    /// </summary>
+    public const string Incomplete =
+        "VPN diagnostics are incomplete. Connect to a local-service for full diagnostics.";
+
+    /// <summary>The detail of a self-test request that never reached local-service.</summary>
+    internal const string RequestFailedDetail = "local-service self-test request failed";
+
+    private static bool NoLocalServiceAnswered(VpnSelfTestReport report) =>
+        !report.Ok
+        && (report.FailedHop is "connection.local-service" or "connection.timeout"
+            || (report.FailedHop == "connection.http" && report.Error == RequestFailedDetail));
+
     public static string Format(VpnSelfTestReport report) => Format(report, null, null);
 
     /// <summary>
@@ -22,6 +36,11 @@ public static class VpnSelfTestStatus
     /// </summary>
     public static string Format(VpnSelfTestReport report, string? profileName, string? endpoint)
     {
+        if (NoLocalServiceAnswered(report))
+        {
+            return Incomplete;
+        }
+
         var subject = Subject(profileName, endpoint);
         if (report.Ok)
         {

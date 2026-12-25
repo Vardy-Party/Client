@@ -50,6 +50,26 @@ public sealed class VpnSelfTestStatusTests
         Assert.DoesNotContain("failed", text, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("connection.local-service", "local-service was not found")]
+    [InlineData("connection.timeout", "local-service did not respond in time.")]
+    [InlineData("connection.http", "local-service self-test request failed")]
+    public void Format_WhenNoLocalServiceAnswered_SaysTheResultsAreIncomplete(string hop, string detail)
+    {
+        // Arrange
+        var report = _fixture.Build<VpnSelfTestReport>()
+            .With(r => r.Ok, false)
+            .With(r => r.FailedHop, hop)
+            .With(r => r.Error, detail)
+            .Create();
+
+        // Act
+        var text = VpnSelfTestStatus.Format(report, "First Possum", "192.0.2.10:51820");
+
+        // Assert
+        Assert.Equal(VpnSelfTestStatus.Incomplete, text);
+    }
+
     [Fact]
     public void Format_WhenFailed_NamesTheFailedHopAndDetail()
     {
