@@ -70,6 +70,32 @@ if ($failed) {
     exit 1
 }
 
+# THIRD_PARTY_NOTICES.md must name exactly the modules compiled into the binaries.
+$compiled = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($row in $built) {
+    $info = & go version -m $row.Path
+    if ($LASTEXITCODE -ne 0) { throw "go version -m failed for $($row.Path)" }
+    foreach ($line in $info) {
+        $fields = $line.Trim() -split "`t"
+        if ($fields[0] -eq "dep") { [void]$compiled.Add("$($fields[1]) $($fields[2])") }
+    }
+}
+if ($compiled.Count -eq 0) { throw "No module information found in the built binaries" }
+
+$noticed = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($line in (Get-Content -LiteralPath (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md"))) {
+    if ($line -cmatch '^## (\S+\.\S+/\S+) (v\S+)$') { [void]$noticed.Add("$($Matches[1]) $($Matches[2])") }
+}
+
+$missing = @($compiled | Where-Object { -not $noticed.Contains($_) })
+$stale = @($noticed | Where-Object { -not $compiled.Contains($_) })
+foreach ($module in $missing) { Write-Host "::error::THIRD_PARTY_NOTICES.md has no licence for $module" }
+foreach ($module in $stale) { Write-Host "::error::THIRD_PARTY_NOTICES.md lists $module, which no wireproxy build contains" }
+if ($missing.Count -gt 0 -or $stale.Count -gt 0) {
+    exit 1
+}
+Write-Host "THIRD_PARTY_NOTICES.md covers all $($compiled.Count) modules."
+
 Write-Host "All wireproxy pins match on $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription)."
 
 $hostTarget = if ($IsWindows) { "win-x64" } elseif ($IsLinux) { "linux-x64" } else { $null }
