@@ -27,7 +27,8 @@ public class StreamResolutionOrchestrator(
     ResolverRaceThrottle? raceThrottle,
     IRacePlaylistProbe? playlistProbe,
     StreamVpnRouteJudge? vpnRouteJudge,
-    IVpnCoordinator? vpn) : IStreamResolutionOrchestrator
+    IVpnCoordinator? vpn,
+    ILocalServiceTrust? localServiceTrust) : IStreamResolutionOrchestrator
 {
     private static readonly TimeSpan PlaybackHealthInterval = TimeSpan.FromSeconds(30);
 
@@ -240,6 +241,7 @@ public class StreamResolutionOrchestrator(
             logger.LogWarning("[StreamResolution] Local LAN service is unavailable — aborting stream resolution");
             _status = "Local service unavailable";
             outcome.LocalServiceUnavailable = true;
+            outcome.LocalServiceRefusal = localServiceTrust?.RefusalBanner();
             _isResolving = false;
             PublishProgress();
             return outcome;
@@ -894,6 +896,7 @@ public class StreamResolutionOrchestrator(
                 // Rows were never answered: the local service, not the streams.
                 _status = "Local service unavailable";
                 outcome.LocalServiceUnavailable = true;
+                outcome.LocalServiceRefusal = localServiceTrust?.RefusalBanner();
             }
             else if (localLanPlayService?.UsesRemoteCompute == true)
             {
@@ -904,6 +907,7 @@ public class StreamResolutionOrchestrator(
             {
                 _status = "Local service unavailable";
                 outcome.LocalServiceUnavailable = true;
+                outcome.LocalServiceRefusal = localServiceTrust?.RefusalBanner();
             }
             else
             {
