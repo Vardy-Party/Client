@@ -1046,7 +1046,7 @@ public partial class LinuxHomePage : ContentPage
             warning = null;
         }
 
-        if (warning is null && StreamResolutionOutcomeUx.ClearsWhenLocalServiceIsBack(_serviceError))
+        if (StreamResolutionOutcomeUx.ClearsOnWarning(_serviceError, warning))
         {
             _serviceError = null;
             _viewModel.SetServiceError(null);

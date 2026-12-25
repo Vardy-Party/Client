@@ -131,6 +131,18 @@ public interface ILocalServiceTrust
     bool Remembers(string? host);
 }
 
+public static class LocalServiceTrustBanner
+{
+    /// <summary>
+    /// What the Home banner says while a local-service is refused, or null when none is. The reset item exists
+    /// only while a certificate is pinned, so only then is it named. Saying it changes no trust.
+    /// </summary>
+    public static string? RefusalBanner(this ILocalServiceTrust trust) =>
+        trust.LastRefusal is not { } refusal ? null
+        : trust.IsPinned ? refusal + " Menu > Reset trusted local-service."
+        : refusal;
+}
+
 public sealed class LocalServiceTrust(ILocalServiceTrustStore store, TimeProvider? time = null) : ILocalServiceTrust
 {
     private readonly object _gate = new();
