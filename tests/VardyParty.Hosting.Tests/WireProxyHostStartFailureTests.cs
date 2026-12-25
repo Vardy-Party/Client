@@ -47,6 +47,8 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
     [InlineData("public_key=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef")]
     [InlineData("PrivateKey = not-a-real-key", "not-a-real-key")]
     [InlineData(@"open C:\Users\fixtureperson\AppData\wireproxy.conf: denied", "fixtureperson")]
+    [InlineData("invalid base64 string: c2VjcmV0LXRydW5jYXRlZA", "c2VjcmV0")]
+    [InlineData("key should be 32 bytes: c2hvcnQ=", "c2hvcnQ")]
     public void Redact_RemovesKeysAddressesAndNames(string line, string secret)
     {
         // Arrange
@@ -70,6 +72,35 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
 
         // Assert
         Assert.Equal(line, safe);
+    }
+
+    [Theory]
+    [InlineData("invalid base64 string: c2VjcmV0LXRydW5jYXRlZA")]
+    [InlineData("key should be 32 bytes: c2VjcmV0LXRydW5jYXRlZA")]
+    public void TheStatusAndExitText_NeverCarryARejectedKey(string line)
+    {
+        // Arrange
+        // (the program's error is the case data)
+
+        // Act
+        var safe = WireProxyHost.SanitizeTunnelOutput(line);
+
+        // Assert
+        Assert.DoesNotContain("c2VjcmV0", safe, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheStartLog_DropsWorkerChatter()
+    {
+        // Arrange
+        var sut = new TunnelStartLog();
+        sut.Add("DEBUG: Interface up requested");
+
+        // Act
+        Enumerable.Range(1, 40).ToList().ForEach(i => sut.Add($"DEBUG: Routine: encryption worker {i} - started"));
+
+        // Assert
+        Assert.Equal("DEBUG: Interface up requested", sut.ToString());
     }
 
     [Fact]

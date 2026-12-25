@@ -17,7 +17,10 @@ internal sealed partial class TunnelStartLog
 
     public void Add(string? line)
     {
-        if (string.IsNullOrWhiteSpace(line) || line.Contains("Health metric request", StringComparison.Ordinal))
+        // wireguard-go starts a set of "Routine:" workers per CPU; they would push the telling lines out.
+        if (string.IsNullOrWhiteSpace(line)
+            || line.Contains("Health metric request", StringComparison.Ordinal)
+            || line.Contains("Routine:", StringComparison.Ordinal))
         {
             return;
         }
@@ -53,7 +56,8 @@ internal sealed partial class TunnelStartLog
             return "[redacted config line]";
         }
 
-        var safe = UserFolder().Replace(line, "$1[user]");
+        var safe = RedactRejectedKey(line);
+        safe = UserFolder().Replace(safe, "$1[user]");
         safe = Peer().Replace(safe, "peer(*)");
         safe = Key().Replace(safe, "[key]");
         safe = Lookup().Replace(safe, "lookup [host]");
@@ -64,6 +68,15 @@ internal sealed partial class TunnelStartLog
                 ? "[address]"
                 : match.Value);
     }
+
+    /// <summary>
+    /// wireproxy's two key errors print the rejected text itself, which may be a truncated key that no
+    /// key-shaped pattern matches: nothing after them is kept.
+    /// </summary>
+    internal static string RedactRejectedKey(string line) => RejectedKey().Replace(line, "$1 [key]");
+
+    [GeneratedRegex("(invalid base64 string:|key should be 32 bytes:).*", RegexOptions.IgnoreCase)]
+    private static partial Regex RejectedKey();
 
     [GeneratedRegex("PrivateKey|PublicKey|PresharedKey|private_key|public_key|preshared_key", RegexOptions.IgnoreCase)]
     private static partial Regex ConfigSecret();

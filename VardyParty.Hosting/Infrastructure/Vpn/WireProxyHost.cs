@@ -405,7 +405,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         {
             if (ex is not OperationCanceledException)
             {
-                LogFailedStart(process, bindPort, started.Elapsed, startLog);
+                await LogFailedStartAsync(process, bindPort, started.Elapsed, startLog).ConfigureAwait(false);
             }
 
             await StopAsync().ConfigureAwait(false);
@@ -416,15 +416,23 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     }
 
     /// <summary>Client#364: whether the program left or hung, and what it printed, before it is stopped.</summary>
-    private void LogFailedStart(Process process, int port, TimeSpan waited, TunnelStartLog startLog)
+    private async Task LogFailedStartAsync(Process process, int port, TimeSpan waited, TunnelStartLog startLog)
     {
         string state;
         try
         {
             if (process.HasExited)
             {
-                // Lets the output readers finish before the lines are read.
-                process.WaitForExit();
+                // Gives the output readers a moment to finish before the lines are read.
+                using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                try
+                {
+                    await process.WaitForExitAsync(drain.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // A grandchild still holds the pipe: log what has arrived.
+                }
                 state = DescribeExitCode(process.ExitCode, null, OperatingSystem.IsLinux() || OperatingSystem.IsAndroid());
             }
             else
@@ -1020,6 +1028,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             {
                 lines[i] = "PrivateKey = [redacted]";
             }
+
+            lines[i] = TunnelStartLog.RedactRejectedKey(lines[i]);
         }
 
         return string.Join('\n', lines);
