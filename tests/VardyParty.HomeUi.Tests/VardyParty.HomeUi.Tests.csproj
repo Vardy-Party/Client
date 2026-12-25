@@ -20,5 +20,16 @@
   <ItemGroup>
     <!-- The MAUI head cannot be referenced here. Without a device SecureStorage always throws, which is the path under test. -->
     <Compile Include="..\..\VardyParty\Services\MauiVpnProfileStore.cs" Link="MauiVpnProfileStore.cs" />
+    <!-- League logo end to end: the Linux locator, over the logos laid out as the Linux head ships them. -->
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxHomeAssetLocator.cs" Link="LinuxHomeAssetLocator.cs" />
+    <!-- The linked Linux source assumes implicit usings. -->
+    <Using Include="System" />
+    <Using Include="System.IO" />
+    <Using Include="System.Threading.Tasks" />
+    <None Include="..\..\VardyParty\Resources\Images\Leagues\**\*.*"
+          Link="wwwroot\images\leagues\%(RecursiveDir)%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
+    <!-- Svg.Skia rasterises on the ubuntu CI runner too. -->
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.148.0" />
   </ItemGroup>
 </Project>
