@@ -131,6 +131,10 @@ public class StreamHealthService(
                     "[StreamHealth] Health report FAILED. Status: {StatusCode}, Response: {ResponseContent}",
                     response.StatusCode,
                     responseContent);
+                // The viewer asked for this report, so the caller must hear that it was refused.
+                if (isUserReport)
+                    throw new HttpRequestException(
+                        $"Stream report refused: {(int)response.StatusCode}", null, response.StatusCode);
             }
             else
             {
@@ -140,6 +144,9 @@ public class StreamHealthService(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "[StreamHealth] Failed to report stream health");
+            // Automatic telemetry stays quiet; a viewer's report does not.
+            if (isUserReport)
+                throw;
         }
     }
 
