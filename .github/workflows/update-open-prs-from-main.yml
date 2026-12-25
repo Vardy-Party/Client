@@ -40,6 +40,9 @@ on:
       - ".github/workflows/update-open-prs-from-main.yml"
       - "scripts/apple-queue-limit.sh"
       - "scripts/tests/apple-queue-limit.test.sh"
+      - "scripts/snap-vlc-cache.sh"
+      - "scripts/tests/snap-vlc-cache.test.sh"
+      - ".github/workflows/cd.yml"
       - ".github/workflows/apple-build.yml"
       - ".github/workflows/build-ios.yml"
       - ".github/workflows/build-macos.yml"
@@ -111,3 +114,4 @@ jobs:
       - run: bash scripts/tests/ci-needs-build.test.sh
       - run: bash scripts/tests/vouch-version-bump.test.sh
       - run: bash scripts/tests/apple-queue-limit.test.sh
+      - run: bash scripts/tests/snap-vlc-cache.test.sh
