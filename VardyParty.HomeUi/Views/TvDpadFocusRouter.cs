@@ -38,6 +38,13 @@ public static class TvDpadFocusRouter
     internal static bool MenuTrapOpen { get; set; }
 
     /// <summary>
+    /// Set by HomeView.Tv while the trap is open. Called when a key is sealed, which means
+    /// focus is not on a menu item: without it every direction key would be swallowed and
+    /// only Back would work.
+    /// </summary>
+    internal static Action? ReclaimMenuFocus { get; set; }
+
+    /// <summary>
     /// Dispatch-stage D-pad ownership, called from
     /// MainActivity.DispatchKeyEvent BEFORE the view tree sees the key (see
     /// <see cref="TvDpadActivityRouting"/> for the decision table and why
@@ -55,11 +62,13 @@ public static class TvDpadFocusRouter
             isDirectionKey: IsDirectionKey(keyCode),
             menuTrapOpen: MenuTrapOpen,
             focusIsHeader: IsHeaderTarget(currentFocus),
-            focusInsideRows: currentFocus is not null && FindParentRecycler(currentFocus) is not null);
+            focusInsideRows: currentFocus is not null && FindParentRecycler(currentFocus) is not null,
+            isSelectKey: keyCode is global::Android.Views.Keycode.DpadCenter or global::Android.Views.Keycode.Enter);
 
         switch (decision)
         {
             case TvDpadActivityRouting.Decision.SealMenuTrap:
+                ReclaimMenuFocus?.Invoke();
                 return true;
 
             case TvDpadActivityRouting.Decision.HeaderMove:
@@ -87,9 +96,17 @@ public static class TvDpadFocusRouter
     /// scrim). The trap items themselves see the key first — this fires only
     /// when none of them consumed it.
     /// </summary>
-    public static bool SealsMenuTrapKey(global::Android.Views.Keycode keyCode) =>
-        TvDpadActivityRouting.SealsTrapFallback(
+    public static bool SealsMenuTrapKey(global::Android.Views.Keycode keyCode)
+    {
+        var seals = TvDpadActivityRouting.SealsTrapFallback(
             HomeView.IsTelevision(), IsDirectionKey(keyCode), MenuTrapOpen);
+        if (seals)
+        {
+            ReclaimMenuFocus?.Invoke();
+        }
+
+        return seals;
+    }
 
     private static bool IsDirectionKey(global::Android.Views.Keycode keyCode) => keyCode
         is global::Android.Views.Keycode.DpadDown

@@ -70,6 +70,8 @@ public partial class HomeView
 
     private readonly TvMenuFocusMemory _menuFocusMemory = new();
     private readonly List<AView> _wiredTrapItems = new();
+
+    private int _lastTrapIndex;
     private AView? _wiredMenuButton;
     private HomeViewModel? _tvTrapViewModel;
     private Java.Lang.IRunnable? _homescreenClockTick;
@@ -527,6 +529,8 @@ public partial class HomeView
         // direction key that no trap item consumed is swallowed there, so
         // the default focus search can never move focus behind the scrim.
         TvDpadFocusRouter.MenuTrapOpen = true;
+        TvDpadFocusRouter.ReclaimMenuFocus = ReclaimMenuFocus;
+        _lastTrapIndex = 0;
         _menuFocusMemory.OnTrapOpened(TvDpadFocusRouter.LastFocusedCard());
         FocusFirstMenuItemWhenShown(MenuTrapFocusRetryFrames);
     }
@@ -553,9 +557,31 @@ public partial class HomeView
         Dispatcher.Dispatch(() => FocusFirstMenuItemWhenShown(attemptsLeft - 1));
     }
 
+    /// <summary>
+    /// A key arrived while the menu is open and focus is not on a menu item, for example
+    /// because the focused button was hidden by its own action. Put focus back in the panel.
+    /// </summary>
+    private void ReclaimMenuFocus()
+    {
+        var items = CollectAndWireTrapItems();
+        var focused = items.Find(static item => item.IsFocused);
+        if (focused is not null)
+        {
+            ApplyTvFocusVisual(focused, focused: true);
+            return;
+        }
+
+        var index = TvMenuFocusMemory.RecoveryIndex(_lastTrapIndex, items.Count);
+        if (index >= 0)
+        {
+            items[index].RequestFocus();
+        }
+    }
+
     private void CloseMenuTrap()
     {
         TvDpadFocusRouter.MenuTrapOpen = false;
+        TvDpadFocusRouter.ReclaimMenuFocus = null;
         foreach (var item in _wiredTrapItems)
         {
             item.KeyPress -= OnMenuItemKeyPress;
@@ -662,6 +688,8 @@ public partial class HomeView
                     items[next].RequestFocus();
                 }
 
+                _lastTrapIndex = next;
+
                 e.Handled = true;
                 break;
             }
@@ -674,6 +702,8 @@ public partial class HomeView
                 break;
 
             default:
+                // Remember the position: the action may hide this very item.
+                _lastTrapIndex = CollectAndWireTrapItems().IndexOf(view);
                 // DPAD_CENTER toggles/clicks natively; Back reaches the
                 // activity (HomeHostPage closes the menu → trap restores).
                 e.Handled = false;
