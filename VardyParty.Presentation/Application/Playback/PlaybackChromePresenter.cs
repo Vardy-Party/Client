@@ -127,6 +127,12 @@ public sealed class PlaybackChromePresenter
     }
 
     public bool IsMenuVisible { get; private set; }
+
+    /// <summary>
+    /// TV remotes: D-pad Down may cycle the scores ticker. Not while the menu is open, where
+    /// Down moves focus to the next item.
+    /// </summary>
+    public bool IsDpadDownFreeForScores => !IsMenuVisible;
     public bool IsVideoInfoVisible { get; private set; }
     public bool IsStreamToastVisible { get; private set; }
     public bool IsScoresVisible { get; private set; }
