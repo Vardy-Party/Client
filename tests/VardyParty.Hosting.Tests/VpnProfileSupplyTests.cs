@@ -21,10 +21,11 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(canSupply, canPrompt),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
-        return (coordinator, new VpnProfileSupply(coordinator));
+        return (coordinator, coordinator.CreateProfileSupply());
     }
 
     [Fact]
@@ -171,12 +172,13 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         using var _ = coordinator;
-        var sut = new VpnProfileSupply(coordinator);
+        var sut = coordinator.CreateProfileSupply();
 
         // Act
         await sut.SetEnabledAsync(true);
@@ -195,12 +197,13 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         using var _ = coordinator;
-        var sut = new VpnProfileSupply(coordinator);
+        var sut = coordinator.CreateProfileSupply();
 
         // Act
         await sut.SetEnabledAsync(false);
@@ -219,12 +222,13 @@ public sealed class VpnProfileSupplyTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false),
             NullLogger<VpnCoordinator>.Instance,
             usePreferences: prefs,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         using var _ = coordinator;
-        var sut = new VpnProfileSupply(coordinator);
+        var sut = coordinator.CreateProfileSupply();
 
         // Act
         await sut.SupplyProfileAsync(_fixture.Create<string>());
@@ -261,7 +265,7 @@ public sealed class VpnProfileSupplyTests
         // Arrange
         var (coordinator, sut) = NewSut(canSupply: true);
         using var _ = coordinator;
-        await coordinator._gate.WaitAsync();
+        await coordinator.State.Gate.WaitAsync();
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
         _fixture.GetMock<IVpnDirectory>()
             .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
@@ -269,7 +273,7 @@ public sealed class VpnProfileSupplyTests
 
         // Act
         var cancelled = await Record.ExceptionAsync(() => sut.SupplyProfileAsync(_fixture.Create<string>(), cts.Token));
-        coordinator._gate.Release();
+        coordinator.State.Gate.Release();
         var again = await Record.ExceptionAsync(() => sut.DisableAsync(CancellationToken.None));
 
         // Assert
@@ -283,12 +287,12 @@ public sealed class VpnProfileSupplyTests
         // Arrange
         var (coordinator, sut) = NewSut(canSupply: true);
         using var _ = coordinator;
-        await coordinator._gate.WaitAsync();
+        await coordinator.State.Gate.WaitAsync();
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
 
         // Act
         var ex = await Record.ExceptionAsync(() => sut.DisableAsync(cts.Token));
-        coordinator._gate.Release();
+        coordinator.State.Gate.Release();
 
         // Assert
         Assert.IsAssignableFrom<OperationCanceledException>(ex);

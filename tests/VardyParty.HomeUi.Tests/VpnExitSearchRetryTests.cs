@@ -172,9 +172,9 @@ public sealed class VpnExitSearchRetryTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             tunnel.Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
-            new VpnClientTransport(),
             usePreferences: preferences,
             ownRouteDialerFactory: _ => dialer.Object);
         using var sut = NewViewModel(coordinator);

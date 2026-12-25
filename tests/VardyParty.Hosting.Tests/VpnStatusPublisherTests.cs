@@ -277,6 +277,7 @@ public sealed class VpnStatusPublisherTests
             _fixture.GetMock<IVpnExitHost>().Object,
             _fixture.GetMock<IVpnCarrierHost>().Object,
             _fixture.GetMock<IVpnTunnelProgram>().Object,
+            new VpnClientTransport(),
             new FixedVpnSupplyGate(false, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
             ownRouteDialerFactory: TestOwnRoute.Refusing);

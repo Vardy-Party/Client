@@ -247,8 +247,7 @@ public sealed class ProtocolClientHost : IAsyncDisposable
             ["tokenRequests"] = Tokens.Requests,
             ["chip"] = ChipLog(),
             ["transportActive"] = _services.GetRequiredService<VpnClientTransport>().IsActive,
-            ["route"] = typeof(VpnClientTransport).GetProperty("CurrentDialer", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
-                ?.GetValue(_services.GetRequiredService<VpnClientTransport>())?.GetType().Name,
+            ["route"] = _services.GetRequiredService<IVpnClientRoute>().CurrentDialer?.GetType().Name,
         });
     }
 
