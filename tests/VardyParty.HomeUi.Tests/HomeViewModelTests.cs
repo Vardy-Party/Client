@@ -1911,6 +1911,31 @@ public sealed class HomeViewModelTests : IDisposable
             sut.LocalServiceTrustNote);
     }
 
+    [Fact]
+    public async Task ResetLocalServiceTrust_HidesItsOwnButton_SoTheOpenMenuMustTakeFocusBack()
+    {
+        // Arrange - the TV menu is open with focus on Reset trusted local-service.
+        var trust = new LocalServiceTrust(new InMemoryLocalServiceTrustStore());
+        trust.Trust(new string('a', 64), "box");
+        using var sut = NewTrustShell(trust);
+        sut.ConfirmLocalServiceTrustReset = _ => Task.FromResult(true);
+        sut.ToggleMenu();
+        string[] Items() => sut.ShowLocalServiceTrustReset
+            ? ["use-vpn", "diagnostics", "reset-trust", "share-health"]
+            : ["use-vpn", "diagnostics", "share-health"];
+        var focused = Array.IndexOf(Items(), "reset-trust");
+
+        // Act
+        await sut.ResetLocalServiceTrustAsync();
+        var items = Items();
+        var recovered = TvMenuFocusMemory.RecoveryIndex(focused, items.Length);
+
+        // Assert
+        Assert.True(sut.IsMenuOpen);
+        Assert.False(sut.ShowLocalServiceTrustReset);
+        Assert.Equal("share-health", items[recovered]);
+    }
+
     private HomeViewModel NewTrustShell(ILocalServiceTrust trust, ILocalServiceRediscovery? rediscovery = null)
     {
         var preferences = new InMemorySoundPreferencesStore();

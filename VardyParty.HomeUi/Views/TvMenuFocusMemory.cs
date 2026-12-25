@@ -57,6 +57,13 @@ public sealed class TvMenuFocusMemory
     }
 
     /// <summary>
+    /// Where focus goes back to when it has left the open menu (the focused item was hidden
+    /// or removed): the item now at the last position, clamped to the list. -1 with no items.
+    /// </summary>
+    public static int RecoveryIndex(int lastIndex, int count) =>
+        count <= 0 ? -1 : Math.Clamp(lastIndex, 0, count - 1);
+
+    /// <summary>
     /// Index move inside the trapped item list: up/down step clamped at both
     /// ends (the trap consumes the key either way, so focus can never escape
     /// the panel). An index outside the list (stale collection) stays put.
