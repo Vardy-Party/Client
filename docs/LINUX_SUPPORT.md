@@ -137,7 +137,8 @@ stream probes) takes longer, and the old 15 s cut-off then disabled playback for
 - Both snap jobs in `cd.yml` write a `plugins.dat` into the snap (part `vlc-plugin-cache`,
   `scripts/snap-vlc-cache.sh`, Client#262). It only speeds up the start, so a missing or failing
   generator warns and the build carries on; each job then warns if the built snap has no cache.
-  Not yet proven on a snap built by CD, x64 or arm64.
+  On a CD-built x64 snap, libvlc loaded the cache on a real machine. For arm64 only the build log
+  is checked (cache written, `plugins.dat present`); it has not run on a device.
 - `LinuxVideoPlayerService` starts libvlc in the background at app start (`WarmUp`) and waits for
   a slow start (hard cap 120 s) instead of abandoning it at 15 s. If it still cannot start, the
   player result is `Video player unavailable: ...` and the stream flow stops (no retries, no
