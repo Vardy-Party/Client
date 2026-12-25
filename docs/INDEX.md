@@ -34,6 +34,7 @@ superseded phase plans were removed.
 | [VERSION_MANAGEMENT.md](VERSION_MANAGEMENT.md) | `Version.props`, bump display, CD naming |
 | [agent-playbook-merge-client-pr-v2.md](agent-playbook-merge-client-pr-v2.md) | How to land a PR so main packages **v2.0.0** (playbook only) |
 | [../.github/CI-CD-SETUP.md](../.github/CI-CD-SETUP.md) | CI / CD / Release workflow overview |
+| [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licence notices shipped inside the Windows, Android and Linux packages |
 
 ## Agents
 
