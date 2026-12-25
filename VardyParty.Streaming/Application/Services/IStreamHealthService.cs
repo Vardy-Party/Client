@@ -10,6 +10,10 @@ public interface IStreamHealthService
         string awayTeam,
         CancellationToken cancellationToken = default);
 
+    /// <remarks>
+    /// Automatic telemetry never throws. A <c>user-report</c> throws when the POST is refused or
+    /// fails, so the player does not claim it was sent.
+    /// </remarks>
     Task ReportHealthAsync(
         string league,
         string homeTeam,
