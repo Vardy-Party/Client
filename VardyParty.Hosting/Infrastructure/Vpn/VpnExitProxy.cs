@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -42,25 +43,118 @@ public sealed class UdpRouteTable : IVpnRouteTable
     }
 }
 
+/// <summary>One IPv4 address on one of this device's network interfaces.</summary>
+public sealed record VpnLanInterface(IPAddress Address, NetworkInterfaceType Type, bool IsUp, bool HasGateway);
+
+public interface IVpnLanInterfaces
+{
+    IReadOnlyList<VpnLanInterface> Read();
+}
+
+/// <summary>This device's IPv4 interface addresses. Empty where the platform does not list them.</summary>
+public sealed class SystemLanInterfaces : IVpnLanInterfaces
+{
+    public IReadOnlyList<VpnLanInterface> Read()
+    {
+        try
+        {
+            var found = new List<VpnLanInterface>();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                var properties = nic.GetIPProperties();
+                var hasGateway = properties.GatewayAddresses.Any(g =>
+                    g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+                found.AddRange(properties.UnicastAddresses
+                    .Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork)
+                    .Select(u => new VpnLanInterface(
+                        u.Address,
+                        nic.NetworkInterfaceType,
+                        nic.OperationalStatus == OperationalStatus.Up,
+                        hasGateway)));
+            }
+
+            return found;
+        }
+        catch (Exception ex) when (ex is NetworkInformationException or SocketException or PlatformNotSupportedException)
+        {
+            return [];
+        }
+    }
+}
+
 /// <summary>
 /// Advertises the interface that reaches the local-service. Only 10/8, 172.16/12,
-/// and 192.168/16 are accepted. Hostname order is not used.
+/// and 192.168/16 are accepted. Hostname order is not used. A local-service on this
+/// device is found on loopback, which no other device can dial, so the address is then
+/// this device's own LAN one: an Ethernet or Wi-Fi interface with a gateway (not a VPN
+/// adapter or a virtual switch), preferring the one the default route uses.
 /// </summary>
-public sealed class RoutedLanAddress(IVpnRouteTable routes) : IVpnLanAddress
+public sealed class RoutedLanAddress(IVpnRouteTable routes, IVpnLanInterfaces? interfaces = null) : IVpnLanAddress
 {
     public const string MissingMessage = "This device has no LAN address for the VPN exit.";
+
+    /// <summary>A documentation address (RFC 5737): asking the route toward it follows the default route and sends nothing.</summary>
+    private static readonly IPAddress OffLan = IPAddress.Parse("192.0.2.1");
+
+    private readonly IVpnLanInterfaces _interfaces = interfaces ?? new SystemLanInterfaces();
 
     public string Select(string serviceBaseUrl)
     {
         if (string.IsNullOrWhiteSpace(serviceBaseUrl)
-            || !Uri.TryCreate(serviceBaseUrl, UriKind.Absolute, out var uri)
-            || !IPAddress.TryParse(uri.IdnHost, out var remote))
+            || !Uri.TryCreate(serviceBaseUrl, UriKind.Absolute, out var uri))
+        {
+            throw new InvalidOperationException(MissingMessage);
+        }
+
+        if (uri.IsLoopback)
+        {
+            return OwnLanAddress();
+        }
+
+        if (!IPAddress.TryParse(uri.IdnHost, out var remote))
         {
             throw new InvalidOperationException(MissingMessage);
         }
 
         return Choose(routes.LocalAddressToward(remote));
     }
+
+    private string OwnLanAddress()
+    {
+        IPAddress? routed = null;
+        try
+        {
+            routed = routes.LocalAddressToward(OffLan);
+        }
+        catch (SocketException)
+        {
+            // No default route (a LAN with no internet): the interface list decides.
+        }
+
+        var found = _interfaces.Read();
+        var lan = found
+            .Where(i => i.IsUp && i.HasGateway && IsLanType(i.Type) && IsPrivateV4(i.Address))
+            .Select(i => i.Address)
+            .ToList();
+
+        // With no candidate (no list, or no gateway reported) the default route is the only
+        // evidence left, but not when it is a tunnel or another adapter that is no LAN.
+        if (lan.Count == 0 && found.Any(i => i.Address.Equals(routed) && !IsLanType(i.Type)))
+        {
+            throw new InvalidOperationException(MissingMessage);
+        }
+
+        return lan.Count == 0 || (routed is not null && lan.Contains(routed))
+            ? Choose(routed)
+            : lan[0].ToString();
+    }
+
+    private static bool IsLanType(NetworkInterfaceType type) => type is
+        NetworkInterfaceType.Ethernet
+        or NetworkInterfaceType.Wireless80211
+        or NetworkInterfaceType.GigabitEthernet
+        or NetworkInterfaceType.FastEthernetT
+        or NetworkInterfaceType.FastEthernetFx;
 
     public static string Choose(IPAddress? interfaceTowardService)
     {
