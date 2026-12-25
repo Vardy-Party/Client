@@ -4551,6 +4551,26 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
+    public async Task RunDiagnostics_WithNoLocalService_EndsSayingTheResultsAreIncomplete()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 25, 20, 20, 0, TimeSpan.Zero));
+        var (sut, directory) = await NewHangingWatcherAsync(
+            time,
+            new CapturingLogger(),
+            new VpnSnapshot(true, true, true, null, "192.0.2.10:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
+        directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(FailedAt("connection.local-service", "local-service was not found"));
+
+        // Act
+        await sut.RunDiagnosticsAsync();
+
+        // Assert
+        await WaitForAsync(() => sut.Status == VpnSelfTestStatus.Incomplete, DefaultCap);
+        sut.Dispose();
+    }
+
+    [Fact]
     public async Task RunDiagnostics_WhenTheExitIsUnnamed_EndsOnTimedOutAndYieldsToPollsAfterTheHold()
     {
         // Arrange
@@ -4569,7 +4589,7 @@ public sealed class VpnCoordinatorTests
         // Act
         await sut.RunDiagnosticsAsync();
         time.Advance(VpnCoordinator.SelfTestBudget);
-        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", DefaultCap);
+        await WaitForAsync(() => sut.Status == VpnSelfTestStatus.Incomplete, DefaultCap);
         await sut.RefreshAsync();
         var duringHold = sut.Status;
         time.Advance(VpnCoordinator.DiagnosticResultHold);
@@ -4577,7 +4597,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert — readable for the hold, then a nominal poll takes the row
         // back; never "Running VPN diagnostics…" again.
-        Assert.Equal("VPN diagnostics timed out.", duringHold);
+        Assert.Equal(VpnSelfTestStatus.Incomplete, duringHold);
         Assert.Equal("VPN is on. Waiting for a tunnel token; traffic is blocked.", sut.Status);
         Assert.DoesNotContain("Running VPN diagnostics", sut.Status, StringComparison.Ordinal);
         sut.Dispose();
@@ -4597,7 +4617,7 @@ public sealed class VpnCoordinatorTests
         await sut.RefreshAsync();
         await sut.RunDiagnosticsAsync();
         time.Advance(VpnCoordinator.SelfTestBudget);
-        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", DefaultCap);
+        await WaitForAsync(() => sut.Status == VpnSelfTestStatus.Incomplete, DefaultCap);
         var runsBeforeHold = directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync));
 
         // Act — a started run reaches RunSelfTestAsync within a few awaits; give it a bounded moment before counting
@@ -4623,7 +4643,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert — the held line is not replaced, and no extra run starts, while the hold lasts; after it, one does
         Assert.Equal(runsBeforeHold, runsDuringHold);
-        Assert.Equal("VPN diagnostics timed out.", statusDuringHold);
+        Assert.Equal(VpnSelfTestStatus.Incomplete, statusDuringHold);
         Assert.True(startedAfterHold);
         sut.Dispose();
     }
@@ -4640,7 +4660,7 @@ public sealed class VpnCoordinatorTests
         await sut.RefreshAsync();
         await sut.RunDiagnosticsAsync();
         time.Advance(VpnCoordinator.SelfTestBudget);
-        await WaitForAsync(() => sut.Status == "VPN diagnostics timed out.", DefaultCap);
+        await WaitForAsync(() => sut.Status == VpnSelfTestStatus.Incomplete, DefaultCap);
         var runsBefore = directory.Invocations.Count(i => i.Method.Name == nameof(IVpnDirectory.RunSelfTestAsync));
 
         // Act
@@ -4869,7 +4889,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         await WaitForAsync(
-            () => sut.Status == "VPN diagnostics did not get an answer from local-service.",
+            () => sut.Status == VpnSelfTestStatus.Incomplete,
             DefaultCap);
         sut.Dispose();
     }
