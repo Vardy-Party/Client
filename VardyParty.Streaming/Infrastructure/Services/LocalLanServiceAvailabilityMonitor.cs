@@ -73,10 +73,6 @@ public sealed class LocalLanServiceAvailabilityMonitor(
         return unavailableFor < UnavailableFastWindow ? UnavailableFastInterval : UnavailableNormalInterval;
     }
 
-    /// <summary>The reset item exists only while a certificate is pinned, so only then is it named.</summary>
-    private static string RefusedWarning(string refusal, bool pinned) =>
-        pinned ? refusal + " Menu > Reset trusted local-service." : refusal;
-
     private async Task<bool> VerifyAndPublishAsync(CancellationToken cancellationToken)
     {
         try
@@ -104,7 +100,7 @@ public sealed class LocalLanServiceAvailabilityMonitor(
                 HttpStatusCode.Forbidden =>
                     "Local service access denied. Stream viewer permission required.",
                 // Client#294: it is there but was refused (certificate changed, plain HTTP only): say that.
-                _ when trust?.LastRefusal is { } refusal => RefusedWarning(refusal, trust.IsPinned),
+                _ when trust?.RefusalBanner() is { } refused => refused,
                 _ =>
                     "Local service unavailable. Ensure VardyParty Local Service is running on your LAN."
             };

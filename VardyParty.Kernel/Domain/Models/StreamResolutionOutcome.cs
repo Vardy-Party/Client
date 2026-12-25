@@ -20,6 +20,12 @@ public class StreamResolutionOutcome
     public bool LocalServiceUnavailable { get; set; }
 
     /// <summary>
+    /// Why <see cref="LocalServiceUnavailable"/>, when the service is there but its certificate (or plain HTTP)
+    /// was refused; null when nothing was refused.
+    /// </summary>
+    public string? LocalServiceRefusal { get; set; }
+
+    /// <summary>
     /// This Client wants VPN, but LocalService has no live exit for it and refused every ask. The service is
     /// healthy and no row was tested, failed or dropped; the viewer should try again once the exit is up.
     /// </summary>
