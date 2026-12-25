@@ -172,6 +172,12 @@ jobs:
         with:
           go-version: "1.26.0"
           cache: false
+      # Each build re-checks the cached binary against its SHA-256 pin.
+      - name: Cache wireproxy build
+        uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\Temp\vardyparty-wireproxy-v*
+          key: wireproxy-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Directory.WireProxy.targets', 'Tools/wireproxy-android/**') }}
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -533,6 +539,12 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "1.26.0"
+      # Each build re-checks the cached binary against its SHA-256 pin.
+      - name: Cache wireproxy build
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vardyparty-wireproxy-v*
+          key: wireproxy-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Directory.WireProxy.targets', 'Tools/wireproxy-android/**') }}
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         id: setup-ndk
@@ -797,6 +809,12 @@ jobs:
         with:
           go-version: "1.26.0"
           cache: false
+      # Each build re-checks the cached binary against its SHA-256 pin.
+      - name: Cache wireproxy build
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vardyparty-wireproxy-v*
+          key: wireproxy-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Directory.WireProxy.targets', 'Tools/wireproxy-android/**') }}
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
@@ -1118,6 +1136,12 @@ jobs:
         with:
           go-version: "1.26.0"
           cache: false
+      # Each build re-checks the cached binary against its SHA-256 pin.
+      - name: Cache wireproxy build
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vardyparty-wireproxy-v*
+          key: wireproxy-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Directory.WireProxy.targets', 'Tools/wireproxy-android/**') }}
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:

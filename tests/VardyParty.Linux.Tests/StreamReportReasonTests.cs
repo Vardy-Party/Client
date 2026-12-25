@@ -116,6 +116,40 @@ public sealed class StreamReportReasonTests
         Assert.Equal(reason, body.RootElement.GetProperty("error").GetString());
     }
 
+    // A status of 0 stands for no connection at all.
+    [Theory]
+    [InlineData(200, "Stream reported")]
+    [InlineData(403, "Report failed")]
+    [InlineData(500, "Report failed")]
+    [InlineData(0, "Report failed")]
+    public async Task ThePlayerSaysReported_OnlyWhenTheApiTookTheReport(int status, string shown)
+    {
+        // Arrange
+        var game = _fixture.Build<Game>()
+            .With(g => g.Home, "Home United")
+            .With(g => g.Away, "Away City")
+            .With(g => g.ApiLeague, "league-alpha")
+            .Create();
+        var service = new StreamHealthService(
+            new HttpClient(new AnsweringHandler(status)),
+            Options.Create(new APISettings { HeadlessBaseUrl = "https://api.example.com" }),
+            _fixture.GetMock<IStreamHealthDataCollectionPreferencesStore>().Object,
+            NullLogger<StreamHealthService>.Instance);
+        var reporter = new StreamHealthReporter(
+            service,
+            _fixture.GetMock<ISessionIdProvider>().Object,
+            new SelectionState { CurrentGame = game },
+            _fixture.GetMock<IStreamHealthClientEnvironment>().Object);
+        var sut = new PlaybackChromePresenter(
+            reportBadStream: (r, ct) => reporter.ReportBadStreamAsync("https://streams.example.com/a", null, null, r, ct));
+
+        // Act
+        await sut.ReportBadStreamAsync(StreamReportReason.DoesntPlay);
+
+        // Assert
+        Assert.Equal(shown, sut.ReportStatusText);
+    }
+
     [Theory]
     [InlineData("VardyParty/Platforms/Android/NativeVideoActivity.cs")]
     [InlineData("VardyParty/Platforms/Windows/WindowsVideoPlayerService.Session.cs")]
@@ -133,6 +167,14 @@ public sealed class StreamReportReasonTests
         // Assert
         Assert.Contains("foreach (var reason in StreamReportReason.All)", source);
         Assert.Contains("ToggleReportReasons()", source);
+    }
+
+    private sealed class AnsweringHandler(int status) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            status == 0
+                ? Task.FromException<HttpResponseMessage>(new HttpRequestException("no connection"))
+                : Task.FromResult(new HttpResponseMessage((HttpStatusCode)status));
     }
 
     private sealed class CapturingHandler : HttpMessageHandler
