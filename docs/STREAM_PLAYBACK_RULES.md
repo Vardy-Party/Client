@@ -505,7 +505,9 @@ across a Use VPN flip:
    (`LocalLanPlayService`: the harvest's `WantsVpn` for `/mp`, the route the call went out under
    for `/play`). `EnrichedStreamM3U8Apply.Apply` and the resolver copy it onto
    `EnrichedStream.ResolvedUnderVpn`. A URL set from a bare string (orchestrator fallback, probed
-   candidate) clears the stamp to `null` (route unknown). The stamp is **wish-based**: it
+   candidate) clears the stamp to `null` (route unknown). A switch-back keeps the stamp: it is
+   remembered with the URL when the stream is left and put back with it, so the gate below still
+   applies after a Use VPN flip. The stamp is **wish-based**: it
    records the route the Client *requested* (`LocalServiceConnection.WantsVpn`), not the
    tunnel's state. A harvest is retired when the wish flips, and its age bound
    (`V2HarvestSession.VerdictMemory`, 60s, counted from the end of the harvest) is the backstop
@@ -521,7 +523,7 @@ across a Use VPN flip:
    stale playlist is served.
 
 Tests: `PlaybackUrlReusePolicyTests.PlanSwitch_*Route*` (Kernel),
-`RouteGateSwitchBusinessRulesTests` (Playback), `LocalLanPlayServiceMpInfrastructureTests`
+`RouteGateSwitchBusinessRulesTests`, `SwitchBackRouteStampTests` (Playback), `LocalLanPlayServiceMpInfrastructureTests`
 (`HarvestChip_IsStampedWith...`, `PlayResponse_IsStampedWith...`) and
 `RefererHandlingTests.Apply_CopiesTheRouteTheResponseWasMintedUnder` (Streaming).
 

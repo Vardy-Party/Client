@@ -10,7 +10,8 @@ public sealed record SwitchBackCandidate(
     string? IdentityKey,
     int? LastHeight,
     IReadOnlyDictionary<string, string>? RequestHeaders,
-    string? Referer);
+    string? Referer,
+    bool? ResolvedUnderVpn = null);
 
 public enum SwitchBackAction
 {
