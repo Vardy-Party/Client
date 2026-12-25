@@ -2458,7 +2458,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 _logger.LogWarning("VPN self-test returned no report");
                 if (Loud())
                 {
-                    SetDiagnosticResult("VPN diagnostics did not get an answer from local-service.");
+                    SetDiagnosticResult(VpnSelfTestStatus.Incomplete);
                 }
 
                 return;
@@ -2644,7 +2644,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             return "VPN exit is in use by " + snapshot.ExitDevice + " and is not responding.";
         }
 
-        return "VPN diagnostics timed out.";
+        return VpnSelfTestStatus.Incomplete;
     }
 
     /// <summary>
