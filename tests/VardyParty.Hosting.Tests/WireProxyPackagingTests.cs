@@ -39,6 +39,44 @@ public class WireProxyPackagingTests
         Assert.Contains("copyright notice and this permission notice appear in all copies", notice);
     }
 
+    [Fact]
+    public void Notice_WasCopiedForThePinnedSourceAndGoToolchain()
+    {
+        // Arrange
+        var sourceSha = XDocument.Load(Path.Combine(Root, Targets))
+            .Descendants("WireProxySourceSha256").Single().Value;
+        var build = File.ReadAllText(Path.Combine(Root, "Tools", "wireproxy-android", "build.ps1"));
+        var toolchain = Regex.Match(build, @"\$GoToolchain = ""go(?<version>[0-9.]+)""").Groups["version"].Value;
+
+        // Act
+        var notice = File.ReadAllText(Path.Combine(Root, Notices));
+
+        // Assert
+        Assert.NotEmpty(toolchain);
+        Assert.Contains($"## Go {toolchain} runtime and standard library", notice);
+        Assert.Contains(sourceSha, notice);
+    }
+
+    [Fact]
+    public void EveryCompiledInSection_CarriesItsLicenceText()
+    {
+        // Arrange
+        var notice = File.ReadAllText(Path.Combine(Root, Notices)).Replace("\r\n", "\n");
+        var sections = Regex.Split(notice, @"\n(?=## )")
+            .Where(section => Regex.IsMatch(section, @"^## (Go [0-9.]+ |\S+\.\S+/\S+ v)"))
+            .ToList();
+
+        // Act
+        var bare = sections
+            .Where(section => !section.Contains("````text\n") || !section.Contains("Copyright", StringComparison.OrdinalIgnoreCase))
+            .Select(section => section.Split('\n')[0])
+            .ToList();
+
+        // Assert
+        Assert.True(sections.Count > 1);
+        Assert.Empty(bare);
+    }
+
     [Theory]
     [InlineData("ci.yml")]
     [InlineData("cd.yml")]
