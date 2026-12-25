@@ -419,14 +419,16 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
 
         try
         {
+            // Plan before looking at the URL: Next hands a one-shot row over with none, to be
+            // resolved here.
             var current = _switching.GetCurrentStream();
-            var url = current?.ResolvedM3U8Url;
-            if (string.IsNullOrWhiteSpace(url))
+            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching.CurrentWantsVpn);
+            if (plan.Kind == PlaybackSwitchKind.None)
             {
                 return;
             }
 
-            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching.CurrentWantsVpn);
+            var url = current!.ResolvedM3U8Url;
             if (plan.Kind == PlaybackSwitchKind.ResolveFresh)
             {
                 // Make-before-break: LibVLC keeps the current stream while the one-shot
