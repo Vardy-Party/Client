@@ -2850,6 +2850,99 @@ public class StreamResolutionOrchestratorTests
     }
 
     [Fact]
+    public async Task Next_OntoAOneShotRow_HandsItOverWithNoUrl_AndThePlayerAttachesAFreshOne()
+    {
+        // Arrange — the real Next hands a one-shot row over with no URL; the player then
+        // switches through the shared pool actions, as each host's index handler does.
+        var (game, first) = BuildGameAndHealthyStream();
+        first.RequestHeaders = new Dictionary<string, string> { ["Referer"] = "https://player.example.test/north" };
+        var second = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, _fixture.Build<StreamModel>()
+                .With(s => s.Url, "https://streams.example.com/south.html")
+                .With(s => s.Channel, "Channel South")
+                .Create())
+            .With(e => e.ResolvedM3U8Url, "https://cdn.example.com/live/south-find-burned.m3u8")
+            .With(e => e.Status, StreamResolutionStatus.Healthy)
+            .With(e => e.Referer, "https://streams.example.com/south.html")
+            .With(e => e.RequestHeaders, new Dictionary<string, string> { ["Referer"] = "https://player.example.test/south", ["Cookie"] = "s=1" }) // cookie-bound: still fresh in round 12
+            .With(e => e.UnusedResolvedUrl, false)
+            .Create();
+        var firstYielded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switching = _fixture.Create<StreamSwitchingService>();
+        _fixture.Inject<IStreamSwitchingService>(switching);
+        _fixture.Inject(new WarmPlaybackUrlCache());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.InitializeAsync(game, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(new List<StreamSelectionCandidate>
+            {
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, first.Stream).Create()
+            });
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> _, int _, CancellationToken ct, Action<int>? _) =>
+                YieldThenWait(first, second, firstYielded, releaseSecond.Task, ct));
+        var onNextCaptured = new TaskCompletionSource<Func<Task>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var playbackGate = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Callback<string, string, string, Func<Task>?, string?, string?, string?, IReadOnlyDictionary<string, string>?>(
+                (_, _, _, next, _, _, _, _) => onNextCaptured.TrySetResult(next))
+            .Returns(playbackGate.Task);
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new M3U8Response
+            {
+                Url = "https://cdn.example.com/live/north-fresh.m3u8",
+                RequestHeaders = new Dictionary<string, string> { ["Referer"] = "https://player.example.test/" },
+            });
+        var prewarmer = _fixture.GetMock<IUpcomingStreamPrewarmer>();
+        prewarmer.Setup(p => p.Start(It.IsAny<CancellationToken>())).Returns(Mock.Of<IDisposable>());
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        var statuses = new List<string>();
+        sut.ProgressUpdated.Subscribe(new StatusCapture(statuses));
+
+        var session = new PlaybackSessionController();
+        var attaches = new List<string>();
+        var player = new PlaybackPoolCommandActions(
+            session,
+            switching,
+            (_, _) => Task.FromResult<string?>("https://cdn.example.com/live/south-fresh.m3u8"),
+            attachViaSession: (url, _, _) => attaches.Add(url),
+            applyCommand: _ => { });
+
+        // Act
+        var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        await firstYielded.Task.WaitAsync(AsyncWait.HangGuard);
+        var onNext = await onNextCaptured.Task.WaitAsync(AsyncWait.HangGuard);
+        Assert.NotNull(onNext);
+        releaseSecond.TrySetResult();
+        Assert.True(
+            await AsyncWait.UntilAsync(() => switching.GetHealthyStreams().Any(s => ReferenceEquals(s, second))),
+            "second row never joined the pool");
+        second.UnusedResolvedUrl = false;
+        await onNext();
+        var handedOverUrl = switching.GetCurrentStream()?.ResolvedM3U8Url;
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(switching.GetCurrentStream(), DateTimeOffset.UtcNow);
+        var switched = await player.SwitchToCurrentAsync(false, null, run => run());
+        playbackGate.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        await startTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Null(handedOverUrl);
+        Assert.Equal(PlaybackSwitchKind.ResolveFresh, plan.Kind);
+        Assert.True(switched);
+        Assert.Equal(["https://cdn.example.com/live/south-fresh.m3u8"], attaches);
+    }
+
+    [Fact]
     public async Task Rule_NextAfterAVpnFlip_KeepsTheRowsUrl_AndTheUpcomingAnswerIsStampedWithTheRouteAskedUnder()
     {
         // Arrange - two rows that are not one-shot; the second was resolved with the VPN on, and it is now off.
