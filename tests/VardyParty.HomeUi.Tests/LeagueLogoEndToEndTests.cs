@@ -46,7 +46,8 @@ public class LeagueLogoEndToEndTests
 
         // Assert
         Assert.EndsWith("supercoppa-italiana.svg", path);
-        Assert.NotNull(png);        using var bitmap = SKBitmap.Decode(png);
+        Assert.NotNull(png);
+        using var bitmap = SKBitmap.Decode(png);
         var colours = bitmap.Pixels.Where(p => p.Alpha > 0).Select(p => (uint)p).Distinct().Count();
         Assert.True(colours > 2, $"Expected a drawn logo, got {colours} colours");
     }
