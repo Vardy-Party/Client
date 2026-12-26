@@ -88,22 +88,31 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
             throw new InvalidOperationException("LocalService update download URL is not the configured API host.");
         }
 
-        var destDir = Path.Combine(Path.GetTempPath(), "VardyParty");
-        Directory.CreateDirectory(destDir);
+        // Root installs this file on Linux, so it goes in a new folder only this user can write (0700). A fixed
+        // name under the shared temp folder could be created, and the file swapped, by another local account.
+        var destDir = Directory.CreateTempSubdirectory("vardyparty-localservice-").FullName;
         var dest = Path.Combine(destDir, offer.AssetFileName);
         _logger.LogInformation(
             "Downloading LocalService update {Version} to {Path}",
             offer.Version,
             dest);
 
-        var client = _http.CreateClient(HttpClientName);
-        await using (var remote = await client.GetStreamAsync(downloadUrl, cancellationToken).ConfigureAwait(false))
-        await using (var local = File.Create(dest))
+        try
         {
-            await CopyCappedAsync(remote, local, cancellationToken).ConfigureAwait(false);
+            var client = _http.CreateClient(HttpClientName);
+            await using (var remote = await client.GetStreamAsync(downloadUrl, cancellationToken).ConfigureAwait(false))
+            await using (var local = File.Create(dest))
+            {
+                await CopyCappedAsync(remote, local, cancellationToken).ConfigureAwait(false);
+            }
+
+            await _applier.ApplyAsync(dest, offer, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            DeleteDownload(destDir);
         }
 
-        await _applier.ApplyAsync(dest, offer, cancellationToken).ConfigureAwait(false);
         if (!await WaitForVersionAsync(offer.Version, cancellationToken, offer.FirstInstall).ConfigureAwait(false))
         {
             // ApplyFailed already published the user-facing text; do not throw
@@ -116,6 +125,18 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
     }
 
     public void Dispose() => _timer?.Dispose();
+
+    private void DeleteDownload(string directory)
+    {
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Could not remove the downloaded LocalService package");
+        }
+    }
 
     private async void OnTick(object? _)
     {
@@ -155,10 +176,11 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
 
         var baseUrl = await _localService.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
         // An update needs the service on this machine. A first install is only for a device that finds none
-        // anywhere: a refused certificate means one is there.
+        // anywhere: a refused certificate means one is there, and a pinned one means this device has one that is
+        // off or away (Menu > Reset trusted local-service forgets it).
         var offered = update
             ? LocalServiceUpdatePolicy.IsSameMachineHost(baseUrl)
-            : string.IsNullOrWhiteSpace(baseUrl) && _trust?.LastRefusal is null;
+            : string.IsNullOrWhiteSpace(baseUrl) && _trust is not { IsPinned: true } && _trust?.LastRefusal is null;
         if (!offered)
         {
             ClearOffer();
