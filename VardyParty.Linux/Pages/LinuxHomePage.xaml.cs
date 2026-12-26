@@ -94,6 +94,7 @@ public partial class LinuxHomePage : ContentPage
     private IDispatcherTimer? _closeChipHideTimer;
     private long _lastFullscreenToggleMs;
     private long _lastVideoPressMs;
+    private readonly LinuxMenuClickAway _menuClickAway = new();
     private Avalonia.Point _lastVideoPressPos;
     private HostWindowRestore? _hostWindowRestore;
 
@@ -360,6 +361,21 @@ public partial class LinuxHomePage : ContentPage
         // Does not close; the chip click does.
         ApplyCloseChip(_closeChip.OnTouched());
 
+        if (_menuClickAway.Handle(
+                e,
+                _playbackChrome?.IsMenuVisible == true,
+                PlayerMenuPanel.Handler?.PlatformView as Avalonia.Visual,
+                PlayerMenuButton.Handler?.PlatformView as Avalonia.Visual,
+                () =>
+                {
+                    _playbackChrome?.HideMenu();
+                    ApplyPlayerChromeVisuals();
+                }))
+        {
+            _lastVideoPressMs = 0; // closing the menu is not the first half of a double press
+            return;
+        }
+
         // WSLg/X11 often reports ClickCount=1 for each press. Detect a
         // double-press by time + slop so the video surface matches F11 / menu.
         if (_playbackChrome?.IsMenuVisible != true
@@ -404,7 +420,13 @@ public partial class LinuxHomePage : ContentPage
         VideoHostContainer.GestureRecognizers.Add(videoTap);
 
         var videoDoubleTap = new TapGestureRecognizer { NumberOfTapsRequired = 2 };
-        videoDoubleTap.Tapped += (_, _) => TogglePlaybackFullscreen();
+        videoDoubleTap.Tapped += (_, _) =>
+        {
+            if (!_menuClickAway.IsTailOfClickAway())
+            {
+                TogglePlaybackFullscreen();
+            }
+        };
         VideoHostContainer.GestureRecognizers.Add(videoDoubleTap);
 #endif
     }
