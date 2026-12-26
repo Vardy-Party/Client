@@ -393,6 +393,14 @@ public partial class HomeView : ContentView
 
     private async void OnVpnProfileClicked(object? sender, EventArgs e) => await PickVpnProfileAsync();
 
+    private async void OnVpnScanClicked(object? sender, EventArgs e)
+    {
+        if (ViewModel is { ShowVpnQrScanner: true } viewModel)
+        {
+            await viewModel.ScanVpnProfileAsync();
+        }
+    }
+
     private async void OnResetLocalServiceTrustClicked(object? sender, EventArgs e)
     {
         if (BindingContext is not HomeViewModel vm)

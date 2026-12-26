@@ -455,6 +455,15 @@
                                     BorderWidth="1"
                                     TextColor="#E5E7EB"
                                     CornerRadius="10" />
+                            <Button Text="Scan WireGuard QR code"
+                                    IsVisible="{Binding ShowVpnQrScanner}"
+                                    Clicked="OnVpnScanClicked"
+                                    Focused="OnMenuItemFocused"
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
                             <!-- Hidden while Use VPN is off (ShowVpnDiagnostics).
                                  Focused keeps it in the TV D-pad chain when
                                  shown. Failure self-test also runs automatically

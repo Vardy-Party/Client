@@ -26,6 +26,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly SelectionState _selection;
     private readonly ILogger<HomeViewModel> _logger;
     private readonly IVpnProfileInput? _vpnProfileInput;
+    private readonly IVpnProfileScanner? _vpnProfileScanner;
     private readonly IVpnProfileValidator? _vpnProfileValidator;
     private readonly MatchEventDetector _matchEvents = new();
     private readonly object _pendingLock = new();
@@ -121,8 +122,10 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         ILocalServiceRediscovery? rediscovery = null,
         IVpnProfileInput? vpnProfileInput = null,
         IVpnProfileValidator? vpnProfileValidator = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        IVpnProfileScanner? vpnProfileScanner = null)
     {
+        _vpnProfileScanner = vpnProfileScanner;
         _exitRetry = new VpnExitRetry(time ?? TimeProvider.System);
         _vpnProfileInput = vpnProfileInput;
         _vpnProfileValidator = vpnProfileValidator;
@@ -504,6 +507,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     public bool ShowVpnProfilePicker => CanSupplyVpn && !Layout.IsTv;
 
+    /// <summary>Scanning is offered only beside the file choice, and only with a camera.</summary>
+    public bool ShowVpnQrScanner => ShowVpnProfilePicker && _vpnProfileScanner?.CanScan == true;
+
     public bool ShowVpn => _vpn is not null;
 
     /// <summary>
@@ -545,6 +551,25 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
+        await SupplyRequestedProfileAsync(_vpnProfileInput.RequestAsync, cancellationToken);
+    }
+
+    /// <summary>Menu: scans a profile QR code with the camera, then the same checks as a chosen file.</summary>
+    public async Task ScanVpnProfileAsync(CancellationToken cancellationToken = default)
+    {
+        if (_vpnProfileScanner is not { CanScan: true })
+        {
+            NoteVpnProfileProblem("Scanning a QR code is not available on this device.");
+            return;
+        }
+
+        await SupplyRequestedProfileAsync(_vpnProfileScanner.ScanAsync, cancellationToken);
+    }
+
+    private async Task SupplyRequestedProfileAsync(
+        Func<CancellationToken, Task<VpnProfileInputResult>> request,
+        CancellationToken cancellationToken)
+    {
         if (_vpnProfileValidator is null)
         {
             // Never send text nobody checked: a head without a validator refuses, visibly.
@@ -555,7 +580,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         VpnProfileInputResult result;
         try
         {
-            result = await _vpnProfileInput.RequestAsync(cancellationToken);
+            result = await request(cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -1037,6 +1062,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         if (e.PropertyName == nameof(Layout.IsTv))
         {
             Raise(nameof(ShowVpnProfilePicker));
+
+            Raise(nameof(ShowVpnQrScanner));
         }
     }
 
@@ -1050,6 +1077,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(UseVpnEnabled));
                 Raise(nameof(CanSupplyVpn));
                 Raise(nameof(ShowVpnProfilePicker));
+
+                Raise(nameof(ShowVpnQrScanner));
                 Raise(nameof(ShowVpnDiagnostics));
                 Raise(nameof(VpnStatus));
                 Raise(nameof(HasVpnStatus));
