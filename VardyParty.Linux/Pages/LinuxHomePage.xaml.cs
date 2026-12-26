@@ -94,7 +94,7 @@ public partial class LinuxHomePage : ContentPage
     private IDispatcherTimer? _closeChipHideTimer;
     private long _lastFullscreenToggleMs;
     private long _lastVideoPressMs;
-    private long _menuClickAwayMs;
+    private readonly LinuxMenuClickAway _menuClickAway = new();
     private Avalonia.Point _lastVideoPressPos;
     private HostWindowRestore? _hostWindowRestore;
 
@@ -361,7 +361,7 @@ public partial class LinuxHomePage : ContentPage
         // Does not close; the chip click does.
         ApplyCloseChip(_closeChip.OnTouched());
 
-        if (LinuxMenuClickAway.Handle(
+        if (_menuClickAway.Handle(
                 e,
                 _playbackChrome?.IsMenuVisible == true,
                 PlayerMenuPanel.Handler?.PlatformView as Avalonia.Visual,
@@ -373,7 +373,6 @@ public partial class LinuxHomePage : ContentPage
                 }))
         {
             _lastVideoPressMs = 0; // closing the menu is not the first half of a double press
-            _menuClickAwayMs = Environment.TickCount64;
             return;
         }
 
@@ -423,7 +422,7 @@ public partial class LinuxHomePage : ContentPage
         var videoDoubleTap = new TapGestureRecognizer { NumberOfTapsRequired = 2 };
         videoDoubleTap.Tapped += (_, _) =>
         {
-            if (!LinuxMenuClickAway.IsTailOfClickAway(_menuClickAwayMs, Environment.TickCount64))
+            if (!_menuClickAway.IsTailOfClickAway())
             {
                 TogglePlaybackFullscreen();
             }

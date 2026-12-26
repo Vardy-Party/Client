@@ -25,7 +25,7 @@ public class LinuxMenuClickAwayTests
         public int Underneath { get; private set; }
         public int MenuItem { get; private set; }
         public int FullscreenToggles { get; private set; }
-        private long _closedByClickAwayMs;
+        private readonly LinuxMenuClickAway _clickAway = new();
         private readonly Window _window;
         private readonly Button _under, _item, _menuButton;
 
@@ -48,7 +48,7 @@ public class LinuxMenuClickAwayTests
                 InputElement.DoubleTappedEvent,
                 (_, _) =>
                 {
-                    if (!LinuxMenuClickAway.IsTailOfClickAway(_closedByClickAwayMs, Environment.TickCount64))
+                    if (!_clickAway.IsTailOfClickAway())
                     {
                         FullscreenToggles++;
                     }
@@ -57,13 +57,7 @@ public class LinuxMenuClickAwayTests
                 handledEventsToo: true);
             _window.AddHandler(
                 InputElement.PointerPressedEvent,
-                (_, e) =>
-                {
-                    if (LinuxMenuClickAway.Handle(e, Chrome.IsMenuVisible, menu, _menuButton, Chrome.HideMenu))
-                    {
-                        _closedByClickAwayMs = Environment.TickCount64;
-                    }
-                },
+                (_, e) => _clickAway.Handle(e, Chrome.IsMenuVisible, menu, _menuButton, Chrome.HideMenu),
                 RoutingStrategies.Tunnel);
             _window.Show();
             Dispatcher.UIThread.RunJobs();
@@ -158,22 +152,40 @@ public class LinuxMenuClickAwayTests
         return Task.CompletedTask;
     });
 
+    /// <summary>Client#387, the rule: a press that closes the menu does nothing else, then or as half of a double click.</summary>
     [Theory]
-    [InlineData(0, 1000, false)]
-    [InlineData(1000, 1200, true)]
-    [InlineData(1000, 1500, true)]
-    [InlineData(1000, 1501, false)]
-    public void OnlyADoubleTapStraightAfterTheClickAway_IsItsTail(long closedAt, long now, bool expected)
-    {
-        // Arrange
-        var closed = closedAt;
+    [InlineData(0, true)]
+    [InlineData(500, true)]
+    [InlineData(501, false)]
+    public Task Client387_TheClickThatClosesTheMenu_NeverCountsTowardsFullScreen(long laterMs, bool stillItsTail) =>
+        HeadlessDialogSession.RunAsync(() =>
+        {
+            // Arrange
+            var now = (long)_fixture.Create<int>();
+            var clickAway = new LinuxMenuClickAway(() => now);
+            var menu = new Border();
+            var under = new Border { Background = Avalonia.Media.Brushes.Black };
+            var window = new Window { Width = 200, Height = 200, Content = under };
+            var closes = 0;
+            window.AddHandler(
+                InputElement.PointerPressedEvent,
+                (_, e) => clickAway.Handle(e, menuOpen: true, menu, menuButton: null, () => closes++),
+                RoutingStrategies.Tunnel);
+            window.Show();
+            var before = clickAway.IsTailOfClickAway();
+            window.MouseDown(new Avalonia.Point(100, 100), MouseButton.Left);
 
-        // Act
-        var tail = LinuxMenuClickAway.IsTailOfClickAway(closed, now);
+            // Act
+            now += laterMs;
+            var tail = clickAway.IsTailOfClickAway();
 
-        // Assert
-        Assert.Equal(expected, tail);
-    }
+            // Assert
+            Assert.False(before);
+            Assert.Equal(1, closes);
+            Assert.Equal(stillItsTail, tail);
+            window.Close();
+            return Task.CompletedTask;
+        });
 
     [Fact]
     public Task WithNoMenuOpen_ClicksWorkAsBefore() => HeadlessDialogSession.RunAsync(() =>
