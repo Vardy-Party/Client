@@ -51,6 +51,8 @@ public sealed class PresenceEndToEndTests : IAsyncDisposable
         // Act
         marlowe.Watch(Match);
         await Until(() => pip.Session.Notices.Current == "Marlowe joined");
+        // The hub sends the join before the roster that lists the newcomer.
+        await Until(() => pip.Session.WatchersOf(Match).Contains("Marlowe"));
         var tile = PresenceWording.Watchers(pip.Session.WatchersOf(Match));
         pip.Session.Notices.Clear();
         marlowe.Session.SetSignedIn(false);

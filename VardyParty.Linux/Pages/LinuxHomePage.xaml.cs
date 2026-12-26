@@ -143,12 +143,13 @@ public partial class LinuxHomePage : ContentPage
         _notifications = notifications;
         _vpnReconnectToast = vpnReconnectToast;
         _presence = presence;
-        AttachPresenceNotice(presence.Notices);
         _soundPlayer = soundPlayer;
         _matchEvents = matchEvents;
         _auth0Settings = auth0Settings.Value;
 
         InitializeComponent();
+        // After InitializeComponent: the binding draws at once.
+        AttachPresenceNotice(presence.Notices);
         BindingContext = _viewModel;
 
         // In-playback match-event toast: stacked over the composited picture
