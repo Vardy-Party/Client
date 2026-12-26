@@ -650,7 +650,8 @@ internal sealed class VpnCarrierLifecycle
             else
             {
                 // Never adopted: stay direct, report the reason, leave Enabled alone.
-                _status.SetStatus(ex.Message);
+                // A program that will not start is the thing to say until it does (Client#381).
+                _status.SetStatus(_state.LastError == WireProxyHost.CouldNotBeStarted ? _state.LastError : ex.Message);
                 _status.ScheduleSelfTestDiagnostics();
             }
         }
@@ -963,7 +964,23 @@ internal sealed class VpnCarrierLifecycle
 
         _status.SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
         _status.SetTunnelStage(VpnPhase.BringingTunnelUp);
-        await _tunnel.StartAsync(_state.Conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _tunnel.StartAsync(_state.Conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Nothing is coming up any more: leave "connecting". The route block stays as it was.
+            await _exits.StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
+            _state.ResetExit();
+            throw;
+        }
+
+        if (_state.LastError == WireProxyHost.CouldNotBeStarted)
+        {
+            _state.LastError = null;
+        }
+
         var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
         _state.ActiveLocalTunnelPort = boundPort;
         _status.StartTunnelStageMonitor();
