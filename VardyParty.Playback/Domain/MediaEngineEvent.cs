@@ -72,6 +72,17 @@ public sealed class MediaEngineEvent
         HasVideo = hasVideo
     };
 
+    /// <summary>
+    /// A clock tick, about once a second while a stream is attached. The session adds up how long
+    /// the picture has been loading or stalled and leaves a stream that exceeds the limit
+    /// (<see cref="PlaybackPolicy.StallSwitchLimit"/>).
+    /// </summary>
+    public static MediaEngineEvent StallCheck(long generation) => new()
+    {
+        Kind = MediaEngineEventKind.StallCheck,
+        Generation = generation
+    };
+
     public static MediaEngineEvent UserNext() => new() { Kind = MediaEngineEventKind.UserNext };
 
     public static MediaEngineEvent UserPrevious() => new() { Kind = MediaEngineEventKind.UserPrevious };
@@ -98,5 +109,8 @@ public enum MediaEngineEventKind
     UserReportBad,
 
     /// <summary>Engine says whether the stream has video yet (see <see cref="MediaEngineEvent.VideoProbe"/>).</summary>
-    VideoProbe
+    VideoProbe,
+
+    /// <summary>A clock tick for the stall limit (see <see cref="MediaEngineEvent.StallCheck"/>).</summary>
+    StallCheck
 }

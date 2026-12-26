@@ -144,6 +144,7 @@ namespace VardyParty.Platforms.Windows
             private readonly DecodedPictureSizeSettler pictureSizeSettler = new();
             private Microsoft.UI.Xaml.DispatcherTimer? pictureSizeSettleTimer;
             private Microsoft.UI.Xaml.DispatcherTimer? videoProbeTimer;
+            private Microsoft.UI.Xaml.DispatcherTimer? stallTickTimer;
             private Timer? healthMetricsTimer;
             private DateTime lastMetricsRaiseUtc = DateTime.MinValue;
             private SemaphoreSlim playbackSwitchLock = null!;

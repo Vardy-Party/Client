@@ -95,6 +95,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     private const string LinuxBrowserUserAgent =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
     private Timer? _metricsTimer;
+    private Timer? _stallTickTimer;
     private string? _playbackTitle;
     private string? _playbackLeague;
     private string? _playbackHomeTeam;
@@ -479,6 +480,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         Interlocked.Exchange(ref _playInitCts, null).TryCancelSafe();
         _switchBack?.Stop();
         StopPictureTick();
+        StopStallTick();
         StopMetricsLoop();
         LastPlaybackResult = closed;
         PlaybackVisibilityChanged?.Invoke(this, false);
@@ -991,6 +993,8 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         _session.SetHealthyStreamCount(_switching.GetHealthyStreams().Count);
         _playbackFailed = false;
         var effects = _session.BeginAttach(url, usedCachedUrl, force);
+        if (_stallTickTimer is null)
+            StartStallTick();
         if (effects.Count > 0 && effects[0].Kind == PlaybackEffectKind.None)
         {
             _logger.LogWarning(
@@ -1197,6 +1201,8 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
                 _hlsProxy.SetRewrittenSegments(_switching.GetCurrentStream()?.RewrittenSegments);
                 playUrl = _hlsProxy.Wrap(m3u8Url, PlaylistReloadRowName.ForUrl(_switching, m3u8Url)).AbsoluteUri;
                 playViaProxy = true;
+                // So a stream left during a reload outage can be returned to.
+                _session.TrackPlaylistReload(_hlsProxy.CurrentPlaylistSession());
                 _logger.LogInformation(
                     "[LinuxVideoPlayerService] HLS via loopback proxy {ProxyUrl} (origin {Origin})",
                     playUrl,
@@ -1414,6 +1420,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
 
         _logger.LogInformation("[LinuxVideoPlayerService] Playback ended");
         StopPictureTick();
+        StopStallTick();
         StopMetricsLoop();
         _engine.Raise(MediaEngineEvent.Ended(_session.Snapshot.AttachGeneration));
         PlaybackVisibilityChanged?.Invoke(this, false);
@@ -1606,6 +1613,30 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         }, null, PlaybackPolicy.HealthMetricsInterval, PlaybackPolicy.HealthMetricsInterval);
     }
 
+    private void StartStallTick()
+    {
+        StopStallTick();
+        _stallTickTimer = new Timer(_ =>
+        {
+            // The session and its effects run on the UI thread, like its other callers.
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    if (_stallTickTimer is not null)
+                        _engine.Raise(MediaEngineEvent.StallCheck(_session.Snapshot.AttachGeneration));
+                }
+                catch (Exception ex) { _logger.LogDebug(ex, "[LinuxVideoPlayerService] Stall tick failed"); }
+            });
+        }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+    }
+
+    private void StopStallTick()
+    {
+        _stallTickTimer?.Dispose();
+        _stallTickTimer = null;
+    }
+
     private void StartPictureTick()
     {
         StopPictureTick();
@@ -1711,6 +1742,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         _disposed = true;
         _lifetimeCts.TryCancelSafe();
         _indexSubscription.Dispose();
+        StopStallTick();
         StopMetricsLoop();
         _hlsProxy?.Dispose();
 
