@@ -48,7 +48,7 @@ public sealed class VpnProfileSwitchTests
         Assert.Equal(Conf("Famed Toucan"), rig.Service.StoredConf);
         Assert.True(rig.Service.LastStoreTakeover);
         Assert.Equal("Famed Toucan", rig.Service.Device);
-        Assert.Equal("VPN is on. Exit is Famed Toucan.", rig.Sut.Status);
+        Assert.Equal("VPN is on. This device is the exit: Famed Toucan.", rig.Sut.Status);
         Assert.True(rig.Sut.Enabled);
     }
 
@@ -327,7 +327,7 @@ public sealed class VpnProfileSwitchTests
         Assert.True(rig.Service.ExitReady);
         Assert.Equal("Famed Toucan", rig.Service.Device);
         Assert.Equal(2, rig.TunnelStarts.Count);
-        Assert.Equal("VPN is on. Exit is Famed Toucan.", rig.Sut.Status);
+        Assert.Equal("VPN is on. This device is the exit: Famed Toucan.", rig.Sut.Status);
     }
 
     // ---- the line under Use VPN names the new exit at once ----

@@ -243,7 +243,7 @@ Turning **Use VPN** on is the only place a profile is supplied. The 5s poll only
 
 | What the TV finds | Switch and status |
 | --- | --- |
-| Another device already owns a live exit | Adopts that exit. On, `VPN is on. Exit is <device>.` The TV does not take the exit over. |
+| Another device already owns a live exit | Adopts that exit. On, `VPN is on. Using another device's exit: <device>.` (the device that is the exit reads `VPN is on. This device is the exit: <device>.`) The TV does not take the exit over. |
 | No live exit, and a profile on this device or from `GET /vpn/profile` | Starts the tunnel and becomes the LAN exit. |
 | No profile on this device and none from the local-service | Off. `No WireGuard profile available from the local-service.` No picker is raised. |
 
@@ -356,7 +356,7 @@ Only `Connected` is drawn as connected, and the chip claims no more than the coo
 
 ## Self-test on VPN failure
 
-When the Client hits a VPN failure (startup throw, exit not ready while traffic is blocked, directory/carrier errors while VPN is wanted, or a tunnel CONNECT failure even if HTTP later retries successfully), `VpnCoordinator` calls `POST /vpn/self-test` once (one in flight) and replaces `Status` with the hop-aware diagnostic. **No UI interaction is required** — including on Android TV with a D-pad remote. A CONNECT failure also latches `ConnectionState` to `Reconnecting` until a dial succeeds (or VPN is turned off). Failed self-test hops (including a manual **Run VPN diagnostics**) do the same, and any `VPN self-test…` / `VPN CONNECT failed…` / `Running VPN diagnostics…` status is held against the 5s directory poll so it is not wiped by a healthy "Exit is …" line before it can be read. Home also has a **Run VPN diagnostics** menu button, shown only while Use VPN is on (hidden when off so TV D-pad skips it), focusable in the settings drawer for remotes, that triggers the same path on demand. Status text is shown on `VpnStatus` only.
+When the Client hits a VPN failure (startup throw, exit not ready while traffic is blocked, directory/carrier errors while VPN is wanted, or a tunnel CONNECT failure even if HTTP later retries successfully), `VpnCoordinator` calls `POST /vpn/self-test` once (one in flight) and replaces `Status` with the hop-aware diagnostic. **No UI interaction is required** — including on Android TV with a D-pad remote. A CONNECT failure also latches `ConnectionState` to `Reconnecting` until a dial succeeds (or VPN is turned off). Failed self-test hops (including a manual **Run VPN diagnostics**) do the same, and any `VPN self-test…` / `VPN CONNECT failed…` / `Running VPN diagnostics…` status is held against the 5s directory poll so it is not wiped by a healthy exit line before it can be read. Home also has a **Run VPN diagnostics** menu button, shown only while Use VPN is on (hidden when off so TV D-pad skips it), focusable in the settings drawer for remotes, that triggers the same path on demand. Status text is shown on `VpnStatus` only.
 
 The service checks hops in order and stops at the first break:
 

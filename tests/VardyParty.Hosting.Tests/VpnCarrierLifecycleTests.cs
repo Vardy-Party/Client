@@ -245,7 +245,7 @@ public sealed class VpnCarrierLifecycleTests
         // Assert
         Assert.True(coordinator.Enabled);
         Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
-        Assert.Equal("VPN is on. Exit is Red Kite.", coordinator.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Red Kite.", coordinator.Status);
     }
 
     [Fact]

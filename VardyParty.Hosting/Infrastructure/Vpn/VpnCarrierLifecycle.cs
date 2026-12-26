@@ -862,7 +862,7 @@ internal sealed class VpnCarrierLifecycle
         _logger.LogInformation(
             "VPN exit adopted; profile in use by {ExitDevice}",
             snapshot.ExitDevice);
-        _status.SetStatus(VpnCoordinator.ExitStatus(snapshot.ExitDevice));
+        _status.SetStatus(VpnCoordinator.AdoptedExitStatus(snapshot.ExitDevice));
     }
 
     /// <summary>
@@ -906,7 +906,7 @@ internal sealed class VpnCarrierLifecycle
 
         _route.UseRemoteTransportIfChanged(listenHost, listenPort, pin);
         _route.EnsureAdopterProof();
-        _status.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
+        _status.SetEnabledState(true, VpnCoordinator.AdoptedExitStatus(snapshot.ExitDevice));
     }
 
     /// <summary>
