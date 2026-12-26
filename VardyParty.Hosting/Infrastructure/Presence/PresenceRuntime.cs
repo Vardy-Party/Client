@@ -18,6 +18,9 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
     private readonly INativeVideoPlayerService _player;
     private readonly SelectionState _selection;
     private readonly IVpnClientTransport? _vpn;
+    private readonly IVpnCoordinator? _coordinator;
+    private readonly object _routeGate = new();
+    private bool _routeUp;
     private readonly ILogger<PresenceRuntime> _logger;
     private int _started;
 
@@ -27,7 +30,8 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
         INativeVideoPlayerService player,
         SelectionState selection,
         ILogger<PresenceRuntime> logger,
-        IVpnClientTransport? vpn = null)
+        IVpnClientTransport? vpn = null,
+        IVpnCoordinator? coordinator = null)
     {
         _session = session;
         _socket = socket;
@@ -35,6 +39,7 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
         _selection = selection;
         _logger = logger;
         _vpn = vpn;
+        _coordinator = coordinator;
     }
 
     public void Start()
@@ -51,6 +56,14 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
             _vpn.Changed += _socket.Reconnect;
         }
 
+        // The route is verified after the dialer is installed, and only the coordinator says so.
+        // The socket is long lived, so it must move then (FirstPartyApiRoutingHandler picks at connect).
+        if (_coordinator is not null)
+        {
+            _routeUp = RouteUp();
+            _coordinator.Changed += OnVpnState;
+        }
+
         _socket.Start();
     }
 
@@ -62,6 +75,30 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
         {
             _vpn.Changed -= _socket.Reconnect;
         }
+
+        if (_coordinator is not null)
+        {
+            _coordinator.Changed -= OnVpnState;
+        }
+    }
+
+    private bool RouteUp() => _coordinator!.ConnectionState == VpnConnectionState.Connected;
+
+    // Raised for many things besides the connection, from any thread.
+    private void OnVpnState()
+    {
+        lock (_routeGate)
+        {
+            var up = RouteUp();
+            if (up == _routeUp)
+            {
+                return;
+            }
+
+            _routeUp = up;
+        }
+
+        _socket.Reconnect();
     }
 
     // Raised on the player's own path: presence must never break it.
