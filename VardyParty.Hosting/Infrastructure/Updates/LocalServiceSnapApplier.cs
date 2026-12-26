@@ -11,6 +11,12 @@ public sealed class LocalServiceSnapApplier : ILocalServicePackageApplier
         platform is DesktopUpdatePlatform.LinuxX64 or DesktopUpdatePlatform.LinuxArm64
         && LocalServiceSnapSideload.IsLocalServiceSnapInstalled();
 
+    public bool CanInstall(DesktopUpdatePlatform platform) =>
+        platform is DesktopUpdatePlatform.LinuxX64 or DesktopUpdatePlatform.LinuxArm64
+        && LocalServiceSnapSideload.CanFirstInstall(
+            File.Exists,
+            LocalServiceSnapSideload.IsLocalServiceSnapInstalled);
+
     public Task ApplyAsync(
         string localPackagePath,
         LocalServiceUpdateOffer offer,
