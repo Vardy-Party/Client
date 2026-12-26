@@ -25,6 +25,16 @@ public static class LinuxMenuClickAway
         return true;
     }
 
+    /// <summary>The longest a platform waits for the second press of a double click.</summary>
+    private const long DoubleClickMs = 500;
+
+    /// <summary>
+    /// Whether a double tap is really the tail of the click that closed the menu: the first press
+    /// is handled here, but the gesture underneath still counts the second one with it.
+    /// </summary>
+    public static bool IsTailOfClickAway(long closedAtMs, long nowMs) =>
+        closedAtMs > 0 && nowMs - closedAtMs <= DoubleClickMs;
+
     private static bool IsOn(Visual? pressed, Visual? control) =>
         pressed is not null && control is not null && (ReferenceEquals(pressed, control) || control.IsVisualAncestorOf(pressed));
 }

@@ -94,6 +94,7 @@ public partial class LinuxHomePage : ContentPage
     private IDispatcherTimer? _closeChipHideTimer;
     private long _lastFullscreenToggleMs;
     private long _lastVideoPressMs;
+    private long _menuClickAwayMs;
     private Avalonia.Point _lastVideoPressPos;
     private HostWindowRestore? _hostWindowRestore;
 
@@ -372,6 +373,7 @@ public partial class LinuxHomePage : ContentPage
                 }))
         {
             _lastVideoPressMs = 0; // closing the menu is not the first half of a double press
+            _menuClickAwayMs = Environment.TickCount64;
             return;
         }
 
@@ -419,7 +421,13 @@ public partial class LinuxHomePage : ContentPage
         VideoHostContainer.GestureRecognizers.Add(videoTap);
 
         var videoDoubleTap = new TapGestureRecognizer { NumberOfTapsRequired = 2 };
-        videoDoubleTap.Tapped += (_, _) => TogglePlaybackFullscreen();
+        videoDoubleTap.Tapped += (_, _) =>
+        {
+            if (!LinuxMenuClickAway.IsTailOfClickAway(_menuClickAwayMs, Environment.TickCount64))
+            {
+                TogglePlaybackFullscreen();
+            }
+        };
         VideoHostContainer.GestureRecognizers.Add(videoDoubleTap);
 #endif
     }

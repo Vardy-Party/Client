@@ -24,6 +24,8 @@ public class LinuxMenuClickAwayTests
         public PlaybackChromePresenter Chrome { get; } = new();
         public int Underneath { get; private set; }
         public int MenuItem { get; private set; }
+        public int FullscreenToggles { get; private set; }
+        private long _closedByClickAwayMs;
         private readonly Window _window;
         private readonly Button _under, _item, _menuButton;
 
@@ -41,9 +43,27 @@ public class LinuxMenuClickAwayTests
             Place(canvas, _menuButton, 340, 10);
             Place(canvas, menu, 260, 60);
             _window = new Window { Width = 400, Height = 300, Content = canvas };
+            // As the page wires it: a double tap on the picture toggles full screen.
+            _under.AddHandler(
+                InputElement.DoubleTappedEvent,
+                (_, _) =>
+                {
+                    if (!LinuxMenuClickAway.IsTailOfClickAway(_closedByClickAwayMs, Environment.TickCount64))
+                    {
+                        FullscreenToggles++;
+                    }
+                },
+                RoutingStrategies.Bubble,
+                handledEventsToo: true);
             _window.AddHandler(
                 InputElement.PointerPressedEvent,
-                (_, e) => LinuxMenuClickAway.Handle(e, Chrome.IsMenuVisible, menu, _menuButton, Chrome.HideMenu),
+                (_, e) =>
+                {
+                    if (LinuxMenuClickAway.Handle(e, Chrome.IsMenuVisible, menu, _menuButton, Chrome.HideMenu))
+                    {
+                        _closedByClickAwayMs = Environment.TickCount64;
+                    }
+                },
                 RoutingStrategies.Tunnel);
             _window.Show();
             Dispatcher.UIThread.RunJobs();
@@ -119,6 +139,41 @@ public class LinuxMenuClickAwayTests
         screen.Close();
         return Task.CompletedTask;
     });
+
+    [Fact]
+    public Task ADoubleClickAway_ClosesTheMenu_AndDoesNotToggleFullScreen() => HeadlessDialogSession.RunAsync(() =>
+    {
+        // Arrange
+        var screen = new Screen(_fixture.Create<string>());
+        screen.Chrome.ToggleMenu();
+
+        // Act
+        screen.ClickUnderneath();
+        screen.ClickUnderneath();
+
+        // Assert
+        Assert.False(screen.Chrome.IsMenuVisible);
+        Assert.Equal(0, screen.FullscreenToggles);
+        screen.Close();
+        return Task.CompletedTask;
+    });
+
+    [Theory]
+    [InlineData(0, 1000, false)]
+    [InlineData(1000, 1200, true)]
+    [InlineData(1000, 1500, true)]
+    [InlineData(1000, 1501, false)]
+    public void OnlyADoubleTapStraightAfterTheClickAway_IsItsTail(long closedAt, long now, bool expected)
+    {
+        // Arrange
+        var closed = closedAt;
+
+        // Act
+        var tail = LinuxMenuClickAway.IsTailOfClickAway(closed, now);
+
+        // Assert
+        Assert.Equal(expected, tail);
+    }
 
     [Fact]
     public Task WithNoMenuOpen_ClicksWorkAsBefore() => HeadlessDialogSession.RunAsync(() =>
