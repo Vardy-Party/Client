@@ -156,6 +156,12 @@ public interface IVpnCoordinator
     Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The viewer removed this profile: stop holding it in memory, so turning the VPN on
+    /// again does not bring it back.
+    /// </summary>
+    Task ForgetProfileAsync(string conf, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    /// <summary>
     /// Runs hop diagnostics now and writes the result onto <see cref="Status"/>.
     /// Also used when a tunnel CONNECT fails so a later HTTP retry cannot hide
     /// the VPN failure.

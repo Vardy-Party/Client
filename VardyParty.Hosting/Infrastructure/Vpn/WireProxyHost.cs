@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -123,6 +124,9 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     private const uint JobObjectLimitKillOnJobClose = 0x2000;
 
     private const string WorkDirectoryPrefix = "vardy-vpn-";
+
+    /// <summary>Shown when the operating system refuses to run the tunnel program.</summary>
+    public const string CouldNotBeStarted = "The VPN program could not be started on this device.";
 
     private readonly string? _binaryOverride;
     private readonly string _workRoot;
@@ -258,12 +262,15 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     }
 
     /// <summary>
-    /// On Android the extracted <c>libwireproxy.so</c> under the native library
-    /// directory is executable from a shell but SELinux denies the same path
-    /// when the app forks it. Copy it into the per-run work directory (app
-    /// private storage) and exec that copy instead. Other platforms keep the
-    /// resolved path.
+    /// Whether the program is run from a copy beside its config. Android 10 and later refuses to
+    /// run a file the app wrote into its own storage (Client#381), so there it runs from the native
+    /// library folder where the installer put it. Android 9 and earlier (the TV) keeps the copy it
+    /// has always run. Other platforms run the resolved path.
     /// </summary>
+    internal static bool StagesLaunchCopy(bool isAndroid, bool isAndroid10OrLater) =>
+        isAndroid && !isAndroid10OrLater;
+
+    /// <summary>Returns the file to run: the source itself, or a copy of it in the work directory.</summary>
     internal static string PrepareLaunchBinary(string sourceBinary, string workDirectory, bool stageBesideConfig)
     {
         if (!stageBesideConfig)
@@ -302,7 +309,10 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             WorkDirectoryPrefix + Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture)
             + "-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_directory);
-        binary = PrepareLaunchBinary(binary, _directory, OperatingSystem.IsAndroid());
+        binary = PrepareLaunchBinary(
+            binary,
+            _directory,
+            StagesLaunchCopy(OperatingSystem.IsAndroid(), OperatingSystem.IsAndroidVersionAtLeast(29)));
         var configPath = Path.Combine(_directory, "wireproxy.conf");
         var options = new FileStreamOptions
         {
@@ -372,7 +382,21 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             startLog.Add(e.Data);
         };
 
-        if (!process.Start())
+        bool launched;
+        try
+        {
+            launched = process.Start();
+        }
+        catch (Win32Exception ex)
+        {
+            // Refused by the operating system. The VPN paths handle InvalidOperationException, so the
+            // screen leaves "connecting" and says why; the cause stays attached for the log.
+            process.Dispose();
+            await StopAsync().ConfigureAwait(false);
+            throw new InvalidOperationException(CouldNotBeStarted, ex);
+        }
+
+        if (!launched)
         {
             await StopAsync().ConfigureAwait(false);
             throw new InvalidOperationException("The WireGuard tunnel program did not start.");
