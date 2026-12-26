@@ -360,6 +360,21 @@ public partial class LinuxHomePage : ContentPage
         // Does not close; the chip click does.
         ApplyCloseChip(_closeChip.OnTouched());
 
+        if (LinuxMenuClickAway.Handle(
+                e,
+                _playbackChrome?.IsMenuVisible == true,
+                PlayerMenuPanel.Handler?.PlatformView as Avalonia.Visual,
+                PlayerMenuButton.Handler?.PlatformView as Avalonia.Visual,
+                () =>
+                {
+                    _playbackChrome?.HideMenu();
+                    ApplyPlayerChromeVisuals();
+                }))
+        {
+            _lastVideoPressMs = 0; // closing the menu is not the first half of a double press
+            return;
+        }
+
         // WSLg/X11 often reports ClickCount=1 for each press. Detect a
         // double-press by time + slop so the video surface matches F11 / menu.
         if (_playbackChrome?.IsMenuVisible != true
