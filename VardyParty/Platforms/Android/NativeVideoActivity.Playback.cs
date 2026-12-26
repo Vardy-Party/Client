@@ -81,7 +81,7 @@ namespace VardyParty.Platforms.Android
         }
 
         /// <summary>ExoPlayer showed a picture for the current attach (first frame or a real video size).</summary>
-        private void NoteVideoSeen(string signal, bool frameDrawn = false)
+        private void NoteVideoSeen(string signal, bool frameSent = false)
         {
             // A frame of the stream being replaced (player not yet handed the session's URL)
             // must not confirm the new attach.
@@ -93,27 +93,31 @@ namespace VardyParty.Platforms.Android
                 _logger?.LogInformation("[NativeVideoActivity] Video confirmed ({Signal})", signal);
                 EndStreamSwitchOverlayScrub();
             }
-            if (_drawnPicture.Note(gen, frameDrawn, DateTimeOffset.UtcNow))
-                _logger?.LogInformation("[NativeVideoActivity] First frame drawn");
+            if (_drawnPicture.Note(gen, frameSent, DateTimeOffset.UtcNow))
+                _logger?.LogInformation("[NativeVideoActivity] First frame sent to the surface");
             if (_videoHeight is > 0)
                 EnsureSwitchBackRunner().NoteBackupHeight(_videoHeight);
             ProbeVideo();
         }
 
-        /// <summary>Client#383: leaves a trace when the decoder has a size but the screen has had no frame.</summary>
-        private void CheckDrawnPicture()
+        /// <summary>Client#383: what the player and its view look like once the picture should be on screen.</summary>
+        private void LogPictureSnapshot()
         {
             try
             {
                 if (_player == null
-                    || !_drawnPicture.IsOverdue(CurrentAttachGeneration, DateTimeOffset.UtcNow, PlaybackPolicy.NoVideoTimeout))
+                    || !_drawnPicture.IsSnapshotDue(CurrentAttachGeneration, DateTimeOffset.UtcNow, PlaybackPolicy.NoVideoTimeout))
                     return;
                 var counters = _player.VideoDecoderCounters;
-                _logger?.LogWarning(
-                    "[NativeVideoActivity] A picture size was decoded but no frame has been drawn (rendered={Rendered}, dropped={Dropped}, view={Width}x{Height})",
-                    counters?.RenderedOutputBufferCount, counters?.DroppedBufferCount, _playerView?.Width, _playerView?.Height);
+                var surface = (_playerView?.VideoSurfaceView as global::Android.Views.SurfaceView)?.Holder?.Surface;
+                _logger?.Log(
+                    _drawnPicture.FrameSent ? LogLevel.Information : LogLevel.Warning,
+                    "[NativeVideoActivity] Picture snapshot: frameSent={Sent}, state={State}, rendered={Rendered}, dropped={Dropped}, view={Width}x{Height}, shown={Shown}, surfaceValid={SurfaceValid}",
+                    _drawnPicture.FrameSent, _player.PlaybackState,
+                    counters?.RenderedOutputBufferCount, counters?.DroppedBufferCount,
+                    _playerView?.Width, _playerView?.Height, _playerView?.IsShown, surface?.IsValid);
             }
-            catch (Exception ex) { LogIgnored("CheckDrawnPicture", ex); }
+            catch (Exception ex) { LogIgnored("LogPictureSnapshot", ex); }
         }
 
         /// <summary>
