@@ -15,6 +15,7 @@ namespace VardyParty.Platforms.Android
         // "working" once it shows a picture (docs/STREAM_PLAYBACK_RULES.md "Audio-only streams").
         private readonly PlaybackSessionController _session = CreateSession();
         private long _videoSeenGeneration = -1;
+        private readonly DrawnPictureWatch _drawnPicture = new();
         private PlaylistReloadSession? _playlistReloadSession;
         private SwitchBackRunner? _switchBack;
 
@@ -80,7 +81,7 @@ namespace VardyParty.Platforms.Android
         }
 
         /// <summary>ExoPlayer showed a picture for the current attach (first frame or a real video size).</summary>
-        private void NoteVideoSeen(string signal)
+        private void NoteVideoSeen(string signal, bool frameDrawn = false)
         {
             // A frame of the stream being replaced (player not yet handed the session's URL)
             // must not confirm the new attach.
@@ -92,9 +93,27 @@ namespace VardyParty.Platforms.Android
                 _logger?.LogInformation("[NativeVideoActivity] Video confirmed ({Signal})", signal);
                 EndStreamSwitchOverlayScrub();
             }
+            if (_drawnPicture.Note(gen, frameDrawn, DateTimeOffset.UtcNow))
+                _logger?.LogInformation("[NativeVideoActivity] First frame drawn");
             if (_videoHeight is > 0)
                 EnsureSwitchBackRunner().NoteBackupHeight(_videoHeight);
             ProbeVideo();
+        }
+
+        /// <summary>Client#383: leaves a trace when the decoder has a size but the screen has had no frame.</summary>
+        private void CheckDrawnPicture()
+        {
+            try
+            {
+                if (_player == null
+                    || !_drawnPicture.IsOverdue(CurrentAttachGeneration, DateTimeOffset.UtcNow, PlaybackPolicy.NoVideoTimeout))
+                    return;
+                var counters = _player.VideoDecoderCounters;
+                _logger?.LogWarning(
+                    "[NativeVideoActivity] A picture size was decoded but no frame has been drawn (rendered={Rendered}, dropped={Dropped}, view={Width}x{Height})",
+                    counters?.RenderedOutputBufferCount, counters?.DroppedBufferCount, _playerView?.Width, _playerView?.Height);
+            }
+            catch (Exception ex) { LogIgnored("CheckDrawnPicture", ex); }
         }
 
         /// <summary>
@@ -612,6 +631,7 @@ namespace VardyParty.Platforms.Android
                         {
                             _isPreparing = true;
                             Interlocked.Exchange(ref _videoSeenGeneration, -1);
+                            _drawnPicture.Reset();
                             _playerFaulted = false;
                             _statusTracker.Reset();
                             _transferMeter.Reset();
