@@ -9,6 +9,22 @@ namespace VardyParty.Linux.Tests;
 public class LinuxHlsLocalProxyTests
 {
     [Fact]
+    public void EachWrapOpensItsOwnReloadSession()
+    {
+        // Arrange
+        using var upstream = new System.Net.Http.HttpClient();
+        using var proxy = new LinuxHlsLocalProxy(upstream);
+        proxy.Wrap("https://cdn.example.test/one.m3u8");
+        var first = proxy.CurrentPlaylistSession();
+
+        // Act
+        proxy.Wrap("https://cdn.example.test/two.m3u8");
+
+        // Assert: the player hands the current one to the session after each attach.
+        Assert.NotSame(first, proxy.CurrentPlaylistSession());
+    }
+
+    [Fact]
     public async Task Wrap_ServesRewrittenPlaylistAndSegmentBytes()
     {
         var handler = new ScriptedHandler();

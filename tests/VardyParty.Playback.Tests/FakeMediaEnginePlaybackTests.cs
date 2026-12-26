@@ -275,6 +275,65 @@ public class FakeMediaEnginePlaybackTests
         Assert.Equal(PlaybackSessionState.Failed, session.Snapshot.State);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FakeEngine_StallingStream_SwitchesToTheNextAndKeepsTheRow(bool established)
+    {
+        // Arrange
+        var slow = _fixture.Create<Stream>();
+        var next = _fixture.Create<Stream>();
+        var now = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        _fixture.Inject(new PlaybackSessionController(() => now));
+        var (session, pool, engine, host) = CreateHost(slow, next);
+        host.AttachFromPool();
+        if (established)
+        {
+            engine.RaiseReady(session.Snapshot.AttachGeneration);
+            engine.RaiseBuffering(session.Snapshot.AttachGeneration, true);
+        }
+
+        // Act: the host's one-second tick while nothing moves.
+        for (var second = 0; second <= (int)PlaybackPolicy.StallSwitchLimit.TotalSeconds; second++)
+        {
+            engine.RaiseStallCheck(session.Snapshot.AttachGeneration);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Assert
+        Assert.Equal(next.Url, engine.LastAttached);
+        Assert.Equal(2, pool.GetHealthyStreams().Count);
+        Assert.Empty(host.Failed);
+        Assert.Equal(["Stream too slow - trying the next stream"], host.Shown);
+    }
+
+    [Fact]
+    public async Task FakeEngine_LatePlayForALeftStream_DoesNotBringItBack()
+    {
+        // Arrange: the first stream's start retry is still asking when the stream is left.
+        var slow = _fixture.Create<Stream>();
+        var next = _fixture.Create<Stream>();
+        var now = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        _fixture.Inject(new PlaybackSessionController(() => now));
+        var answer = new TaskCompletionSource<string?>();
+        var (session, _, engine, host) = CreateHost((_, _) => answer.Task, slow, next);
+        host.AttachFromPool();
+        engine.RaiseError(session.Snapshot.AttachGeneration, "Response code: 403");
+        for (var second = 0; second <= (int)PlaybackPolicy.StallSwitchLimit.TotalSeconds; second++)
+        {
+            engine.RaiseStallCheck(session.Snapshot.AttachGeneration);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Act
+        answer.SetResult(_fixture.Create<Uri>().ToString());
+        await host.PendingRetry!;
+
+        // Assert
+        Assert.Equal(next.Url, engine.LastAttached);
+        Assert.Empty(host.Failed);
+    }
+
     private (PlaybackSessionController session, StreamSwitchingService pool, FakeMediaEngine engine, EngineHost host)
         CreateHost(params Stream[] streams) => CreateHost(null, streams);
 
@@ -325,6 +384,12 @@ public class FakeMediaEnginePlaybackTests
 
         public void RaiseError(long generation, string message) =>
             EngineEvent?.Invoke(this, MediaEngineEvent.Error(generation, message));
+
+        public void RaiseBuffering(long generation, bool isBuffering) =>
+            EngineEvent?.Invoke(this, MediaEngineEvent.Buffering(generation, isBuffering));
+
+        public void RaiseStallCheck(long generation) =>
+            EngineEvent?.Invoke(this, MediaEngineEvent.StallCheck(generation));
 
         public void RaiseEnded(long generation) =>
             EngineEvent?.Invoke(this, MediaEngineEvent.Ended(generation));
@@ -397,6 +462,10 @@ public class FakeMediaEnginePlaybackTests
         {
         }
 
+        public List<string> Shown { get; } = [];
+
+        public void ShowFailureToUser(string userText) => Shown.Add(userText);
+
         public void ReportWorking()
         {
         }
@@ -418,8 +487,16 @@ public class FakeMediaEnginePlaybackTests
         public void AttachCurrentAfterRemove()
             => _poolActions.AttachCurrentFromPoolAsync().GetAwaiter().GetResult();
 
+        public Task? PendingRetry { get; private set; }
+
         public void RetryFreshResolve()
-            => _poolActions.RetryFreshResolveAsync().GetAwaiter().GetResult();
+        {
+            var retry = _poolActions.RetryFreshResolveAsync();
+            if (retry.IsCompleted)
+                retry.GetAwaiter().GetResult();
+            else
+                PendingRetry = retry;
+        }
 
         public void StopEngine()
             => _engine.StopAsync().GetAwaiter().GetResult();

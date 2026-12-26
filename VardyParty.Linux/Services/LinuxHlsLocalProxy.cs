@@ -243,7 +243,8 @@ public sealed class LinuxHlsLocalProxy : IDisposable
         }
     }
 
-    private PlaylistReloadSession CurrentPlaylistSession()
+    /// <summary>The reload facts of the attach opened by the last <see cref="Wrap"/>.</summary>
+    public PlaylistReloadSession CurrentPlaylistSession()
     {
         lock (_playlistStateLock)
             return _playlistSession ??= NewPlaylistSession(_playlistRow);

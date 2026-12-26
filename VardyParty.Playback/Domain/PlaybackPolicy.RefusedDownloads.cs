@@ -114,6 +114,8 @@ public static partial class PlaybackPolicy
             head = text.Contains("buffering", StringComparison.OrdinalIgnoreCase)
                 ? "Stream kept buffering"
                 : "Stream too slow";
+        else if (text.Contains(TooSlowReason, StringComparison.Ordinal))
+            head = TooSlowReason;
         else if (RefusedStatusIn(text) is { } refused)
             head = $"Stream refused ({refused})";
         else

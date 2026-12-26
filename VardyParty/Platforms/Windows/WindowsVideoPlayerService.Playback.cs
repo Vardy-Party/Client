@@ -106,6 +106,7 @@ namespace VardyParty.Platforms.Windows
                 if (cleanupInvoked) return;
                 cleanupInvoked = true;
                 StopVideoProbe();
+                StopStallTick();
                 StopHealthMetricsLoop();
                 CancelPlaybackDownloads();
                 _host.UnbindTransferMeter(transferMeter);
@@ -233,6 +234,7 @@ namespace VardyParty.Platforms.Windows
             {
                 SyncHealthyStreamCount();
                 ApplyPlaybackCommand(PlaybackCommand.FromEffects(session.BeginAttach(url, usedCachedUrl, force)));
+                ArmStallTick();
             }
 
             /// <summary>
@@ -423,6 +425,40 @@ namespace VardyParty.Platforms.Windows
                         width > 0 && height > 0));
                 }
                 catch (Exception ex) { _host.LogIgnored("ProbeVideo", ex); }
+            }
+
+            /// <summary>The session's stall-limit clock tick, from the first attach to cleanup.</summary>
+            private void ArmStallTick()
+            {
+                try
+                {
+                    if (cleanupInvoked)
+                        return;
+                    if (stallTickTimer is null)
+                    {
+                        stallTickTimer = new Microsoft.UI.Xaml.DispatcherTimer
+                        {
+                            Interval = TimeSpan.FromSeconds(1)
+                        };
+                        stallTickTimer.Tick += (_, _) =>
+                        {
+                            try
+                            {
+                                if (!cleanupInvoked)
+                                    engine.Raise(MediaEngineEvent.StallCheck(session.Snapshot.AttachGeneration));
+                            }
+                            catch (Exception ex) { _host.LogIgnored("StallTick", ex); }
+                        };
+                    }
+                    stallTickTimer.Start();
+                }
+                catch (Exception ex) { _host.LogIgnored("ArmStallTick", ex); }
+            }
+
+            private void StopStallTick()
+            {
+                try { stallTickTimer?.Stop(); }
+                catch (Exception ex) { _host.LogIgnored("StopStallTick", ex); }
             }
 
             private void ArmVideoProbe()
@@ -793,6 +829,7 @@ namespace VardyParty.Platforms.Windows
                         FirstPlaylistCompleted = true,
                         PlayedSegments = session.PlayedSegments
                     };
+                    session.TrackPlaylistReload(playlistReload);
                     var created = await _host.CreateAdaptiveMediaSourceAsync(
                         managedHttp,
                         uri,
