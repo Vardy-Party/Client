@@ -96,4 +96,25 @@ public class TvMenuFocusMemoryTests
     {
         Assert.Equal(expected, TvMenuFocusMemory.MoveIndex(index, count, forward));
     }
+
+    [Theory]
+    [InlineData(true, 0, 0, 3, false)]
+    [InlineData(true, 2, 2, 3, true)]
+    [InlineData(false, 3, 3, 3, false)]
+    [InlineData(false, 0, 0, 3, true)]
+    [InlineData(true, 0, 3, 3, true)]
+    [InlineData(false, 0, 0, 0, false)]
+    [InlineData(true, -1, -1, 3, false)]
+    public void ATextBox_KeepsLeftAndRight_OnlyWhileItsCursorCanMove(
+        bool left, int start, int end, int length, bool expected)
+    {
+        // Arrange
+        var direction = left;
+
+        // Act
+        var keeps = TvMenuFocusMemory.TextCursorCanMove(direction, start, end, length);
+
+        // Assert
+        Assert.Equal(expected, keeps);
+    }
 }

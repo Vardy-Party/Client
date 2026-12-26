@@ -171,6 +171,39 @@ public sealed class PresenceHomeTests : IDisposable
         Assert.False(cards.Single(c => c.Game.Home == other.Home).HasWatchers);
     }
 
+    [Theory]
+    [InlineData(NicknameOutcome.Failed)]
+    [InlineData(NicknameOutcome.Ok)]
+    public async Task SavingABlankBox_WithNoNameShown_ReleasesNothing(NicknameOutcome read)
+    {
+        // Arrange
+        _nicknames.Setup(n => n.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NicknameResult(read));
+        _sut.ToggleMenu();
+
+        // Act
+        await _sut.SaveNicknameAsync();
+
+        // Assert
+        _nicknames.Verify(n => n.SetAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ClearingAShownName_ReleasesIt()
+    {
+        // Arrange
+        _nicknames.Setup(n => n.SetAsync(string.Empty, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NicknameResult(NicknameOutcome.Ok));
+        _sut.ToggleMenu();
+        _sut.NicknameText = string.Empty;
+
+        // Act
+        await _sut.SaveNicknameAsync();
+
+        // Assert
+        Assert.Equal(HomeViewModel.NicknameRemovedText, _sut.NicknameStatus);
+    }
+
     private Game Fixture(string home, string away) => _fixture.Build<Game>()
         .With(g => g.Home, home)
         .With(g => g.Away, away)

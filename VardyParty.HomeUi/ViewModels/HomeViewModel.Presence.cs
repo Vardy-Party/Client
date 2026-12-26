@@ -55,10 +55,18 @@ public sealed partial class HomeViewModel
 
     public bool HasNicknameStatus => _nicknameStatus.Length > 0;
 
-    /// <summary>Stores what is in the box; a blank box releases the nickname.</summary>
+    /// <summary>
+    /// Stores what is in the box; a blank box releases the nickname, but only one the viewer has
+    /// been shown: the box is also blank before the stored name has been read.
+    /// </summary>
     public async Task SaveNicknameAsync()
     {
         if (_nicknames is null || !CanSignOut || _nicknameBusy)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(NicknameText) && _savedNickname.Length == 0)
         {
             return;
         }
