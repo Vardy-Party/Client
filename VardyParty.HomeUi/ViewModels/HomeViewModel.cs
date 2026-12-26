@@ -26,6 +26,10 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly SelectionState _selection;
     private readonly ILogger<HomeViewModel> _logger;
     private readonly IVpnProfileInput? _vpnProfileInput;
+    private readonly IVpnProfileScanner? _vpnProfileScanner;
+    private readonly IVpnProfileLibrary? _vpnProfileLibrary;
+    private readonly IVpnProfileNamePrompt? _vpnProfileNamePrompt;
+    private bool _scanningVpnProfile;
     private readonly IVpnProfileValidator? _vpnProfileValidator;
     private readonly MatchEventDetector _matchEvents = new();
     private readonly object _pendingLock = new();
@@ -121,8 +125,14 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         ILocalServiceRediscovery? rediscovery = null,
         IVpnProfileInput? vpnProfileInput = null,
         IVpnProfileValidator? vpnProfileValidator = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        IVpnProfileScanner? vpnProfileScanner = null,
+        IVpnProfileLibrary? vpnProfileLibrary = null,
+        IVpnProfileNamePrompt? vpnProfileNamePrompt = null)
     {
+        _vpnProfileScanner = vpnProfileScanner;
+        _vpnProfileLibrary = vpnProfileLibrary;
+        _vpnProfileNamePrompt = vpnProfileNamePrompt;
         _exitRetry = new VpnExitRetry(time ?? TimeProvider.System);
         _vpnProfileInput = vpnProfileInput;
         _vpnProfileValidator = vpnProfileValidator;
@@ -504,6 +514,17 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// </summary>
     public bool ShowVpnProfilePicker => CanSupplyVpn && !Layout.IsTv;
 
+    /// <summary>Scanning is offered only beside the file choice, and only with a camera.</summary>
+    public bool ShowVpnQrScanner => ShowVpnProfilePicker && _vpnProfileScanner?.CanScan == true;
+
+    public const string SavedProfilesUnreadable = "Your saved profiles could not be read.";
+    public const string RemoveInUseRefused = "Turn Use VPN off before removing the profile in use.";
+
+    /// <summary>Saved profiles by name; their contents never reach the view.</summary>
+    public IReadOnlyList<SavedVpnProfile> SavedVpnProfiles { get; private set; } = [];
+
+    public bool ShowSavedVpnProfiles => ShowVpnProfilePicker && SavedVpnProfiles.Count > 0;
+
     public bool ShowVpn => _vpn is not null;
 
     /// <summary>
@@ -545,6 +566,39 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
+        await SupplyRequestedProfileAsync(_vpnProfileInput.RequestAsync, cancellationToken);
+    }
+
+    /// <summary>Menu: scans a profile QR code with the camera, then the same checks as a chosen file.</summary>
+    public async Task ScanVpnProfileAsync(CancellationToken cancellationToken = default)
+    {
+        if (_vpnProfileScanner is not { CanScan: true })
+        {
+            NoteVpnProfileProblem("Scanning a QR code is not available on this device.");
+            return;
+        }
+
+        // A second tap while the camera is opening must not stack a second camera.
+        if (_scanningVpnProfile)
+        {
+            return;
+        }
+
+        _scanningVpnProfile = true;
+        try
+        {
+            await SupplyRequestedProfileAsync(_vpnProfileScanner.ScanAsync, cancellationToken);
+        }
+        finally
+        {
+            _scanningVpnProfile = false;
+        }
+    }
+
+    private async Task SupplyRequestedProfileAsync(
+        Func<CancellationToken, Task<VpnProfileInputResult>> request,
+        CancellationToken cancellationToken)
+    {
         if (_vpnProfileValidator is null)
         {
             // Never send text nobody checked: a head without a validator refuses, visibly.
@@ -555,7 +609,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         VpnProfileInputResult result;
         try
         {
-            result = await _vpnProfileInput.RequestAsync(cancellationToken);
+            result = await request(cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -580,7 +634,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
 
         var conf = result.Conf;
-        var reason = _vpnProfileValidator.Validate(conf);
+        var reason = _vpnProfileValidator!.Validate(conf);
         if (reason is not null)
         {
             _logger.LogInformation("VPN profile rejected before supplying: {Reason}", reason);
@@ -589,6 +643,36 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _logger.LogInformation("VPN profile accepted ({Length} chars)", conf!.Length);
+
+        // Saved first, so it stays on the list even if this exit will not come up.
+        var saved = true;
+        if (_vpnProfileLibrary is not null)
+        {
+            try
+            {
+                await _vpnProfileLibrary.AddAsync(conf, result.FileName, _vpnProfileNamePrompt, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Saving the VPN profile to the list failed ({ExceptionType})", ex.GetType().Name);
+                saved = false;
+            }
+        }
+
+        await ApplyVpnProfileAsync(conf);
+        await RefreshSavedVpnProfilesAsync();
+        if (!saved)
+        {
+            NoteVpnProfileProblem("The profile is in use but could not be added to your saved profiles.");
+        }
+    }
+
+    private async Task ApplyVpnProfileAsync(string conf)
+    {
         try
         {
             await SupplyVpnProfileAsync(conf);
@@ -602,6 +686,97 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             _logger.LogWarning("Supplying the VPN profile failed ({ExceptionType})", ex.GetType().Name);
             NoteVpnProfileProblem("The WireGuard profile could not be applied.");
         }
+    }
+
+    /// <summary>Reads the saved profiles again (and, after an upgrade, carries the current one in).</summary>
+    public async Task RefreshSavedVpnProfilesAsync()
+    {
+        // A television has no profile list to show or remove from, so it never keeps a second
+        // copy of the key.
+        if (_vpnProfileLibrary is null || Layout.IsTv)
+        {
+            return;
+        }
+
+        try
+        {
+            SavedVpnProfiles = await _vpnProfileLibrary.ListAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Reading the saved VPN profiles failed ({ExceptionType})", ex.GetType().Name);
+            NoteVpnProfileProblem(SavedProfilesUnreadable);
+            return;
+        }
+
+        Raise(nameof(SavedVpnProfiles));
+        Raise(nameof(ShowSavedVpnProfiles));
+    }
+
+    /// <summary>Menu: makes a saved profile the active one.</summary>
+    public async Task UseSavedVpnProfileAsync(string id)
+    {
+        // Already the one in use: picking it again would only restart the tunnel.
+        if (_vpnProfileLibrary is null || (UseVpnEnabled && SavedVpnProfiles.Any(p => p.Id == id && p.InUse)))
+        {
+            return;
+        }
+
+        string? conf;
+        try
+        {
+            conf = await _vpnProfileLibrary.GetAsync(id);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Reading a saved VPN profile failed ({ExceptionType})", ex.GetType().Name);
+            NoteVpnProfileProblem(SavedProfilesUnreadable);
+            return;
+        }
+
+        if (conf is null)
+        {
+            await RefreshSavedVpnProfilesAsync();
+            return;
+        }
+
+        await ApplyVpnProfileAsync(conf);
+        await RefreshSavedVpnProfilesAsync();
+    }
+
+    /// <summary>Menu: forgets a saved profile. The one the VPN is using stays until Use VPN is off.</summary>
+    public async Task RemoveSavedVpnProfileAsync(string id)
+    {
+        if (_vpnProfileLibrary is null)
+        {
+            return;
+        }
+
+        try
+        {
+            // Read again: a pick may still be applying since the menu last drew the list.
+            var inUse = (await _vpnProfileLibrary.ListAsync()).Any(p => p.Id == id && p.InUse);
+            if (inUse && UseVpnEnabled)
+            {
+                NoteVpnProfileProblem(RemoveInUseRefused);
+                return;
+            }
+
+            if (inUse && _vpn is not null && await _vpnProfileLibrary.GetAsync(id) is { } conf)
+            {
+                await _vpn.ForgetProfileAsync(conf);
+            }
+
+            await _vpnProfileLibrary.RemoveAsync(id);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Removing a saved VPN profile failed ({ExceptionType})", ex.GetType().Name);
+            NoteVpnProfileProblem("That profile could not be removed.");
+            return;
+        }
+
+        await RefreshSavedVpnProfilesAsync();
     }
 
     public bool HasVpnStatus => VpnStatus.Length > 0;
@@ -1037,6 +1212,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         if (e.PropertyName == nameof(Layout.IsTv))
         {
             Raise(nameof(ShowVpnProfilePicker));
+
+            Raise(nameof(ShowVpnQrScanner));
+
+
+            Raise(nameof(ShowSavedVpnProfiles));
         }
     }
 
@@ -1050,6 +1230,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(UseVpnEnabled));
                 Raise(nameof(CanSupplyVpn));
                 Raise(nameof(ShowVpnProfilePicker));
+
+                Raise(nameof(ShowVpnQrScanner));
+
+
+                Raise(nameof(ShowSavedVpnProfiles));
                 Raise(nameof(ShowVpnDiagnostics));
                 Raise(nameof(VpnStatus));
                 Raise(nameof(HasVpnStatus));

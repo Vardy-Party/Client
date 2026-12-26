@@ -819,6 +819,23 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         return _profileSupply.SupplyProfileAsync(conf, cancellationToken);
     }
 
+    public async Task ForgetProfileAsync(string conf, CancellationToken cancellationToken = default)
+    {
+        await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // Only while Use VPN is off: a running tunnel keeps the profile it is using.
+            if (!WantsVpn && !string.IsNullOrWhiteSpace(_state.Conf) && VpnProfileLibrary.Same(_state.Conf, conf))
+            {
+                _state.Conf = null;
+            }
+        }
+        finally
+        {
+            _state.Gate.Release();
+        }
+    }
+
     public Task RefreshAsync(CancellationToken cancellationToken = default) =>
         _carrierLifecycle.RefreshAsync(cancellationToken);
 
