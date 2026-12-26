@@ -474,48 +474,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     public bool UsesRemoteExit => !_state.IsOwner && _state.HasAdoptedExit;
 
-    /// <summary>The exit's identity, kept while the same profile is in use so the conf (a private key) is not re-read.</summary>
-    private sealed record RemoteProfile(string? ExitDevice, string? ServerLabel, VpnProfileInUse Profile);
-
-    private RemoteProfile? _remoteProfile;
-
-    public async Task<VpnProfileInUse?> RemoteProfileInUseAsync(CancellationToken cancellationToken = default)
+    public VpnProfileInUse? RemoteProfileInUse
     {
-        if (!UsesRemoteExit)
+        get
         {
-            return null;
-        }
+            if (!UsesRemoteExit || _state.LastSnapshot is not { } snapshot)
+            {
+                return null;
+            }
 
-        var snapshot = _state.LastSnapshot;
-        var device = string.IsNullOrWhiteSpace(snapshot?.ExitDevice) ? null : snapshot.ExitDevice;
-        var cached = Volatile.Read(ref _remoteProfile);
-        if (cached is not null && cached.ExitDevice == device && cached.ServerLabel == snapshot?.ServerLabel)
-        {
-            return cached.Profile;
+            // The service's report names the profile in use and its relay; the conf (a private key) is not read.
+            return new VpnProfileInUse(
+                string.IsNullOrWhiteSpace(snapshot.ExitDevice) ? null : snapshot.ExitDevice,
+                string.IsNullOrWhiteSpace(snapshot.ServerLabel) ? null : snapshot.ServerLabel,
+                WireGuardConfDiagnostics.HostOfEndpoint(snapshot.ServerLabel));
         }
-
-        // Read for its name and relay only: never saved, so this device's own profile stays as it was.
-        string? conf = null;
-        try
-        {
-            conf = await _directory.FetchProfileAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException)
-        {
-            _logger.LogDebug(ex, "VPN exit profile could not be read from the local-service");
-        }
-
-        var profile = new VpnProfileInUse(
-            WireGuardConfDiagnostics.DescribeDeviceName(conf) ?? device,
-            WireGuardConfDiagnostics.DescribeEndpoint(conf),
-            WireGuardConfDiagnostics.DescribeEndpointHost(conf),
-            WireGuardConfDiagnostics.DescribePeerPublicKey(conf));
-        if (!string.IsNullOrWhiteSpace(conf))
-        {
-            Volatile.Write(ref _remoteProfile, new RemoteProfile(device, snapshot?.ServerLabel, profile));
-        }
-
-        return profile;
     }
 
     private void OnExitPeersChanged() => _publisher.Raise();
@@ -2597,7 +2570,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
             // Name the profile first: a report from another laptop or profile must not be mistaken for this one.
             // On another device's exit that is its profile, not the one saved here (Client#391).
-            var inUse = await RemoteProfileInUseAsync(linked.Token).ConfigureAwait(false);
+            var inUse = RemoteProfileInUse;
             var profileName = inUse is not null
                 ? inUse.DeviceName
                 : WireGuardConfDiagnostics.DescribeDeviceName(localConf)

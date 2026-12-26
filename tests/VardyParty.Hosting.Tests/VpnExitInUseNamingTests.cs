@@ -31,8 +31,8 @@ public sealed class VpnExitInUseNamingTests
         var coordinator = _fixture.GetMock<IVpnCoordinator>();
         coordinator.SetupGet(c => c.Enabled).Returns(true);
         coordinator.SetupGet(c => c.ConnectionState).Returns(VpnConnectionState.Connected);
-        coordinator.Setup(c => c.RemoteProfileInUseAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new VpnProfileInUse(inUseName, inUseHost + ":51820", inUseHost));
+        coordinator.SetupGet(c => c.RemoteProfileInUse)
+            .Returns(new VpnProfileInUse(inUseName, inUseHost + ":51820", inUseHost));
         var store = new InMemoryVpnProfileStore();
         await store.SaveAsync(VpnCoordinatorScenarioTests.Conf());
         using var sut = Describer(coordinator.Object, store);
@@ -89,37 +89,40 @@ public sealed class VpnExitInUseNamingTests
     }
 
     [Fact]
-    public async Task WhenTheServiceHandsNoProfileOver_TheExitIsStillNamed()
+    public async Task TheNameFollowsTheExit_AsItMovesToAnotherProfile()
     {
         // Arrange
         var (rig, _) = await AdoptingRigAsync();
         using var owned = rig;
-        rig.Service.ServedProfile = null;
+        using var sut = Describer(rig.Sut, rig.Store);
         await rig.Sut.RefreshAsync();
+        await sut.EnsureFreshAsync();
+        rig.Service.Current = rig.Service.Current! with { ExitDevice = "Amber Finch", ServerLabel = "203.0.113.9:51820" };
 
         // Act
-        var inUse = await rig.Sut.RemoteProfileInUseAsync();
+        await rig.Sut.RefreshAsync();
+        await sut.EnsureFreshAsync();
 
         // Assert
-        Assert.Equal("Red Kite", inUse?.DeviceName);
-        Assert.Null(inUse?.EndpointHost);
+        Assert.Equal("Amber Finch", sut.Current?.DeviceName);
+        Assert.Equal("203.0.113.9", sut.Current?.EndpointHost);
     }
 
     [Fact]
-    public async Task TheExitsProfile_IsReadOnce_WhileItStaysTheSame()
+    public async Task NamingTheExit_NeverReadsItsProfile()
     {
         // Arrange
         var (rig, _) = await AdoptingRigAsync();
         using var owned = rig;
         await rig.Sut.RefreshAsync();
-        await rig.Sut.RemoteProfileInUseAsync();
         var reads = rig.Service.ProfileReads;
 
         // Act
-        var again = await rig.Sut.RemoteProfileInUseAsync();
+        var inUse = rig.Sut.RemoteProfileInUse;
 
         // Assert
-        Assert.Equal("Red Kite", again?.DeviceName);
+        Assert.Equal("Red Kite", inUse?.DeviceName);
+        Assert.Equal("192.0.2.12", inUse?.EndpointHost);
         Assert.Equal(reads, rig.Service.ProfileReads);
     }
 
@@ -130,7 +133,7 @@ public sealed class VpnExitInUseNamingTests
         using var rig = new VpnCoordinatorScenarioTests.Rig(_fixture);
 
         // Act
-        var inUse = await rig.Sut.RemoteProfileInUseAsync();
+        var inUse = rig.Sut.RemoteProfileInUse;
 
         // Assert
         Assert.Null(inUse);

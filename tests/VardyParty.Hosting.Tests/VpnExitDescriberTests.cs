@@ -288,7 +288,7 @@ public sealed class VpnExitDescriberTests
         coordinator.SetupGet(c => c.Enabled).Returns(enabled);
         coordinator.SetupGet(c => c.ConnectionState).Returns(state);
         // This device runs its own tunnel (the fixture would otherwise invent another device's profile).
-        coordinator.Setup(c => c.RemoteProfileInUseAsync(It.IsAny<CancellationToken>())).ReturnsAsync((VpnProfileInUse?)null);
+        coordinator.SetupGet(c => c.RemoteProfileInUse).Returns((VpnProfileInUse?)null);
         var store = new InMemoryVpnProfileStore();
         await store.SaveAsync(Conf());
         var sut = new VpnExitDescriber(

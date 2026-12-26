@@ -109,8 +109,7 @@ public interface IVpnCoordinator
     /// The profile the exit in use runs, when another device runs it (Client#391): this device's own saved
     /// profile must not name it. Null when this device runs its own tunnel, or uses no exit.
     /// </summary>
-    Task<VpnProfileInUse?> RemoteProfileInUseAsync(CancellationToken cancellationToken = default) =>
-        Task.FromResult<VpnProfileInUse?>(null);
+    VpnProfileInUse? RemoteProfileInUse => null;
 
     /// <summary>
     /// How many other devices are relaying through this device's VPN exit right now. Zero when
@@ -186,12 +185,8 @@ public interface IVpnCoordinator
     Task SetForegroundAsync(bool foreground, CancellationToken cancellationToken = default) => Task.CompletedTask;
 }
 
-/// <summary>What may be shown about another device's profile. No key material.</summary>
-public sealed record VpnProfileInUse(
-    string? DeviceName,
-    string? Endpoint = null,
-    string? EndpointHost = null,
-    string? PeerPublicKey = null);
+/// <summary>What the service reports about another device's profile: its name and relay address.</summary>
+public sealed record VpnProfileInUse(string? DeviceName, string? Endpoint = null, string? EndpointHost = null);
 
 public sealed class NullVpnCoordinator : IVpnCoordinator
 {
