@@ -359,8 +359,17 @@ internal static class HttpConnectTunnel
         return needsBrackets ? $"[{host}]:{port}" : $"{host}:{port}";
     }
 
-    private sealed class OwnedTcpStream(Stream inner, TcpClient client) : Stream
+    /// <summary>
+    /// A dialled tunnel and its socket, closed once however many threads ask. The relay closes a link from the
+    /// side that drops it and from its writer at the same moment, and on Android an SslStream closed twice at
+    /// once frees one GC handle twice (dotnet/runtime#137872), which crashes a later finalizer (Client#392).
+    /// </summary>
+    internal sealed class OwnedTcpStream(Stream inner, TcpClient client) : Stream
     {
+        private int _closed;
+
+        private bool ClaimClose() => Interlocked.Exchange(ref _closed, 1) == 0;
+
         public override bool CanRead => inner.CanRead;
         public override bool CanSeek => false;
         public override bool CanWrite => inner.CanWrite;
@@ -383,10 +392,16 @@ internal static class HttpConnectTunnel
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            if (disposing && ClaimClose())
             {
-                inner.Dispose();
-                client.Dispose();
+                try
+                {
+                    inner.Dispose();
+                }
+                finally
+                {
+                    client.Dispose();
+                }
             }
 
             base.Dispose(disposing);
@@ -394,8 +409,18 @@ internal static class HttpConnectTunnel
 
         public override async ValueTask DisposeAsync()
         {
-            await inner.DisposeAsync().ConfigureAwait(false);
-            client.Dispose();
+            if (ClaimClose())
+            {
+                try
+                {
+                    await inner.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    client.Dispose();
+                }
+            }
+
             await base.DisposeAsync().ConfigureAwait(false);
         }
     }
