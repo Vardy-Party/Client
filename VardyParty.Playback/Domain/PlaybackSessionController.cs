@@ -715,6 +715,7 @@ public sealed class PlaybackSessionController
         {
             var outage = KeepCdnUnreachableAndMoveOn(reason);
             _leftForSlownessAt = _clock();
+            _isBuffering = true;
             return outage;
         }
 
