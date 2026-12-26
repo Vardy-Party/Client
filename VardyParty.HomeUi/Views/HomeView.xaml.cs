@@ -1,3 +1,4 @@
+using VardyParty.Ports;
 using VardyParty.Kernel;
 using VardyParty.Presentation;
 
@@ -168,6 +169,7 @@ public partial class HomeView : ContentView
     {
         WireViewModel(ViewModel);
         DrainIfPending();
+        _ = ViewModel?.RefreshSavedVpnProfilesAsync();
         StartTvHomescreenClock();
     }
 
@@ -392,6 +394,33 @@ public partial class HomeView : ContentView
     private void OnVpnProfileRequested() => _ = PickVpnProfileAsync();
 
     private async void OnVpnProfileClicked(object? sender, EventArgs e) => await PickVpnProfileAsync();
+
+    private async void OnSavedVpnProfileClicked(object? sender, EventArgs e)
+    {
+        if (ViewModel is { } viewModel && sender is Button { BindingContext: SavedVpnProfile profile })
+        {
+            await viewModel.UseSavedVpnProfileAsync(profile.Id);
+        }
+    }
+
+    private async void OnRemoveSavedVpnProfileClicked(object? sender, EventArgs e)
+    {
+        var page = Application.Current?.Windows.FirstOrDefault()?.Page;
+        if (ViewModel is { } viewModel && page is not null
+            && sender is Button { BindingContext: SavedVpnProfile profile }
+            && await page.DisplayAlertAsync("Remove profile", "Remove " + profile.Name + "?", "Remove", "Keep"))
+        {
+            await viewModel.RemoveSavedVpnProfileAsync(profile.Id);
+        }
+    }
+
+    private async void OnVpnScanClicked(object? sender, EventArgs e)
+    {
+        if (ViewModel is { ShowVpnQrScanner: true } viewModel)
+        {
+            await viewModel.ScanVpnProfileAsync();
+        }
+    }
 
     private async void OnResetLocalServiceTrustClicked(object? sender, EventArgs e)
     {
