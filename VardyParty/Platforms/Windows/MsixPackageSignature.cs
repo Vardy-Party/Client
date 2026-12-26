@@ -28,6 +28,13 @@ internal static class MsixPackageSignature
             MsixSignerPin.ThumbprintOf(downloaded));
     }
 
+    public static string InstalledSignerThumbprint()
+    {
+        var root = global::Windows.ApplicationModel.Package.Current.InstalledLocation.Path;
+        using var signer = ReadSigner(File.ReadAllBytes(Path.Combine(root, SignatureEntry)));
+        return MsixSignerPin.ThumbprintOf(signer);
+    }
+
     internal static byte[] ReadSignatureFromMsix(string msixPath)
     {
         using var zip = ZipFile.OpenRead(msixPath);

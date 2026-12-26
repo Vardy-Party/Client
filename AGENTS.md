@@ -40,8 +40,10 @@ and the Auth0 API helper catalog (`GET /api/installers/helpers`) reports a newer
 R2 version. Windows applies the helper MSIX via `PackageManager`; Linux applies
 `vardyparty-local-service` with `pkexec snap install --dangerous --classic`.
 Remote LocalService hosts are never offered.
-On Linux the same button reads **Install Local Service** when this machine has
-no `vardyparty-local-service` snap and no local-service is found anywhere.
+On Windows and Linux the same button reads **Install Local Service** when this machine has
+no helper (`VardyParty.LocalService` MSIX or `vardyparty-local-service` snap)
+and no local-service is found anywhere. Windows asks for administrator
+approval for that first install.
 
 ## M3U8-resolver / LocalService NuGet packages
 

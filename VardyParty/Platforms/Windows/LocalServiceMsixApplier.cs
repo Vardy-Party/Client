@@ -1,11 +1,12 @@
+using VardyParty.Hosting;
 using VardyParty.Presentation;
 using Windows.Management.Deployment;
 
 namespace VardyParty.Platforms.Windows;
 
 /// <summary>
-/// Applies a LocalService MSIX on this machine without restarting the Client.
-/// Requires the helper package to already be installed (same publisher).
+/// Applies a LocalService MSIX on this machine without restarting the Client: an update of the installed
+/// helper (same publisher), or a first install behind the administrator prompt (Client#366).
 /// </summary>
 public sealed class LocalServiceMsixApplier : ILocalServicePackageApplier
 {
@@ -13,6 +14,9 @@ public sealed class LocalServiceMsixApplier : ILocalServicePackageApplier
 
     public bool CanApply(DesktopUpdatePlatform platform) =>
         platform == DesktopUpdatePlatform.Windows && FindInstalledPackage() is not null;
+
+    public bool CanInstall(DesktopUpdatePlatform platform) =>
+        platform == DesktopUpdatePlatform.Windows && FindInstalledPackage() is null;
 
     public async Task ApplyAsync(
         string localPackagePath,
@@ -22,6 +26,18 @@ public sealed class LocalServiceMsixApplier : ILocalServicePackageApplier
         if (string.IsNullOrWhiteSpace(localPackagePath) || !File.Exists(localPackagePath))
         {
             throw new FileNotFoundException("Downloaded LocalService MSIX is missing.", localPackagePath);
+        }
+
+        if (offer.FirstInstall)
+        {
+            // The helper must come from whoever signed this app; the elevated side checks the same again.
+            MsixPackageSignature.EnsureDownloadedMatchesInstalled(localPackagePath);
+            await LocalServiceMsixElevatedInstall.RunAsync(
+                    localPackagePath,
+                    MsixPackageSignature.InstalledSignerThumbprint(),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            return;
         }
 
         var installed = FindInstalledPackage()
