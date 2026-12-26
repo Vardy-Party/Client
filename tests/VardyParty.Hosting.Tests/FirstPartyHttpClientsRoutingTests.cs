@@ -40,6 +40,7 @@ public class FirstPartyHttpClientsRoutingTests
         typeof(IStreamHealthService).Name,
         typeof(IRemoteComputeController).Name,
         LocalServiceUpdateService.HttpClientName,
+        typeof(INicknameService).Name,
     };
 
     /// <summary>Token-less public metadata clients: VPN while a verified exit exists, direct otherwise.</summary>

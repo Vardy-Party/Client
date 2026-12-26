@@ -194,6 +194,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             })
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp));
 
+        services.AddPresence(ignoreSslCertificateErrors);
+
         services.TryAddSingleton<ILocalServicePackageApplier, NullLocalServicePackageApplier>();
         services.TryAddSingleton<ILocalServiceUpdateService, NullLocalServiceUpdateService>();
 
