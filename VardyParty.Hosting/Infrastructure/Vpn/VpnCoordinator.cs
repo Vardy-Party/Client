@@ -1814,7 +1814,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             }
 
             _logger.LogWarning(
-                _state.IsOwner
+                _state.IsOwner || !_state.HasAdoptedExit
                     ? "VPN traffic check through this device's tunnel failed after {Attempts} attempts: {Error}"
                     : "VPN traffic check through the adopted exit failed after {Attempts} attempts: {Error}",
                 RouteProbeAttempts,

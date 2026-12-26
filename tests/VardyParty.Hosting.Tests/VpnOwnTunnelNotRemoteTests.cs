@@ -57,6 +57,29 @@ public class VpnOwnTunnelNotRemoteTests
     }
 
     [Fact]
+    public async Task TakingOverAStaleClaim_NeverNamesItWhileThisDevicesTunnelComesUp()
+    {
+        // Arrange: another device's claim is still switched on, but never became ready.
+        var service = new VpnCoordinatorScenarioTests.FakeLocalService
+        {
+            Current = new VpnSnapshot(true, true, false, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, null),
+        };
+        using var rig = new VpnCoordinatorScenarioTests.Rig(_fixture, service: service);
+        var during = new List<string?>();
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<System.Threading.CancellationToken>()))
+            .Callback(() => during.Add(rig.Sut.PhaseStatus.ExitDevice))
+            .Returns(Task.CompletedTask);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+
+        // Act: the grace passes and this device takes over.
+        rig.Time.Advance(VpnCoordinator.StaleClaimGrace + TimeSpan.FromSeconds(1));
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal([null], during);
+    }
+
+    [Fact]
     public async Task AnIdleSavedProfileIsNotAnExit()
     {
         // Arrange
