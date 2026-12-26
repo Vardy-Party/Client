@@ -1523,6 +1523,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         {
             _logger.LogInformation(ex, "VPN resume after background did not finish");
             UseRoute(FailClosedDialer.Instance);
+            if (ex.Message == WireProxyHost.CouldNotBeStarted)
+            {
+                // Nothing will reconnect by itself: say why, and let a saved On retry after its pause.
+                _state.LastError = ex.Message;
+                SetEnabledState(false, ex.Message);
+                return;
+            }
+
             SetEnabledState(true, "VPN is on. Reconnecting (retrying).");
         }
     }

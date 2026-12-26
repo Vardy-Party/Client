@@ -100,6 +100,42 @@ public sealed class WireProxyHostAndroidLaunchTests : IDisposable
         Assert.False(File.Exists(Path.Combine(work, "wireproxy")));
     }
 
+    [Fact]
+    public async Task BackFromTheBackground_WhenTheProgramCannotStart_VpnIsNotLeftConnecting()
+    {
+        // Arrange
+        var refused = false;
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(() => refused
+                ? Task.FromException(new InvalidOperationException(WireProxyHost.CouldNotBeStarted))
+                : Task.CompletedTask);
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+        var transport = new VpnClientTransport();
+        using var coordinator = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            transport,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
+        await coordinator.CreateProfileSupply().SupplyProfileAsync(FakeConf());
+        await coordinator.SetForegroundAsync(false);
+        refused = true;
+
+        // Act
+        await coordinator.SetForegroundAsync(true);
+
+        // Assert
+        Assert.Equal(VpnPhase.Off, coordinator.PhaseStatus.Phase);
+        Assert.Equal(WireProxyHost.CouldNotBeStarted, coordinator.Status);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+    }
+
     // ---- end to end: a chosen profile, the real host, the coordinator's state ----
 
     [Fact]
