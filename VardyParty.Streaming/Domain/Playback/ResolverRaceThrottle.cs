@@ -253,6 +253,7 @@ public sealed class ResolverRaceThrottle(
         private readonly ResolverRaceThrottle _owner;
         private readonly bool _raceLeg = RaceLegDepth.Value > 0;
         private Task _changed = Task.CompletedTask;
+        private bool _polls;
 
         internal Turn(ResolverRaceThrottle owner) => _owner = owner;
 
@@ -262,6 +263,8 @@ public sealed class ResolverRaceThrottle(
             lock (_owner._gate)
             {
                 _changed = _owner._changed.Task;
+                // Decided here, not when waiting: strain that ends in between signals nobody.
+                _polls = _owner._time.GetUtcNow() < _owner._strainedUntil;
                 if (_raceLeg)
                     return _owner._slots.Wait(0) ? new Release(_owner.ReleaseLeg) : null;
 
@@ -290,7 +293,7 @@ public sealed class ResolverRaceThrottle(
         public async Task WaitAsync(CancellationToken cancellationToken)
         {
             // Strain and its spacing end by the clock, not by an event.
-            if (!_owner.PlaybackStrained)
+            if (!_polls)
             {
                 await _changed.WaitAsync(cancellationToken).ConfigureAwait(false);
                 return;
