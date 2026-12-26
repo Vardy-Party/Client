@@ -190,6 +190,7 @@ namespace VardyParty.Platforms.Android
                     RefreshPlaybackStatus();
                     // Until a picture shows, let the session time out an audio-only stream.
                     ProbeVideo();
+                    LogPictureSnapshot();
                     if (_overlayLocked)
                         UpdateOverlayFromCurrentStream();
                 }
