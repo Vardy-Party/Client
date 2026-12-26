@@ -2,6 +2,9 @@ using VardyParty.Ports;
 
 namespace VardyParty.HomeUi.Views;
 
+/// <summary>A chosen file's contents and, when the picker knows it, its name.</summary>
+public sealed record PickedProfileFile(Stream Content, string? Name);
+
 /// <summary>
 /// The system file picker (Windows, Android phone). A picked file may be a WireGuard
 /// file or a QR image of one. A head without a picker registers its own
@@ -19,25 +22,37 @@ public sealed class MauiVpnProfileInput : IVpnProfileInput
     public const string FileNotReadable = "That file could not be opened or read.";
     public const string TooLarge = "That file is too large to be a WireGuard profile.";
 
-    private readonly Func<CancellationToken, Task<Stream?>> _openPicked;
+    private readonly Func<CancellationToken, Task<PickedProfileFile?>> _openPicked;
 
     public MauiVpnProfileInput()
-        : this(OpenWithSystemPickerAsync)
+        : this(OpenWithSystemPickerAsync, named: true)
     {
     }
 
     /// <summary>Tests (and heads with another picker) supply the stream of the chosen file, or null for cancel.</summary>
     public MauiVpnProfileInput(Func<CancellationToken, Task<Stream?>> openPicked)
     {
+        ArgumentNullException.ThrowIfNull(openPicked);
+        _openPicked = async cancellationToken =>
+            await openPicked(cancellationToken) is { } stream ? new PickedProfileFile(stream, null) : null;
+    }
+
+    private MauiVpnProfileInput(Func<CancellationToken, Task<PickedProfileFile?>> openPicked, bool named)
+    {
+        _ = named;
         _openPicked = openPicked ?? throw new ArgumentNullException(nameof(openPicked));
     }
 
+    /// <summary>A picker that also knows the chosen file's name.</summary>
+    public static MauiVpnProfileInput WithFileName(Func<CancellationToken, Task<PickedProfileFile?>> openPicked) =>
+        new(openPicked, named: true);
+
     public async Task<VpnProfileInputResult> RequestAsync(CancellationToken cancellationToken = default)
     {
-        Stream? stream;
+        PickedProfileFile? picked;
         try
         {
-            stream = await _openPicked(cancellationToken);
+            picked = await _openPicked(cancellationToken);
         }
         catch (Exception ex) when (ex is FeatureNotSupportedException or NotImplementedException or PlatformNotSupportedException)
         {
@@ -52,14 +67,15 @@ public sealed class MauiVpnProfileInput : IVpnProfileInput
             return VpnProfileInputResult.Failure(FileNotReadable);
         }
 
-        if (stream is null)
+        if (picked is null)
         {
             return VpnProfileInputResult.Cancelled;
         }
 
-        await using (stream)
+        await using (picked.Content)
         {
-            return await ReadAsync(stream, cancellationToken);
+            var result = await ReadAsync(picked.Content, cancellationToken);
+            return result with { FileName = picked.Name };
         }
     }
 
@@ -113,12 +129,12 @@ public sealed class MauiVpnProfileInput : IVpnProfileInput
             : VpnProfileInputResult.FromText(conf);
     }
 
-    private static async Task<Stream?> OpenWithSystemPickerAsync(CancellationToken cancellationToken)
+    private static async Task<PickedProfileFile?> OpenWithSystemPickerAsync(CancellationToken cancellationToken)
     {
         var file = await FilePicker.Default.PickAsync(new PickOptions
         {
             PickerTitle = "WireGuard configuration"
         });
-        return file is null ? null : await file.OpenReadAsync();
+        return file is null ? null : new PickedProfileFile(await file.OpenReadAsync(), file.FileName);
     }
 }

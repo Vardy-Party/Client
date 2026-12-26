@@ -2,6 +2,7 @@ using Android.App;
 using Android.Content;
 using Android.OS;
 using Android.Provider;
+using VardyParty.HomeUi.Views;
 
 namespace VardyParty.Platforms.Android;
 
@@ -17,7 +18,7 @@ internal static class AndroidDocumentPicker
 
     private static TaskCompletionSource<global::Android.Net.Uri?>? _pending;
 
-    public static async Task<Stream?> OpenAsync(CancellationToken cancellationToken)
+    public static async Task<PickedProfileFile?> OpenAsync(CancellationToken cancellationToken)
     {
         var activity = Microsoft.Maui.ApplicationModel.Platform.CurrentActivity
             ?? throw new PlatformNotSupportedException("No activity to choose a file from.");
@@ -44,9 +45,27 @@ internal static class AndroidDocumentPicker
         }
 
         var uri = await pending.Task.WaitAsync(cancellationToken);
-        return uri is null
-            ? null
-            : activity.ContentResolver?.OpenInputStream(uri) ?? throw new IOException("The file could not be opened.");
+        if (uri is null)
+        {
+            return null;
+        }
+
+        var stream = activity.ContentResolver?.OpenInputStream(uri) ?? throw new IOException("The file could not be opened.");
+        return new PickedProfileFile(stream, NameOf(activity, uri));
+    }
+
+    private static string? NameOf(Activity activity, global::Android.Net.Uri uri)
+    {
+        try
+        {
+            using var cursor = activity.ContentResolver?.Query(uri, [IOpenableColumns.DisplayName], null, null, null);
+            return cursor?.MoveToFirst() == true ? cursor.GetString(0) : null;
+        }
+        catch (Java.Lang.Exception)
+        {
+            // Some providers will not say; the viewer is asked for a name instead.
+            return null;
+        }
     }
 
     /// <summary>Called by the main activity; ignores results that are not ours.</summary>
