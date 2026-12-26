@@ -88,9 +88,7 @@ public sealed class LocalServiceSnapApplier : ILocalServicePackageApplier
         if (process.ExitCode != 0)
         {
             throw new InvalidOperationException(
-                string.IsNullOrWhiteSpace(err)
-                    ? $"LocalService snap install failed (exit {process.ExitCode})."
-                    : err.Trim());
+                LocalServiceSnapSideload.DescribeInstallFailure(process.ExitCode, err));
         }
     }
 }

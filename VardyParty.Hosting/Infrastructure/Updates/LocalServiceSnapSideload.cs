@@ -48,6 +48,14 @@ public static class LocalServiceSnapSideload
     public static bool CanFirstInstall(Func<string, bool> fileExists, Func<bool> isInstalled) =>
         fileExists("/usr/bin/snap") && fileExists("/usr/bin/pkexec") && !isInstalled();
 
+    /// <summary>What to tell the viewer when the install script fails. pkexec exits 126 or 127 without consent.</summary>
+    public static string DescribeInstallFailure(int exitCode, string? errorOutput) => exitCode switch
+    {
+        126 or 127 => "The administrator password prompt was cancelled or refused.",
+        _ when !string.IsNullOrWhiteSpace(errorOutput) => errorOutput.Trim(),
+        _ => $"LocalService snap install failed (exit {exitCode}).",
+    };
+
     public static string BuildInstallScript() =>
         $"""
         #!/bin/sh

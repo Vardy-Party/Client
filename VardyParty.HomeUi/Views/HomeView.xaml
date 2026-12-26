@@ -229,6 +229,35 @@
 
                 <views:ErrorBannerView Text="{Binding ErrorMessage}"
                                        Margin="0,0,0,14" />
+
+                <!-- Local Service install/update: stays in view with the menu closed. -->
+                <Border BackgroundColor="#1C3A4A"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 10"
+                        Padding="14,10"
+                        Margin="0,0,0,14"
+                        IsVisible="{Binding HasLocalServiceStatus}">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                        <Label Text="{Binding LocalServiceStatus}"
+                               TextColor="#E5E7EB"
+                               VerticalOptions="Center">
+                            <Label.Triggers>
+                                <DataTrigger TargetType="Label"
+                                             Binding="{Binding LocalServiceStatusIsError}"
+                                             Value="True">
+                                    <Setter Property="TextColor" Value="#FECACA" />
+                                </DataTrigger>
+                            </Label.Triggers>
+                        </Label>
+                        <Button Grid.Column="1"
+                                Text="Dismiss"
+                                Clicked="OnDismissLocalServiceStatusClicked"
+                                IsVisible="{Binding CanDismissLocalServiceStatus}"
+                                BackgroundColor="Transparent"
+                                TextColor="#7DD3FC"
+                                CornerRadius="10" />
+                    </Grid>
+                </Border>
             </VerticalStackLayout>
 
             <!-- Android: CollectionView (RecyclerView + TvDpadFocusRouter).

@@ -443,6 +443,9 @@ public partial class HomeView : ContentView
     private void OnLocalServiceUpdateClicked(object? sender, EventArgs e) =>
         ViewModel?.RequestLocalServiceUpdate();
 
+    private void OnDismissLocalServiceStatusClicked(object? sender, EventArgs e) =>
+        ViewModel?.DismissLocalServiceStatus();
+
     private void OnRedeemRemoteComputeClicked(object? sender, EventArgs e) => ViewModel?.RedeemRemoteCompute();
 
     private void OnSignOutClicked(object? sender, EventArgs e) => ViewModel?.RequestSignOut();

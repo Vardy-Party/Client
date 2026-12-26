@@ -16,6 +16,12 @@ public sealed class NullLocalServiceUpdateService : ILocalServiceUpdateService
         remove { }
     }
 
+    public event Action<LocalServiceUpdateStage>? StageChanged
+    {
+        add { }
+        remove { }
+    }
+
     public void Start()
     {
     }

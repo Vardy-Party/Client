@@ -234,6 +234,30 @@ public class LocalLanPlayService(
         return _cachedServiceVersion;
     }
 
+    public async Task<string?> PeekServiceVersionAsync(CancellationToken cancellationToken = default)
+    {
+        var baseUrl = await ResolveServiceBaseUrlAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return null;
+
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(3));
+            using var response = await httpClient.GetAsync($"{baseUrl.TrimEnd('/')}/health", cts.Token);
+            if (!response.IsSuccessStatusCode)
+                return null;
+
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
+            return ParseServiceVersion(doc.RootElement);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogDebug(ex, "[LocalLanPlay] No version from {Url}", baseUrl);
+            return null;
+        }
+    }
+
     public void InvalidateHealthCache() => InvalidateDiscoveryCache();
 
     public void ReportTransportFailure(string baseUrl, Exception? exception) => RecordConnectionFailure(baseUrl, exception);

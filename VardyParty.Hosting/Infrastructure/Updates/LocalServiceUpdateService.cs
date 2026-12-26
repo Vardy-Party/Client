@@ -20,6 +20,9 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
     private static readonly TimeSpan DefaultHealthProbeTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan DefaultHealthProbeInterval = TimeSpan.FromSeconds(2);
 
+    // Long enough for someone to answer an administrator or password prompt.
+    private static readonly TimeSpan DefaultApplyTimeout = TimeSpan.FromMinutes(10);
+
     private readonly IHttpClientFactory _http;
     private readonly ILocalLanPlayService _localService;
     private readonly ILocalServicePackageApplier _applier;
@@ -48,7 +51,11 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         _platform = DesktopUpdatePolicy.DetectPlatform();
         HealthProbeTimeout = DefaultHealthProbeTimeout;
         HealthProbeInterval = DefaultHealthProbeInterval;
+        ApplyTimeout = DefaultApplyTimeout;
     }
+
+    /// <summary>Test seam: how long the apply step may run without the new version appearing.</summary>
+    internal TimeSpan ApplyTimeout { get; set; }
 
     /// <summary>Test seam: post-apply /health wait budget.</summary>
     internal TimeSpan HealthProbeTimeout { get; set; }
@@ -61,6 +68,8 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
     public event Action<LocalServiceUpdateOffer?>? OfferChanged;
 
     public event Action<string>? ApplyFailed;
+
+    public event Action<LocalServiceUpdateStage>? StageChanged;
 
     public void Start()
     {
@@ -97,6 +106,8 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
             offer.Version,
             dest);
 
+        StageChanged?.Invoke(LocalServiceUpdateStage.Downloading);
+        Task apply;
         try
         {
             var client = _http.CreateClient(HttpClientName);
@@ -106,18 +117,52 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
                 await CopyCappedAsync(remote, local, cancellationToken).ConfigureAwait(false);
             }
 
-            await _applier.ApplyAsync(dest, offer, cancellationToken).ConfigureAwait(false);
+            StageChanged?.Invoke(LocalServiceUpdateStage.Installing);
+            apply = _applier.ApplyAsync(dest, offer, cancellationToken);
         }
-        finally
+        catch
         {
             DeleteDownload(destDir);
+            throw;
         }
 
-        if (!await WaitForVersionAsync(offer.Version, cancellationToken, offer.FirstInstall).ConfigureAwait(false))
+        // The package call may never return although the new service is already running (Client#376), so the
+        // version is watched while it runs. It is not cancelled: cancelling could stop a deployment half way.
+        var applied = await WaitForApplyAsync(apply, offer, cancellationToken).ConfigureAwait(false);
+        if (applied == ApplyOutcome.TimedOut)
         {
-            // ApplyFailed already published the user-facing text; do not throw
-            // so HomeViewModel does not race a generic SetError over it.
+            // It may still be reading the file, so that goes when the call ends. ApplyFailed publishes the text.
+            _ = apply.ContinueWith(
+                finished =>
+                {
+                    LogLateFailure(finished);
+                    DeleteDownload(destDir);
+                },
+                TaskScheduler.Default);
+            var message = $"Local Service {offer.Version} did not finish installing. If a permission or password prompt is still open, close it.";
+            _logger.LogWarning("{Message}", message);
+            ApplyFailed?.Invoke(message);
             return;
+        }
+
+        DeleteDownload(destDir);
+        if (applied == ApplyOutcome.VersionSeen)
+        {
+            _ = apply.ContinueWith(LogLateFailure, TaskScheduler.Default);
+            // Only now is what the app remembered about the old service out of date.
+            _localService.InvalidateHealthCache();
+        }
+
+        if (applied == ApplyOutcome.Returned)
+        {
+            await apply.ConfigureAwait(false);
+            StageChanged?.Invoke(LocalServiceUpdateStage.Restarting);
+            if (!await WaitForVersionAsync(offer.Version, cancellationToken, offer.FirstInstall).ConfigureAwait(false))
+            {
+                // ApplyFailed already published the user-facing text; do not throw
+                // so HomeViewModel does not race a generic SetError over it.
+                return;
+            }
         }
 
         Offer = null;
@@ -250,19 +295,8 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            _localService.InvalidateHealthCache();
-            if (firstInstall)
+            if (await IsReportingAsync(expected, firstInstall, cancellationToken).ConfigureAwait(false))
             {
-                // Nothing was known before, so look for the new service before asking its version.
-                await _localService.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            var version = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken)
-                .ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(version)
-                && string.Equals(version.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                _logger.LogInformation("LocalService is now reporting {Version}", version);
                 return true;
             }
 
@@ -270,11 +304,92 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         }
 
         var message = firstInstall
-            ? $"Local Service {expected} was installed but has not answered yet."
+            ? $"Local Service {expected} has not answered after installing."
             : $"LocalService did not report version {expected} after the update.";
         _logger.LogWarning("{Message}", message);
         ApplyFailed?.Invoke(message);
         return false;
+    }
+
+    private enum ApplyOutcome
+    {
+        Returned,
+        VersionSeen,
+        TimedOut,
+    }
+
+    private async Task<ApplyOutcome> WaitForApplyAsync(
+        Task apply,
+        LocalServiceUpdateOffer offer,
+        CancellationToken cancellationToken)
+    {
+        using var watching = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var seen = WatchForVersionAsync(offer, watching.Token);
+        var gaveUp = Task.Delay(ApplyTimeout, watching.Token);
+        var first = await Task.WhenAny(apply, seen, gaveUp).ConfigureAwait(false);
+        await watching.CancelAsync().ConfigureAwait(false);
+        if (first == apply)
+        {
+            return ApplyOutcome.Returned;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return first == seen && seen.IsCompletedSuccessfully ? ApplyOutcome.VersionSeen : ApplyOutcome.TimedOut;
+    }
+
+    private async Task WatchForVersionAsync(LocalServiceUpdateOffer offer, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            await Task.Delay(HealthProbeInterval, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                // Peek only: the app goes on using the old service while the installer runs or waits at a prompt.
+                var version = await _localService.PeekServiceVersionAsync(cancellationToken).ConfigureAwait(false);
+                if (IsExpected(version, offer.Version))
+                {
+                    return;
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The service is stopped while its package is replaced.
+                _logger.LogDebug(ex, "LocalService version probe failed while installing");
+            }
+        }
+    }
+
+    private async Task<bool> IsReportingAsync(string expected, bool firstInstall, CancellationToken cancellationToken)
+    {
+        _localService.InvalidateHealthCache();
+        if (firstInstall)
+        {
+            // Nothing was known before, so look for the new service before asking its version.
+            await _localService.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var version = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken).ConfigureAwait(false);
+        return IsExpected(version, expected);
+    }
+
+    private bool IsExpected(string? version, string expected)
+    {
+        if (string.IsNullOrWhiteSpace(version)
+            || !string.Equals(version.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        _logger.LogInformation("LocalService is now reporting {Version}", version);
+        return true;
+    }
+
+    private void LogLateFailure(Task apply)
+    {
+        if (apply.Exception is { } failure)
+        {
+            _logger.LogWarning(failure, "The LocalService install call failed after it was no longer waited for");
+        }
     }
 
     private static async Task CopyCappedAsync(System.IO.Stream remote, System.IO.Stream local, CancellationToken cancellationToken)
