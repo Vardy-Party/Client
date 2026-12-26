@@ -855,6 +855,7 @@ internal sealed class VpnCarrierLifecycle
             snapshot.ListenHost!,
             snapshot.ListenPort.Value,
             pin);
+        _state.LastSnapshot = snapshot;
         _state.Adopt();
         _route.ReleaseRouteBlock();
         _status.SetEnabledFlag(true, "adopted the exit run by " + (snapshot.ExitDevice ?? "another device"));
@@ -889,6 +890,7 @@ internal sealed class VpnCarrierLifecycle
     /// <summary>Route through another device's live exit (caller checked <see cref="HasLiveExit"/>).</summary>
     internal async Task WatchLiveExitAsync(VpnSnapshot snapshot, CancellationToken cancellationToken)
     {
+        _state.LastSnapshot = snapshot;
         var listenHost = snapshot.ListenHost!;
         var listenPort = snapshot.ListenPort!.Value;
         var tunnelToken = snapshot.TunnelToken ?? "";
@@ -918,6 +920,7 @@ internal sealed class VpnCarrierLifecycle
         _state.ResetExit();
         _state.StepDownAsOwner();
         _state.AttachedToLocalService = false;
+        _state.LastSnapshot = snapshot;
         _state.Adopt();
         _route.UseRoute(FailClosedDialer.Instance);
         // The exit's name is the WireGuard identity every Client shares, not a device: it stays in the log

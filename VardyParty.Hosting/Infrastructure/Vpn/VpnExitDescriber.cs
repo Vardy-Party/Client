@@ -7,8 +7,8 @@ namespace VardyParty.Hosting;
 
 /// <summary>
 /// Names the WireGuard exit for the video-info panel. The device name and the
-/// relay address come from the loaded profile, so they show as soon as Use
-/// VPN is on, with no network call. The relay hostname, city and country come
+/// relay address come from the profile in use: this device's own, loaded with
+/// no network call, or the one the other device runs, as local-service reports it. The relay hostname, city and country come
 /// from the provider's public relay list, fetched through the VPN-aware
 /// transport (fail-closed while reconnecting, never while VPN is off) and
 /// cached for hours. Fail-silent: a failed fetch keeps the profile-only
@@ -187,6 +187,13 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
 
     private async Task LoadIdentityAsync(CancellationToken cancellationToken)
     {
+        // Another device's exit is named by its profile, never by the one saved here (Client#391).
+        if (_coordinator.RemoteProfileInUse is { } inUse)
+        {
+            SetIdentity(inUse.DeviceName, inUse.EndpointHost, null);
+            return;
+        }
+
         string? conf;
         try
         {
@@ -198,9 +205,14 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
             return;
         }
 
-        var device = WireGuardConfDiagnostics.DescribeDeviceName(conf);
-        var host = WireGuardConfDiagnostics.DescribeEndpointHost(conf);
-        var key = WireGuardConfDiagnostics.DescribePeerPublicKey(conf);
+        SetIdentity(
+            WireGuardConfDiagnostics.DescribeDeviceName(conf),
+            WireGuardConfDiagnostics.DescribeEndpointHost(conf),
+            WireGuardConfDiagnostics.DescribePeerPublicKey(conf));
+    }
+
+    private void SetIdentity(string? device, string? host, string? key)
+    {
         bool changed;
         lock (_gate)
         {

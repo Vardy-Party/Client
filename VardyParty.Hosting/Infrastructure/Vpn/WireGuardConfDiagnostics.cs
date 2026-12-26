@@ -222,9 +222,11 @@ public static class WireGuardConfDiagnostics
     }
 
     /// <summary>Endpoint host without the port (and without IPv6 brackets), or null.</summary>
-    public static string? DescribeEndpointHost(string? conf)
+    public static string? DescribeEndpointHost(string? conf) => HostOfEndpoint(DescribeEndpoint(conf));
+
+    /// <summary>The host part of <c>host:port</c> or <c>[v6]:port</c>.</summary>
+    internal static string? HostOfEndpoint(string? endpoint)
     {
-        var endpoint = DescribeEndpoint(conf);
         if (string.IsNullOrWhiteSpace(endpoint))
         {
             return null;

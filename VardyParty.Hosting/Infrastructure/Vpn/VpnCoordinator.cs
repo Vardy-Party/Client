@@ -474,6 +474,23 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     public bool UsesRemoteExit => !_state.IsOwner && _state.HasAdoptedExit;
 
+    public VpnProfileInUse? RemoteProfileInUse
+    {
+        get
+        {
+            if (!UsesRemoteExit || _state.LastSnapshot is not { } snapshot)
+            {
+                return null;
+            }
+
+            // The service's report names the profile in use and its relay; the conf (a private key) is not read.
+            return new VpnProfileInUse(
+                string.IsNullOrWhiteSpace(snapshot.ExitDevice) ? null : snapshot.ExitDevice,
+                string.IsNullOrWhiteSpace(snapshot.ServerLabel) ? null : snapshot.ServerLabel,
+                WireGuardConfDiagnostics.HostOfEndpoint(snapshot.ServerLabel));
+        }
+    }
+
     private void OnExitPeersChanged() => _publisher.Raise();
 
     public bool CanSupply => _supply.CanSupply;
@@ -2552,9 +2569,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             }
 
             // Name the profile first: a report from another laptop or profile must not be mistaken for this one.
-            var profileName = WireGuardConfDiagnostics.DescribeDeviceName(localConf)
-                              ?? (string.IsNullOrWhiteSpace(_state.LastSnapshot?.ExitDevice) ? null : _state.LastSnapshot!.ExitDevice);
-            var endpoint = WireGuardConfDiagnostics.DescribeEndpoint(localConf);
+            // On another device's exit that is its profile, not the one saved here (Client#391).
+            var inUse = RemoteProfileInUse;
+            var profileName = inUse is not null
+                ? inUse.DeviceName
+                : WireGuardConfDiagnostics.DescribeDeviceName(localConf)
+                  ?? (string.IsNullOrWhiteSpace(_state.LastSnapshot?.ExitDevice) ? null : _state.LastSnapshot!.ExitDevice);
+            var endpoint = inUse is not null ? inUse.Endpoint : WireGuardConfDiagnostics.DescribeEndpoint(localConf);
             var text = VpnSelfTestStatus.Format(report, profileName, endpoint);
 
             if (tunnelPathFailed && !latch)
