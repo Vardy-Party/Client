@@ -334,6 +334,21 @@ public class FakeMediaEnginePlaybackTests
         Assert.Empty(host.Failed);
     }
 
+    [Fact]
+    public void FakeEngine_StallingStream_TellsStreamTestingToGiveWay()
+    {
+        // Arrange
+        var strain = _fixture.GetMock<VardyParty.Ports.IPlaybackStrainSink>();
+        var (session, _, engine, host) = CreateHost(_fixture.Create<Stream>(), _fixture.Create<Stream>());
+        host.AttachFromPool();
+
+        // Act
+        engine.RaiseStallCheck(session.Snapshot.AttachGeneration);
+
+        // Assert
+        strain.Verify(s => s.NotePlaybackStrain(true), Moq.Times.Once);
+    }
+
     private (PlaybackSessionController session, StreamSwitchingService pool, FakeMediaEngine engine, EngineHost host)
         CreateHost(params Stream[] streams) => CreateHost(null, streams);
 

@@ -46,6 +46,9 @@ public interface IStreamSwitchingService
     /// </summary>
     void Initialize(string league, string homeTeam, string awayTeam);
 
+    /// <summary>The stream on screen is loading or stalling right now.</summary>
+    void NotePlaybackStrain() { }
+
     /// <summary>
     /// Adds a newly discovered healthy stream
     /// </summary>

@@ -134,6 +134,12 @@ public sealed class PlaybackSessionController
         UntriedStreamAvailableProvider = untriedStreamAvailable;
     }
 
+    /// <summary>Told each tick that the stream is, or has just been, loading or stalling.</summary>
+    public Action? PlaybackStrained { get; private set; }
+
+    /// <summary>Wires <see cref="PlaybackStrained"/> (a method, so property-filling fixtures leave it null).</summary>
+    public void ConfigureStrainReport(Action? strained) => PlaybackStrained = strained;
+
     /// <summary>True when <paramref name="url"/>'s feed failed this cycle.</summary>
     public bool IsFeedFailedInCycle(string? url)
     {
@@ -631,6 +637,7 @@ public sealed class PlaybackSessionController
         var now = _clock();
         if (_leftForSlownessAt is { } leftAt)
         {
+            ReportStrain();
             if (now - leftAt < PlaybackPolicy.SlowSwitchRearmDelay)
                 return [new PlaybackEffect(PlaybackEffectKind.None)];
 
@@ -656,6 +663,9 @@ public sealed class PlaybackSessionController
         var total = TimeSpan.Zero;
         foreach (var (_, duration) in _stalls)
             total += duration;
+
+        if (stalled || _stalls.Count > 0)
+            ReportStrain();
 
         if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1 || !HasUntriedStream())
             return [new PlaybackEffect(PlaybackEffectKind.None)];
@@ -737,6 +747,12 @@ public sealed class PlaybackSessionController
             new PlaybackEffect(PlaybackEffectKind.ClearResolvedUrl, Url: _currentUrl, Reason: reason),
             new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason)
         ];
+    }
+
+    private void ReportStrain()
+    {
+        try { PlaybackStrained?.Invoke(); }
+        catch { /* advisory: testing priority must never affect playback */ }
     }
 
     private void ResetStallClock()

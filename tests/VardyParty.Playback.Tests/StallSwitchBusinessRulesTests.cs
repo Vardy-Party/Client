@@ -233,6 +233,28 @@ public class StallSwitchBusinessRulesTests
         Assert.Equal(reloadsFailing, session.SwitchBack.IsArmed);
     }
 
+    [Fact]
+    public void StrainIsReportedWhileStalledAndNotOnceThePictureHasBeenGoodForAWindow()
+    {
+        // Arrange
+        var session = Playing(backups: 1);
+        var reports = 0;
+        session.ConfigureStrainReport(() => reports++);
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+        TickFor(session, TimeSpan.FromSeconds(3));
+        var whileStalled = reports;
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, false));
+        TickFor(session, PlaybackPolicy.StallWindow);
+        var afterRecovery = reports;
+
+        // Act
+        TickFor(session, TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.True(whileStalled > 0);
+        Assert.Equal(afterRecovery, reports);
+    }
+
     private PlaybackSessionController Attached(int backups)
     {
         var session = new PlaybackSessionController(() => _now);
