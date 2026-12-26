@@ -233,6 +233,52 @@ public sealed class VpnSavedProfilesTests
         Assert.False(sut.ShowSavedVpnProfiles);
     }
 
+    [Fact]
+    public async Task OnATelevision_TheSavedProfileIsNotCopiedIntoAList()
+    {
+        // Arrange
+        await _active.SaveAsync(FakeConf(1));
+        var sut = NewSut(Library(), NewVpn().Object);
+        sut.Layout.Apply(HomeLayoutClassifier.ClassifyInitial(true, 1920, 1080, 1));
+
+        // Act
+        await sut.RefreshSavedVpnProfilesAsync();
+
+        // Assert
+        Assert.Null(_vaultText);
+        Assert.False(sut.ShowSavedVpnProfiles);
+    }
+
+    [Fact]
+    public async Task AddingAProfile_KeepsTheOneAlreadyInUse()
+    {
+        // Arrange
+        await _active.SaveAsync(FakeConf(1, "# Device: Quiet Otter\n"));
+        var sut = Library();
+
+        // Act
+        await sut.AddAsync(FakeConf(2), "south.conf");
+
+        // Assert
+        Assert.Equal(["Quiet Otter", "south"], (await sut.ListAsync()).Select(p => p.Name));
+    }
+
+    [Fact]
+    public async Task PickingTheProfileAlreadyInUse_DoesNotRestartTheTunnel()
+    {
+        // Arrange
+        await _active.SaveAsync(FakeConf(1));
+        var vpn = NewVpn(useVpn: true);
+        var sut = NewSut(Library(), vpn.Object);
+        await sut.RefreshSavedVpnProfilesAsync();
+
+        // Act
+        await sut.UseSavedVpnProfileAsync(sut.SavedVpnProfiles[0].Id);
+
+        // Assert
+        vpn.Verify(v => v.SupplyProfileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     // ---- end to end: files through the chooser and view model, then pick from the list ----
 
     [Fact]

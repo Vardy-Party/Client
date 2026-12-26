@@ -206,7 +206,7 @@ public sealed class QrScanActivity : ComponentActivity
             {
                 return;
             }
-            
+
             try
             {
                 var plane = image.GetPlanes()![0];

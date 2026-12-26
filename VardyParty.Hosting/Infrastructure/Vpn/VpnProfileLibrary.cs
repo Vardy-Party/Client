@@ -28,11 +28,8 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
         {
             var entries = await ReadAsync(cancellationToken).ConfigureAwait(false);
             var active = await _active.LoadAsync(cancellationToken).ConfigureAwait(false);
-
-            // A device upgraded with one saved profile keeps it in the list.
-            if (!string.IsNullOrWhiteSpace(active) && Find(entries, active) is null)
+            if (CarryIn(entries, active))
             {
-                entries.Add(NewEntry(entries, active, NameIn(active) ?? "Saved profile"));
                 await WriteAsync(entries, cancellationToken).ConfigureAwait(false);
             }
 
@@ -56,8 +53,15 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
         try
         {
             var entries = await ReadAsync(cancellationToken).ConfigureAwait(false);
+            // Before the new one replaces it: the profile already in use is kept too.
+            var carried = CarryIn(entries, await _active.LoadAsync(cancellationToken).ConfigureAwait(false));
             if (Find(entries, conf) is not null)
             {
+                if (carried)
+                {
+                    await WriteAsync(entries, cancellationToken).ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -120,6 +124,18 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>A device upgraded with one saved profile keeps it in the list.</summary>
+    private static bool CarryIn(List<Entry> entries, string? active)
+    {
+        if (string.IsNullOrWhiteSpace(active) || Find(entries, active) is not null)
+        {
+            return false;
+        }
+
+        entries.Add(NewEntry(entries, active, NameIn(active) ?? "Saved profile"));
+        return true;
     }
 
     /// <summary>A name the profile carries in a comment: <c># Name:</c>, else <c># Device:</c>.</summary>

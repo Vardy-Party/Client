@@ -25,7 +25,7 @@ public sealed class MauiVpnProfileInput : IVpnProfileInput
     private readonly Func<CancellationToken, Task<PickedProfileFile?>> _openPicked;
 
     public MauiVpnProfileInput()
-        : this(OpenWithSystemPickerAsync, named: true)
+        : this(OpenWithSystemPickerAsync)
     {
     }
 
@@ -37,15 +37,14 @@ public sealed class MauiVpnProfileInput : IVpnProfileInput
             await openPicked(cancellationToken) is { } stream ? new PickedProfileFile(stream, null) : null;
     }
 
-    private MauiVpnProfileInput(Func<CancellationToken, Task<PickedProfileFile?>> openPicked, bool named)
+    private MauiVpnProfileInput(Func<CancellationToken, Task<PickedProfileFile?>> openPicked)
     {
-        _ = named;
         _openPicked = openPicked ?? throw new ArgumentNullException(nameof(openPicked));
     }
 
     /// <summary>A picker that also knows the chosen file's name.</summary>
     public static MauiVpnProfileInput WithFileName(Func<CancellationToken, Task<PickedProfileFile?>> openPicked) =>
-        new(openPicked, named: true);
+        new(openPicked);
 
     public async Task<VpnProfileInputResult> RequestAsync(CancellationToken cancellationToken = default)
     {

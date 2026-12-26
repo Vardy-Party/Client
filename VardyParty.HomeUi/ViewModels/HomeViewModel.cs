@@ -29,6 +29,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly IVpnProfileScanner? _vpnProfileScanner;
     private readonly IVpnProfileLibrary? _vpnProfileLibrary;
     private readonly IVpnProfileNamePrompt? _vpnProfileNamePrompt;
+    private bool _scanningVpnProfile;
     private readonly IVpnProfileValidator? _vpnProfileValidator;
     private readonly MatchEventDetector _matchEvents = new();
     private readonly object _pendingLock = new();
@@ -577,7 +578,21 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        await SupplyRequestedProfileAsync(_vpnProfileScanner.ScanAsync, cancellationToken);
+        // A second tap while the camera is opening must not stack a second camera.
+        if (_scanningVpnProfile)
+        {
+            return;
+        }
+
+        _scanningVpnProfile = true;
+        try
+        {
+            await SupplyRequestedProfileAsync(_vpnProfileScanner.ScanAsync, cancellationToken);
+        }
+        finally
+        {
+            _scanningVpnProfile = false;
+        }
     }
 
     private async Task SupplyRequestedProfileAsync(
@@ -676,7 +691,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>Reads the saved profiles again (and, after an upgrade, carries the current one in).</summary>
     public async Task RefreshSavedVpnProfilesAsync()
     {
-        if (_vpnProfileLibrary is null)
+        // A television has no profile list to show or remove from, so it never keeps a second
+        // copy of the key.
+        if (_vpnProfileLibrary is null || Layout.IsTv)
         {
             return;
         }
@@ -699,7 +716,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>Menu: makes a saved profile the active one.</summary>
     public async Task UseSavedVpnProfileAsync(string id)
     {
-        if (_vpnProfileLibrary is null)
+        // Already the one in use: picking it again would only restart the tunnel.
+        if (_vpnProfileLibrary is null || (UseVpnEnabled && SavedVpnProfiles.Any(p => p.Id == id && p.InUse)))
         {
             return;
         }
@@ -736,7 +754,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
         try
         {
-            var inUse = SavedVpnProfiles.Any(p => p.Id == id && p.InUse);
+            // Read again: a pick may still be applying since the menu last drew the list.
+            var inUse = (await _vpnProfileLibrary.ListAsync()).Any(p => p.Id == id && p.InUse);
             if (inUse && UseVpnEnabled)
             {
                 NoteVpnProfileProblem(RemoveInUseRefused);
