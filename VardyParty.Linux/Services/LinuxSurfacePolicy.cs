@@ -16,6 +16,13 @@ public static class LinuxSurfacePolicy
     /// <summary>Ends playback without a verdict on the stream: no row is reported, dropped or retried.</summary>
     public static PlaybackResult NoPictureResult() => PlaybackResult.PlayerUnavailable(NoPictureDetail);
 
+    /// <summary>
+    /// Whether an attach that waited for the surface may still act: the playback that asked for
+    /// it is the current one and still running, and no later attach has replaced it.
+    /// </summary>
+    public static bool StillWanted(Task? asked, Task? current, long askedAttach, long currentAttach) =>
+        asked is { IsCompleted: false } && ReferenceEquals(asked, current) && askedAttach == currentAttach;
+
     public static async Task<(T? Presenter, string? Failure)> AcquireAsync<T>(Func<Task<T?>>? acquire, TimeSpan wait)
         where T : class
     {

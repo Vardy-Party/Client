@@ -30,17 +30,27 @@ public sealed class LinuxSurfacePolicyTests
         Assert.Null(failure);
     }
 
-    [Fact]
-    public void TheWaitForTheSurface_IsLongerThanTheThreeSecondsThatFailedUnderWsl()
+    [Theory]
+    [InlineData(false, false, 3, true)]
+    [InlineData(true, false, 3, false)]
+    [InlineData(false, true, 3, false)]
+    [InlineData(false, false, 4, false)]
+    public void AnAttachThatWaited_ActsOnlyForTheSameRunningPlayback(
+        bool closed, bool reopened, long currentAttach, bool expected)
     {
         // Arrange
-        var failed = System.TimeSpan.FromSeconds(3);
+        var asked = new TaskCompletionSource<PlaybackResult>();
+        var current = reopened ? new TaskCompletionSource<PlaybackResult>() : asked;
+        if (closed)
+        {
+            asked.SetResult(_fixture.Create<PlaybackResult>());
+        }
 
         // Act
-        var wait = LinuxSurfacePolicy.PresenterWait;
+        var wanted = LinuxSurfacePolicy.StillWanted(asked.Task, current.Task, 3, currentAttach);
 
         // Assert
-        Assert.True(wait > failed);
+        Assert.Equal(expected, wanted);
     }
 
     [Fact]

@@ -185,6 +185,8 @@ public partial class LinuxHomePage : ContentPage
             return;
         }
 
+        // This build never plays in a window of its own, so the card that says so stays hidden.
+        StandalonePlaybackPanel.IsVisible = false;
         service.AcquireFramePresenterAsync = AcquireFramePresenterOnUiAsync;
         // libvlc bring-up (first run: a full plugin scan) starts now, not at the first stream.
         service.WarmUp();
@@ -245,13 +247,11 @@ public partial class LinuxHomePage : ContentPage
         }
 
         VideoHostContainer.IsVisible = false;
-        StandalonePlaybackPanel.IsVisible = true;
     });
 
     private void OnEmbeddingStateChanged(object? sender, bool embedded) => Dispatcher.Dispatch(() =>
     {
         VideoHostContainer.IsVisible = embedded;
-        StandalonePlaybackPanel.IsVisible = !embedded;
     });
 #endif
 

@@ -36,7 +36,7 @@ namespace VardyParty.Linux.Services;
 /// VARDYPARTY_LINUX_VLC_SAFE=1 — libvlc gets conservative options:
 /// software decode, Pulse aout (WSLg), no hardware probing. In-window
 /// compositing uses <c>--vout=vmem</c> (never <c>--vout=x11</c>, which
-/// fights the callback path). Standalone fallback still pins X11 vout.
+/// fights the callback path). The switch-off build pins X11 vout.
 /// Safe under xvfb too. Audio is never disabled (<c>--no-audio</c> is not
 /// an option); see <see cref="LinuxPlatformProbe.BuildLibVlcOptions"/>.
 /// SoundFlow yields the Pulse device before Play so libvlc can own it.
@@ -95,7 +95,6 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     private const string LinuxBrowserUserAgent =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
     private Timer? _metricsTimer;
-    private int _playbackSessionId;
     private string? _playbackTitle;
     private string? _playbackLeague;
     private string? _playbackHomeTeam;
@@ -194,7 +193,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     /// Set by LinuxHomePage: shows the playback panel and returns the
     /// hosted <see cref="IVideoFramePresenter"/> (UI thread) so software
     /// callbacks can be attached before Play. Null (or a failed/timed-out
-    /// call) means no composited surface — standalone-window fallback.
+    /// call) means no composited surface, and nothing is played.
     /// </summary>
     public Func<Task<IVideoFramePresenter?>>? AcquireFramePresenterAsync { get; set; }
 
@@ -860,7 +859,6 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         _logger.LogInformation("[LinuxVideoPlayerService] URL: {Url}", m3u8Url);
         _logger.LogInformation("[LinuxVideoPlayerService] Referer: {Referer}", refererUrl);
 
-        _playbackSessionId++;
         _playbackTitle = title;
         _playbackLeague = league;
         _playbackHomeTeam = homeTeam;
@@ -1132,6 +1130,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         CancellationToken cancellationToken)
     {
         var generation = _session.Snapshot.AttachGeneration;
+        var playback = _playbackTcs?.Task;
 
         // Yield SoundFlow before LibVLC session create/Play so Pulse is free
         // when --aout=pulse opens (PlaybackAudioSession + probe docs).
@@ -1154,14 +1153,20 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         // Show the in-app surface first, attach software-frame callbacks, then
         // play — callbacks must be set before the vout is created or libvlc
         // opens its own window.
-        if (!await TryEmbedSurfaceAsync(vlc))
+        var surfaced = await TryEmbedSurfaceAsync(vlc);
+
+        // The wait can be seconds long: after Close, another open or another switch, this
+        // attach no longer speaks for what is on screen.
+        if (!LinuxSurfacePolicy.StillWanted(
+                playback, _playbackTcs?.Task, generation, _session.Snapshot.AttachGeneration))
+        {
+            return;
+        }
+
+        if (!surfaced)
         {
             // Not a verdict on the stream: stop, tell the viewer, and try again on the next open.
-            if (_playbackTcs is { Task.IsCompleted: false })
-            {
-                EndPlayback(LinuxSurfacePolicy.NoPictureResult());
-            }
-
+            EndPlayback(LinuxSurfacePolicy.NoPictureResult());
             return;
         }
 #endif
