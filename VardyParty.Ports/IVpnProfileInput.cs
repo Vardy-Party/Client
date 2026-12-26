@@ -20,6 +20,9 @@ public enum VpnProfileInputKind
 /// </summary>
 public sealed record VpnProfileInputResult(VpnProfileInputKind Kind, string? Conf = null, string? Error = null)
 {
+    /// <summary>The chosen file's name, when there was one. Used to label a saved profile.</summary>
+    public string? FileName { get; init; }
+
     public static VpnProfileInputResult Cancelled { get; } = new(VpnProfileInputKind.Cancelled);
 
     public static VpnProfileInputResult FromText(string conf) => new(VpnProfileInputKind.Text, conf);
