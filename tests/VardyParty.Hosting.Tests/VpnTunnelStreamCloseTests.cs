@@ -68,7 +68,9 @@ public sealed class VpnTunnelStreamCloseTests
         await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
         using var far = await listener.AcceptTcpClientAsync();
         var inner = new CountingStream(client.GetStream());
-        var link = new VpnRelayLink(new HttpConnectTunnel.OwnedTcpStream(inner, client), () => { });
+        // The outer count shows when both closers (the drop and the writer) have come through.
+        var asked = new CountingStream(new HttpConnectTunnel.OwnedTcpStream(inner, client), expected: 2);
+        var link = new VpnRelayLink(asked, () => { });
         var payload = _fixture.CreateMany<byte>(32).ToArray();
         link.TryQueue(payload);
         var received = new byte[payload.Length];
@@ -78,15 +80,20 @@ public sealed class VpnTunnelStreamCloseTests
         link.Dispose();
         var end = await far.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
 
+        await asked.ReachedExpected.WaitAsync(TimeSpan.FromSeconds(30));
+
         // Assert
         Assert.Equal(payload, received);
         Assert.Equal(0, end);
         Assert.Equal(1, inner.Closes);
     }
 
-    private sealed class CountingStream(Stream inner) : Stream
+    private sealed class CountingStream(Stream inner, int expected = 1) : Stream
     {
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _closes;
+
+        public Task ReachedExpected => _reached.Task;
 
         public int Closes => Volatile.Read(ref _closes);
 
@@ -100,13 +107,21 @@ public sealed class VpnTunnelStreamCloseTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.ReadAsync(buffer, cancellationToken);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.WriteAsync(buffer, cancellationToken);
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                Interlocked.Increment(ref _closes);
+                var closes = Interlocked.Increment(ref _closes);
                 inner.Dispose();
+                if (closes >= expected)
+                {
+                    _reached.TrySetResult();
+                }
             }
         }
 

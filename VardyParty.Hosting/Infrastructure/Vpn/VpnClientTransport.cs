@@ -394,8 +394,14 @@ internal static class HttpConnectTunnel
         {
             if (disposing && ClaimClose())
             {
-                inner.Dispose();
-                client.Dispose();
+                try
+                {
+                    inner.Dispose();
+                }
+                finally
+                {
+                    client.Dispose();
+                }
             }
 
             base.Dispose(disposing);
@@ -405,8 +411,14 @@ internal static class HttpConnectTunnel
         {
             if (ClaimClose())
             {
-                await inner.DisposeAsync().ConfigureAwait(false);
-                client.Dispose();
+                try
+                {
+                    await inner.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    client.Dispose();
+                }
             }
 
             await base.DisposeAsync().ConfigureAwait(false);
