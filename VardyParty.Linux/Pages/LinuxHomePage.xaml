@@ -180,6 +180,23 @@
                        VerticalOptions="Center" />
             </Border>
 
+            <!-- Join and leave notices (PresenceNoticeFeed). Silent, non-interactive. -->
+            <Border x:Name="PresenceNotice"
+                    IsVisible="False"
+                    InputTransparent="True"
+                    HorizontalOptions="Start"
+                    VerticalOptions="End"
+                    Margin="24,0,0,96"
+                    BackgroundColor="#E6101521"
+                    Stroke="#33FFFFFF"
+                    StrokeThickness="1"
+                    StrokeShape="RoundRectangle 12"
+                    Padding="14,10">
+                <Label x:Name="PresenceNoticeLabel"
+                       TextColor="#F3F4F6"
+                       FontSize="14" />
+            </Border>
+
             <Grid x:Name="PlaybackChromeRow"
                   BackgroundColor="Transparent"
                   VerticalOptions="Start"

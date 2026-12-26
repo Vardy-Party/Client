@@ -105,6 +105,14 @@ namespace VardyParty
             window.Resumed += (_, _) => notifications.IsAppForegrounded = true;
             window.Stopped += (_, _) => notifications.IsAppForegrounded = notifications.IsPlaybackActive;
             window.Destroying += (_, _) => notifications.IsAppForegrounded = false;
+#if !ANDROID
+            // Who-is-watching: a minimised window counts as away, even while it plays.
+            // (Android reports this from its activity lifecycle: ActivityInjectionCallbacks.)
+            var presence = _services.GetRequiredService<VardyParty.Presentation.PresenceSession>();
+            window.Activated += (_, _) => presence.SetForeground(true);
+            window.Resumed += (_, _) => presence.SetForeground(true);
+            window.Stopped += (_, _) => presence.SetForeground(false);
+#endif
         }
     }
 }
