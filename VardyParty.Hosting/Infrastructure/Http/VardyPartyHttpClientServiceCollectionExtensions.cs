@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
@@ -88,7 +89,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
                 hostNameResolver: sp.GetRequiredService<IHostNameResolver>(),
                 vpnTransport: sp.GetRequiredService<IVpnClientTransport>(),
                 localServiceTrust: localServiceTrust,
-                cookieContainer: cookieContainer);
+                cookieContainer: cookieContainer,
+                connectLogger: sp.GetService<ILoggerFactory>()?.CreateLogger("VardyParty.Connect"));
 
         // Refuses, rather than sends direct, while the viewer wants VPN and no route is installed (Client#210).
         static VpnWantedGuardHandler Guard(IServiceProvider sp) => new(
