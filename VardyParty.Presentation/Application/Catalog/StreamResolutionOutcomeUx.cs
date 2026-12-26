@@ -66,6 +66,15 @@ public static class StreamResolutionOutcomeUx
         serviceError == LocalServiceUnavailableMessage
         || serviceError?.StartsWith(PickRefusedMessage, StringComparison.Ordinal) == true;
 
+    /// <summary>
+    /// Whether a change of the local-service warning takes the error line down: the service is back, or the
+    /// warning now gives a reason that the "is it running?" line would hide (Client#365).
+    /// </summary>
+    public static bool ClearsOnWarning(string? serviceError, string? warning) =>
+        warning is null
+            ? ClearsWhenLocalServiceIsBack(serviceError)
+            : serviceError == LocalServiceUnavailableMessage && warning != LocalServiceUnavailableMessage;
+
     /// <summary>Banner when Use VPN is on but LocalService has no live exit yet (the service itself is fine).</summary>
     public const string VpnNoExitMessage =
         VpnRefusalText.ExitOfflineText;
@@ -109,7 +118,12 @@ public static class StreamResolutionOutcomeUx
 
         if (outcome.LocalServiceUnavailable)
         {
-            return new StreamResolutionOutcomePlan(ClearSelection: true, LocalServiceUnavailableMessage);
+            // Client#365: a refused service is running, so "ensure it is running" would mislead.
+            return new StreamResolutionOutcomePlan(
+                ClearSelection: true,
+                string.IsNullOrWhiteSpace(outcome.LocalServiceRefusal)
+                    ? LocalServiceUnavailableMessage
+                    : PickRefused(outcome.LocalServiceRefusal));
         }
 
         if (outcome.NoWorkingStreams)
