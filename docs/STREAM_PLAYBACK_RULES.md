@@ -174,6 +174,16 @@ flowchart TD
 
 `AndroidVideoPlayerService.ReportBufferingState` now forwards to `BufferingStateChanged`. Soft decline is a session effect (remove + advance). The orchestrator's playback chain (`RunPlaybackChainAsync`, section 6) handles a `PlayVideoAsync` that returns failure - native auto-switch may already have drained the pool (the chain then waits for the next healthy row).
 
+### Stall limit (`PlaybackSessionController`, Jon, 26 Dec 2026)
+
+A viewer is never left buffering. Each host raises `MediaEngineEvent.StallCheck` about once a second from attach until the player closes; Core adds up the time the stream has spent loading, buffering or waiting on a retry.
+
+- Over `StallSwitchLimit` (10s) of stalled time within `StallWindow` (30s), the session moves to the next untried stream. That covers one long stall, a stream that never starts, and one that crawls with brief bursts of picture.
+- Too slow is not dead: nothing is reported, the row stays in the pool under its channel number, and its URL is cleared so a later visit gets a fresh `/play`. It is skipped for the rest of this cycle.
+- No reload of the same URL (no repeated footage). Same-stream retries run inside the 10s, not on top of it.
+- With nowhere else to go the session keeps trying, and switches as soon as another healthy stream exists.
+- One check adds at most 2s, so time spent suspended is not counted.
+
 ### 6. Orchestrator start failure: the playback chain (Streaming)
 
 The first healthy row (first come, first served) starts `RunPlaybackChainAsync` **while candidate testing continues**. When a play returns `Success == false` (not viewer-left):

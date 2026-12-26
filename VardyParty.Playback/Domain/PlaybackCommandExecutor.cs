@@ -28,7 +28,8 @@ public static class PlaybackCommandExecutor
             if (cmd.ReportDeclined)
                 host.ReportDeclined(cmd.Reason ?? "Health declined");
 
-            if (cmd.ReportFailed || cmd.ReportDeclined)
+            // A slow stream is left unreported, but the viewer is still told why.
+            if (cmd.ReportFailed || cmd.ReportDeclined || cmd.Reason == PlaybackPolicy.TooSlowReason)
                 host.ShowFailureToUser(cmd.UserFacingFailureText);
 
             if (cmd.ClearResolvedUrl)

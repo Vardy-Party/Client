@@ -120,6 +120,13 @@ namespace VardyParty.Platforms.Android
             catch (Exception ex) { LogIgnored("LogPictureSnapshot", ex); }
         }
 
+        /// <summary>Gives the session its stall-limit clock tick.</summary>
+        private void CheckForStall()
+        {
+            try { _engine.Raise(MediaEngineEvent.StallCheck(CurrentAttachGeneration)); }
+            catch (Exception ex) { LogIgnored("CheckForStall", ex); }
+        }
+
         /// <summary>
         /// Tells the session whether this attach has shown video. Called on READY, on the
         /// first picture and on every status-watchdog tick until confirmed; the session fails

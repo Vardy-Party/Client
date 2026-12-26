@@ -9,6 +9,9 @@ namespace VardyParty.Playback;
 public sealed class PlaybackSessionController
 {
     private StreamMetricsWindow _metricsWindow = new();
+    private readonly Queue<(DateTimeOffset At, TimeSpan Stalled)> _stalls = new();
+    private DateTimeOffset? _lastStallCheck;
+    private bool _leftForSlowness;
     private PlaybackSessionState _state = PlaybackSessionState.Idle;
     private long _attachGeneration;
     private string? _currentUrl;
@@ -205,7 +208,12 @@ public sealed class PlaybackSessionController
         _awaitingFreshResolve = false;
 
         _attachGeneration++;
+        var previousUrl = _currentUrl;
         _currentUrl = url;
+        // A retry of the same stream keeps its stalled time; another stream starts with none.
+        if (!isRecoveryAttach && !string.Equals(previousUrl, url, StringComparison.OrdinalIgnoreCase))
+            ResetStallClock();
+        _leftForSlowness = false;
         _isPreparing = true;
         _isBuffering = false;
         _usedCachedUrl = usedCachedUrl;
@@ -259,6 +267,7 @@ public sealed class PlaybackSessionController
             MediaEngineEventKind.UserClose => OnUserClose(),
             MediaEngineEventKind.UserReportBad => OnUserReportBad(engineEvent.Message),
             MediaEngineEventKind.VideoProbe => OnVideoProbe(engineEvent),
+            MediaEngineEventKind.StallCheck => OnStallCheck(engineEvent),
             _ => [new PlaybackEffect(PlaybackEffectKind.None)]
         };
     }
@@ -483,6 +492,8 @@ public sealed class PlaybackSessionController
         _videoSeen = false;
         _readyAt = null;
         _failedFeeds.Clear();
+        ResetStallClock();
+        _leftForSlowness = false;
         ResetSameStreamRecovery(clearBudget: true);
     }
 
@@ -594,6 +605,66 @@ public sealed class PlaybackSessionController
         try { StreamConfirmedInCycle?.Invoke(_currentUrl); }
         catch { /* the pool mark is advisory */ }
         effects.Add(new PlaybackEffect(PlaybackEffectKind.ReportWorking, Url: _currentUrl, Generation: _attachGeneration));
+    }
+
+    /// <summary>
+    /// Adds up the time the viewer has spent looking at no moving picture: loading, buffering or
+    /// waiting on a retry. Over <see cref="PlaybackPolicy.StallSwitchLimit"/> the session leaves
+    /// the stream, provided there is another one to go to. Without one it keeps trying.
+    /// </summary>
+    private IReadOnlyList<PlaybackEffect> OnStallCheck(MediaEngineEvent e)
+    {
+        if (!PlaybackPolicy.IsCurrentGeneration(Snapshot, e.Generation)
+            || _leftForSlowness
+            || _state is PlaybackSessionState.Idle or PlaybackSessionState.Failed or PlaybackSessionState.Closed)
+            return [new PlaybackEffect(PlaybackEffectKind.None)];
+
+        var now = _clock();
+        var gap = _lastStallCheck is { } last ? now - last : TimeSpan.Zero;
+        _lastStallCheck = now;
+        if (gap > PlaybackPolicy.StallCheckMaxGap)
+            gap = PlaybackPolicy.StallCheckMaxGap;
+
+        var stalled = _isPreparing || _isBuffering || _recovering || _awaitingFreshResolve;
+        if (stalled && gap > TimeSpan.Zero)
+            _stalls.Enqueue((now, gap));
+        while (_stalls.Count > 0 && now - _stalls.Peek().At >= PlaybackPolicy.StallWindow)
+            _stalls.Dequeue();
+
+        var total = TimeSpan.Zero;
+        foreach (var (_, duration) in _stalls)
+            total += duration;
+
+        if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1 || !HasUntriedStream())
+            return [new PlaybackEffect(PlaybackEffectKind.None)];
+
+        return LeaveSlowStream();
+    }
+
+    /// <summary>
+    /// Too slow is not dead: nothing is reported and the row stays in the pool under its
+    /// channel number. It is skipped for this cycle and its URL cleared, so a later visit
+    /// gets a fresh <c>/play</c>. The stream is not reloaded, which would replay footage.
+    /// </summary>
+    private List<PlaybackEffect> LeaveSlowStream()
+    {
+        var reason = PlaybackPolicy.TooSlowReason;
+        ResetSameStreamRecovery(clearBudget: true);
+        NotifyFailedInCycle(_currentUrl, reason, feedFailed: false);
+        ResetStallClock();
+        _leftForSlowness = true;
+        _isPreparing = false;
+        return
+        [
+            new PlaybackEffect(PlaybackEffectKind.ClearResolvedUrl, Url: _currentUrl, Reason: reason),
+            new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason)
+        ];
+    }
+
+    private void ResetStallClock()
+    {
+        _stalls.Clear();
+        _lastStallCheck = null;
     }
 
     private IReadOnlyList<PlaybackEffect> OnBuffering(MediaEngineEvent e)
