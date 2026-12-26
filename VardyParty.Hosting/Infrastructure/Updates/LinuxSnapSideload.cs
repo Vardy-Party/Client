@@ -1,3 +1,5 @@
+using VardyParty.Presentation;
+
 namespace VardyParty.Hosting;
 
 /// <summary>
@@ -32,7 +34,8 @@ public static class LinuxSnapSideload
         done
         status=0
         pkexec snap install --dangerous --classic "$package" || status=$?
-        rm -f "$package" "$0"
+        rm -f "$package" "$package{MinisignHashed.SignatureSuffix}" "$0"
+        rmdir "$(dirname "$package")" 2>/dev/null || true
         if [ "$status" -ne 0 ]; then
           exit "$status"
         fi

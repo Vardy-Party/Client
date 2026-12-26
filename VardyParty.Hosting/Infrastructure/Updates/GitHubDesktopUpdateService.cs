@@ -19,7 +19,6 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
     private readonly IDesktopPendingUpdateStore _pending;
     private readonly IDesktopAppQuitter _quitter;
     private readonly ILogger<GitHubDesktopUpdateService> _logger;
-    private readonly DesktopUpdatePlatform? _platform;
     private Timer? _timer;
     private int _started;
     private int _checking;
@@ -39,8 +38,12 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
         _pending = pending;
         _quitter = quitter;
         _logger = logger;
-        _platform = DesktopUpdatePolicy.DetectPlatform();
     }
+
+    internal DesktopUpdatePlatform? Platform { get; set; } = DesktopUpdatePolicy.DetectPlatform();
+
+    /// <summary>Name prefix of the download folders under the temp folder.</summary>
+    internal string DownloadFolderPrefix { get; set; } = "vardyparty-update-";
 
     public DesktopUpdateOffer? Offer { get; private set; }
 
@@ -50,7 +53,7 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
 
     public void Start()
     {
-        if (_platform is null || Interlocked.Exchange(ref _started, 1) != 0)
+        if (Platform is null || Interlocked.Exchange(ref _started, 1) != 0)
         {
             return;
         }
@@ -66,8 +69,26 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
             throw new InvalidOperationException("Update download URL is not a GitHub HTTPS asset.");
         }
 
-        var destDir = Path.Combine(Path.GetTempPath(), "VardyParty");
-        Directory.CreateDirectory(destDir);
+        // Root installs this file on Linux, so it goes in a new folder only this user can write (0700). A fixed
+        // name under the shared temp folder could be created, and the file swapped, by another local account.
+        var destDir = Directory.CreateTempSubdirectory(DownloadFolderPrefix).FullName;
+        try
+        {
+            await DownloadAndApplyAsync(offer, destDir, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // After a success the file is still being installed, so only a failure removes it here.
+            DeleteDownload(destDir);
+            throw;
+        }
+    }
+
+    private async Task DownloadAndApplyAsync(
+        DesktopUpdateOffer offer,
+        string destDir,
+        CancellationToken cancellationToken)
+    {
         var dest = Path.Combine(destDir, DesktopUpdateDownload.FileNameFromAsset(offer.AssetName));
         _logger.LogInformation("Downloading desktop update {Tag} to {Path}", offer.Tag, dest);
 
@@ -96,7 +117,7 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
 
             MinisignHashed.VerifyFile(dest, File.ReadAllText(sigPath), MinisignPublicKeys.Linux);
         }
-        else if (_platform is DesktopUpdatePlatform.LinuxX64 or DesktopUpdatePlatform.LinuxArm64)
+        else if (Platform is DesktopUpdatePlatform.LinuxX64 or DesktopUpdatePlatform.LinuxArm64)
         {
             throw new InvalidOperationException("Linux snaps must include a minisign signature.");
         }
@@ -142,7 +163,7 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
 
     internal async Task CheckAsync(CancellationToken cancellationToken = default)
     {
-        if (_platform is null)
+        if (Platform is null)
         {
             return;
         }
@@ -163,7 +184,7 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
         var offer = DesktopUpdatePolicy.SelectOffer(
             snapshots,
             _running.Current,
-            _platform.Value,
+            Platform.Value,
             DateTimeOffset.UtcNow);
         if (Equals(Offer, offer))
         {
@@ -185,6 +206,13 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
         if (state == DesktopPendingUpdateState.Applied)
         {
             _pending.Clear();
+            // Windows only: its temp folder is this user's own. Linux shares /tmp, where another account could
+            // plant a matching folder and redirect the delete; the install script removes its own download there.
+            if (Platform == DesktopUpdatePlatform.Windows)
+            {
+                DeleteEarlierDownloads();
+            }
+
             Interlocked.Exchange(ref _failedApplyLogged, 0);
             _logger.LogInformation("Desktop update applied; now running {Version}", _running.Current);
         }
@@ -194,6 +222,33 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
             var message = $"Update to {pending} did not land; still running {_running.Current}.";
             _logger.LogWarning("{Message}", message);
             ApplyFailed?.Invoke(message);
+        }
+    }
+
+    private void DeleteEarlierDownloads()
+    {
+        try
+        {
+            foreach (var directory in Directory.GetDirectories(Path.GetTempPath(), DownloadFolderPrefix + "*"))
+            {
+                DeleteDownload(directory);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Could not look for earlier update downloads");
+        }
+    }
+
+    private void DeleteDownload(string directory)
+    {
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Could not remove a downloaded update");
         }
     }
 
