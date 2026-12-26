@@ -2634,7 +2634,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 text = "VPN is on (this device). local-service reports: " + text;
             }
 
-            // Hold the diagnostic line against the 5s the exit line poll. Only
+            // Hold the diagnostic line against the 5s directory poll. Only
             // latch Reconnecting when this device's own path failed — not when
             // egress.probe is a throttled geo lookup after proxy.open already
             // proved the VPN works, and not for LocalService's own exit state.

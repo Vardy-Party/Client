@@ -3697,7 +3697,7 @@ public sealed class VpnCoordinatorTests
             DefaultCap);
         directory.Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.AtLeastOnce);
 
-        // Healthy directory poll must not paint "Exit is Blue Heron" over the fault.
+        // Healthy directory poll must not paint the exit line over the fault.
         await sut.RefreshAsync();
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
         Assert.DoesNotContain("exit: Blue Heron", sut.Status, StringComparison.Ordinal);
