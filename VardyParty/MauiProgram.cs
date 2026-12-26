@@ -309,8 +309,8 @@ public static class MauiProgram
             var bundled = string.IsNullOrWhiteSpace(nativeDir)
                 ? null
                 : Path.Combine(nativeDir, "libwireproxy.so");
-            // Stage the tunnel under FilesDir: Android SELinux lets the app exec
-            // from private storage, not from the extracted native-library folder.
+            // The per-run folder (config with the key) is app-private. Where the program runs from
+            // depends on the Android version: WireProxyHost.StagesLaunchCopy.
             var filesDir = context.FilesDir?.AbsolutePath;
             var logger = provider.GetService<ILogger<VardyParty.Hosting.WireProxyHost>>();
             return new VardyParty.Hosting.WireProxyHost(bundled, logger, filesDir);
