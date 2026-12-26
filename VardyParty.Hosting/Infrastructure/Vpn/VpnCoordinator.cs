@@ -725,13 +725,16 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     /// </summary>
     private VpnPhaseStatus? RemoteExitPhase()
     {
-        if (_state.IsOwner)
+        // While this device brings up its own tunnel there is no other device's stage to show.
+        if (_state.IsOwner || Volatile.Read(ref _tunnelStarting) == 1)
         {
             return null;
         }
 
+        // ExitDevice is also the saved profile's name when no device is using it: only a
+        // claimed exit (Enabled) is another device's.
         var snapshot = _state.LastSnapshot;
-        if (snapshot is null || string.IsNullOrWhiteSpace(snapshot.ExitDevice))
+        if (snapshot is null || !snapshot.Enabled || string.IsNullOrWhiteSpace(snapshot.ExitDevice))
         {
             return null;
         }
@@ -1784,7 +1787,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                     if (TryMarkRouteVerified(generation, port))
                     {
                         _logger.LogInformation(
-                            _state.IsOwner
+                            _state.IsOwner || !_state.HasAdoptedExit
                                 ? "VPN traffic verified: a TCP connection completed through this device's WireGuard tunnel"
                                 : "VPN traffic verified: a TCP connection completed through the adopted exit");
                     }
@@ -1811,7 +1814,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             }
 
             _logger.LogWarning(
-                _state.IsOwner
+                _state.IsOwner || !_state.HasAdoptedExit
                     ? "VPN traffic check through this device's tunnel failed after {Attempts} attempts: {Error}"
                     : "VPN traffic check through the adopted exit failed after {Attempts} attempts: {Error}",
                 RouteProbeAttempts,
