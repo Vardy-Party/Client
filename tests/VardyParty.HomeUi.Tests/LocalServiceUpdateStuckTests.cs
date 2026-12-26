@@ -36,6 +36,8 @@ public sealed class LocalServiceUpdateStuckTests
     private readonly TaskCompletionSource _applying = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private string _running = Old;
     private string _download = "";
+    private int _forgotten;
+    private int _peeks;
 
     [Fact(Timeout = 30000)]
     public async Task Install_WhenThePackageCallNeverReturns_FinishesOnceTheNewVersionAnswers()
@@ -54,6 +56,29 @@ public sealed class LocalServiceUpdateStuckTests
         Assert.Empty(_failures);
         Assert.False(_package.Task.IsCompleted);
         Assert.False(File.Exists(_download));
+    }
+
+    /// <summary>Business rule: the app keeps using the old service until the new one answers.</summary>
+    [Fact(Timeout = 30000)]
+    public async Task Install_WhileTheInstallerRuns_DoesNotForgetTheService()
+    {
+        // Arrange
+        var sut = await Service();
+        var install = sut.InstallAsync(sut.Offer!, CancellationToken.None);
+        while (_peeks < 3)
+        {
+            await Task.Delay(10);
+        }
+
+        var whileRunning = _forgotten;
+
+        // Act
+        _running = Published;
+        await install;
+
+        // Assert
+        Assert.Equal(0, whileRunning);
+        Assert.Equal(1, _forgotten);
     }
 
     /// <summary>Business rule: with neither the call returning nor the new version, the viewer is told.</summary>
@@ -255,9 +280,13 @@ public sealed class LocalServiceUpdateStuckTests
         var failures = failFirstProbes;
         var play = _fixture.GetMock<ILocalLanPlayService>();
         play.Setup(p => p.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() => firstInstall && _running == Old ? null : "https://127.0.0.1:5020");
+        play.Setup(p => p.InvalidateHealthCache()).Callback(() => _forgotten++);
         play.Setup(p => p.GetDiscoveredServiceVersionAsync(It.IsAny<CancellationToken>()))
-            .Returns(() => _applying.Task.IsCompleted && failures-- > 0
-                ? Task.FromException<string?>(new HttpRequestException("stopped"))
+            .ReturnsAsync(() => _running);
+        play.Setup(p => p.PeekServiceVersionAsync(It.IsAny<CancellationToken>()))
+            .Callback(() => _peeks++)
+            .Returns(() => failures-- > 0
+                ? Task.FromException<string?>(new TaskCanceledException("probe timed out"))
                 : Task.FromResult<string?>(_running));
         var applier = _fixture.GetMock<ILocalServicePackageApplier>();
         applier.Setup(a => a.CanApply(It.IsAny<DesktopUpdatePlatform>())).Returns(!firstInstall);

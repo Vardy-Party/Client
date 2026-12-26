@@ -135,7 +135,7 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
             _ = apply.ContinueWith(
                 finished =>
                 {
-                    _ = finished.Exception;
+                    LogLateFailure(finished);
                     DeleteDownload(destDir);
                 },
                 TaskScheduler.Default);
@@ -145,8 +145,13 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
             return;
         }
 
-        _ = apply.ContinueWith(finished => _ = finished.Exception, TaskContinuationOptions.OnlyOnFaulted);
         DeleteDownload(destDir);
+        if (applied == ApplyOutcome.VersionSeen)
+        {
+            _ = apply.ContinueWith(LogLateFailure, TaskScheduler.Default);
+            // Only now is what the app remembered about the old service out of date.
+            _localService.InvalidateHealthCache();
+        }
 
         if (applied == ApplyOutcome.Returned)
         {
@@ -299,7 +304,7 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         }
 
         var message = firstInstall
-            ? $"Local Service {expected} was installed but has not answered yet."
+            ? $"Local Service {expected} has not answered after installing."
             : $"LocalService did not report version {expected} after the update.";
         _logger.LogWarning("{Message}", message);
         ApplyFailed?.Invoke(message);
@@ -329,7 +334,7 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        return first == seen ? ApplyOutcome.VersionSeen : ApplyOutcome.TimedOut;
+        return first == seen && seen.IsCompletedSuccessfully ? ApplyOutcome.VersionSeen : ApplyOutcome.TimedOut;
     }
 
     private async Task WatchForVersionAsync(LocalServiceUpdateOffer offer, CancellationToken cancellationToken)
@@ -339,12 +344,14 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
             await Task.Delay(HealthProbeInterval, cancellationToken).ConfigureAwait(false);
             try
             {
-                if (await IsReportingAsync(offer.Version, offer.FirstInstall, cancellationToken).ConfigureAwait(false))
+                // Peek only: the app goes on using the old service while the installer runs or waits at a prompt.
+                var version = await _localService.PeekServiceVersionAsync(cancellationToken).ConfigureAwait(false);
+                if (IsExpected(version, offer.Version))
                 {
                     return;
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 // The service is stopped while its package is replaced.
                 _logger.LogDebug(ex, "LocalService version probe failed while installing");
@@ -362,6 +369,11 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         }
 
         var version = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken).ConfigureAwait(false);
+        return IsExpected(version, expected);
+    }
+
+    private bool IsExpected(string? version, string expected)
+    {
         if (string.IsNullOrWhiteSpace(version)
             || !string.Equals(version.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase))
         {
@@ -370,6 +382,14 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
 
         _logger.LogInformation("LocalService is now reporting {Version}", version);
         return true;
+    }
+
+    private void LogLateFailure(Task apply)
+    {
+        if (apply.Exception is { } failure)
+        {
+            _logger.LogWarning(failure, "The LocalService install call failed after it was no longer waited for");
+        }
     }
 
     private static async Task CopyCappedAsync(System.IO.Stream remote, System.IO.Stream local, CancellationToken cancellationToken)

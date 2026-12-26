@@ -42,6 +42,13 @@ public interface ILocalLanPlayService
     Task<string?> GetDiscoveredServiceVersionAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The version the service answers with right now, leaving the cached endpoint and <c>/health</c> payload as
+    /// they are: for watching an install while the app keeps using the service. Null when it did not answer.
+    /// </summary>
+    Task<string?> PeekServiceVersionAsync(CancellationToken cancellationToken = default) =>
+        GetDiscoveredServiceVersionAsync(cancellationToken);
+
+    /// <summary>
     /// Forget cached discovery and <c>/health</c> payload so the next probe hits the network.
     /// Call after applying a LocalService package before waiting for the new version.
     /// </summary>
