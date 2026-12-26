@@ -187,9 +187,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     }
 
 #if EMBEDDED_LINUX_VIDEO
-    private int _embedFailedPlaybackSession = -1;
     private int _embeddedVlcGeneration = -1;
-    private bool _embedFailureLogged;
     private bool _isEmbedded;
 
     /// <summary>
@@ -236,68 +234,51 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
 
     /// <summary>
     /// Acquire the composited Avalonia presenter and attach software-frame
-    /// callbacks, or fall back to the standalone window for the rest of this
-    /// playback session. Never throws; never blocks the UI thread (the host
-    /// delegate dispatches internally). Does not poll XWindow — callback
-    /// vout has no native drawable.
+    /// callbacks. False means no picture can be shown: the instance is pinned to
+    /// vmem, so libvlc's own window would play sound only (Client#252). Never
+    /// throws; never blocks the UI thread (the host delegate dispatches
+    /// internally). Does not poll XWindow — callback vout has no native drawable.
     /// </summary>
-    private async Task TryEmbedSurfaceAsync(VlcSession vlc)
+    private async Task<bool> TryEmbedSurfaceAsync(VlcSession vlc)
     {
         if (_embeddedVlcGeneration == vlc.Generation)
         {
             SetEmbeddingActive(true);
-            return; // callbacks already attached for this player (stream switch)
+            return true; // callbacks already attached for this player (stream switch)
         }
 
-        var playbackSession = _playbackSessionId;
-        string? failure = null;
-        if (AcquireFramePresenterAsync is not { } acquire)
-        {
-            failure = "no frame presenter delegate is wired (page not loaded?)";
-        }
-        else if (_embedFailedPlaybackSession == playbackSession)
-        {
-            SetEmbeddingActive(false);
-            return; // already fell back for this session; stay standalone
-        }
-        else
+        var (presenter, failure) = await LinuxSurfacePolicy.AcquireAsync(
+            AcquireFramePresenterAsync, LinuxSurfacePolicy.PresenterWait);
+        if (presenter != null)
         {
             try
             {
-                var presenter = await acquire().WaitAsync(TimeSpan.FromSeconds(3));
-                if (presenter == null)
+                var attached = await RunVlcOpAsync(vlc, "attach-frame-sink", AttachTimeout, () =>
                 {
-                    failure = "the host did not return a frame presenter";
-                }
-                else
+                    vlc.FrameSink?.Dispose();
+                    var present = LinuxPlatformProbe.ResolveSoftwarePresentLimits(
+                        UseConservativeVlcOptions);
+                    var sink = new LibVlcSoftwareFrameSink(
+                        presenter,
+                        maxFrameWidth: present.MaxFrameWidth,
+                        minPresentIntervalMs: present.MinPresentIntervalMs);
+                    sink.Attach(vlc.Player);
+                    vlc.FrameSink = sink;
+                });
+
+                if (attached && !vlc.Abandoned)
                 {
-                    var attached = await RunVlcOpAsync(vlc, "attach-frame-sink", AttachTimeout, () =>
-                    {
-                        vlc.FrameSink?.Dispose();
-                        var present = LinuxPlatformProbe.ResolveSoftwarePresentLimits(
-                            UseConservativeVlcOptions);
-                        var sink = new LibVlcSoftwareFrameSink(
-                            presenter,
-                            maxFrameWidth: present.MaxFrameWidth,
-                            minPresentIntervalMs: present.MinPresentIntervalMs);
-                        sink.Attach(vlc.Player);
-                        vlc.FrameSink = sink;
-                    });
-
-                    if (attached && !vlc.Abandoned)
-                    {
-                        _embeddedVlcGeneration = vlc.Generation;
-                        _logger.LogInformation(
-                            "[LinuxVideoPlayerService] Composited frame sink attached (generation {Generation})",
-                            vlc.Generation);
-                        SetEmbeddingActive(true);
-                        return;
-                    }
-
-                    failure = attached
-                        ? "the libvlc session was abandoned while attaching the frame sink"
-                        : "attaching the software-frame sink did not complete";
+                    _embeddedVlcGeneration = vlc.Generation;
+                    _logger.LogInformation(
+                        "[LinuxVideoPlayerService] Composited frame sink attached (generation {Generation})",
+                        vlc.Generation);
+                    SetEmbeddingActive(true);
+                    return true;
                 }
+
+                failure = attached
+                    ? "the libvlc session was abandoned while attaching the frame sink"
+                    : "attaching the software-frame sink did not complete";
             }
             catch (Exception ex)
             {
@@ -305,22 +286,11 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             }
         }
 
-        _embedFailedPlaybackSession = playbackSession;
-        if (!_embedFailureLogged)
-        {
-            _embedFailureLogged = true;
-            _logger.LogWarning(
-                "[LinuxVideoPlayerService] In-window compositing unavailable ({Reason}); falling back to the standalone libvlc window for this session",
-                failure);
-        }
-        else
-        {
-            _logger.LogDebug(
-                "[LinuxVideoPlayerService] In-window compositing unavailable ({Reason}); standalone-window fallback",
-                failure);
-        }
-
+        _logger.LogWarning(
+            "[LinuxVideoPlayerService] In-window compositing unavailable ({Reason}); not playing without a picture",
+            failure);
         SetEmbeddingActive(false);
+        return false;
     }
 #endif
 
@@ -496,17 +466,21 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     public void StopPlayback()
     {
         _logger.LogInformation("[LinuxVideoPlayerService] Close requested (t={Timestamp:HH:mm:ss.fff})", DateTime.UtcNow);
+        EndPlayback(new PlaybackResult
+        {
+            Success = true,
+            Message = "User closed playback"
+        });
+    }
+
+    private void EndPlayback(PlaybackResult closed)
+    {
         // Close ends a pending "waiting for libvlc to start" at once (the init keeps running).
         Interlocked.Increment(ref _closeCount);
         Interlocked.Exchange(ref _playInitCts, null).TryCancelSafe();
         _switchBack?.Stop();
         StopPictureTick();
         StopMetricsLoop();
-        var closed = new PlaybackResult
-        {
-            Success = true,
-            Message = "User closed playback"
-        };
         LastPlaybackResult = closed;
         PlaybackVisibilityChanged?.Invoke(this, false);
         _playbackTcs?.TrySetResult(closed);
@@ -1180,7 +1154,16 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         // Show the in-app surface first, attach software-frame callbacks, then
         // play — callbacks must be set before the vout is created or libvlc
         // opens its own window.
-        await TryEmbedSurfaceAsync(vlc);
+        if (!await TryEmbedSurfaceAsync(vlc))
+        {
+            // Not a verdict on the stream: stop, tell the viewer, and try again on the next open.
+            if (_playbackTcs is { Task.IsCompleted: false })
+            {
+                EndPlayback(LinuxSurfacePolicy.NoPictureResult());
+            }
+
+            return;
+        }
 #endif
 
         // The row whose URL this is (not the current row: a revert attaches the last good
