@@ -145,6 +145,94 @@ public class StallSwitchBusinessRulesTests
         Assert.DoesNotContain(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
     }
 
+    [Fact]
+    public void ASwitchThatNeverLandsIsTriedAgain()
+    {
+        // Arrange
+        var session = Playing(backups: 2);
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+        TickFor(session, PlaybackPolicy.StallSwitchLimit);
+
+        // Act: nothing attaches.
+        var effects = TickFor(session, PlaybackPolicy.SlowSwitchRearmDelay + PlaybackPolicy.StallSwitchLimit);
+
+        // Assert
+        Assert.Contains(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
+    }
+
+    [Fact]
+    public void TheLeftStreamsErrorsDoNotReloadOrRemoveAnything()
+    {
+        // Arrange
+        var session = Playing(backups: 1);
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+        TickFor(session, PlaybackPolicy.StallSwitchLimit);
+        var generation = session.Snapshot.AttachGeneration;
+
+        // Act
+        var effects = session.Handle(MediaEngineEvent.Error(generation, "Source error: timeout"))
+            .Concat(session.NotifyDownloadFailure("x", 403))
+            .Concat(session.NotifyFreshResolveUnavailable())
+            .ToList();
+
+        // Assert
+        Assert.All(effects, e => Assert.Equal(PlaybackEffectKind.None, e.Kind));
+    }
+
+    [Fact]
+    public void TheNextStreamStillGetsItsRetry()
+    {
+        // Arrange
+        var session = Playing(backups: 1);
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+        TickFor(session, PlaybackPolicy.StallSwitchLimit);
+        session.BeginAttach(_fixture.Create<Uri>().ToString());
+
+        // Act
+        var effects = session.Handle(MediaEngineEvent.Error(session.Snapshot.AttachGeneration, "Response code: 403"));
+
+        // Assert
+        Assert.Contains(effects, e => e.Kind == PlaybackEffectKind.RetryFreshResolve);
+        Assert.DoesNotContain(effects, e => e.Kind is PlaybackEffectKind.ReportFailed or PlaybackEffectKind.RemoveCurrentFromPool);
+    }
+
+    [Fact]
+    public void GoingBackToTheGoodStreamStartsItsClockAfresh()
+    {
+        // Arrange: a switch target loads for nine seconds, then fails for good.
+        var session = Playing(backups: 1);
+        session.BeginAttach(_fixture.Create<Uri>().ToString());
+        TickFor(session, PlaybackPolicy.StallSwitchLimit - TimeSpan.FromSeconds(1));
+        SameStreamRetryDriver.FailUntilSwitch(session, "Response code: 403");
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+
+        // Act
+        var effects = TickFor(session, TimeSpan.FromSeconds(2));
+
+        // Assert
+        Assert.DoesNotContain(effects, e => e.Reason == PlaybackPolicy.TooSlowReason);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OnlyAReloadOutageArrangesAReturn(bool reloadsFailing)
+    {
+        // Arrange
+        var session = Playing(backups: 1);
+        var reload = new PlaylistReloadSession();
+        if (reloadsFailing)
+            reload.NoteFailure(_now);
+        session.TrackPlaylistReload(reload);
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+
+        // Act
+        TickFor(session, PlaybackPolicy.StallSwitchLimit);
+
+        // Assert
+        Assert.Equal(reloadsFailing, session.SwitchBack.IsArmed);
+    }
+
     private PlaybackSessionController Attached(int backups)
     {
         var session = new PlaybackSessionController(() => _now);

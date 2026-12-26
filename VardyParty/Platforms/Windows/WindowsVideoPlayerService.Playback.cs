@@ -829,6 +829,7 @@ namespace VardyParty.Platforms.Windows
                         FirstPlaylistCompleted = true,
                         PlayedSegments = session.PlayedSegments
                     };
+                    session.TrackPlaylistReload(playlistReload);
                     var created = await _host.CreateAdaptiveMediaSourceAsync(
                         managedHttp,
                         uri,

@@ -401,11 +401,16 @@ public sealed class PlaybackPoolCommandActions(
 
     public async Task RetryFreshResolveAsync()
     {
+        var generation = session.Snapshot.AttachGeneration;
         try
         {
             var current = switching.GetCurrentStream();
             var snapshot = session.Snapshot;
             var recovering = snapshot.IsRecovering;
+            // The answer is for the attach that asked: not for one the session or user has left.
+            bool Left() => session.Snapshot.AttachGeneration != generation
+                || session.IsLeavingSlowStream
+                || !ReferenceEquals(switching.GetCurrentStream(), current);
             if (recovering)
             {
                 if (snapshot.SameStreamRetries <= 1)
@@ -439,7 +444,7 @@ public sealed class PlaybackPoolCommandActions(
                     }
                 }
             }
-            if (recovering && !session.Snapshot.IsRecovering)
+            if (Left() || (recovering && !session.Snapshot.IsRecovering))
                 return;
 
             // During a same-stream retry, the same URL counts too. Reattaching
@@ -474,10 +479,14 @@ public sealed class PlaybackPoolCommandActions(
         catch (InfrastructureUnavailableException ex)
         {
             // Retries exhausted (or MP disabled / auth): defer, never report or drop.
+            if (generation != session.Snapshot.AttachGeneration || session.IsLeavingSlowStream)
+                return;
             applyCommand(PlaybackCommand.FromEffects(session.NotifyFreshResolveInfrastructureUnavailable(ex.Message)));
         }
         catch (Exception ex)
         {
+            if (generation != session.Snapshot.AttachGeneration || session.IsLeavingSlowStream)
+                return;
             applyCommand(PlaybackCommand.FromEffects(session.NotifyFreshResolveUnavailable(ex.Message)));
         }
     }

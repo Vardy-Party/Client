@@ -11,7 +11,8 @@ public sealed class PlaybackSessionController
     private StreamMetricsWindow _metricsWindow = new();
     private readonly Queue<(DateTimeOffset At, TimeSpan Stalled)> _stalls = new();
     private DateTimeOffset? _lastStallCheck;
-    private bool _leftForSlowness;
+    private DateTimeOffset? _leftForSlownessAt;
+    private PlaylistReloadSession? _playlistReload;
     private PlaybackSessionState _state = PlaybackSessionState.Idle;
     private long _attachGeneration;
     private string? _currentUrl;
@@ -213,7 +214,8 @@ public sealed class PlaybackSessionController
         // A retry of the same stream keeps its stalled time; another stream starts with none.
         if (!isRecoveryAttach && !string.Equals(previousUrl, url, StringComparison.OrdinalIgnoreCase))
             ResetStallClock();
-        _leftForSlowness = false;
+        _leftForSlownessAt = null;
+        _playlistReload = null;
         _isPreparing = true;
         _isBuffering = false;
         _usedCachedUrl = usedCachedUrl;
@@ -255,6 +257,9 @@ public sealed class PlaybackSessionController
 
         RefreshHealthyStreamCount();
 
+        if (IsLeavingSlowStream && IgnoreFromLeftStream(engineEvent))
+            return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Leaving a slow stream")];
+
         return engineEvent.Kind switch
         {
             MediaEngineEventKind.Ready => OnReady(engineEvent),
@@ -276,6 +281,8 @@ public sealed class PlaybackSessionController
     {
         if (_state == PlaybackSessionState.Closed)
             return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Session closed")];
+        if (IsLeavingSlowStream)
+            return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Leaving a slow stream")];
 
         RefreshHealthyStreamCount();
         var message = reason ?? "Fresh M3U8 unavailable";
@@ -435,6 +442,8 @@ public sealed class PlaybackSessionController
     {
         if (_state == PlaybackSessionState.Closed)
             return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Session closed")];
+        if (IsLeavingSlowStream)
+            return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Leaving a slow stream")];
 
         RefreshHealthyStreamCount();
         _consecutiveDownloadFailures++;
@@ -493,7 +502,8 @@ public sealed class PlaybackSessionController
         _readyAt = null;
         _failedFeeds.Clear();
         ResetStallClock();
-        _leftForSlowness = false;
+        _leftForSlownessAt = null;
+        _playlistReload = null;
         ResetSameStreamRecovery(clearBudget: true);
     }
 
@@ -615,13 +625,25 @@ public sealed class PlaybackSessionController
     private IReadOnlyList<PlaybackEffect> OnStallCheck(MediaEngineEvent e)
     {
         if (!PlaybackPolicy.IsCurrentGeneration(Snapshot, e.Generation)
-            || _leftForSlowness
             || _state is PlaybackSessionState.Idle or PlaybackSessionState.Failed or PlaybackSessionState.Closed)
             return [new PlaybackEffect(PlaybackEffectKind.None)];
 
         var now = _clock();
+        if (_leftForSlownessAt is { } leftAt)
+        {
+            if (now - leftAt < PlaybackPolicy.SlowSwitchRearmDelay)
+                return [new PlaybackEffect(PlaybackEffectKind.None)];
+
+            // Nothing was attached: the switch failed. Time this stream again.
+            _leftForSlownessAt = null;
+            ResetStallClock();
+        }
+
         var gap = _lastStallCheck is { } last ? now - last : TimeSpan.Zero;
         _lastStallCheck = now;
+        // A long silence means the app was away: what it had counted is stale.
+        if (gap > PlaybackPolicy.StallWindow / 3)
+            _stalls.Clear();
         if (gap > PlaybackPolicy.StallCheckMaxGap)
             gap = PlaybackPolicy.StallCheckMaxGap;
 
@@ -641,6 +663,43 @@ public sealed class PlaybackSessionController
         return LeaveSlowStream();
     }
 
+    /// <summary>The session has asked to switch away from a slow stream and nothing has attached yet.</summary>
+    public bool IsLeavingSlowStream => _leftForSlownessAt is not null;
+
+    /// <summary>
+    /// The host's playlist reload facts for the current attach, so a stream left during a reload
+    /// outage can be returned to (switch-back).
+    /// </summary>
+    public void TrackPlaylistReload(PlaylistReloadSession reload) => _playlistReload = reload;
+
+    /// <summary>
+    /// The left stream stays attached until the next one is ready. Its failures must not reload
+    /// it, or remove whatever row the pool has moved on to. Only its picture state is noted, so
+    /// that a switch that never lands is timed again.
+    /// </summary>
+    private bool IgnoreFromLeftStream(MediaEngineEvent e)
+    {
+        switch (e.Kind)
+        {
+            case MediaEngineEventKind.Ready:
+                _isPreparing = false;
+                _isBuffering = false;
+                return true;
+            case MediaEngineEventKind.BufferingChanged:
+                _isBuffering = e.IsBuffering == true;
+                return true;
+            case MediaEngineEventKind.Error:
+            case MediaEngineEventKind.Ended:
+                _isBuffering = true;
+                return true;
+            case MediaEngineEventKind.MetricsSample:
+            case MediaEngineEventKind.VideoProbe:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     /// <summary>
     /// Too slow is not dead: nothing is reported and the row stays in the pool under its
     /// channel number. It is skipped for this cycle and its URL cleared, so a later visit
@@ -649,11 +708,29 @@ public sealed class PlaybackSessionController
     private List<PlaybackEffect> LeaveSlowStream()
     {
         var reason = PlaybackPolicy.TooSlowReason;
+        ResetStallClock();
+
+        // Its playlist is failing to reload: this is an outage, so arrange to come back.
+        if (_playlistReload?.FirstUnresolvedFailureAt is not null && CanSwitchAwayFromCdnUnreachable())
+        {
+            var outage = KeepCdnUnreachableAndMoveOn(reason);
+            _leftForSlownessAt = _clock();
+            return outage;
+        }
+
         ResetSameStreamRecovery(clearBudget: true);
         NotifyFailedInCycle(_currentUrl, reason, feedFailed: false);
-        ResetStallClock();
-        _leftForSlowness = true;
+        _leftForSlownessAt = _clock();
+        // The next attach must not be refused as "already preparing"; this one still counts as
+        // stalled if nothing replaces it.
         _isPreparing = false;
+        _isBuffering = true;
+        _awaitingFreshResolve = false;
+        _cacheRetryUsed = false;
+        // With no last good to go back to, the next stream is a fresh start and gets the
+        // start retry rather than being removed on its first error.
+        if (!HasEligibleLastGood())
+            _hasEstablishedPlayback = false;
         return
         [
             new PlaybackEffect(PlaybackEffectKind.ClearResolvedUrl, Url: _currentUrl, Reason: reason),
@@ -1088,6 +1165,9 @@ public sealed class PlaybackSessionController
     /// </summary>
     private PlaybackEffect RevertToLastGoodEffect(string reason)
     {
+        ResetStallClock();
+        _leftForSlownessAt = null;
+        _playlistReload = null;
         _isPreparing = false;
         _isBuffering = false;
         _state = PlaybackSessionState.Playing;

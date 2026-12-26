@@ -1418,6 +1418,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
 
         _logger.LogInformation("[LinuxVideoPlayerService] Playback ended");
         StopPictureTick();
+        StopStallTick();
         StopMetricsLoop();
         _engine.Raise(MediaEngineEvent.Ended(_session.Snapshot.AttachGeneration));
         PlaybackVisibilityChanged?.Invoke(this, false);
@@ -1615,8 +1616,16 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         StopStallTick();
         _stallTickTimer = new Timer(_ =>
         {
-            try { _engine.Raise(MediaEngineEvent.StallCheck(_session.Snapshot.AttachGeneration)); }
-            catch (Exception ex) { _logger.LogDebug(ex, "[LinuxVideoPlayerService] Stall tick failed"); }
+            // The session and its effects run on the UI thread, like its other callers.
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    if (_stallTickTimer is not null)
+                        _engine.Raise(MediaEngineEvent.StallCheck(_session.Snapshot.AttachGeneration));
+                }
+                catch (Exception ex) { _logger.LogDebug(ex, "[LinuxVideoPlayerService] Stall tick failed"); }
+            });
         }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
     }
 

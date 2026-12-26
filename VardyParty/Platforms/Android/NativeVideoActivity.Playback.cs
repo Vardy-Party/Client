@@ -795,6 +795,7 @@ namespace VardyParty.Platforms.Android
                 PlayedSegments = _session.PlayedSegments
             };
             _playlistReloadSession = created;
+            _session.TrackPlaylistReload(created);
             return created;
         }
     }

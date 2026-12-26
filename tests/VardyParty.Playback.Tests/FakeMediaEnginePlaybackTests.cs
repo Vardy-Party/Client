@@ -307,6 +307,33 @@ public class FakeMediaEnginePlaybackTests
         Assert.Equal(["Stream too slow - trying the next stream"], host.Shown);
     }
 
+    [Fact]
+    public async Task FakeEngine_LatePlayForALeftStream_DoesNotBringItBack()
+    {
+        // Arrange: the first stream's start retry is still asking when the stream is left.
+        var slow = _fixture.Create<Stream>();
+        var next = _fixture.Create<Stream>();
+        var now = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        _fixture.Inject(new PlaybackSessionController(() => now));
+        var answer = new TaskCompletionSource<string?>();
+        var (session, _, engine, host) = CreateHost((_, _) => answer.Task, slow, next);
+        host.AttachFromPool();
+        engine.RaiseError(session.Snapshot.AttachGeneration, "Response code: 403");
+        for (var second = 0; second <= (int)PlaybackPolicy.StallSwitchLimit.TotalSeconds; second++)
+        {
+            engine.RaiseStallCheck(session.Snapshot.AttachGeneration);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Act
+        answer.SetResult(_fixture.Create<Uri>().ToString());
+        await host.PendingRetry!;
+
+        // Assert
+        Assert.Equal(next.Url, engine.LastAttached);
+        Assert.Empty(host.Failed);
+    }
+
     private (PlaybackSessionController session, StreamSwitchingService pool, FakeMediaEngine engine, EngineHost host)
         CreateHost(params Stream[] streams) => CreateHost(null, streams);
 
@@ -460,8 +487,16 @@ public class FakeMediaEnginePlaybackTests
         public void AttachCurrentAfterRemove()
             => _poolActions.AttachCurrentFromPoolAsync().GetAwaiter().GetResult();
 
+        public Task? PendingRetry { get; private set; }
+
         public void RetryFreshResolve()
-            => _poolActions.RetryFreshResolveAsync().GetAwaiter().GetResult();
+        {
+            var retry = _poolActions.RetryFreshResolveAsync();
+            if (retry.IsCompleted)
+                retry.GetAwaiter().GetResult();
+            else
+                PendingRetry = retry;
+        }
 
         public void StopEngine()
             => _engine.StopAsync().GetAwaiter().GetResult();

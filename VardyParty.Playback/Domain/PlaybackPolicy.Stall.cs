@@ -11,5 +11,11 @@ public static partial class PlaybackPolicy
     /// <summary>The most one check can add, so a suspended app is not counted as stalled time.</summary>
     public static readonly TimeSpan StallCheckMaxGap = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// How long a switch away from a slow stream has to attach something else before the
+    /// session gives up on it and times the stream on screen again.
+    /// </summary>
+    public static readonly TimeSpan SlowSwitchRearmDelay = TimeSpan.FromSeconds(20);
+
     public const string TooSlowReason = "Stream too slow";
 }

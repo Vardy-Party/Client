@@ -182,7 +182,9 @@ A viewer is never left buffering. Each host raises `MediaEngineEvent.StallCheck`
 - Too slow is not dead: nothing is reported, the row stays in the pool under its channel number, and its URL is cleared so a later visit gets a fresh `/play`. It is skipped for the rest of this cycle.
 - No reload of the same URL (no repeated footage). Same-stream retries run inside the 10s, not on top of it.
 - With nowhere else to go the session keeps trying, and switches as soon as another healthy stream exists.
-- One check adds at most 2s, so time spent suspended is not counted.
+- One check adds at most 2s, and a silence over 10s drops what was counted, so time spent suspended is not counted.
+- While the switch is pending, errors and late `/play` results from the left stream are ignored. If nothing attaches within `SlowSwitchRearmDelay` (20s), the stream on screen is timed again.
+- If the left stream's playlist reloads are failing (an outage, not just slow), switch-back is armed as for CDN-unreachable, so the app can return to it. A slow stream with a healthy playlist is not armed, or it would bounce back.
 
 ### 6. Orchestrator start failure: the playback chain (Streaming)
 
