@@ -8,7 +8,6 @@ using Moq;
 using VardyParty.Kernel;
 using VardyParty.Ports;
 using VardyParty.Playback;
-using VardyParty.Ports;
 using VardyParty.Streaming;
 using VardyParty.TestSupport;
 using Xunit;

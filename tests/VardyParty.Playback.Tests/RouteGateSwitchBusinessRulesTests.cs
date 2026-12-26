@@ -64,7 +64,7 @@ public class RouteGateSwitchBusinessRulesTests
         var connection = _fixture.Create<LocalServiceConnection>();
         connection.WantsVpn = false;
         var row = HarvestedChip("channel-north", resolvedUnderVpn: true);
-        var cachedUrl = row.ResolvedM3U8Url;
+        var cachedUrl = row.ResolvedM3U8Url!;
         var (actions, attaches, resolved) = Sut(row, connection, "https://edge.northgate.test/direct/fresh.m3u8");
 
         // Act
@@ -84,7 +84,7 @@ public class RouteGateSwitchBusinessRulesTests
         var connection = _fixture.Create<LocalServiceConnection>();
         connection.WantsVpn = true;
         var row = HarvestedChip("channel-north", resolvedUnderVpn: true);
-        var cachedUrl = row.ResolvedM3U8Url;
+        var cachedUrl = row.ResolvedM3U8Url!;
         var (actions, attaches, resolved) = Sut(row, connection, "https://edge.northgate.test/vpn/fresh.m3u8");
 
         // Act
@@ -101,7 +101,7 @@ public class RouteGateSwitchBusinessRulesTests
     {
         // Arrange
         var row = HarvestedChip("channel-north", resolvedUnderVpn: true);
-        var cachedUrl = row.ResolvedM3U8Url;
+        var cachedUrl = row.ResolvedM3U8Url!;
         var (actions, attaches, resolved) = Sut(row, connection: null, "https://edge.northgate.test/vpn/fresh.m3u8");
 
         // Act

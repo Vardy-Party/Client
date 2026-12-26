@@ -298,7 +298,8 @@
   <PropertyGroup>
     <JloFileName>VardyParty.jlo.xml</JloFileName>
     <WindowsPackageType>MSIX</WindowsPackageType>
-    <DefaultLanguage>en</DefaultLanguage>
+    <!-- Has resources, unlike plain "en" (PRI257). -->
+    <DefaultLanguage>en-US</DefaultLanguage>
     <GenerateAppInstallerFile>False</GenerateAppInstallerFile>
     <AppxPackageSigningEnabled>True</AppxPackageSigningEnabled>
     <PackageCertificateThumbprint>288C22050831E54B0553CC6932F67FC809879A22</PackageCertificateThumbprint>

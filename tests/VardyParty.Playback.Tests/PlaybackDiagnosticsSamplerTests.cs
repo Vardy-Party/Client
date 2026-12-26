@@ -138,7 +138,7 @@ public sealed class WorkActivityTests
 public sealed class PlaybackDiagnosticsSamplerSessionTests
 {
     private readonly List<string> _lines = [];
-    private ProcessSnapshot _now;
+    private readonly ProcessSnapshot _now = default;
     private long _ticks;
 
     private PlaybackDiagnosticsSampler CreateSut(Func<bool>? isEnabled = null) =>
