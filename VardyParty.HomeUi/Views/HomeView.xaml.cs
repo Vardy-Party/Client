@@ -391,6 +391,9 @@ public partial class HomeView : ContentView
 
     private void OnResetClicked(object? sender, EventArgs e) => ViewModel?.ResetLeaguesToDefaults();
 
+    private async void OnSaveNicknameClicked(object? sender, EventArgs e) =>
+        await (ViewModel?.SaveNicknameAsync() ?? Task.CompletedTask);
+
     private void OnVpnProfileRequested() => _ = PickVpnProfileAsync();
 
     private async void OnVpnProfileClicked(object? sender, EventArgs e) => await PickVpnProfileAsync();

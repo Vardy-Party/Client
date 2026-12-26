@@ -697,8 +697,11 @@ public partial class HomeView
             case Keycode.DpadLeft:
             case Keycode.DpadRight:
                 // No horizontal concept inside the panel; consuming keeps
-                // focus from escaping to the cards behind the scrim.
-                e.Handled = true;
+                // focus from escaping to the cards behind the scrim. The
+                // nickname box keeps the key while its cursor can move.
+                e.Handled = view is not global::Android.Widget.EditText box
+                    || !TvMenuFocusMemory.TextCursorCanMove(
+                        e.KeyCode == Keycode.DpadLeft, box.SelectionStart, box.SelectionEnd, box.Text?.Length ?? 0);
                 break;
 
             default:

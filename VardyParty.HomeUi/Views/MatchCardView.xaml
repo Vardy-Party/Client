@@ -119,6 +119,26 @@
                                    VerticalOptions="Center" />
                         </HorizontalStackLayout>
                     </Border>
+                    <!-- Who else is watching. In the status row, so the card keeps
+                         its height; names truncate, the "+N" never does. -->
+                    <Grid Grid.Column="1"
+                          ColumnDefinitions="*,Auto"
+                          ColumnSpacing="4"
+                          Margin="8,0"
+                          VerticalOptions="Center"
+                          IsVisible="{Binding HasWatchers}">
+                        <Label Text="{Binding WatcherNames}"
+                               FontSize="{Binding Layout.AggregateFontSize}"
+                               TextColor="#D1D5DB"
+                               HorizontalTextAlignment="End"
+                               LineBreakMode="TailTruncation"
+                               MaxLines="1" />
+                        <Label Grid.Column="1"
+                               Text="{Binding WatcherExtra}"
+                               FontSize="{Binding Layout.AggregateFontSize}"
+                               TextColor="#D1D5DB"
+                               MaxLines="1" />
+                    </Grid>
                     <Border Grid.Column="2"
                             Padding="9,4"
                             VerticalOptions="Center"

@@ -415,6 +415,31 @@
                                     OnColor="#34D399"
                                     VerticalOptions="Center" />
                         </Grid>
+                        <VerticalStackLayout Spacing="6" IsVisible="{Binding ShowNickname}">
+                            <Label Text="Nickname"
+                                   TextColor="#E5E7EB"
+                                   FontSize="15" />
+                            <Entry Placeholder="Shown to other viewers"
+                                   Text="{Binding NicknameText, Mode=TwoWay}"
+                                   Completed="OnSaveNicknameClicked"
+                                   ReturnType="Done"
+                                   Focused="OnMenuItemFocused"
+                                   TextColor="White"
+                                   PlaceholderColor="#9CA3AF"
+                                   BackgroundColor="#1F2937" />
+                            <Button Text="Save nickname"
+                                    Clicked="OnSaveNicknameClicked"
+                                    Focused="OnMenuItemFocused"
+                                    BackgroundColor="Transparent"
+                                    BorderColor="#2B3448"
+                                    BorderWidth="1"
+                                    TextColor="#E5E7EB"
+                                    CornerRadius="10" />
+                            <Label Text="{Binding NicknameStatus}"
+                                   TextColor="#FDE68A"
+                                   FontSize="13"
+                                   IsVisible="{Binding HasNicknameStatus}" />
+                        </VerticalStackLayout>
                         <!-- VPN on: DoH must stay focusable so TV D-pad can
                              reach it and scroll the drawer; IsEnabled=false would
                              remove it from the focus chain entirely. The row is

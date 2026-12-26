@@ -45,6 +45,7 @@ public partial class LinuxHomePage : ContentPage
     private readonly UiSoundService _sounds;
     private readonly MatchEventNotificationPolicy _notifications;
     private readonly VpnReconnectToastPolicy _vpnReconnectToast;
+    private readonly PresenceSession _presence;
     private VpnReconnectToastBinding? _vpnReconnectBinding;
     private readonly IUiSoundPlayer _soundPlayer;
     private readonly MatchEventBus _matchEvents;
@@ -121,6 +122,7 @@ public partial class LinuxHomePage : ContentPage
         IVpnCoordinator vpn,
         IGeoLocationProbe geoProbe,
         VpnReconnectToastPolicy vpnReconnectToast,
+        PresenceSession presence,
         IVpnExitDescriber vpnExit)
     {
         _logger = logger;
@@ -140,11 +142,14 @@ public partial class LinuxHomePage : ContentPage
         _sounds = sounds;
         _notifications = notifications;
         _vpnReconnectToast = vpnReconnectToast;
+        _presence = presence;
         _soundPlayer = soundPlayer;
         _matchEvents = matchEvents;
         _auth0Settings = auth0Settings.Value;
 
         InitializeComponent();
+        // After InitializeComponent: the binding draws at once.
+        AttachPresenceNotice(presence.Notices);
         BindingContext = _viewModel;
 
         // In-playback match-event toast: stacked over the composited picture
@@ -289,6 +294,7 @@ public partial class LinuxHomePage : ContentPage
             }
 
             _playbackTopLevel = top;
+            WatchWindowForPresence(top);
             top.AddHandler(InputElement.KeyDownEvent, OnTopLevelKeyDown, RoutingStrategies.Tunnel);
             top.AddHandler(InputElement.PointerMovedEvent, OnTopLevelPointerMoved, RoutingStrategies.Tunnel);
             top.AddHandler(InputElement.PointerPressedEvent, OnTopLevelPointerPressed, RoutingStrategies.Tunnel);
