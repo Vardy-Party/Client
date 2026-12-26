@@ -302,7 +302,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     /// <summary>
     /// A tunnel CONNECT failed while Use VPN is on. Stays set until a dial
     /// succeeds or VPN is turned off so a later healthy directory poll cannot
-    /// paint "Exit is …" over a real failure.
+    /// paint the exit line over a real failure.
     /// </summary>
     private int _connectFaultSticky;
     /// <summary>A tunnel or exit dialer (not the blocking one) is the installed route.</summary>
@@ -788,7 +788,41 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         {
             // Handshake done: the next stage is proving traffic through the tunnel.
             SetTunnelStage(VpnPhase.VerifyingTraffic);
+            ProveOwnRouteAfterHandshake();
         }
+    }
+
+    /// <summary>The route generation already checked again after its handshake; guarded by <see cref="_routeLock"/>.</summary>
+    private int _handshakeProofGeneration;
+
+    /// <summary>
+    /// A handshake can finish after the traffic check has given up (95 s on a TV, #398), and nothing
+    /// else proves an exit's own route, so it stayed "verifying". Checks once more per installed route.
+    /// </summary>
+    private void ProveOwnRouteAfterHandshake()
+    {
+        IVpnDialer dialer;
+        int generation;
+        var port = _state.ActiveLocalTunnelPort;
+        lock (_routeLock)
+        {
+            if (port <= 0
+                || !_realRouteInstalled
+                || _failClosedInstalled
+                || Volatile.Read(ref _routeVerified) == 1
+                || _probeCts is not null
+                || _installedDialer is null
+                || _handshakeProofGeneration == _routeGeneration)
+            {
+                return;
+            }
+
+            _handshakeProofGeneration = _routeGeneration;
+            dialer = _installedDialer;
+            generation = _routeGeneration;
+        }
+
+        _ = ProbeInstalledRouteAsync(dialer, generation, port);
     }
 
     public event Action? Changed
@@ -2010,7 +2044,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     internal void SetEnabledState(bool enabled, string status)
     {
         // CONNECT faults and self-test / diagnostics lines own the status
-        // row. Healthy directory polls must not paint "Exit is …" over them
+        // row. Healthy directory polls must not paint the exit line over them
         // before the user can read the hop (5s poll was wiping it).
         if (Enabled != enabled)
         {
@@ -2098,8 +2132,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         return true;
     }
 
+    /// <summary>The menu's line while this device is the exit (#398).</summary>
     internal static string ExitStatus(string? device) =>
-        string.IsNullOrWhiteSpace(device) ? "VPN is on." : "VPN is on. Exit is " + device + ".";
+        string.IsNullOrWhiteSpace(device)
+            ? "VPN is on. This device is the exit."
+            : "VPN is on. This device is the exit: " + device + ".";
+
+    /// <summary>The menu's line while this device routes through another device's exit (#398).</summary>
+    internal static string AdoptedExitStatus(string? device) =>
+        string.IsNullOrWhiteSpace(device)
+            ? "VPN is on. Using another device's exit."
+            : "VPN is on. Using another device's exit: " + device + ".";
 
     private void OnTunnelExitedUnexpectedly()
     {
@@ -2591,7 +2634,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 text = "VPN is on (this device). local-service reports: " + text;
             }
 
-            // Hold the diagnostic line against the 5s "Exit is …" poll. Only
+            // Hold the diagnostic line against the 5s directory poll. Only
             // latch Reconnecting when this device's own path failed — not when
             // egress.probe is a throttled geo lookup after proxy.open already
             // proved the VPN works, and not for LocalService's own exit state.

@@ -338,7 +338,7 @@ internal sealed class VpnProfileSupply
             _status.SetStatus(VpnCoordinator.ExitStatus(enabled.ExitDevice ?? storedSnapshot.ExitDevice));
             if (switchingFrom is not null && WireGuardConfDiagnostics.Validate(conf) is null)
             {
-                // Profiles made from one key share a device name, so "Exit is …" can read the same after a switch:
+                // Profiles made from one key share a device name, so the exit line can read the same after a switch:
                 // check the new exit, whose line names its relay and place.
                 _status.ScheduleSelfTestDiagnostics();
             }
