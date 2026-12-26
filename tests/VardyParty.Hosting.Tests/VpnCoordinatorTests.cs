@@ -1018,7 +1018,7 @@ public sealed class VpnCoordinatorTests
         Assert.True(ctx.Sut.Enabled);
         ctx.Sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, ctx.Sut.ConnectionState);
-        Assert.Equal("VPN is on. Exit is Red Kite.", ctx.Sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Red Kite.", ctx.Sut.Status);
         ctx.Carrier.Verify(
             c => c.StartAsync(
                 It.Is<VpnCarrierRequest>(r => r.ListenHost == "192.0.2.20" && r.ListenPort == 48800 && r.TunnelToken == "their-token"),
@@ -1154,7 +1154,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         Assert.Equal(1, starts);
         Assert.True(sut.Enabled);
-        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Blue Heron.", sut.Status);
     }
 
     [Fact]
@@ -1248,7 +1248,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
         Assert.True(sut.Enabled);
-        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Blue Heron.", sut.Status);
         sut.Dispose();
     }
 
@@ -2218,7 +2218,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert — re-adopted the other device's exit; never supplied or took over.
         Assert.True(sut.Enabled);
-        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Blue Heron.", sut.Status);
         Assert.IsType<RemoteExitProxyDialer>(transport.CurrentDialer);
         directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
@@ -2241,7 +2241,7 @@ public sealed class VpnCoordinatorTests
         // Assert — explicit ON re-adopts the still-live exit and clears the opt-out.
         Assert.True(sut.Enabled);
         Assert.True(transport.IsActive);
-        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Blue Heron.", sut.Status);
         Assert.True(prefs.LoadUseVpn());
         sut.Dispose();
     }
@@ -3203,7 +3203,7 @@ public sealed class VpnCoordinatorTests
         // working route with the blocking dialer.
         Assert.True(sut.Enabled);
         Assert.True(transport.IsActive);
-        Assert.Equal("VPN is on. Exit is Blue Heron.", sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Blue Heron.", sut.Status);
     }
 
     [Fact]
@@ -3700,7 +3700,7 @@ public sealed class VpnCoordinatorTests
         // Healthy directory poll must not paint "Exit is Blue Heron" over the fault.
         await sut.RefreshAsync();
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
-        Assert.DoesNotContain("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("exit: Blue Heron", sut.Status, StringComparison.Ordinal);
         Assert.Contains(" failed at egress.probe", sut.Status, StringComparison.Ordinal);
 
         // A second healthy poll still leaves the diagnostic readable.
@@ -4202,7 +4202,7 @@ public sealed class VpnCoordinatorTests
 
         // Assert — CONNECT/proxy path failure keeps Reconnecting + held status.
         Assert.Contains(" failed at egress.probe", sut.Status, StringComparison.Ordinal);
-        Assert.DoesNotContain("Exit is Blue Heron", sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("exit: Blue Heron", sut.Status, StringComparison.Ordinal);
         Assert.Equal(VpnConnectionState.Reconnecting, sut.ConnectionState);
     }
 
@@ -5002,7 +5002,7 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Verify(d => d.DisableAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
         ctx.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.IsType<RemoteExitProxyDialer>(ctx.Transport.CurrentDialer);
-        Assert.Equal("VPN is on. Exit is Red Kite.", ctx.Sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Red Kite.", ctx.Sut.Status);
         Assert.True(ctx.Sut.Enabled);
         ctx.Sut.Dispose();
     }
@@ -5729,7 +5729,7 @@ public sealed class VpnCoordinatorTests
         Assert.NotSame(before, transport.CurrentDialer);
         sut.MarkRouteVerified(); // a dial got through the route
         Assert.Equal(VpnConnectionState.Connected, sut.ConnectionState);
-        Assert.Equal("VPN is on. Exit is Red Kite.", sut.Status);
+        Assert.Equal("VPN is on. Using another device's exit: Red Kite.", sut.Status);
         sut.Dispose();
     }
 

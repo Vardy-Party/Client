@@ -1276,7 +1276,7 @@ public sealed class VpnCoordinatorScenarioTests
         Assert.IsType<TestOwnRoute.RefusingDialer>(whileDownDialer);
         Assert.True(rig.Sut.Enabled);
         Assert.True(rig.Service.Enables > enablesBefore);
-        Assert.Equal("VPN is on. Exit is Blue Heron.", rig.Sut.Status);
+        Assert.Equal("VPN is on. This device is the exit: Blue Heron.", rig.Sut.Status);
         rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
     }

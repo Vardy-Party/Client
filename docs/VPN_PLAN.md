@@ -243,7 +243,7 @@ Turning **Use VPN** on is the only place a profile is supplied. The 5s poll only
 
 | What the TV finds | Switch and status |
 | --- | --- |
-| Another device already owns a live exit | Adopts that exit. On, `VPN is on. Exit is <device>.` The TV does not take the exit over. |
+| Another device already owns a live exit | Adopts that exit. On, `VPN is on. Using another device's exit: <device>.` (the device that is the exit reads `VPN is on. This device is the exit: <device>.`) The TV does not take the exit over. |
 | No live exit, and a profile on this device or from `GET /vpn/profile` | Starts the tunnel and becomes the LAN exit. |
 | No profile on this device and none from the local-service | Off. `No WireGuard profile available from the local-service.` No picker is raised. |
 
