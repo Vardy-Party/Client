@@ -97,6 +97,26 @@ public sealed class SelfUpdateDownloadFolderTests : IDisposable
         Assert.False(Directory.Exists(Path.GetDirectoryName(_packages[0])));
     }
 
+    /// <summary>Business rule: /tmp is shared, so Linux never deletes folders it finds there by name.</summary>
+    [Theory]
+    [InlineData(DesktopUpdatePlatform.LinuxX64)]
+    [InlineData(DesktopUpdatePlatform.LinuxArm64)]
+    public async Task AnAppliedUpdate_OnLinuxLeavesFoldersItFindsInTmp(DesktopUpdatePlatform platform)
+    {
+        // Arrange
+        var offer = Offer();
+        using var sut = Service();
+        await sut.InstallAsync(offer, CancellationToken.None);
+        using var relaunched = Service(running: offer.Version);
+        relaunched.Platform = platform;
+
+        // Act
+        relaunched.Start();
+
+        // Assert
+        Assert.True(File.Exists(_packages[0]));
+    }
+
     /// <summary>
     /// End to end where there is a POSIX shell (CI's Linux runners): download, then the real install script with
     /// stand-ins for pkexec and snap. It installs from the private folder and removes it.

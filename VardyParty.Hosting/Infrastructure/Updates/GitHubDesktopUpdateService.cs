@@ -206,7 +206,13 @@ public sealed class GitHubDesktopUpdateService : IDesktopUpdateService, IDisposa
         if (state == DesktopPendingUpdateState.Applied)
         {
             _pending.Clear();
-            DeleteEarlierDownloads();
+            // Windows only: its temp folder is this user's own. Linux shares /tmp, where another account could
+            // plant a matching folder and redirect the delete; the install script removes its own download there.
+            if (Platform == DesktopUpdatePlatform.Windows)
+            {
+                DeleteEarlierDownloads();
+            }
+
             Interlocked.Exchange(ref _failedApplyLogged, 0);
             _logger.LogInformation("Desktop update applied; now running {Version}", _running.Current);
         }
