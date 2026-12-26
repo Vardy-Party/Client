@@ -208,6 +208,26 @@ public sealed class MatchCardViewModel : INotifyPropertyChanged
     public bool NoHomeBadge => _homeBadge == null;
     public bool NoAwayBadge => _awayBadge == null;
 
+    private WatchersLine _watchers = WatchersLine.None;
+
+    /// <summary>Who else is watching this match (Client#378).</summary>
+    public WatchersLine Watchers
+    {
+        get => _watchers;
+        set
+        {
+            if (_watchers == value) return;
+            _watchers = value;
+            Raise(nameof(WatcherNames));
+            Raise(nameof(WatcherExtra));
+            Raise(nameof(HasWatchers));
+        }
+    }
+
+    public string WatcherNames => _watchers.Names ?? string.Empty;
+    public string WatcherExtra => _watchers.Extra ?? string.Empty;
+    public bool HasWatchers => !_watchers.IsEmpty;
+
     private bool _isResolving;
 
     /// <summary>

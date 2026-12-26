@@ -64,6 +64,14 @@ public sealed class TvMenuFocusMemory
         count <= 0 ? -1 : Math.Clamp(lastIndex, 0, count - 1);
 
     /// <summary>
+    /// Left/right in a text box of the panel: the box keeps the key while its cursor can still move
+    /// that way (or has a selection to collapse). At either end the trap consumes it.
+    /// </summary>
+    public static bool TextCursorCanMove(bool left, int selectionStart, int selectionEnd, int length) =>
+        selectionStart >= 0 && selectionEnd >= 0
+        && (selectionStart != selectionEnd || (left ? selectionStart > 0 : selectionEnd < length));
+
+    /// <summary>
     /// Index move inside the trapped item list: up/down step clamped at both
     /// ends (the trap consumes the key either way, so focus can never escape
     /// the panel). An index outside the list (stale collection) stays put.

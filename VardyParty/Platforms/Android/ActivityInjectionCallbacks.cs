@@ -18,6 +18,8 @@ namespace VardyParty.Platforms.Android
 
         static void OnForegroundChanged(bool foreground)
         {
+            VardyParty.AppServiceProvider.TryGet<VardyParty.Presentation.PresenceSession>()?.SetForeground(foreground);
+
             var vpn = VardyParty.AppServiceProvider.TryGet<VardyParty.Ports.IVpnCoordinator>();
             if (vpn is null)
             {
