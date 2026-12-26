@@ -129,7 +129,7 @@
                                 <Setter Property="Stroke" Value="#FDE68A" />
                             </DataTrigger>
                         </Border.Triggers>
-                        <!-- glyph | label (shrinks, one line, tail truncation) | remote-exit
+                        <!-- glyph | label (one line with tail truncation; wraps on the narrow phone's own row) | remote-exit
                              icon (own column, never truncated) -->
                         <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
                             <Label Text="{Binding VpnIndicatorGlyph}"

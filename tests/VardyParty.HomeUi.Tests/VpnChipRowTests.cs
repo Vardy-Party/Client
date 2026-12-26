@@ -53,6 +53,22 @@ public sealed class VpnChipRowTests
         Assert.Equal(LineBreakMode.TailTruncation, layout.VpnChipLineBreakMode);
     }
 
+    [Theory]
+    [InlineData(360, 780, 0, 8, 0)]
+    [InlineData(1280, 720, 0, 0, 18)]
+    public void TheChipsSpacingAndSide_FollowItsRow(double width, double height, double left, double top, double right)
+    {
+        // Arrange
+        var narrow = top > 0;
+
+        // Act
+        var layout = At(width, height);
+
+        // Assert
+        Assert.Equal(new Thickness(left, top, right, 0), layout.VpnChipMargin);
+        Assert.Equal(narrow ? LayoutOptions.Start : LayoutOptions.End, layout.VpnChipHorizontalOptions);
+    }
+
     [Fact]
     public void RotatingThePhone_MovesTheChipBothWays_AndTellsTheView()
     {
@@ -92,5 +108,7 @@ public sealed class VpnChipRowTests
         Assert.Contains("Grid.Row=\"{Binding Layout.VpnChipRow}\"", chip, StringComparison.Ordinal);
         Assert.Contains("Grid.Column=\"{Binding Layout.VpnChipColumn}\"", chip, StringComparison.Ordinal);
         Assert.Contains("Grid.ColumnSpan=\"{Binding Layout.VpnChipColumnSpan}\"", chip, StringComparison.Ordinal);
+        Assert.Contains("HorizontalOptions=\"{Binding Layout.VpnChipHorizontalOptions}\"", chip, StringComparison.Ordinal);
+        Assert.Contains("Margin=\"{Binding Layout.VpnChipMargin}\"", chip, StringComparison.Ordinal);
     }
 }

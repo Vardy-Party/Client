@@ -43,7 +43,7 @@ public sealed class HomeViewWordingTests
     // ---------- Client#216: the VPN chip can never squeeze the title ----------
 
     [Fact]
-    public void HeaderGrid_GivesLogoAndTitleTheirNaturalWidth_AndTheRightSideTheRest()
+    public void HeaderGrid_GivesLogoAndTitleTheirNaturalWidth_AndTheChipTheRest()
     {
         // Arrange
         var expected = "ColumnDefinitions=\"Auto,Auto,*,Auto\" RowDefinitions=\"Auto,Auto\" Margin=\"0,0,0,18\"";
