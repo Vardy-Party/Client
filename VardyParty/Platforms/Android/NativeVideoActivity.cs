@@ -864,6 +864,7 @@ namespace VardyParty.Platforms.Android
             SubscribeToStreamSwitching();
             InitializeMatchToast(root, density);
             InitializeVpnReconnectToast(root, density);
+            InitializePresenceNotice(root, density);
 
             if (!string.IsNullOrEmpty(_m3u8Url))
             {
@@ -1339,6 +1340,7 @@ namespace VardyParty.Platforms.Android
                 _healthReportTimer = null;
                 RemoveCallback(_overlayHandler, _overlayHideRunnable);
                 VpnReconnectToastOnDestroy();
+                PresenceNoticeOnDestroy();
                 MatchToastOnDestroy();
                 DisposeSubscriptions();
                 _switchBack?.Stop();

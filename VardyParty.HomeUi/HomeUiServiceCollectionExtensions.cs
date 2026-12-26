@@ -29,6 +29,8 @@ public static class HomeUiServiceCollectionExtensions
         services.TryAddSingleton<UiSoundService>();
         services.TryAddSingleton<VpnReconnectToastPolicy>();
         services.TryAddSingleton<MatchEventNotificationPolicy>();
+        services.TryAddSingleton<PresenceNoticeFeed>();
+        services.TryAddSingleton<PresenceSession>();
         services.TryAddSingleton<DnsOverHttpsPreference>();
         services.TryAddSingleton<IRemoteComputeController, NullRemoteComputeController>();
         services.TryAddSingleton<MatchEventBus>();

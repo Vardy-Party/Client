@@ -14,7 +14,7 @@ namespace VardyParty.HomeUi;
 /// Platform heads feed it games and viewport changes; it raises
 /// <see cref="GamePicked"/> when the user picks a match.
 /// </summary>
-public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
+public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
 {
     private readonly ILeagueFilterService _leagueFilter;
     private readonly MenuViewModel _menu;
@@ -128,11 +128,16 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         TimeProvider? time = null,
         IVpnProfileScanner? vpnProfileScanner = null,
         IVpnProfileLibrary? vpnProfileLibrary = null,
-        IVpnProfileNamePrompt? vpnProfileNamePrompt = null)
+        IVpnProfileNamePrompt? vpnProfileNamePrompt = null,
+        PresenceSession? presence = null,
+        INicknameService? nicknames = null,
+        IPresenceRuntime? presenceRuntime = null)
     {
         _vpnProfileScanner = vpnProfileScanner;
         _vpnProfileLibrary = vpnProfileLibrary;
         _vpnProfileNamePrompt = vpnProfileNamePrompt;
+        _presence = presence;
+        _nicknames = nicknames;
         _exitRetry = new VpnExitRetry(time ?? TimeProvider.System);
         _vpnProfileInput = vpnProfileInput;
         _vpnProfileValidator = vpnProfileValidator;
@@ -177,6 +182,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _localServiceUpdates.ApplyFailed += OnLocalServiceUpdateApplyFailed;
         _localServiceUpdates.StageChanged += OnLocalServiceUpdateStageChanged;
         _localServiceUpdates.Start();
+        StartPresence(presenceRuntime);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -242,6 +248,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                     || _hasPendingServiceError
                     || _pendingClearResolving
                     || _pendingResetScores
+                    || _pendingRoster
                     || _pendingUiAssign.Count > 0
                     || _pendingUpdateUi.Count > 0;
             }
@@ -401,6 +408,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         IsMenuOpen = opening;
         if (opening)
         {
+            RefreshNickname();
             RefreshLeagueToggles();
             RaiseLocalServiceTrust();
         }
@@ -1381,6 +1389,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             if (_canSignOut == value) return;
             _canSignOut = value;
             Raise(nameof(CanSignOut));
+            OnSignedInChanged(value);
         }
     }
 
@@ -1651,6 +1660,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        StopPresence();
         if (Interlocked.Exchange(ref _rediscoveryCts, null) is { } rediscovery)
         {
             try { rediscovery.Cancel(); } finally { rediscovery.Dispose(); }
@@ -1704,6 +1714,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         PendingApply? apply;
         var clearResolving = false;
         var resetScores = false;
+        var roster = false;
         lock (_pendingLock)
         {
             hasLan = _hasPendingLanWarning;
@@ -1717,6 +1728,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
             apply = _pendingApply;
             _pendingApply = null;
             clearResolving = _pendingClearResolving;
+            roster = _pendingRoster;
+            _pendingRoster = false;
             _pendingClearResolving = false;
             resetScores = _pendingResetScores;
             _pendingResetScores = false;
@@ -1770,6 +1783,11 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 }
 
                 ErrorMessage = banner;
+            }
+
+            if (roster)
+            {
+                ApplyWatchers();
             }
 
             DrainPendingImageAssigns();
@@ -1908,6 +1926,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         Subtitle = hasApiData ? FormatSubtitle(gameCount, liveCount) : LoadingSubtitle;
 
         ApplyRowsDiff(rowModels);
+        ApplyWatchers();
 
         if (!hadGames && Rows.Count > 0 && Rows[0].Cards.Count > 0)
         {
@@ -2098,6 +2117,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         new(game, Layout, OnCardPicked, OnCardFocused)
         {
             IsResolving = HomePlaybackIntent.SameGame(_resolvingGame, game),
+            Watchers = WatchersOf(game),
         };
 
     private void UpdateRowInPlace(LeagueRowViewModel row, LeagueRowModel model)

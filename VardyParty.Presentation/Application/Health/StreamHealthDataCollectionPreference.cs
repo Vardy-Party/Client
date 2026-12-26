@@ -23,6 +23,9 @@ public sealed class StreamHealthDataCollectionPreference
         _logger = logger;
     }
 
+    /// <summary>Raised after the opt-in is changed.</summary>
+    public event Action? Changed;
+
     public bool Enabled
     {
         get
@@ -45,5 +48,7 @@ public sealed class StreamHealthDataCollectionPreference
         _logger?.LogInformation(
             "[StreamHealthDataCollection] Opt-in {State}",
             enabled ? "enabled" : "disabled");
+
+        Changed?.Invoke();
     }
 }

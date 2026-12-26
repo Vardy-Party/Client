@@ -44,7 +44,10 @@ public static class PlaybackCommandExecutor
                 host.MarkEstablished();
 
             if (cmd.ReportWorking)
+            {
                 host.ReportWorking();
+                PlaybackRecoverySignals.RaisePictureConfirmed();
+            }
 
             if (cmd.RaiseBuffering)
                 host.RaiseBuffering(cmd.IsBuffering);
