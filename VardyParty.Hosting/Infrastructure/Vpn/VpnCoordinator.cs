@@ -846,6 +846,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         // more run from finally (it must not be cleared here).
         Interlocked.Increment(ref _diagnosticsRequestId);
         Volatile.Write(ref _diagnosticHold, null); // a new run replaces the held line
+        _state.LastError = null; // the viewer asked: the hop checks may now replace the reason
         SetStatus("Running VPN diagnostics…");
         ScheduleSelfTestDiagnostics();
         return Task.CompletedTask;
@@ -1132,7 +1133,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 VpnLogText.Clean(ex.Message),
                 (int)AutoStartRetry.TotalSeconds);
             SetEnabledState(false, ex.Message);
+            if (ex.Message == WireProxyHost.CouldNotBeStarted)
+            {
+                _state.LastError = ex.Message;
+            }
+
             ScheduleSelfTestDiagnostics();
+
             return;
         }
 
@@ -2381,6 +2388,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     internal void ScheduleSelfTestDiagnostics(bool quiet = false)
     {
         if (_supply.CanPromptForProfile && string.IsNullOrWhiteSpace(_state.Conf))
+        {
+            return;
+        }
+
+        // Client#381: with a program that will not start there is no tunnel to check, and the
+        // result would only cover the reason.
+        if (_state.LastError == WireProxyHost.CouldNotBeStarted)
         {
             return;
         }
