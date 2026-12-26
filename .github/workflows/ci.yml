@@ -165,6 +165,7 @@ jobs:
           while IFS= read -r -d '' proj; do
             echo "::group::Build ${proj}"
             dotnet build "$proj" -c Release \
+              -warnaserror \
               /p:TreatWarningsAsErrors=true \
               /p:EnforceCodeStyleInBuild=true \
               /p:AndroidKeyStore=false \
@@ -186,6 +187,8 @@ jobs:
             dotnet restore "$proj"
           done < <(find tests -name "*Tests.csproj" -type f -print0)
       - name: Check code formatting
+        env:
+          BundleWireProxy: "false"
         run: dotnet format --verify-no-changes --verbosity diagnostic --no-restore --exclude VardyParty.HomeUi/ VardyParty.Linux/
 
   build-windows:
