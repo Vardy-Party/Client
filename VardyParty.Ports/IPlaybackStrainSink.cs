@@ -6,5 +6,6 @@ namespace VardyParty.Ports;
 /// </summary>
 public interface IPlaybackStrainSink
 {
-    void NotePlaybackStrain();
+    /// <param name="backupReady">There is another stream in the pool that could be switched to now.</param>
+    void NotePlaybackStrain(bool backupReady);
 }

@@ -26,7 +26,7 @@ public class StreamSwitchingService(
     IPlaybackStrainSink? strain = null)
     : IStreamSwitchingService, IDisposable
 {
-    public void NotePlaybackStrain() => strain?.NotePlaybackStrain();
+    public void NotePlaybackStrain() => strain?.NotePlaybackStrain(HasUntriedOther());
 
     /// <inheritdoc />
     public bool? CurrentWantsVpn => connection?.WantsVpn;

@@ -31,8 +31,7 @@ public class PlaybackFirstTestingBusinessRulesTests
     {
         // Arrange
         var throttle = new ResolverRaceThrottle(_time);
-        throttle.SetBackupWanted(true);
-        throttle.NotePlaybackStrain();
+        throttle.NotePlaybackStrain(backupReady: false);
         var first = await throttle.EnterAsync(CancellationToken.None);
         var second = throttle.EnterAsync(CancellationToken.None);
         var heldBack = !second.IsCompleted;
@@ -51,21 +50,21 @@ public class PlaybackFirstTestingBusinessRulesTests
     {
         // Arrange
         var throttle = new ResolverRaceThrottle(_time);
-        throttle.NotePlaybackStrain();
+        throttle.NotePlaybackStrain(backupReady: true);
         (await throttle.EnterAsync(CancellationToken.None)).Dispose();
 
         // Act
         var next = throttle.EnterAsync(CancellationToken.None);
         for (var second = 0; second < 10; second++)
         {
-            throttle.NotePlaybackStrain();
+            throttle.NotePlaybackStrain(backupReady: true);
             await _time.Advance(TimeSpan.FromSeconds(1));
         }
 
         var heldBack = !next.IsCompleted;
         for (var second = 0; second < 6; second++)
         {
-            throttle.NotePlaybackStrain();
+            throttle.NotePlaybackStrain(backupReady: true);
             await _time.Advance(TimeSpan.FromSeconds(1));
         }
 
@@ -80,13 +79,54 @@ public class PlaybackFirstTestingBusinessRulesTests
     {
         // Arrange
         var throttle = new ResolverRaceThrottle(_time);
-        throttle.NotePlaybackStrain();
+        throttle.NotePlaybackStrain(backupReady: true);
 
         // Act: the player closed.
         await _time.Advance(ResolverRaceThrottle.StrainHold + TimeSpan.FromSeconds(1));
 
         // Assert
         Assert.False(throttle.PlaybackStrained);
+    }
+
+    [Fact]
+    public async Task WaitingTestsAreServedInTheOrderTheyAsked()
+    {
+        // Arrange
+        var throttle = new ResolverRaceThrottle(_time);
+        var first = await throttle.EnterAsync(CancellationToken.None);
+        var second = await throttle.EnterAsync(CancellationToken.None);
+        var third = throttle.EnterAsync(CancellationToken.None);
+        first.Dispose();
+
+        // Act: a newcomer asks as the slot comes free.
+        var newcomer = throttle.EnterAsync(CancellationToken.None);
+        await _time.AdvanceUntil(third);
+
+        // Assert
+        Assert.True(third.IsCompletedSuccessfully);
+        Assert.False(newcomer.IsCompleted);
+        second.Dispose();
+        await _time.AdvanceUntil(newcomer);
+    }
+
+    [Fact]
+    public async Task ACallerThatGivesUpItsPlaceDoesNotHoldTheLine()
+    {
+        // Arrange
+        var throttle = new ResolverRaceThrottle(_time);
+        using var race = throttle.BeginRace();
+        using var turn = throttle.QueueTurn();
+        var heldByRace = turn.TryEnter();
+
+        // Act
+        turn.Dispose();
+        race.Dispose();
+        var next = throttle.EnterAsync(CancellationToken.None);
+        await _time.AdvanceUntil(next);
+
+        // Assert
+        Assert.Null(heldByRace);
+        Assert.True(next.IsCompletedSuccessfully);
     }
 
     /// <summary>A clock whose timers fire when the test moves it on.</summary>

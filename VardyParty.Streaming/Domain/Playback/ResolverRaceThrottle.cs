@@ -21,6 +21,9 @@ public sealed class ResolverRaceThrottle(
 
     private static readonly TimeSpan StrainedPoll = TimeSpan.FromMilliseconds(250);
     private readonly TimeProvider _time = time ?? TimeProvider.System;
+    private readonly List<Turn> _queue = [];
+    private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool _backupReady;
     private DateTimeOffset _strainedUntil;
     private DateTimeOffset _lastStart = DateTimeOffset.MinValue;
 
@@ -34,7 +37,7 @@ public sealed class ResolverRaceThrottle(
         }
     }
 
-    public void NotePlaybackStrain()
+    public void NotePlaybackStrain(bool backupReady)
     {
         bool began;
         lock (_gate)
@@ -42,10 +45,11 @@ public sealed class ResolverRaceThrottle(
             var now = _time.GetUtcNow();
             began = now >= _strainedUntil;
             _strainedUntil = now + StrainHold;
+            _backupReady = backupReady;
         }
 
         if (began && logger is not null)
-            Timing.Log(logger, "playback-strained", ("inFlight", SlotsInUse), ("backupWanted", BackupWanted));
+            Timing.Log(logger, "playback-strained", ("inFlight", SlotsInUse), ("backupReady", backupReady));
     }
 
     /// <summary>
@@ -217,60 +221,111 @@ public sealed class ResolverRaceThrottle(
         return ended.WaitAsync(cancellationToken);
     }
 
-    /// <summary>Takes one LocalService play slot. Non-race callers wait out a running race.</summary>
+    /// <summary>
+    /// Takes one LocalService play slot. Non-race callers wait out a running race and are served
+    /// in the order they asked.
+    /// </summary>
     public async Task<IDisposable> EnterAsync(CancellationToken cancellationToken)
     {
         if (RaceLegDepth.Value > 0)
         {
             await _slots.WaitAsync(cancellationToken).ConfigureAwait(false);
-            return new Release(() => _slots.Release());
+            return new Release(ReleaseLeg);
         }
 
+        using var turn = QueueTurn();
         while (true)
         {
-            Task ended;
-            lock (_gate)
-                ended = _raceEnded.Task;
-            if (!ended.IsCompleted)
-            {
-                await ended.WaitAsync(cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            // Playback first: one test at a time, spaced out once a backup is ready.
-            if (MustHoldBack())
-            {
-                await Task.Delay(StrainedPoll, _time, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            await _slots.WaitAsync(cancellationToken).ConfigureAwait(false);
-            var tooMany = MustHoldBack();
-            lock (_gate)
-            {
-                if (tooMany || !_raceEnded.Task.IsCompleted)
-                {
-                    _slots.Release();
-                    continue;
-                }
-
-                _lastStart = _time.GetUtcNow();
-                _othersHeld++;
-                if (_othersHeld == 1)
-                    _othersDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            }
-
-            return new Release(ReleaseOther);
+            if (turn.TryEnter() is { } slot)
+                return slot;
+            await turn.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private bool MustHoldBack()
+    /// <summary>
+    /// A place in the line for a slot, for a caller that must not hold anything else while it
+    /// waits (the <c>/mp</c> seed and its POST gate).
+    /// </summary>
+    public Turn QueueTurn() => new(this);
+
+    public sealed class Turn : IDisposable
     {
-        if (!PlaybackStrained)
-            return false;
-        lock (_gate)
-            return _othersHeld > 0
-                || (!_backupWanted && _time.GetUtcNow() - _lastStart < StrainedSpacingWithBackup);
+        private readonly ResolverRaceThrottle _owner;
+        private readonly bool _raceLeg = RaceLegDepth.Value > 0;
+        private Task _changed = Task.CompletedTask;
+
+        internal Turn(ResolverRaceThrottle owner) => _owner = owner;
+
+        /// <summary>Takes the slot if it is this caller's turn; null otherwise.</summary>
+        public IDisposable? TryEnter()
+        {
+            lock (_owner._gate)
+            {
+                _changed = _owner._changed.Task;
+                if (_raceLeg)
+                    return _owner._slots.Wait(0) ? new Release(_owner.ReleaseLeg) : null;
+
+                if (!_owner._queue.Contains(this))
+                    _owner._queue.Add(this);
+                if (!_owner._raceEnded.Task.IsCompleted
+                    || !ReferenceEquals(_owner._queue[0], this)
+                    || _owner.MustHoldBack()
+                    || !_owner._slots.Wait(0))
+                {
+                    return null;
+                }
+
+                _owner._queue.RemoveAt(0);
+                _owner._lastStart = _owner._time.GetUtcNow();
+                _owner._othersHeld++;
+                if (_owner._othersHeld == 1)
+                    _owner._othersDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            _owner.Signal();
+            return new Release(_owner.ReleaseOther);
+        }
+
+        /// <summary>Completes when it is worth trying again.</summary>
+        public async Task WaitAsync(CancellationToken cancellationToken)
+        {
+            // Strain and its spacing end by the clock, not by an event.
+            if (!_owner.PlaybackStrained)
+            {
+                await _changed.WaitAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            using var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            await Task.WhenAny(_changed, Task.Delay(StrainedPoll, _owner._time, timer.Token)).ConfigureAwait(false);
+            await timer.CancelAsync().ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        /// <summary>Gives up the place, so those behind are not held while this caller waits for something else.</summary>
+        public void Dispose()
+        {
+            bool removed;
+            lock (_owner._gate)
+                removed = _owner._queue.Remove(this);
+            if (removed)
+                _owner.Signal();
+        }
+    }
+
+    // Called with _gate held.
+    private bool MustHoldBack() =>
+        _time.GetUtcNow() < _strainedUntil
+        && (_othersHeld > 0 || (_backupReady && _time.GetUtcNow() - _lastStart < StrainedSpacingWithBackup));
+
+    private void Signal() =>
+        Interlocked.Exchange(ref _changed, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))
+            .TrySetResult();
+
+    private void ReleaseLeg()
+    {
+        _slots.Release();
+        Signal();
     }
 
     private void EndRace()
@@ -284,6 +339,8 @@ public sealed class ResolverRaceThrottle(
         }
 
         ended?.TrySetResult();
+        if (ended is not null)
+            Signal();
     }
 
     private void ReleaseOther()
@@ -298,6 +355,7 @@ public sealed class ResolverRaceThrottle(
 
         _slots.Release();
         drained?.TrySetResult();
+        Signal();
     }
 
     private static TaskCompletionSource Completed()

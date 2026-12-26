@@ -1096,14 +1096,36 @@ public class LocalLanPlayService(
             // Rule 2: a new harvest counts as a LocalService session until the page's
             // chips are listed (ReleaseSlotWhenListedAsync), so LocalService never runs
             // more than 2 sessions while the page loads.
+            // Never wait for a slot while holding the POST gate: a playback switch may need the
+            // gate while testing is held back, and neither would move.
+            using var turn = raceThrottle.QueueTurn();
+            var gateHeld = true;
             try
             {
-                slot = await raceThrottle.EnterAsync(cancellationToken).ConfigureAwait(false);
-                Timing.Log(logger, "slot-grant", ("lane", "mp-seed"), ("page", ProbeTimingLog.Host(streamUrl)));
+                while ((slot = turn.TryEnter()) is null)
+                {
+                    _mpPostGate.Release();
+                    gateHeld = false;
+                    await turn.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    if (!_mpPostGate.Wait(0))
+                    {
+                        turn.Dispose();
+                        await _mpPostGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    gateHeld = true;
+                    reused = TryReuseV2Harvest(streamUrl);
+                    if (reused is not null || IsV2DisabledRemembered(baseUrl))
+                        break;
+                }
+
+                if (slot is not null)
+                    Timing.Log(logger, "slot-grant", ("lane", "mp-seed"), ("page", ProbeTimingLog.Host(streamUrl)));
             }
             catch
             {
-                _mpPostGate.Release();
+                if (gateHeld)
+                    _mpPostGate.Release();
                 throw;
             }
         }

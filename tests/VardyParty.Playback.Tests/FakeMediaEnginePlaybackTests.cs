@@ -346,7 +346,7 @@ public class FakeMediaEnginePlaybackTests
         engine.RaiseStallCheck(session.Snapshot.AttachGeneration);
 
         // Assert
-        strain.Verify(s => s.NotePlaybackStrain(), Moq.Times.Once);
+        strain.Verify(s => s.NotePlaybackStrain(true), Moq.Times.Once);
     }
 
     private (PlaybackSessionController session, StreamSwitchingService pool, FakeMediaEngine engine, EngineHost host)
