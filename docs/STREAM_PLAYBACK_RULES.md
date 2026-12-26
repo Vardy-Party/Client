@@ -730,6 +730,8 @@ On the Android TV on 31 Oct 2026 a premium261 feed played sound with no picture 
 2. **No picture = stream failure.** `NoVideoTimeout` (default 8 s, configurable) after Ready with no video fails the stream with `"No video (audio only)"`: reported failed (never working), its feed is marked failed, no same-stream retry. It reverts to an eligible last good on another feed, otherwise advances to an untried stream, otherwise stops.
 3. **Apple keeps confirmation off.** Ready still reports working and sets last good on iOS/Mac Catalyst; those hosts do not raise `VideoProbe` yet. Vardy Party does not ship there.
 
+On Android the player log also records `First frame sent to the surface` once per attach, and one `Picture snapshot` line about 8s after the first picture signal (Client#383). Neither shows that the viewer saw a picture, and neither changes playback.
+
 ### No loops (31 Oct 2026, v224)
 
 1. **Revert eligibility.** Last good is only ever a stream that showed video (rule 1 above) and whose feed has not failed this cycle. A stream that fails clears last good when it is the last good stream or the same feed.

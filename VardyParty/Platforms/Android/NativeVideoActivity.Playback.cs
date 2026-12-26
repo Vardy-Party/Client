@@ -15,6 +15,7 @@ namespace VardyParty.Platforms.Android
         // "working" once it shows a picture (docs/STREAM_PLAYBACK_RULES.md "Audio-only streams").
         private readonly PlaybackSessionController _session = CreateSession();
         private long _videoSeenGeneration = -1;
+        private readonly DrawnPictureWatch _drawnPicture = new();
         private PlaylistReloadSession? _playlistReloadSession;
         private SwitchBackRunner? _switchBack;
 
@@ -80,7 +81,7 @@ namespace VardyParty.Platforms.Android
         }
 
         /// <summary>ExoPlayer showed a picture for the current attach (first frame or a real video size).</summary>
-        private void NoteVideoSeen(string signal)
+        private void NoteVideoSeen(string signal, bool frameSent = false)
         {
             // A frame of the stream being replaced (player not yet handed the session's URL)
             // must not confirm the new attach.
@@ -92,9 +93,31 @@ namespace VardyParty.Platforms.Android
                 _logger?.LogInformation("[NativeVideoActivity] Video confirmed ({Signal})", signal);
                 EndStreamSwitchOverlayScrub();
             }
+            if (_drawnPicture.Note(gen, frameSent, DateTimeOffset.UtcNow))
+                _logger?.LogInformation("[NativeVideoActivity] First frame sent to the surface");
             if (_videoHeight is > 0)
                 EnsureSwitchBackRunner().NoteBackupHeight(_videoHeight);
             ProbeVideo();
+        }
+
+        /// <summary>Client#383: what the player and its view look like once the picture should be on screen.</summary>
+        private void LogPictureSnapshot()
+        {
+            try
+            {
+                if (_player == null
+                    || !_drawnPicture.IsSnapshotDue(CurrentAttachGeneration, DateTimeOffset.UtcNow, PlaybackPolicy.NoVideoTimeout))
+                    return;
+                var counters = _player.VideoDecoderCounters;
+                var surface = (_playerView?.VideoSurfaceView as global::Android.Views.SurfaceView)?.Holder?.Surface;
+                _logger?.Log(
+                    _drawnPicture.FrameSent ? LogLevel.Information : LogLevel.Warning,
+                    "[NativeVideoActivity] Picture snapshot: frameSent={Sent}, state={State}, rendered={Rendered}, dropped={Dropped}, view={Width}x{Height}, shown={Shown}, surfaceValid={SurfaceValid}",
+                    _drawnPicture.FrameSent, _player.PlaybackState,
+                    counters?.RenderedOutputBufferCount, counters?.DroppedBufferCount,
+                    _playerView?.Width, _playerView?.Height, _playerView?.IsShown, surface?.IsValid);
+            }
+            catch (Exception ex) { LogIgnored("LogPictureSnapshot", ex); }
         }
 
         /// <summary>
@@ -612,6 +635,7 @@ namespace VardyParty.Platforms.Android
                         {
                             _isPreparing = true;
                             Interlocked.Exchange(ref _videoSeenGeneration, -1);
+                            _drawnPicture.Reset();
                             _playerFaulted = false;
                             _statusTracker.Reset();
                             _transferMeter.Reset();
