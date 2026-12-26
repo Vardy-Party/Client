@@ -220,8 +220,16 @@ public sealed class VpnCoordinatorScenarioTests
             return Task.CompletedTask;
         }
 
-        public Task<string?> FetchProfileAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(ServedProfile);
+        public int ProfileReads { get; private set; }
+
+        public Task<string?> FetchProfileAsync(CancellationToken cancellationToken)
+        {
+            ProfileReads++;
+            return Task.FromResult(ServedProfile);
+        }
+
+        /// <summary>Set for a test that reads the diagnostics line; otherwise the self-test never answers.</summary>
+        public VpnSelfTestReport? SelfTestAnswer { get; set; }
 
         /// <summary>
         /// The self-test never answers and ignores its token. The coordinator starts one in the
@@ -231,7 +239,9 @@ public sealed class VpnCoordinatorScenarioTests
         /// Diagnostics wording is covered in <c>VpnCoordinatorTests</c>, not here.
         /// </summary>
         public Task<VpnSelfTestReport> RunSelfTestAsync(CancellationToken cancellationToken) =>
-            new TaskCompletionSource<VpnSelfTestReport>(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+            SelfTestAnswer is { } answer
+                ? Task.FromResult(answer)
+                : new TaskCompletionSource<VpnSelfTestReport>(TaskCreationOptions.RunContinuationsAsynchronously).Task;
 
         public Task<string?> AccessTokenAsync(CancellationToken cancellationToken) =>
             Task.FromResult(AccessToken);
