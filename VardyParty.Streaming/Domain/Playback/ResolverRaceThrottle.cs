@@ -7,9 +7,46 @@ namespace VardyParty.Streaming;
 /// prewarm <c>/play</c> calls use the slots, and candidate testing waits instead of
 /// stacking more Chromium on top.
 /// </summary>
-public sealed class ResolverRaceThrottle
+public sealed class ResolverRaceThrottle(
+    TimeProvider? time = null,
+    Microsoft.Extensions.Logging.ILogger<ResolverRaceThrottle>? logger = null) : VardyParty.Ports.IPlaybackStrainSink
 {
     public const int MaxConcurrent = 2;
+
+    /// <summary>A strain report is good for this long; reports arrive about once a second.</summary>
+    public static readonly TimeSpan StrainHold = TimeSpan.FromSeconds(5);
+
+    /// <summary>With a backup ready, the gap between test starts while playback is strained.</summary>
+    public static readonly TimeSpan StrainedSpacingWithBackup = TimeSpan.FromSeconds(15);
+
+    private static readonly TimeSpan StrainedPoll = TimeSpan.FromMilliseconds(250);
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
+    private DateTimeOffset _strainedUntil;
+    private DateTimeOffset _lastStart = DateTimeOffset.MinValue;
+
+    /// <summary>The stream on screen is loading or stalling (rule 16).</summary>
+    public bool PlaybackStrained
+    {
+        get
+        {
+            lock (_gate)
+                return _time.GetUtcNow() < _strainedUntil;
+        }
+    }
+
+    public void NotePlaybackStrain()
+    {
+        bool began;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            began = now >= _strainedUntil;
+            _strainedUntil = now + StrainHold;
+        }
+
+        if (began && logger is not null)
+            Timing.Log(logger, "playback-strained", ("inFlight", SlotsInUse), ("backupWanted", BackupWanted));
+    }
 
     /// <summary>
     /// How long after first playback starts the window may pause find-phase while a
@@ -200,15 +237,24 @@ public sealed class ResolverRaceThrottle
                 continue;
             }
 
+            // Playback first: one test at a time, spaced out once a backup is ready.
+            if (MustHoldBack())
+            {
+                await Task.Delay(StrainedPoll, _time, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             await _slots.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var tooMany = MustHoldBack();
             lock (_gate)
             {
-                if (!_raceEnded.Task.IsCompleted)
+                if (tooMany || !_raceEnded.Task.IsCompleted)
                 {
                     _slots.Release();
                     continue;
                 }
 
+                _lastStart = _time.GetUtcNow();
                 _othersHeld++;
                 if (_othersHeld == 1)
                     _othersDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -216,6 +262,15 @@ public sealed class ResolverRaceThrottle
 
             return new Release(ReleaseOther);
         }
+    }
+
+    private bool MustHoldBack()
+    {
+        if (!PlaybackStrained)
+            return false;
+        lock (_gate)
+            return _othersHeld > 0
+                || (!_backupWanted && _time.GetUtcNow() - _lastStart < StrainedSpacingWithBackup);
     }
 
     private void EndRace()

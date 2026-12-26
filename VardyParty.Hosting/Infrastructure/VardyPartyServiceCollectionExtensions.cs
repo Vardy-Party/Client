@@ -42,6 +42,7 @@ public static class VardyPartyServiceCollectionExtensions
             sp.GetService<LocalServiceConnection>()));
         services.AddSingleton<WarmPlaybackUrlCache>();
         services.AddSingleton<ResolverRaceThrottle>();
+        services.AddSingleton<IPlaybackStrainSink>(sp => sp.GetRequiredService<ResolverRaceThrottle>());
         services.AddSingleton<IUpcomingStreamPrewarmer>(sp =>
         {
             var prewarmer = ActivatorUtilities.CreateInstance<UpcomingStreamPrewarmer>(sp);

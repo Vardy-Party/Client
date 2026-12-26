@@ -22,9 +22,12 @@ namespace VardyParty.Playback;
 /// </summary>
 public class StreamSwitchingService(
     ILogger<StreamSwitchingService>? logger = null,
-    LocalServiceConnection? connection = null)
+    LocalServiceConnection? connection = null,
+    IPlaybackStrainSink? strain = null)
     : IStreamSwitchingService, IDisposable
 {
+    public void NotePlaybackStrain() => strain?.NotePlaybackStrain();
+
     /// <inheritdoc />
     public bool? CurrentWantsVpn => connection?.WantsVpn;
 
