@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VardyParty.Kernel;
+using VardyParty.Ports;
 using VardyParty.Presentation;
 using VardyParty.Streaming;
 
@@ -25,6 +26,7 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
     private readonly IOptions<APISettings> _api;
     private readonly ILogger<LocalServiceUpdateService> _logger;
     private readonly DesktopUpdatePlatform? _platform;
+    private readonly ILocalServiceTrust? _trust;
     private Timer? _timer;
     private int _started;
     private int _checking;
@@ -34,8 +36,10 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         ILocalLanPlayService localService,
         ILocalServicePackageApplier applier,
         IOptions<APISettings> api,
-        ILogger<LocalServiceUpdateService> logger)
+        ILogger<LocalServiceUpdateService> logger,
+        ILocalServiceTrust? trust = null)
     {
+        _trust = trust;
         _http = http;
         _localService = localService;
         _applier = applier;
@@ -100,7 +104,7 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         }
 
         await _applier.ApplyAsync(dest, offer, cancellationToken).ConfigureAwait(false);
-        if (!await WaitForVersionAsync(offer.Version, cancellationToken).ConfigureAwait(false))
+        if (!await WaitForVersionAsync(offer.Version, cancellationToken, offer.FirstInstall).ConfigureAwait(false))
         {
             // ApplyFailed already published the user-facing text; do not throw
             // so HomeViewModel does not race a generic SetError over it.
@@ -136,21 +140,34 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
 
     internal async Task CheckAsync(CancellationToken cancellationToken = default)
     {
-        if (_platform is null || !_applier.CanApply(_platform.Value))
+        if (_platform is null)
+        {
+            ClearOffer();
+            return;
+        }
+
+        var update = _applier.CanApply(_platform.Value);
+        if (!update && !_applier.CanInstall(_platform.Value))
         {
             ClearOffer();
             return;
         }
 
         var baseUrl = await _localService.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
-        if (!LocalServiceUpdatePolicy.IsSameMachineHost(baseUrl))
+        // An update needs the service on this machine. A first install is only for a device that finds none
+        // anywhere: a refused certificate means one is there.
+        var offered = update
+            ? LocalServiceUpdatePolicy.IsSameMachineHost(baseUrl)
+            : string.IsNullOrWhiteSpace(baseUrl) && _trust?.LastRefusal is null;
+        if (!offered)
         {
             ClearOffer();
             return;
         }
 
-        var installed = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken)
-            .ConfigureAwait(false);
+        var installed = update
+            ? await _localService.GetDiscoveredServiceVersionAsync(cancellationToken).ConfigureAwait(false)
+            : null;
 
         var client = _http.CreateClient(HttpClientName);
         var catalog = await client.GetFromJsonAsync<HelpersCatalogResponse>(
@@ -163,6 +180,11 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         }
 
         var offer = LocalServiceUpdatePolicy.SelectOffer(catalog, installed, _platform.Value);
+        if (offer is not null && !update)
+        {
+            offer = offer with { FirstInstall = true };
+        }
+
         if (Equals(Offer, offer))
         {
             return;
@@ -173,9 +195,10 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
         if (offer is not null)
         {
             _logger.LogInformation(
-                "LocalService update available: {Version} (installed {Installed})",
+                "LocalService {Kind} available: {Version} (installed {Installed})",
+                offer.FirstInstall ? "install" : "update",
                 offer.Version,
-                installed ?? "(unknown)");
+                installed ?? (offer.FirstInstall ? "(none)" : "(unknown)"));
         }
     }
 
@@ -196,13 +219,22 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
     /// look like a failed apply within the 90s probe window.
     /// </summary>
     /// <returns><see langword="true"/> when the expected version was observed.</returns>
-    internal async Task<bool> WaitForVersionAsync(string expected, CancellationToken cancellationToken)
+    internal async Task<bool> WaitForVersionAsync(
+        string expected,
+        CancellationToken cancellationToken,
+        bool firstInstall = false)
     {
         var deadline = DateTime.UtcNow + HealthProbeTimeout;
         while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
             _localService.InvalidateHealthCache();
+            if (firstInstall)
+            {
+                // Nothing was known before, so look for the new service before asking its version.
+                await _localService.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             var version = await _localService.GetDiscoveredServiceVersionAsync(cancellationToken)
                 .ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(version)
@@ -215,7 +247,9 @@ public sealed class LocalServiceUpdateService : ILocalServiceUpdateService, IDis
             await Task.Delay(HealthProbeInterval, cancellationToken).ConfigureAwait(false);
         }
 
-        var message = $"LocalService did not report version {expected} after the update.";
+        var message = firstInstall
+            ? $"Local Service {expected} was installed but has not answered yet."
+            : $"LocalService did not report version {expected} after the update.";
         _logger.LogWarning("{Message}", message);
         ApplyFailed?.Invoke(message);
         return false;

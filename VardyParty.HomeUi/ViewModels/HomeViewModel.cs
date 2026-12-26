@@ -920,6 +920,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 }
 
                 _localServiceFound = found;
+                RaiseLocalServiceUpdateUi();
                 Raise(nameof(CanShareLocalService));
                 Raise(nameof(ShowShareNeedLocalService));
             });
@@ -1213,18 +1214,23 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     public string UpdateButtonLabel =>
         _updateBusy ? "Updating…" : "Update";
 
-    public bool HasLocalServiceUpdateAvailable => _localServiceOffer is not null;
+    // A first install is pointless once a local-service turns up after the check that offered it.
+    public bool HasLocalServiceUpdateAvailable =>
+        _localServiceOffer is { } offer && !(offer.FirstInstall && _localServiceFound && !_localServiceUpdateBusy);
 
     public bool ShowLocalServiceUpdateButton => HasLocalServiceUpdateAvailable;
 
     public bool LocalServiceUpdateIdle => !_localServiceUpdateBusy;
 
     public string LocalServiceUpdateButtonLabel =>
-        _localServiceUpdateBusy
-            ? "Updating Local Service…"
-            : _localServiceOffer is null
-                ? "Update Local Service"
-                : $"Update Local Service {_localServiceOffer.Version}";
+        (_localServiceOffer, _localServiceUpdateBusy) switch
+        {
+            ({ FirstInstall: true }, true) => "Installing Local Service…",
+            ({ FirstInstall: true } offer, false) => $"Install Local Service {offer.Version}",
+            (_, true) => "Updating Local Service…",
+            (null, false) => "Update Local Service",
+            ({ } offer, false) => $"Update Local Service {offer.Version}",
+        };
 
     public void RequestUpdate()
     {
@@ -1290,9 +1296,10 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         {
             // Download/apply failures only — WaitForVersion uses ApplyFailed without throwing.
             _logger.LogError(ex, "LocalService update install failed");
+            var message = offer.FirstInstall ? "Could not install Local Service." : "Could not update Local Service.";
             lock (_pendingLock)
             {
-                _pendingUpdateUi.Enqueue(() => SetError("Could not update Local Service."));
+                _pendingUpdateUi.Enqueue(() => SetError(message));
             }
 
             NotifyWorkQueued();

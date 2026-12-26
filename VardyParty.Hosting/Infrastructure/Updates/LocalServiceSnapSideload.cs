@@ -41,6 +41,13 @@ public static class LocalServiceSnapSideload
         }
     }
 
+    /// <summary>
+    /// A first install needs snapd and the password prompt, and no helper snap yet. The installed check alone
+    /// is not enough: it also answers no where there is no snapd.
+    /// </summary>
+    public static bool CanFirstInstall(Func<string, bool> fileExists, Func<bool> isInstalled) =>
+        fileExists("/usr/bin/snap") && fileExists("/usr/bin/pkexec") && !isInstalled();
+
     public static string BuildInstallScript() =>
         $"""
         #!/bin/sh
