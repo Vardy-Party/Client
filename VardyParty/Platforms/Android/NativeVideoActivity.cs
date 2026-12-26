@@ -1968,7 +1968,7 @@ namespace VardyParty.Platforms.Android
             }
             public void OnRenderedFirstFrame()
             {
-                try { _activity.NoteVideoSeen("first frame"); }
+                try { _activity.NoteVideoSeen("first frame", frameSent: true); }
                 catch (Exception ex) { _activity.LogIgnored("OnRenderedFirstFrame", ex); }
             }
             public void OnRepeatModeChanged(int repeatMode) { }

@@ -19,7 +19,7 @@
 | `IPlaylistReloadRecoveryStrategy` | `VardyParty.Playback/Domain/IPlaylistReloadRecoveryStrategy.cs` | Mid-play playlist recovery; default option 1 `RetrySameUrl` holds and retries the same URL. Selected via `GamesApi:PlaylistReloadStrategy`. |
 | Android host | `Platforms/Android/NativeVideoActivity.Playback.cs` | ExoPlayer facts → same loop; pool via `PlaybackPoolCommandActions` |
 | Windows host | `Platforms/Windows/WindowsVideoPlayerService.Playback.cs` | WinUI facts → same loop; pool via `PlaybackPoolCommandActions` |
-| Linux host | `VardyParty.Linux/Services/LinuxVideoPlayerService.cs` | LibVLC facts → same loop; software-frame compositing into Avalonia Image so chrome overlays video; standalone libvlc window fallback |
+| Linux host | `VardyParty.Linux/Services/LinuxVideoPlayerService.cs` | LibVLC facts → same loop; software-frame compositing into Avalonia Image so chrome overlays video; without that surface nothing is played and the viewer is told (the standalone libvlc window is only the `-p:EmbeddedLinuxVideo=false` build) |
 | iOS host | `Platforms/iOS/IOSVideoPlayerService.cs` | AVPlayer asset; session/executor/pool in `AppleVideoPlayerServiceBase` (`#if IOS \|\| MACCATALYST`, namespace `VardyParty`) |
 | MacCatalyst host | `Platforms/MacCatalyst/MacCatalystVideoPlayerService.cs` | AVPlayer asset; same shared Apple base |
 | Tests | `tests/VardyParty.Playback.Tests/Playback*.cs`, `FakeMediaEnginePlaybackTests.cs`, `StreamMetricsWindowTests.cs`, `DelegatingMediaEngineTests.cs`, `PlaylistReloadRecoveryStrategyTests.cs`; orchestrator cache retry in `tests/VardyParty.Streaming.Tests/StreamResolutionOrchestratorTests.cs`; health identity/reporter and bitstream height probe in `tests/VardyParty.Streaming.Tests/`; Linux proxy mid-play retry in `tests/VardyParty.Linux.Tests/LinuxHlsLocalProxyTests.cs` | Policy + session + command collapse + fake `IMediaEngine` host loop + orchestrator cache retry + mid-play playlist strategy + SPS height probe + Windows decoded-size settler |
@@ -729,6 +729,8 @@ On the Android TV on 31 Oct 2026 a premium261 feed played sound with no picture 
 1. **Video confirmation (every platform).** `EnableVideoConfirmation()` is on for Android, Windows, and Linux (same `PlaybackPolicy.NoVideoTimeout`, 8s). Ready alone is "established, not working". The host raises `MediaEngineEvent.VideoProbe(generation, hasVideo)` on Ready, on the first rendered frame or a non-zero video size, and on a periodic tick until confirmed. The first probe with video after Ready sends `ReportWorking` once and sets last good. Windows still has a separate 20s attach-to-Playing AMS failsafe; the 8s no-picture clock starts only after Playing/Ready.
 2. **No picture = stream failure.** `NoVideoTimeout` (default 8 s, configurable) after Ready with no video fails the stream with `"No video (audio only)"`: reported failed (never working), its feed is marked failed, no same-stream retry. It reverts to an eligible last good on another feed, otherwise advances to an untried stream, otherwise stops.
 3. **Apple keeps confirmation off.** Ready still reports working and sets last good on iOS/Mac Catalyst; those hosts do not raise `VideoProbe` yet. Vardy Party does not ship there.
+
+On Android the player log also records `First frame sent to the surface` once per attach, and one `Picture snapshot` line about 8s after the first picture signal (Client#383). Neither shows that the viewer saw a picture, and neither changes playback.
 
 ### No loops (31 Oct 2026, v224)
 
