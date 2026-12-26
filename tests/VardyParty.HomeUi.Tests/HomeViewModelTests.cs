@@ -1386,6 +1386,25 @@ public sealed class HomeViewModelTests : IDisposable
         Assert.True(sut.ShowVpn);
     }
 
+    [Theory]
+    [InlineData(360, 780, 1, 4, -1)]
+    [InlineData(780, 360, 0, 1, 1)]
+    public void TheVpnWarning_GetsItsOwnRowOnlyOnANarrowPhone(double width, double height, int row, int span, int maxLines)
+    {
+        // Arrange
+        var vpn = CoordinatorIn(VpnConnectionState.Reconnecting, enabled: true);
+        var sut = NewShell(new SettingsRemote(), vpn.Object);
+
+        // Act
+        sut.SetViewport(width, height, isTelevision: false);
+
+        // Assert
+        Assert.True(sut.ShowVpnIndicator);
+        Assert.True(sut.VpnIndicatorIsNotConnected);
+        Assert.NotEmpty(sut.VpnIndicatorText);
+        Assert.Equal((row, span, maxLines), (sut.Layout.VpnChipRow, sut.Layout.VpnChipColumnSpan, sut.Layout.VpnChipMaxLines));
+    }
+
     [Fact]
     public void VpnIndicator_NamesTheOtherDevicesUsingThisDevicesExit()
     {
