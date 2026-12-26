@@ -428,6 +428,11 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return;
+            }
+
             if (!force &&
                 string.Equals(_session.Snapshot.CurrentUrl, url, StringComparison.OrdinalIgnoreCase))
             {

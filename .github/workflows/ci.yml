@@ -117,7 +117,7 @@ jobs:
           set -euo pipefail
           while IFS= read -r -d '' proj; do
             echo "::group::Build ${proj}"
-            dotnet build "$proj" -c Release
+            dotnet build "$proj" -c Release -warnaserror
             echo "::endgroup::"
           done < <(find tests -name "*Tests.csproj" -type f -print0)
       - name: Run unit tests
@@ -165,6 +165,7 @@ jobs:
           while IFS= read -r -d '' proj; do
             echo "::group::Build ${proj}"
             dotnet build "$proj" -c Release \
+              -warnaserror \
               /p:TreatWarningsAsErrors=true \
               /p:EnforceCodeStyleInBuild=true \
               /p:AndroidKeyStore=false \
@@ -186,6 +187,8 @@ jobs:
             dotnet restore "$proj"
           done < <(find tests -name "*Tests.csproj" -type f -print0)
       - name: Check code formatting
+        env:
+          BundleWireProxy: "false"
         run: dotnet format --verify-no-changes --verbosity diagnostic --no-restore --exclude VardyParty.HomeUi/ VardyParty.Linux/
 
   build-windows:
@@ -219,7 +222,7 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore ${{ env.VARDYPARTY_CSPROJ }} --ignore-failed-sources -r win-x64
       - name: Build Windows app
-        run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-windows10.0.19041.0
+        run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-windows10.0.19041.0 -warnaserror
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -311,6 +314,7 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "1.26.0"
+          cache: false
       # Each build re-checks the cached binary against its SHA-256 pin.
       - name: Cache wireproxy build
         uses: actions/cache@v6
@@ -333,7 +337,7 @@ jobs:
           dotnet restore ${{ env.VARDYPARTY_HOSTING_CSPROJ }} --ignore-failed-sources
           dotnet restore VardyParty.Presentation/VardyParty.Presentation.csproj --ignore-failed-sources
       - name: Build Android app
-        run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-android --no-restore -p:RuntimeIdentifiers=android-arm64 -r android-arm64 -p:AndroidKeyStore=false
+        run: dotnet build ${{ env.VARDYPARTY_CSPROJ }} -c Release -f net11.0-android --no-restore -p:RuntimeIdentifiers=android-arm64 -r android-arm64 -p:AndroidKeyStore=false -warnaserror
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -410,7 +414,7 @@ jobs:
       - name: Build Linux head
         env:
           HomeUiTargetFrameworks: net11.0
-        run: dotnet build VardyParty.Linux/VardyParty.Linux.csproj -c Release --no-restore
+        run: dotnet build VardyParty.Linux/VardyParty.Linux.csproj -c Release --no-restore -warnaserror
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -461,7 +465,7 @@ jobs:
       - name: Build Linux head
         env:
           HomeUiTargetFrameworks: net11.0
-        run: dotnet build VardyParty.Linux/VardyParty.Linux.csproj -c Release --no-restore
+        run: dotnet build VardyParty.Linux/VardyParty.Linux.csproj -c Release --no-restore -warnaserror
       - name: Runtime smoke test (xvfb, sample data)
         run: |
           set +e
