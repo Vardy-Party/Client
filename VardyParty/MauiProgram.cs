@@ -279,6 +279,16 @@ public static class MauiProgram
         // Shared XAML homepage (the Blazor UI was removed on this branch; every
         // platform boots HomeHostPage).
         builder.Services.AddSingleton<VardyParty.HomeUi.IHomeAssetLocator, MauiHomeAssetLocator>();
+#if ANDROID
+        // Before AddVardyPartyHomeUi (its TryAdd input is the MAUI picker, which can offer the gallery).
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnProfileInput>(_ =>
+            VardyParty.HomeUi.Views.MauiVpnProfileInput.WithFileName(VardyParty.Platforms.Android.AndroidDocumentPicker.OpenAsync));
+        builder.Services.AddSingleton<VardyParty.Ports.IQrCamera, VardyParty.Platforms.Android.AndroidQrCamera>();
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnProfileScanner, VardyParty.HomeUi.Views.VpnQrScanner>();
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnProfileVault, MauiVpnProfileVault>();
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnProfileNamePrompt, VardyParty.HomeUi.Views.MauiVpnProfileNamePrompt>();
+        builder.Services.AddSingleton<VardyParty.Ports.IVpnProfileLibrary, VardyParty.Hosting.VpnProfileLibrary>();
+#endif
         builder.Services.AddVardyPartyHomeUi();
 #if WINDOWS
         if (IsWindowsPackaged)

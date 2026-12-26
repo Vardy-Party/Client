@@ -197,6 +197,12 @@ namespace VardyParty
             decor.RequestFocus();
         }
 
+        protected override void OnActivityResult(int requestCode, Result resultCode, global::Android.Content.Intent? data)
+        {
+            base.OnActivityResult(requestCode, resultCode, data);
+            Platforms.Android.AndroidDocumentPicker.OnActivityResult(requestCode, resultCode, data);
+        }
+
         protected override void OnDestroy()
         {
             RemoteKeyHandler.OnBack -= RemoteBackHandler;
