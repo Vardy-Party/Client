@@ -54,6 +54,23 @@ public sealed class InstallLocalServiceWindowsTests
         Assert.Contains("Get-AuthenticodeSignature -LiteralPath $copy", script, StringComparison.Ordinal);
         Assert.Contains("Add-AppxPackage -Path $copy", script, StringComparison.Ordinal);
         Assert.Contains($"-ne '{Thumbprint}'", script, StringComparison.Ordinal);
+        Assert.Contains("-cne 'VardyParty.LocalService'", script, StringComparison.Ordinal);
+    }
+
+    /// <summary>Business rule: nothing the user can change decides what the elevated shell runs.</summary>
+    [Fact]
+    public void TheScript_UsesOnlyTheModulesAndTempFolderWindowsOwns()
+    {
+        // Arrange
+        var download = _fixture.Create<string>();
+
+        // Act
+        var script = LocalServiceMsixElevatedInstall.BuildScript(download, Thumbprint);
+
+        // Assert
+        Assert.StartsWith(@"$env:PSModulePath = ""$PSHOME\Modules""", script, StringComparison.Ordinal);
+        Assert.Contains("GetFolderPath('Windows')", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("$env:SystemRoot", script, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -72,6 +89,7 @@ public sealed class InstallLocalServiceWindowsTests
     [Theory]
     [InlineData(0, null)]
     [InlineData(LocalServiceMsixElevatedInstall.WrongSignerExitCode, "not signed with this app's certificate")]
+    [InlineData(LocalServiceMsixElevatedInstall.WrongPackageExitCode, "is not Local Service")]
     [InlineData(unchecked((int)0x80073CF3), "0x80073CF3")]
     public async Task TheInstall_ReportsTheElevatedResult(int exitCode, string? expected)
     {

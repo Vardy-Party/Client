@@ -9,11 +9,17 @@ namespace VardyParty.Hosting;
 /// First install of the Windows LocalService MSIX (Client#366). A package that carries a system service needs an
 /// administrator, so an elevated Windows PowerShell installs it behind the usual Windows prompt. The downloaded
 /// file sits where this user can change it, so the elevated side copies it to a folder only administrators can
-/// change, checks the signer of that copy, and installs the copy.
+/// change, checks the signer and package name of that copy, and installs the copy. The elevated shell loads only
+/// the modules Windows ships, never ones from the user's own folders.
 /// </summary>
 public static class LocalServiceMsixElevatedInstall
 {
     public const int WrongSignerExitCode = 10;
+
+    public const int WrongPackageExitCode = 11;
+
+    /// <summary>The identity name in the helper's manifest.</summary>
+    public const string PackageName = "VardyParty.LocalService";
 
     /// <summary>Win32 ERROR_CANCELLED: the viewer said no to the administrator prompt.</summary>
     private const int PromptDeclined = 1223;
@@ -28,8 +34,9 @@ public static class LocalServiceMsixElevatedInstall
             throw new ArgumentException("A certificate thumbprint is hex.", nameof(signerThumbprint));
         }
 
-        var root = workRoot is null ? "(Join-Path $env:SystemRoot 'Temp')" : Quote(workRoot);
+        var root = workRoot is null ? "(Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp')" : Quote(workRoot);
         return $$"""
+            $env:PSModulePath = "$PSHOME\Modules"
             $ErrorActionPreference = 'Stop'
             $ProgressPreference = 'SilentlyContinue'
             $work = Join-Path {{root}} ('vardyparty-' + [guid]::NewGuid().ToString('N'))
@@ -42,7 +49,19 @@ public static class LocalServiceMsixElevatedInstall
                 if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne '{{signerThumbprint}}') {
                     $code = {{WrongSignerExitCode}}
                 } else {
-                    Add-AppxPackage -Path $copy
+                    Add-Type -AssemblyName System.IO.Compression.FileSystem
+                    $zip = [IO.Compression.ZipFile]::OpenRead($copy)
+                    try {
+                        $reader = New-Object IO.StreamReader($zip.GetEntry('AppxManifest.xml').Open())
+                        try { $name = ([xml]$reader.ReadToEnd()).Package.Identity.Name } finally { $reader.Dispose() }
+                    } finally {
+                        $zip.Dispose()
+                    }
+                    if ($name -cne '{{PackageName}}') {
+                        $code = {{WrongPackageExitCode}}
+                    } else {
+                        Add-AppxPackage -Path $copy
+                    }
                 }
             } catch {
                 $code = if ($_.Exception.HResult) { $_.Exception.HResult } else { 1 }
@@ -64,10 +83,12 @@ public static class LocalServiceMsixElevatedInstall
         WindowStyle = ProcessWindowStyle.Hidden,
     };
 
-    public static string Describe(int exitCode) =>
-        exitCode == WrongSignerExitCode
-            ? "The downloaded Local Service package is not signed with this app's certificate."
-            : "Local Service could not be installed (0x" + exitCode.ToString("X8", CultureInfo.InvariantCulture) + ").";
+    public static string Describe(int exitCode) => exitCode switch
+    {
+        WrongSignerExitCode => "The downloaded Local Service package is not signed with this app's certificate.",
+        WrongPackageExitCode => "The downloaded package is not Local Service.",
+        _ => "Local Service could not be installed (0x" + exitCode.ToString("X8", CultureInfo.InvariantCulture) + ").",
+    };
 
     /// <summary>Runs the elevated install and throws unless it succeeded.</summary>
     public static async Task RunAsync(

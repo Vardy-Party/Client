@@ -10,7 +10,7 @@ namespace VardyParty.Platforms.Windows;
 /// </summary>
 public sealed class LocalServiceMsixApplier : ILocalServicePackageApplier
 {
-    public const string PackageName = "VardyParty.LocalService";
+    public const string PackageName = LocalServiceMsixElevatedInstall.PackageName;
 
     public bool CanApply(DesktopUpdatePlatform platform) =>
         platform == DesktopUpdatePlatform.Windows && FindInstalledPackage() is not null;
