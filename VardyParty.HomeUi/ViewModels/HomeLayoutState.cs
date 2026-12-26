@@ -25,6 +25,21 @@ public sealed class HomeLayoutState : INotifyPropertyChanged
     /// </summary>
     public bool ShowMenuCloseButton => !IsTv;
 
+    /// <summary>A narrow phone has no room for the VPN chip beside the title (Client#380).</summary>
+    public bool VpnChipOnOwnRow => Class == HomeLayoutClass.PhonePortrait;
+
+    public int VpnChipRow => VpnChipOnOwnRow ? 1 : 0;
+    public int VpnChipColumn => VpnChipOnOwnRow ? 0 : 2;
+    public int VpnChipColumnSpan => VpnChipOnOwnRow ? 4 : 1;
+    public LayoutOptions VpnChipHorizontalOptions => VpnChipOnOwnRow ? LayoutOptions.Start : LayoutOptions.End;
+    public Thickness VpnChipMargin => VpnChipOnOwnRow ? new(0, 8, 0, 0) : new(0, 0, 18, 0);
+
+    /// <summary>-1 is no limit: on its own row the whole text, warnings included, is readable.</summary>
+    public int VpnChipMaxLines => VpnChipOnOwnRow ? -1 : 1;
+
+    public LineBreakMode VpnChipLineBreakMode =>
+        VpnChipOnOwnRow ? LineBreakMode.WordWrap : LineBreakMode.TailTruncation;
+
     public double CardWidth => _metrics.CardWidth;
     public double CardHeight => _metrics.CardHeight;
     public double CardCornerRadius => _metrics.CardCornerRadius;
@@ -119,5 +134,7 @@ public sealed class HomeLayoutState : INotifyPropertyChanged
         nameof(RowHeight), nameof(LeagueRowHeight), nameof(StripPaddingThickness), nameof(PagePaddingThickness), nameof(RowMarginThickness), nameof(CardMarginThickness),
         nameof(CardSpacing), nameof(BrandLogoSize), nameof(FlatCardChrome), nameof(StagedStripCards),
         nameof(FocusRingThickness), nameof(FocusedCardLift),
+        nameof(VpnChipOnOwnRow), nameof(VpnChipRow), nameof(VpnChipColumn), nameof(VpnChipColumnSpan),
+        nameof(VpnChipHorizontalOptions), nameof(VpnChipMargin), nameof(VpnChipMaxLines), nameof(VpnChipLineBreakMode),
     ];
 }
