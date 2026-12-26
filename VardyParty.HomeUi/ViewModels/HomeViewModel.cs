@@ -73,6 +73,8 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly IReadOnlySet<string> _leagueAcronyms;
     private DesktopUpdateOffer? _offer;
     private LocalServiceUpdateOffer? _localServiceOffer;
+    private LocalServiceUpdateOffer? _localServiceInstall;
+    private volatile bool _localServiceInstallFailed;
     private bool _localServiceUpdateBusy;
     private bool _updateBusy;
 
@@ -163,6 +165,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _updates.Start();
         _localServiceUpdates.OfferChanged += OnLocalServiceUpdateOfferChanged;
         _localServiceUpdates.ApplyFailed += OnLocalServiceUpdateApplyFailed;
+        _localServiceUpdates.StageChanged += OnLocalServiceUpdateStageChanged;
         _localServiceUpdates.Start();
     }
 
@@ -1256,6 +1259,9 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
         _sounds.Play(UiSound.Select);
         _localServiceUpdateBusy = true;
+        _localServiceInstall = offer;
+        _localServiceInstallFailed = false;
+        SetLocalServiceStatus(StageText(offer, LocalServiceUpdateStage.Downloading), finished: false);
         RaiseLocalServiceUpdateUi();
         _ = InstallLocalServiceUpdateAsync(offer);
     }
@@ -1286,6 +1292,53 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    /// <summary>What the Local Service install or update is doing, or how it ended. Shown outside the Menu.</summary>
+    public string LocalServiceStatus { get; private set; } = string.Empty;
+
+    public bool HasLocalServiceStatus => LocalServiceStatus.Length > 0;
+
+    public bool LocalServiceStatusIsError { get; private set; }
+
+    public bool CanDismissLocalServiceStatus { get; private set; }
+
+    public void DismissLocalServiceStatus() => SetLocalServiceStatus(string.Empty, finished: false);
+
+    private void SetLocalServiceStatus(string text, bool finished, bool error = false)
+    {
+        LocalServiceStatus = text;
+        LocalServiceStatusIsError = error;
+        CanDismissLocalServiceStatus = finished;
+        Raise(nameof(LocalServiceStatus));
+        Raise(nameof(HasLocalServiceStatus));
+        Raise(nameof(LocalServiceStatusIsError));
+        Raise(nameof(CanDismissLocalServiceStatus));
+    }
+
+    private static string StageText(LocalServiceUpdateOffer offer, LocalServiceUpdateStage stage)
+    {
+        var doing = stage switch
+        {
+            LocalServiceUpdateStage.Downloading => "downloading…",
+            LocalServiceUpdateStage.Installing =>
+                "installing… If you are asked for permission or a password, approve it.",
+            _ => offer.FirstInstall ? "starting Local Service…" : "restarting Local Service…",
+        };
+        return $"{(offer.FirstInstall ? "Installing" : "Updating")} Local Service {offer.Version}: {doing}";
+    }
+
+    private void ReportLocalServiceFailure(LocalServiceUpdateOffer offer, string reason)
+    {
+        _localServiceInstallFailed = true;
+        var text = $"Could not {(offer.FirstInstall ? "install" : "update")} Local Service {offer.Version}. "
+            + $"{reason} Try again from the Menu.";
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(() => SetLocalServiceStatus(text, finished: true, error: true));
+        }
+
+        NotifyWorkQueued();
+    }
+
     private async Task InstallLocalServiceUpdateAsync(LocalServiceUpdateOffer offer)
     {
         try
@@ -1296,13 +1349,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         {
             // Download/apply failures only — WaitForVersion uses ApplyFailed without throwing.
             _logger.LogError(ex, "LocalService update install failed");
-            var message = offer.FirstInstall ? "Could not install Local Service." : "Could not update Local Service.";
-            lock (_pendingLock)
-            {
-                _pendingUpdateUi.Enqueue(() => SetError(message));
-            }
-
-            NotifyWorkQueued();
+            ReportLocalServiceFailure(offer, ex.Message);
         }
         finally
         {
@@ -1311,6 +1358,15 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
                 _pendingUpdateUi.Enqueue(() =>
                 {
                     _localServiceUpdateBusy = false;
+                    if (!_localServiceInstallFailed)
+                    {
+                        SetLocalServiceStatus(
+                            offer.FirstInstall
+                                ? $"Local Service {offer.Version} is installed."
+                                : $"Local Service updated to {offer.Version}.",
+                            finished: true);
+                    }
+
                     RaiseLocalServiceUpdateUi();
                 });
             }
@@ -1349,9 +1405,22 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     private void OnLocalServiceUpdateApplyFailed(string message)
     {
+        if (_localServiceInstall is { } offer)
+        {
+            ReportLocalServiceFailure(offer, message);
+        }
+    }
+
+    private void OnLocalServiceUpdateStageChanged(LocalServiceUpdateStage stage)
+    {
+        if (_localServiceInstall is not { } offer)
+        {
+            return;
+        }
+
         lock (_pendingLock)
         {
-            _pendingUpdateUi.Enqueue(() => SetError(message));
+            _pendingUpdateUi.Enqueue(() => SetLocalServiceStatus(StageText(offer, stage), finished: false));
         }
 
         NotifyWorkQueued();
@@ -1407,6 +1476,7 @@ public sealed class HomeViewModel : INotifyPropertyChanged, IDisposable
         _updates.ApplyFailed -= OnUpdateApplyFailed;
         _localServiceUpdates.OfferChanged -= OnLocalServiceUpdateOfferChanged;
         _localServiceUpdates.ApplyFailed -= OnLocalServiceUpdateApplyFailed;
+        _localServiceUpdates.StageChanged -= OnLocalServiceUpdateStageChanged;
         if (_remote is not null)
         {
             _remote.Changed -= OnRemoteComputeChanged;

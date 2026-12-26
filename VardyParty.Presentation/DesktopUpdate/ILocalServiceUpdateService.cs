@@ -8,6 +8,8 @@ public interface ILocalServiceUpdateService
 
     event Action<string>? ApplyFailed;
 
+    event Action<LocalServiceUpdateStage>? StageChanged;
+
     void Start();
 
     Task InstallAsync(LocalServiceUpdateOffer offer, CancellationToken cancellationToken);

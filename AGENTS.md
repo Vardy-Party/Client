@@ -43,7 +43,8 @@ Remote LocalService hosts are never offered.
 On Windows and Linux the same button reads **Install Local Service** when this machine has
 no helper (`VardyParty.LocalService` MSIX or `vardyparty-local-service` snap)
 and no local-service is found anywhere. Windows asks for administrator
-approval for that first install.
+approval for that first install. Progress and the result of either show above
+the games, with the Menu closed.
 
 ## M3U8-resolver / LocalService NuGet packages
 
