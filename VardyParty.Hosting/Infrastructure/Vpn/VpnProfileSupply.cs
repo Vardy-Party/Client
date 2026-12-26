@@ -271,6 +271,11 @@ internal sealed class VpnProfileSupply
             _status.SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
             _status.SetTunnelStage(VpnPhase.BringingTunnelUp);
             await _tunnel.StartAsync(conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+            if (_state.LastError == WireProxyHost.CouldNotBeStarted)
+            {
+                _state.LastError = null;
+            }
+
             var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
             _state.ActiveLocalTunnelPort = boundPort;
             _status.StartTunnelStageMonitor();

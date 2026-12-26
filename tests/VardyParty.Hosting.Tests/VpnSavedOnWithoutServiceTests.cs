@@ -162,6 +162,25 @@ public sealed class VpnSavedOnWithoutServiceTests
     }
 
     [Fact]
+    public async Task WhenTheProgramCannotBeStarted_SavedOnLeavesConnecting_AndKeepsSayingWhy()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: true);
+        rig.Service.Absent = true;
+        rig.FailTunnel = true;
+        rig.TunnelFailure = WireProxyHost.CouldNotBeStarted;
+
+        // Act
+        for (var i = 0; i < 4; i++)
+            await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.Equal(VpnPhase.Off, rig.Sut.PhaseStatus.Phase);
+        Assert.Equal(WireProxyHost.CouldNotBeStarted, rig.Sut.Status);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
     public async Task AfterAFailedStart_TurningUseVpnOff_GoesDirect()
     {
         // Arrange
@@ -541,7 +560,7 @@ public sealed class VpnSavedOnWithoutServiceTests
             .Returns((string conf, int _, CancellationToken _) =>
             {
                 if (rig.FailTunnel)
-                    throw new InvalidOperationException("tunnel failed to start");
+                    throw new InvalidOperationException(rig.TunnelFailure);
                 rig.TunnelStarts.Add(conf);
                 return Task.CompletedTask;
             });
@@ -559,6 +578,7 @@ public sealed class VpnSavedOnWithoutServiceTests
         public List<string> TunnelStarts { get; } = [];
 
         public bool FailTunnel { get; set; }
+        public string TunnelFailure { get; set; } = "tunnel failed to start";
     }
 
     private sealed class FakeService : HttpMessageHandler
