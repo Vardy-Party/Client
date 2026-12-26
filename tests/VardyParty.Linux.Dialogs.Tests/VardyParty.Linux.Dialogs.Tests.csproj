@@ -9,9 +9,11 @@
     <PackageReference Include="Avalonia.Headless" Version="12.1.4" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4" />
     <ProjectReference Include="..\..\VardyParty.Ports\VardyParty.Ports.csproj" />
+    <ProjectReference Include="..\..\VardyParty.Presentation\VardyParty.Presentation.csproj" />
     <!-- The real validator, as the app wires it. -->
     <ProjectReference Include="..\..\VardyParty.Hosting\VardyParty.Hosting.csproj" />
     <!-- The profile box and its dialog are Avalonia only; the Linux head itself (a MAUI/Avalonia exe) is not referenced. -->
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxMenuClickAway.cs" Link="LinuxMenuClickAway.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileBox.cs" Link="LinuxVpnProfileBox.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfilePresenter.cs" Link="LinuxVpnProfilePresenter.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxVpnProfileTextBox.cs" Link="LinuxVpnProfileTextBox.cs" />
