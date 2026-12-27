@@ -1111,6 +1111,119 @@ public class StreamResolutionOrchestratorTests
         Assert.Equal(fault, outcome.RemoteComputeError);
     }
 
+    [Theory]
+    [InlineData(StreamResolutionStatus.Failed, true, "No working streams found - still checking")]
+    // Unanswered rows behind a service that answers are pages with no stream yet.
+    [InlineData(StreamResolutionStatus.Deferred, true, "No working streams found - still checking")]
+    [InlineData(StreamResolutionStatus.Deferred, false, "Local service unavailable")]
+    public async Task NoPageHasAStream_SaysSoWhileItKeepsChecking(
+        StreamResolutionStatus verdict, bool serviceAnswers, string expected)
+    {
+        // Arrange: an open game whose only page never has a stream, so the asks never stop.
+        var (game, north) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc);
+        ArrangeCommon(game, north.Stream);
+        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService());
+        var available = true;
+        _fixture.GetMock<ILocalLanPlayService>()
+            .Setup(x => x.IsAvailableAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => available);
+        var dead = _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, north.Stream)
+            .With(e => e.Status, verdict)
+            .With(e => e.DeferReason, StreamDeferReason.LocalService)
+            .Without(e => e.ResolvedM3U8Url)
+            .Create();
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns(() =>
+            {
+                available = serviceAnswers;
+                return Yield(dead);
+            });
+        var statuses = new List<string>();
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(1);
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        using var subscription = sut.ProgressUpdated.Subscribe(new StatusCapture(statuses));
+        using var cancel = new CancellationTokenSource();
+
+        // Act
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        var said = await AsyncWait.UntilAsync(() => statuses.Contains(expected));
+        var stillGoing = !run.IsCompleted;
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(said, string.Join(" | ", statuses));
+        Assert.True(stillGoing);
+    }
+
+    [Fact]
+    public async Task APageThatGetsAStreamLater_PlaysAfterNothingWasFound()
+    {
+        // Arrange: the real resolver; the page has no playlist until the second ask.
+        var (game, north) = BuildGameAndHealthyStream();
+        game.IsFinished = false;
+        game.Start = new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc);
+        north.Stream.Source = "fb";
+        north.Stream.ResolutionStrategy = "v1";
+        north.Stream.PlayerStream = string.Empty;
+        north.Stream.PlayerStreams = [];
+        north.Stream.StreamStatus = string.Empty;
+        ArrangeCommon(game, north.Stream);
+        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService());
+        var online = false;
+        var play = _fixture.GetMock<ILocalLanPlayService>();
+        var answer = _fixture.Build<M3U8Response>()
+            .With(r => r.Url, "https://cdn.example.test/live/north.m3u8")
+            .With(r => r.RequestHeaders, (Dictionary<string, string>?)null)
+            .With(r => r.RewrittenSegments, (List<string>?)null)
+            .Create();
+        play.Setup(x => x.ResolveM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => online ? answer : null);
+        var healthy = _fixture.Build<StreamHealth>().With(h => h.Status, StreamHealthStatus.Healthy).Create();
+        var checker = _fixture.GetMock<IStreamHealthChecker>();
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<StreamHealthProbe?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        _fixture.Inject<VardyParty.LocalService.Abstractions.IDiscoveredChipNormalizer>(
+            new VardyParty.LocalService.V2.V2PlaybackTransportPlugin());
+        _fixture.Inject<IStreamResolver>(_fixture.Create<StreamResolver>());
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ArrangePlayer(viewer.Task);
+        var nextAsk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var statuses = new List<string>();
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(1);
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = (_, ct) => nextAsk.Task.WaitAsync(ct);
+        using var subscription = sut.ProgressUpdated.Subscribe(new StatusCapture(statuses));
+        using var cancel = new CancellationTokenSource();
+
+        // Act
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        var said = await AsyncWait.UntilAsync(() => statuses.Contains(StreamResolutionOrchestrator.NothingYetStatus));
+        online = true;
+        nextAsk.SetResult();
+        var found = await AsyncWait.UntilAsync(() =>
+            statuses.Count > 0 && statuses[^1] != StreamResolutionOrchestrator.NothingYetStatus);
+        cancel.Cancel();
+        viewer.TrySetResult(PlaybackResult.Completed("User closed"));
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(said, string.Join(" | ", statuses));
+        Assert.True(found, string.Join(" | ", statuses));
+    }
+
     [Fact]
     public async Task Sweep_PreviouslyHealthyStreamThatFails_IsSkippedWhenSwitching()
     {
