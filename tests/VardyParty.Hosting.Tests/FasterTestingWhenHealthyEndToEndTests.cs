@@ -53,6 +53,32 @@ public class FasterTestingWhenHealthyEndToEndTests
         Assert.True(throttle.PlaybackStrained);
     }
 
+    [Theory]
+    [InlineData("https://cdn.example.test/b.m3u8", false)]
+    [InlineData("https://cdn.example.test/a.m3u8", true)]
+    public void AChangeOfStreamStartsTheMinuteAgain_ARetryOfTheSameOneDoesNot(string nextUrl, bool stillComfortable)
+    {
+        // Arrange: over a minute of healthy picture.
+        var throttle = new ResolverRaceThrottle(new ClockTime(() => _now));
+        var session = new PlaybackSessionController(() => _now);
+        var pool = new StreamSwitchingService(strain: throttle);
+        _ = new PlaybackPoolCommandActions(session, pool, resolveFresh: null, (_, _, _) => { }, _ => { });
+        session.BeginAttach("https://cdn.example.test/a.m3u8", usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        for (var second = 0; second <= 61; second++)
+        {
+            session.Handle(MediaEngineEvent.StallCheck(session.Snapshot.AttachGeneration));
+            _now += TimeSpan.FromSeconds(1);
+        }
+
+        // Act: the next attach is ready before any tick lands.
+        session.BeginAttach(nextUrl, usedCachedUrl: false, force: true);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+
+        // Assert
+        Assert.Equal(stillComfortable, throttle.PlaybackComfortable);
+    }
+
     private sealed class ClockTime(Func<DateTimeOffset> now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now();

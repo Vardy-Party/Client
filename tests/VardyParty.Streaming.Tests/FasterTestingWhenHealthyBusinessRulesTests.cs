@@ -179,6 +179,71 @@ public class FasterTestingWhenHealthyBusinessRulesTests
         Assert.InRange(mostSessions, 1, ResolverRaceThrottle.MaxConcurrent);
     }
 
+    [Fact]
+    public async Task TheResolversExtraRowGivesWayToASeedThatAsksLater()
+    {
+        // Arrange: comfortable playback and three rows whose /play waits on the real throttle.
+        var throttle = new ResolverRaceThrottle(_time);
+        PlayHealthy(throttle, 61);
+        _fixture.Inject(throttle);
+        var asked = 0;
+        var holding = 0;
+        var answer = new TaskCompletionSource();
+        var play = _fixture.GetMock<ILocalLanPlayService>();
+        play.Setup(s => s.IsAvailableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var cancel = new CancellationTokenSource();
+        play.Setup(s => s.ResolveM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                Interlocked.Increment(ref asked);
+                using var slot = await throttle.EnterAsync(cancel.Token);
+                // The first row to get a session gives it back when told; the others keep theirs.
+                if (Interlocked.Increment(ref holding) == 1)
+                    await answer.Task;
+                else
+                    await Task.Delay(Timeout.Infinite, cancel.Token);
+                return (M3U8Response?)null;
+            });
+        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
+        var rows = Enumerable.Range(1, 3)
+            .Select(i => _fixture.Build<StreamModel>()
+                .With(s => s.Url, $"https://streams.example.test/{i}")
+                .With(s => s.Channel, $"Channel {i}")
+                .Create())
+            .ToList();
+        var run = Task.Run(async () =>
+        {
+            await foreach (var _ in _fixture.Create<StreamResolver>()
+                               .ResolveStreamsIncrementallyAsync(rows, 2, cancel.Token))
+            {
+            }
+        });
+        for (var step = 0; step < 200 && Volatile.Read(ref asked) < 3; step++)
+            await Task.Delay(20);
+        using var seed = throttle.QueueTurn();
+        var refused = seed.TryEnter();
+
+        // Act: one session comes free.
+        answer.SetResult();
+        IDisposable? taken = null;
+        for (var step = 0; step < 200 && taken is null; step++)
+        {
+            await Task.Delay(20);
+            taken = seed.TryEnter();
+        }
+
+        var sessionsGivenToRows = Volatile.Read(ref holding);
+        taken?.Dispose();
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.Null(refused);
+        Assert.NotNull(taken);
+        Assert.Equal(2, sessionsGivenToRows);
+    }
+
     private void PlayHealthy(ResolverRaceThrottle throttle, int seconds)
     {
         if (seconds == 0)
