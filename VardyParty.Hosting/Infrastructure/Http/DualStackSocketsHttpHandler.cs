@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Microsoft.Extensions.Logging;
 using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
@@ -16,6 +17,11 @@ public static class DualStackSocketsHttpHandler
     public static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
     public static readonly TimeSpan PerAddressTimeout = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan HappyEyeballsResolutionDelay = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>A connection still opening after this is logged stage by stage (<see cref="ConnectTrace"/>).</summary>
+    public static readonly TimeSpan SlowConnect = TimeSpan.FromSeconds(2);
+
+    private static readonly HttpRequestOptionsKey<ConnectTrace> TraceKey = new("VardyParty.ConnectTrace");
 
     public readonly record struct ConnectPlan(
         IReadOnlyList<IPAddress> Ipv6,
@@ -72,7 +78,9 @@ public static class DualStackSocketsHttpHandler
         IHostNameResolver? hostNameResolver = null,
         IVpnClientTransport? vpnTransport = null,
         ILocalServiceTrust? localServiceTrust = null,
-        CookieContainer? cookieContainer = null)
+        CookieContainer? cookieContainer = null,
+        ILogger? connectLogger = null,
+        TimeSpan? slowConnect = null)
     {
         var resolver = hostNameResolver ?? SystemDnsHostNameResolver.Instance;
         var handler = new SocketsHttpHandler
@@ -82,8 +90,19 @@ public static class DualStackSocketsHttpHandler
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             UseCookies = useCookies,
             ConnectCallback = (context, cancellationToken) =>
-                ConnectViaDnsAsync(context, resolver, vpnTransport, cancellationToken)
+                ConnectViaDnsAsync(context, resolver, vpnTransport, connectLogger, slowConnect ?? SlowConnect, cancellationToken)
         };
+
+        if (connectLogger is not null)
+        {
+            // Runs once TLS (if any) is done: the last stage of opening a connection.
+            handler.PlaintextStreamFilter = static (context, _) =>
+            {
+                if (context.InitialRequestMessage.Options.TryGetValue(TraceKey, out var trace))
+                    trace.Succeeded();
+                return ValueTask.FromResult(context.PlaintextStream);
+            };
+        }
 
         if (useCookies && cookieContainer is not null)
         {
@@ -114,15 +133,16 @@ public static class DualStackSocketsHttpHandler
         IHostNameResolver? hostNameResolver = null,
         IVpnClientTransport? vpnTransport = null,
         ILocalServiceTrust? localServiceTrust = null,
-        CookieContainer? cookieContainer = null)
+        CookieContainer? cookieContainer = null,
+        ILogger? connectLogger = null)
     {
         if (vpnTransport is null)
         {
-            return Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, null, localServiceTrust, cookieContainer);
+            return Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, null, localServiceTrust, cookieContainer, connectLogger);
         }
 
         return new VpnSwitchableHttpMessageHandler(
-            () => Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, vpnTransport, localServiceTrust, cookieContainer),
+            () => Create(ignoreSslCertificateErrors, useCookies, hostNameResolver, vpnTransport, localServiceTrust, cookieContainer, connectLogger),
             vpnTransport);
     }
 
@@ -161,15 +181,47 @@ public static class DualStackSocketsHttpHandler
         SocketsHttpConnectionContext context,
         IHostNameResolver hostNameResolver,
         IVpnClientTransport? vpnTransport,
+        ILogger? logger,
+        TimeSpan slowConnect,
         CancellationToken cancellationToken)
     {
         var host = context.DnsEndPoint.Host;
+        var port = context.DnsEndPoint.Port;
+        if (logger is null)
+            return await OpenAsync(host, port, hostNameResolver, vpnTransport, null, cancellationToken).ConfigureAwait(false);
+
+        var trace = new ConnectTrace(logger, host, port, slowConnect);
+        context.InitialRequestMessage.Options.Set(TraceKey, trace);
+        try
+        {
+            var stream = await OpenAsync(host, port, hostNameResolver, vpnTransport, trace, cancellationToken).ConfigureAwait(false);
+            trace.Enter("tls");
+            var secured = string.Equals(context.InitialRequestMessage.RequestUri?.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+            return secured ? new ConnectTraceStream(stream, trace) : stream;
+        }
+        catch (Exception ex)
+        {
+            trace.Failed(ex);
+            throw;
+        }
+    }
+
+    private static async ValueTask<Stream> OpenAsync(
+        string host,
+        int port,
+        IHostNameResolver hostNameResolver,
+        IVpnClientTransport? vpnTransport,
+        ConnectTrace? trace,
+        CancellationToken cancellationToken)
+    {
         if (vpnTransport is { IsActive: true } && !VpnClientTransport.ShouldBypass(host))
         {
-            return await vpnTransport.ConnectAsync(host, context.DnsEndPoint.Port, cancellationToken)
+            trace?.Enter("tunnel");
+            return await vpnTransport.ConnectAsync(host, port, cancellationToken)
                 .ConfigureAwait(false);
         }
 
+        trace?.Enter("dns");
         var resolved = await hostNameResolver.ResolveAsync(host, cancellationToken)
             .ConfigureAwait(false);
         var plan = PlanConnect(resolved);
@@ -190,8 +242,31 @@ public static class DualStackSocketsHttpHandler
             }
         }
 
-        return await ConnectAsync(plan, context.DnsEndPoint.Port, ConnectSocketAsync, cancellationToken: cancellationToken)
+        AddressConnect connect = trace is null
+            ? ConnectSocketAsync
+            : (address, addressPort, token) => TracedAsync(trace, address, addressPort, token);
+        return await ConnectAsync(plan, port, connect, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private static async Task<Stream> TracedAsync(
+        ConnectTrace trace,
+        IPAddress address,
+        int port,
+        CancellationToken cancellationToken)
+    {
+        trace.Attempt(address);
+        try
+        {
+            var stream = await ConnectSocketAsync(address, port, cancellationToken).ConfigureAwait(false);
+            trace.AttemptEnded(address, null);
+            return stream;
+        }
+        catch (Exception ex)
+        {
+            trace.AttemptEnded(address, ex);
+            throw;
+        }
     }
 
     /// <summary>System DNS only — used when no DoH resolver is registered.</summary>
