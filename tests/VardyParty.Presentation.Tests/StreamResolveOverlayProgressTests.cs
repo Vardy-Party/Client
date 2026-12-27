@@ -87,6 +87,7 @@ public class StreamResolveOverlayProgressTests
     [InlineData("No streams found", true)]
     [InlineData("No healthy streams found — try again or pick another game", true)]
     [InlineData("Local service unavailable. Ensure VardyParty Local Service is running on your LAN.", true)]
+    [InlineData("No working streams found - still checking", true)]
     [InlineData("Searching for streams...", false)]
     [InlineData(null, false)]
     public void IsExhaustedStatus_MatchesOrchestratorCopy(string? status, bool expected)
