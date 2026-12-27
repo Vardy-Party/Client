@@ -19,12 +19,17 @@ public sealed class ResolverRaceThrottle(
     /// <summary>With a backup ready, the gap between test starts while playback is strained.</summary>
     public static readonly TimeSpan StrainedSpacingWithBackup = TimeSpan.FromSeconds(15);
 
+    /// <summary>How long playback must run without a stall before testing speeds up (rule 16).</summary>
+    public static readonly TimeSpan HealthyBeforeFaster = TimeSpan.FromSeconds(60);
+
     private static readonly TimeSpan StrainedPoll = TimeSpan.FromMilliseconds(250);
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly List<Turn> _queue = [];
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _backupReady;
     private DateTimeOffset _strainedUntil;
+    private DateTimeOffset _healthySince;
+    private DateTimeOffset _healthyUntil = DateTimeOffset.MinValue;
     private DateTimeOffset _lastStart = DateTimeOffset.MinValue;
 
     /// <summary>The stream on screen is loading or stalling (rule 16).</summary>
@@ -37,6 +42,34 @@ public sealed class ResolverRaceThrottle(
         }
     }
 
+    /// <summary>
+    /// The stream on screen has played without a stall for <see cref="HealthyBeforeFaster"/>,
+    /// and is still reporting so.
+    /// </summary>
+    public bool PlaybackComfortable
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var now = _time.GetUtcNow();
+                return now < _healthyUntil && now - _healthySince >= HealthyBeforeFaster;
+            }
+        }
+    }
+
+    public void NotePlaybackHealthy()
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            // A gap in the reports (playback closed, the app away) starts the count again.
+            if (now >= _healthyUntil)
+                _healthySince = now;
+            _healthyUntil = now + StrainHold;
+        }
+    }
+
     public void NotePlaybackStrain(bool backupReady)
     {
         bool began;
@@ -46,6 +79,7 @@ public sealed class ResolverRaceThrottle(
             began = now >= _strainedUntil;
             _strainedUntil = now + StrainHold;
             _backupReady = backupReady;
+            _healthyUntil = DateTimeOffset.MinValue;
         }
 
         if (began && logger is not null)
@@ -72,6 +106,7 @@ public sealed class ResolverRaceThrottle(
     private TaskCompletionSource _raceEnded = Completed();
     private TaskCompletionSource _othersDrained = Completed();
     private static readonly AsyncLocal<int> RaceLegDepth = new();
+    private static readonly AsyncLocal<int> SpareRowDepth = new();
 
     /// <summary>
     /// True while a startup open/race or the early-Next playback-priority window holds
@@ -115,6 +150,16 @@ public sealed class ResolverRaceThrottle(
     {
         RaceLegDepth.Value++;
         return new Release(() => RaceLegDepth.Value--);
+    }
+
+    /// <summary>
+    /// Marks the current async flow as the extra row of rule 16: a <c>/mp</c> seed that asks,
+    /// even later, is given a slot before it.
+    /// </summary>
+    public IDisposable MarkSpareRow()
+    {
+        SpareRowDepth.Value++;
+        return new Release(() => SpareRowDepth.Value--);
     }
 
     /// <summary>
@@ -233,7 +278,7 @@ public sealed class ResolverRaceThrottle(
             return new Release(ReleaseLeg);
         }
 
-        using var turn = QueueTurn();
+        using var turn = new Turn(this, isSeed: false);
         while (true)
         {
             if (turn.TryEnter() is { } slot)
@@ -246,16 +291,22 @@ public sealed class ResolverRaceThrottle(
     /// A place in the line for a slot, for a caller that must not hold anything else while it
     /// waits (the <c>/mp</c> seed and its POST gate).
     /// </summary>
-    public Turn QueueTurn() => new(this);
+    public Turn QueueTurn() => new(this, isSeed: true);
 
     public sealed class Turn : IDisposable
     {
         private readonly ResolverRaceThrottle _owner;
         private readonly bool _raceLeg = RaceLegDepth.Value > 0;
+        private readonly bool _spare = SpareRowDepth.Value > 0;
+        private readonly bool _isSeed;
         private Task _changed = Task.CompletedTask;
         private bool _polls;
 
-        internal Turn(ResolverRaceThrottle owner) => _owner = owner;
+        internal Turn(ResolverRaceThrottle owner, bool isSeed)
+        {
+            _owner = owner;
+            _isSeed = isSeed;
+        }
 
         /// <summary>Takes the slot if it is this caller's turn; null otherwise.</summary>
         public IDisposable? TryEnter()
@@ -269,7 +320,7 @@ public sealed class ResolverRaceThrottle(
                     return _owner._slots.Wait(0) ? new Release(_owner.ReleaseLeg) : null;
 
                 if (!_owner._queue.Contains(this))
-                    _owner._queue.Add(this);
+                    Join();
                 if (!_owner._raceEnded.Task.IsCompleted
                     || !ReferenceEquals(_owner._queue[0], this)
                     || _owner.MustHoldBack()
@@ -287,6 +338,17 @@ public sealed class ResolverRaceThrottle(
 
             _owner.Signal();
             return new Release(_owner.ReleaseOther);
+        }
+
+        // Called with the gate held. First come, first served, except that a /mp seed goes
+        // ahead of a waiting extra row. FB rows do not, so the extra row is never starved.
+        private void Join()
+        {
+            var spare = _isSeed ? _owner._queue.FindIndex(turn => turn._spare) : -1;
+            if (spare < 0)
+                _owner._queue.Add(this);
+            else
+                _owner._queue.Insert(spare, this);
         }
 
         /// <summary>Completes when it is worth trying again.</summary>
