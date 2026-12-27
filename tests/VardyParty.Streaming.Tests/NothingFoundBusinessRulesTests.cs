@@ -1,0 +1,222 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using AutoFixture;
+using Moq;
+using VardyParty.Kernel;
+using VardyParty.Playback;
+using VardyParty.Ports;
+using VardyParty.TestSupport;
+using Xunit;
+using StreamModel = VardyParty.Kernel.Stream;
+
+namespace VardyParty.Streaming.Tests;
+
+/// <summary>A game whose pages have no stream says so while the asks carry on (rule 15).</summary>
+public class NothingFoundBusinessRulesTests
+{
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+    private readonly List<string> _statuses = [];
+    private readonly Game _game;
+    private readonly StreamModel _page;
+
+    public NothingFoundBusinessRulesTests()
+    {
+        _game = _fixture.Build<Game>()
+            .With(g => g.Start, new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc))
+            .With(g => g.IsFinished, false)
+            .Create();
+        _page = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://pages.example.test/match")
+            .With(s => s.Channel, "Channel North")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .Create();
+        var play = _fixture.GetMock<ILocalLanPlayService>();
+        play.Setup(x => x.IsAvailableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        play.SetupGet(x => x.UsesRemoteCompute).Returns(false);
+        play.SetupGet(x => x.LastRemoteComputeError).Returns((string?)null);
+        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(new List<StreamSelectionCandidate>
+            {
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, _page).Create()
+            });
+    }
+
+    [Theory]
+    [InlineData(StreamResolutionStatus.Failed, true, "No working streams found - still checking")]
+    // Unanswered rows behind a service that answers are pages with no stream yet.
+    [InlineData(StreamResolutionStatus.Deferred, true, "No working streams found - still checking")]
+    [InlineData(StreamResolutionStatus.Deferred, false, "Local service unavailable")]
+    public async Task NoPageHasAStream_SaysSoWhileItKeepsChecking(
+        StreamResolutionStatus verdict, bool serviceAnswers, string expected)
+    {
+        // Arrange
+        var available = true;
+        _fixture.GetMock<ILocalLanPlayService>()
+            .Setup(x => x.IsAvailableAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => available);
+        Answers(() =>
+        {
+            available = serviceAnswers;
+            return Yield(Row(verdict, StreamDeferReason.LocalService));
+        });
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        using var cancel = new CancellationTokenSource();
+
+        // Act
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        var said = await AsyncWait.UntilAsync(() => _statuses.Contains(expected));
+        var stillGoing = !run.IsCompleted;
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(said, string.Join(" | ", _statuses));
+        Assert.True(stillGoing);
+    }
+
+    [Fact]
+    public async Task TheReasonFollowsTheLatestRoundOfAsks()
+    {
+        // Arrange: the service is still starting for the first pass and its re-queues.
+        var starting = true;
+        Answers(() => Yield(starting
+            ? Row(StreamResolutionStatus.Deferred, StreamDeferReason.ServiceNotReady)
+            : Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        var nextRound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sut = Sut(async (_, ct) =>
+        {
+            await nextRound.Task.WaitAsync(ct);
+            await Task.Delay(1, ct);
+        });
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        var said = await AsyncWait.UntilAsync(() =>
+            _statuses.Count > 0 && _statuses[^1] == StreamResolutionOrchestrator.ServiceStartingStatus);
+
+        // Act: it finishes starting, and the next round gets an answer.
+        starting = false;
+        nextRound.SetResult();
+        var updated = await AsyncWait.UntilAsync(() =>
+            _statuses[^1] == StreamResolutionOrchestrator.NothingYetStatus);
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(said, string.Join(" | ", _statuses));
+        Assert.True(updated, string.Join(" | ", _statuses));
+    }
+
+    [Fact]
+    public async Task AStreamFoundWhileTheServiceIsBeingAskedKeepsItsStatus()
+    {
+        // Arrange: the priority ask is still out when the first pass finds nothing.
+        var ask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var launched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Callback(() => launched.TrySetResult())
+            .Returns(viewer.Task);
+        var calls = 0;
+        Answers(() => Interlocked.Increment(ref calls) == 1
+            ? After(ask.Task, Row(StreamResolutionStatus.Healthy, StreamDeferReason.None))
+            : Yield(Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        var checks = 0;
+        _fixture.GetMock<ILocalLanPlayService>()
+            .Setup(x => x.IsAvailableAsync(It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                // The second check is the one behind the "nothing found" message.
+                if (Interlocked.Increment(ref checks) == 2)
+                {
+                    ask.TrySetResult();
+                    await launched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+
+                return true;
+            });
+        // The wait is taken a second at a time: let the priority ask's 30 pass.
+        var slices = 0;
+        var sut = Sut((_, ct) => Interlocked.Increment(ref slices) <= 30
+            ? Task.CompletedTask
+            : Task.Delay(Timeout.Infinite, ct));
+        using var cancel = new CancellationTokenSource();
+
+        // Act
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        var played = await AsyncWait.UntilAsync(() => launched.Task.IsCompleted && checks >= 2);
+        await Task.Delay(200);
+        cancel.Cancel();
+        viewer.TrySetResult(PlaybackResult.Completed("User closed"));
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(played);
+        Assert.DoesNotContain(StreamResolutionOrchestrator.NothingYetStatus, _statuses);
+    }
+
+    private StreamResolutionOrchestrator Sut(Func<TimeSpan, CancellationToken, Task> betweenAsks)
+    {
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => _game.Start.AddMinutes(1);
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = betweenAsks;
+        sut.ProgressUpdated.Subscribe(new Statuses(_statuses));
+        return sut;
+    }
+
+    private void Answers(Func<IAsyncEnumerable<EnrichedStream>> answer) =>
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns(answer);
+
+    private EnrichedStream Row(StreamResolutionStatus status, StreamDeferReason reason) =>
+        _fixture.Build<EnrichedStream>()
+            .With(e => e.Stream, _page)
+            .With(e => e.Status, status)
+            .With(e => e.DeferReason, reason)
+            .With(e => e.ResolvedM3U8Url,
+                status == StreamResolutionStatus.Healthy ? "https://cdn.example.test/a.m3u8" : null)
+            .With(e => e.Referer, _page.Url)
+            .Without(e => e.RequestHeaders)
+            .Without(e => e.RewrittenSegments)
+            .Create();
+
+    private static async IAsyncEnumerable<EnrichedStream> Yield(EnrichedStream row)
+    {
+        await Task.Yield();
+        yield return row;
+    }
+
+    private static async IAsyncEnumerable<EnrichedStream> After(
+        Task release, EnrichedStream row, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await release.WaitAsync(ct);
+        yield return row;
+    }
+
+    private sealed class Statuses(List<string> statuses) : IObserver<StreamResolutionProgress>
+    {
+        public void OnNext(StreamResolutionProgress value) => statuses.Add(value.Status);
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
+    }
+}

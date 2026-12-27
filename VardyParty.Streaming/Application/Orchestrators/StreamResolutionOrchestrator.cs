@@ -126,6 +126,14 @@ public class StreamResolutionOrchestrator(
     private int _sameStreamPages;
     private bool _isResolving;
     private string _status = string.Empty;
+
+    /// <summary>Said while nothing plays and the background asks carry on (Client#414).</summary>
+    internal const string NothingYetStatus = "No working streams found - still checking";
+    private string? _announcedDeadEnd;
+
+    /// <summary>Replaces <see cref="NothingYetStatus"/> once a later ask finds a stream. It has to
+    /// be a line of its own: the overlay keeps the old one when a status only repeats its title.</summary>
+    internal const string StreamFoundStatus = "Stream found";
     private int _streamsTested;
 
     /// <summary>Status line while LocalService refuses calls for a Client that wants VPN and has no exit.</summary>
@@ -224,9 +232,8 @@ public class StreamResolutionOrchestrator(
         _tiers = null;
 
         _isResolving = true;
-        _status = localLanPlayService?.UsesRemoteCompute == true
-            ? PairedFindingStatus
-            : "Searching for streams...";
+        _announcedDeadEnd = null;
+        _status = SearchingStatus();
         PublishProgress();
 
         var outcome = new StreamResolutionOutcome();
@@ -304,6 +311,10 @@ public class StreamResolutionOrchestrator(
             EnrichedStream? startOn = null;
             lock (playbackLock)
             {
+                // A later ask found one: the "nothing found" message no longer holds.
+                if (_announcedDeadEnd is not null && _status == _announcedDeadEnd)
+                    _status = StreamFoundStatus;
+                _announcedDeadEnd = null;
                 var poolBefore = streamSwitchingService.GetHealthyStreams();
                 var poolCountBefore = poolBefore?.Count ?? 0;
                 var alreadyPooled = poolBefore?.Any(existing => ReferenceEquals(existing, readyStream)) == true;
@@ -572,6 +583,7 @@ public class StreamResolutionOrchestrator(
                     // was still connecting says nothing once later asks get through.
                     vpnRefusedSeen = false;
                     vpnRefusalText = null;
+                    serviceNotReadySeen = false;
                     logger.LogInformation(
                         "[StreamResolution] Re-queueing {Count} stream(s) deferred by local-service unavailability (pass {Pass}/{Max}) in {Delay}s",
                         retry.Count, pass + 1, DeferredRequeueDelays.Length, DeferredRequeueDelays[pass].TotalSeconds);
@@ -612,6 +624,40 @@ public class StreamResolutionOrchestrator(
             // Every ask refused for the VPN and nothing plays: asking all the other pages again would only keep
             // "Finding streams" up before the same answer (Client#298). The next pick asks afresh.
             var refusedOutright = vpnRefusedSeen && deferred.Count > 0 && _healthyStreamCount == 0 && playbackTask == null;
+
+            // Every page has had its turn and nothing plays. The asks below run until the game
+            // ends, so say what was found now instead of "finding streams" until then (Client#414).
+            if (!refusedOutright && _healthyStreamCount == 0 && playbackTask == null
+                && CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()))
+            {
+                await AnnounceDeadEndAsync(deferred.Count, serviceNotReadySeen).ConfigureAwait(false);
+            }
+
+            // Under playbackLock, after the service has been asked: a priority ask still in
+            // flight can find a stream meanwhile, and its status must not be overwritten.
+            async Task AnnounceDeadEndAsync(int deferredRows, bool serviceNotReady)
+            {
+                var message = await DeadEndSoFarAsync(deferredRows, serviceNotReady, cancellationToken)
+                    .ConfigureAwait(false);
+                lock (playbackLock)
+                {
+                    if (hasPlayedFirstStream)
+                        return;
+                    _announcedDeadEnd = message;
+                    _status = message;
+                }
+
+                PublishProgress();
+            }
+
+            // The reason can end (a service that finishes starting): each round of asks says it again.
+            Task OnSweepRoundAsync(IReadOnlyList<EnrichedStream> answers) =>
+                _announcedDeadEnd is null
+                    ? Task.CompletedTask
+                    : AnnounceDeadEndAsync(
+                        answers.Count(a => a.Status == StreamResolutionStatus.Deferred
+                                           && a.DeferReason != StreamDeferReason.CdnUnreachable),
+                        answers.Any(a => a.DeferReason == StreamDeferReason.ServiceNotReady));
             liveScan = refusedOutright
                 ? Task.CompletedTask
                 : SweepNewlyOnlinePagesAsync(
@@ -629,7 +675,8 @@ public class StreamResolutionOrchestrator(
                     OnSweepHealthy,
                     () => playbackTask,
                     probeGate,
-                    enumerationCts.Token);
+                    enumerationCts.Token,
+                    OnSweepRoundAsync);
 
             // CDN unreachable is never dead (Deferred): while fewer than two streams work,
             // the first NoBackupBurstAttempts rechecks wait FirstRecheckWithoutBackup (30s), then
@@ -922,6 +969,28 @@ public class StreamResolutionOrchestrator(
         logger.LogInformation("[StreamResolution] Completed. Total={Total}, Tested={Tested}, Healthy={Healthy}",
             streamCount, _streamsTested, _healthyStreamCount);
         return outcome;
+    }
+
+    private string SearchingStatus() =>
+        localLanPlayService?.UsesRemoteCompute == true ? PairedFindingStatus : "Searching for streams...";
+
+    // The same reasons as the end of the search, except that rows still unanswered by a service
+    // that answers are pages with no stream yet, not an unavailable service. A VPN refusal of
+    // every page ends the search instead, so it is not one of them.
+    private async Task<string> DeadEndSoFarAsync(
+        int deferredRows,
+        bool serviceNotReady,
+        CancellationToken cancellationToken)
+    {
+        var remoteError = localLanPlayService?.LastRemoteComputeError;
+        if (!string.IsNullOrWhiteSpace(remoteError))
+            return remoteError;
+        if (deferredRows > 0 && serviceNotReady)
+            return ServiceStartingStatus;
+        if (localLanPlayService is { UsesRemoteCompute: false }
+            && !await localLanPlayService.IsAvailableAsync(cancellationToken).ConfigureAwait(false))
+            return "Local service unavailable";
+        return NothingYetStatus;
     }
 
     /// <summary>
@@ -2403,7 +2472,8 @@ public class StreamResolutionOrchestrator(
         Action<EnrichedStream> onHealthy,
         Func<Task<PlaybackResult?>?> playback,
         SemaphoreSlim probeGate,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<IReadOnlyList<EnrichedStream>, Task> onRoundDone)
     {
         try
         {
@@ -2581,6 +2651,9 @@ public class StreamResolutionOrchestrator(
                     else
                         roundIncomplete = true;
                 }
+
+                if (!roundIncomplete && !cancellationToken.IsCancellationRequested && workingCount() == 0)
+                    await onRoundDone(roundAnswers).ConfigureAwait(false);
 
                 // The decision is over the whole round, not the first refused page.
                 if (!roundIncomplete
