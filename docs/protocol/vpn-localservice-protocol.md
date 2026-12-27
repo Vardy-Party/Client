@@ -36,6 +36,8 @@ literally. Placeholders follow RFC 2606
 | **focus-keyed Client** | A Client whose platform reports when it enters and leaves the foreground. Other Clients are always treated as in the foreground. |
 | **focused key holder** | A focus-keyed Owner in the foreground with its own tunnel running (`ownerKeepsKey: true`). |
 | **carrier** | A Client WebSocket to `/vpn/tunnel`. The Server sends relay `open` frames on it; the Client dials the Exit for them. |
+| **measurement tunnel** | A second tunnel the Exit runs, to another server of the same provider, on its own key. Only measurement traffic crosses it (§8). |
+| **server measurement** | Testing servers to recommend one (§8). It changes nothing by itself. |
 | **tunnel token** | A random secret of length `TunnelTokenLength`, minted per claim. It proves claim ownership and authorises the Owner's exit proxy. |
 | **VPN preference** | The Client's local setting for whether it wants VPN. Until it is loaded, the Client treats VPN as wanted. |
 
@@ -63,6 +65,10 @@ literally. Placeholders follow RFC 2606
 | `IncompleteReloadAfter` | 12 seconds | SRV-V2-02 |
 | `MaxIncompleteReloads` | 2 | SRV-V2-02 |
 | `WithoutVpnWindow` | 30 days | CLI-RB-02 |
+| `MeasureTunnelStartTimeout` | 20 seconds | CLI-MSR-03 |
+| `MeasureTunnelMaxLife` | 5 minutes | CLI-MSR-05 |
+| `MeasureRunTimeout` | 20 minutes | SRV-MSR-06 |
+| `MinMeasureSamples` | 4 | SRV-MSR-06 |
 
 ---
 
@@ -81,12 +87,13 @@ only over HTTPS or loopback (SRV-SEC-02).
 | `X-Vardy-Connection: <id>` | Client | Process identifier. |
 | `X-Vardy-Tunnel-Token: <token>` | Owner (and a Client presenting a token it holds) | Claim ownership. |
 | `X-Vardy-Vpn: 0` | Client | VPN preference is off. The header MUST be absent while VPN preference is on or not yet loaded. Absence means the Client wants VPN (CLI-OFF-01, SRV-OFF-01). |
+| `X-Vardy-Carrier-Features: measure` | Exit (on `GET /vpn/tunnel`) | This carrier is the Exit itself and can run a measurement tunnel (CLI-MSR-01). |
 
 ### 3.2 HTTP and WebSocket messages
 
 | Message | Direction | Body / headers | Answers |
 |---|---|---|---|
-| `GET /vpn` | C→S | — | `enabled`, `hasProfile`, `exitReady`, `exitDevice`, `serverLabel`, `listenHost`, `listenPort`, `ownerKeepsKey`, `exitCertSha256`, `exitStage{stage,failedAt,reason,atUtc}`, `releaseReason`, `releasedAtUtc`, `egress{…}`, `relayHosts[…]`. MUST NOT carry `tunnelToken` or the profile (SRV-SEC-03). |
+| `GET /vpn` | C→S | — | `enabled`, `hasProfile`, `exitReady`, `exitDevice`, `serverLabel`, `listenHost`, `listenPort`, `ownerKeepsKey`, `exitCertSha256`, `exitStage{stage,failedAt,reason,atUtc}`, `releaseReason`, `releasedAtUtc`, `egress{…}`, `relayHosts[…]`, `measurement{…}` (§8). MUST NOT carry `tunnelToken` or the profile (SRV-SEC-03). |
 | `PUT /vpn/profile` **secret** | C→S | `{conf, takeover}` | 200 stored · 409 `exit profile is in use` + `exitDevice` · 400 bad profile |
 | `GET /vpn/profile` **secret** | C→S | — | 200 `{conf}` · 404 none · 503 unreadable |
 | `DELETE /vpn/profile?takeover=` **secret** | C→S | `X-Vardy-Tunnel-Token` | 200 · 409 in use |
@@ -94,8 +101,10 @@ only over HTTPS or loopback (SRV-SEC-02).
 | `POST /vpn/ready` **secret** | Owner→S | `{ready}` + `X-Vardy-Tunnel-Token` + `X-Vardy-Connection` | 200 `{exitReady}` · 401 wrong token · 409 vpn is off |
 | `POST /vpn/stage` **secret** | Owner→S | `{stage, failedAt?, reason?}` + token | 200 · 400 unknown stage · 401 · 409 |
 | `POST /vpn/disable` **secret** | C→S | `{takeover}` + token (release-with-token) | 200 `{enabled:false}` · 409 in use |
-| `GET /vpn/tunnel` (WebSocket) **secret** | C↔S | Identity Provider bearer + `X-Vardy-Connection` | Frames: S→C `open{id,host,port}`, `data`, `close{id}`; C→S `opened{id}`, `open-failed{id}`, `data`, `close{id}` |
+| `GET /vpn/tunnel` (WebSocket) **secret** | C↔S | Identity Provider bearer + `X-Vardy-Connection` | Frames: S→C `open{id,host,port}`, `data`, `close{id}`; C→S `opened{id}`, `open-failed{id}`, `data`, `close{id}`. Measurement frames: §8. |
 | `POST /vpn/self-test` | C→S | `X-Vardy-Connection` | Hop report (`conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`) |
+| `POST /vpn/measure` **secret** | Owner→S | `X-Vardy-Connection` + `X-Vardy-Tunnel-Token`. Asking states that nothing is playing on the Exit. | 202 started · 401 `not-the-exit-owner` · 409 `already-running`, `playing`, `exit-not-ready`, `exit-cannot-measure`, `no-scraper`, `browser-installing`, `too-few-recent-links` |
+| `DELETE /vpn/measure` **secret** | Owner→S | token | 200 stopped · 401 |
 | `GET /play/{url}` · `POST /mp` | C→S | `X-Vardy-Connection`; `X-Vardy-Vpn: 0` only while VPN preference is off | 200 stream · **503** while VPN is wanted and the Exit is not live |
 | Exit proxy `CONNECT <origin>:<port>` | S or Watcher → Owner | TLS pinned to `exitCertSha256`. The Identity Provider bearer or tunnel token is sent only after the handshake. | 200 tunnel · 403 privileged port · 502 refused upstream |
 
@@ -281,3 +290,57 @@ the foreground.
 | A Client uses the deprecated cleartext listener | Non-secret routes remain available. Secret routes answer 426 (SRV-SEC-02). |
 | A Client is offered only cleartext HTTP | It ignores that Server (CLI-SEC-01) and MUST NOT open `ws://` to it except as specified for loopback (CLI-SEC-02). |
 | VPN preference has not loaded yet | The Client treats VPN as wanted, the header is absent, and the Server fails closed (CLI-OFF-01). |
+
+---
+
+## 8. Server measurement
+
+The Server tries the server in use and others near the viewer, counts the
+playlists each can read, and recommends one. It uses no tunnel of its own: the
+Exit runs a measurement tunnel to each other server, one at a time, and the
+Server sends relay `open` frames into it. The server in use is measured through
+the live tunnel.
+
+### 8.1 Frames on `/vpn/tunnel`
+
+Measurement tunnel identifiers are separate from stream identifiers.
+
+| Frame | Direction | Meaning |
+|---|---|---|
+| `measure-open{id,publicKey,endpoint}` | S→Exit | Start a measurement tunnel to the server with this public key at this address literal and port. |
+| `measure-opened{id}` | Exit→S | The tunnel is ready for `open` frames. |
+| `measure-failed{id,reason}` | Exit→S | It did not start: `busy`, `playing`, `bad-peer`, `start-failed` or `not-exit`. |
+| `measure-close{id}` | S→Exit | Close it. |
+| `measure-closed{id,reason}` | Exit→S | It is closed: `requested`, `playing`, `time-limit`, `claim-ended` or `tunnel-exited`. |
+| `open{id,host,port,tunnel}` | S→Exit | A relay open carried by measurement tunnel `tunnel`. Without `tunnel` it is carried by the live tunnel. `opened`, `open-failed`, `data` and `close` are unchanged. |
+
+A carrier that did not declare `measure` is never sent these frames or the
+`tunnel` field: a Client that does not know them would carry the open through
+the live tunnel.
+
+### 8.2 Status
+
+`measurement` on `GET /vpn` is null until a run starts. It carries `state`
+(`running`, `done`, `cancelled`, `failed`), `reason`, `startedAtUtc`,
+`finishedAtUtc`, `samples`, `current`, `servers[]` (`server`, `city`,
+`country`, `readable`, `tried`) and `recommended` (`server`, `city`,
+`country`, `endpoint`, `publicKey`, `change`, `reason`).
+
+### 8.3 Server requirements
+
+- **SRV-MSR-01 MUST** start a run only for the Owner presenting its token, whose own carrier declared `measure`, while no play request is running.
+- **SRV-MSR-02 MUST** stop a run when a play request arrives, when the Owner asks, or when the claim or carrier changes.
+- **SRV-MSR-03 MUST NOT** ask for a measurement tunnel to the server the Exit is using, and MUST ask the far end which server that is before each tunnel.
+- **SRV-MSR-04 MUST** hold at most one measurement tunnel at a time, send `open` frames into it only after `measure-opened`, and close it when the server has been measured. It MUST send only the server's public key and address: never the profile or a key of its own.
+- **SRV-MSR-05 MUST NOT** fall back to the live tunnel or the direct network for a server whose measurement tunnel failed or closed.
+- **SRV-MSR-06 MUST** count a link for a server only when it resolves and its playlist can be read through that server, without reading media segments. A run needs at least `MinMeasureSamples` recent links and ends within `MeasureRunTimeout`.
+- **SRV-MSR-07 MUST NOT** change the server in use. A recommendation is advice.
+
+### 8.4 Exit requirements
+
+- **CLI-MSR-01 MUST** declare `measure` only on a carrier that is the Exit itself and only when the device can run a second tunnel.
+- **CLI-MSR-02 MUST** build the measurement tunnel from its own profile, replacing only the peer. It MUST accept only a well-formed public key and an address literal with a port, answering `bad-peer` otherwise, and MUST NOT let a frame add any other setting. Its key never leaves the device.
+- **CLI-MSR-03 MUST** run one measurement tunnel at a time (`busy` for a second) and answer within `MeasureTunnelStartTimeout`.
+- **CLI-MSR-04 MUST** leave the live tunnel unchanged, and answer `open-failed` to an `open` naming a measurement tunnel that is not open: never the live tunnel or the direct network.
+- **CLI-MSR-05 MUST** close the measurement tunnel when playback starts on the device, when the carrier closes, when the claim ends, and after `MeasureTunnelMaxLife`, whether or not the Server asks. It MUST refuse `measure-open` while playing.
+- **CLI-MSR-06 MUST** hold measurement opens to the same dial cap as live opens, keeping each measurement tunnel's failure backoff separate, so one server's failures do not count against another.
