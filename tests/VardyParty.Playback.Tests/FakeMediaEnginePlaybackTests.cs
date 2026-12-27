@@ -349,6 +349,32 @@ public class FakeMediaEnginePlaybackTests
         strain.Verify(s => s.NotePlaybackStrain(true), Moq.Times.Once);
     }
 
+    [Fact]
+    public void FakeEngine_PlayingStream_IsReportedHealthy_AndNotAfterAStall()
+    {
+        // Arrange
+        var strain = _fixture.GetMock<VardyParty.Ports.IPlaybackStrainSink>();
+        var now = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        _fixture.Inject(new PlaybackSessionController(() => now));
+        var (session, _, engine, host) = CreateHost(_fixture.Create<Stream>(), _fixture.Create<Stream>());
+        host.AttachFromPool();
+        var generation = session.Snapshot.AttachGeneration;
+        engine.RaiseReady(generation);
+        engine.RaiseStallCheck(generation);
+
+        // Act: one second of buffering, then playing again inside the 30s window.
+        now += TimeSpan.FromSeconds(1);
+        engine.RaiseBuffering(generation, true);
+        engine.RaiseStallCheck(generation);
+        now += TimeSpan.FromSeconds(1);
+        engine.RaiseBuffering(generation, false);
+        engine.RaiseStallCheck(generation);
+
+        // Assert
+        strain.Verify(s => s.NotePlaybackHealthy(), Moq.Times.Once);
+        strain.Verify(s => s.NotePlaybackStrain(true), Moq.Times.Exactly(2));
+    }
+
     private (PlaybackSessionController session, StreamSwitchingService pool, FakeMediaEngine engine, EngineHost host)
         CreateHost(params Stream[] streams) => CreateHost(null, streams);
 

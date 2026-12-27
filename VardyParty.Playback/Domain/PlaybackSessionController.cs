@@ -137,8 +137,15 @@ public sealed class PlaybackSessionController
     /// <summary>Told each tick that the stream is, or has just been, loading or stalling.</summary>
     public Action? PlaybackStrained { get; private set; }
 
+    /// <summary>Told each tick that the stream has been playing without a stall.</summary>
+    public Action? PlaybackHealthy { get; private set; }
+
     /// <summary>Wires <see cref="PlaybackStrained"/> (a method, so property-filling fixtures leave it null).</summary>
-    public void ConfigureStrainReport(Action? strained) => PlaybackStrained = strained;
+    public void ConfigureStrainReport(Action? strained, Action? healthy = null)
+    {
+        PlaybackStrained = strained;
+        PlaybackHealthy = healthy;
+    }
 
     /// <summary>True when <paramref name="url"/>'s feed failed this cycle.</summary>
     public bool IsFeedFailedInCycle(string? url)
@@ -666,6 +673,8 @@ public sealed class PlaybackSessionController
 
         if (stalled || _stalls.Count > 0)
             ReportStrain();
+        else
+            ReportHealthy();
 
         if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1 || !HasUntriedStream())
             return [new PlaybackEffect(PlaybackEffectKind.None)];
@@ -752,6 +761,12 @@ public sealed class PlaybackSessionController
     private void ReportStrain()
     {
         try { PlaybackStrained?.Invoke(); }
+        catch { /* advisory: testing priority must never affect playback */ }
+    }
+
+    private void ReportHealthy()
+    {
+        try { PlaybackHealthy?.Invoke(); }
         catch { /* advisory: testing priority must never affect playback */ }
     }
 

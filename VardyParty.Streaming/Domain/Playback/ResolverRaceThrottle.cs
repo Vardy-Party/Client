@@ -19,12 +19,17 @@ public sealed class ResolverRaceThrottle(
     /// <summary>With a backup ready, the gap between test starts while playback is strained.</summary>
     public static readonly TimeSpan StrainedSpacingWithBackup = TimeSpan.FromSeconds(15);
 
+    /// <summary>How long playback must run without a stall before testing speeds up (rule 16).</summary>
+    public static readonly TimeSpan HealthyBeforeFaster = TimeSpan.FromSeconds(60);
+
     private static readonly TimeSpan StrainedPoll = TimeSpan.FromMilliseconds(250);
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly List<Turn> _queue = [];
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _backupReady;
     private DateTimeOffset _strainedUntil;
+    private DateTimeOffset _healthySince;
+    private DateTimeOffset _healthyUntil = DateTimeOffset.MinValue;
     private DateTimeOffset _lastStart = DateTimeOffset.MinValue;
 
     /// <summary>The stream on screen is loading or stalling (rule 16).</summary>
@@ -37,6 +42,34 @@ public sealed class ResolverRaceThrottle(
         }
     }
 
+    /// <summary>
+    /// The stream on screen has played without a stall for <see cref="HealthyBeforeFaster"/>,
+    /// and is still reporting so.
+    /// </summary>
+    public bool PlaybackComfortable
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var now = _time.GetUtcNow();
+                return now < _healthyUntil && now - _healthySince >= HealthyBeforeFaster;
+            }
+        }
+    }
+
+    public void NotePlaybackHealthy()
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            // A gap in the reports (playback closed, the app away) starts the count again.
+            if (now >= _healthyUntil)
+                _healthySince = now;
+            _healthyUntil = now + StrainHold;
+        }
+    }
+
     public void NotePlaybackStrain(bool backupReady)
     {
         bool began;
@@ -46,6 +79,7 @@ public sealed class ResolverRaceThrottle(
             began = now >= _strainedUntil;
             _strainedUntil = now + StrainHold;
             _backupReady = backupReady;
+            _healthyUntil = DateTimeOffset.MinValue;
         }
 
         if (began && logger is not null)

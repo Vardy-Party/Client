@@ -28,6 +28,8 @@ public class StreamSwitchingService(
 {
     public void NotePlaybackStrain() => strain?.NotePlaybackStrain(HasUntriedOther());
 
+    public void NotePlaybackHealthy() => strain?.NotePlaybackHealthy();
+
     /// <inheritdoc />
     public bool? CurrentWantsVpn => connection?.WantsVpn;
 

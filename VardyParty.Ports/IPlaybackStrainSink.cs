@@ -8,4 +8,7 @@ public interface IPlaybackStrainSink
 {
     /// <param name="backupReady">There is another stream in the pool that could be switched to now.</param>
     void NotePlaybackStrain(bool backupReady);
+
+    /// <summary>The stream on screen has a moving picture and no stall in the last 30s. Also about once a second.</summary>
+    void NotePlaybackHealthy() { }
 }

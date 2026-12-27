@@ -49,6 +49,9 @@ public interface IStreamSwitchingService
     /// <summary>The stream on screen is loading or stalling right now.</summary>
     void NotePlaybackStrain() { }
 
+    /// <summary>The stream on screen is playing without stalls (rule 16).</summary>
+    void NotePlaybackHealthy() { }
+
     /// <summary>
     /// Adds a newly discovered healthy stream
     /// </summary>

@@ -46,7 +46,7 @@ public sealed class PlaybackPoolCommandActions(
                 switching.ConfirmPlaying(row);
             },
             untriedStreamAvailable: switching.HasUntriedOther);
-        session.ConfigureStrainReport(switching.NotePlaybackStrain);
+        session.ConfigureStrainReport(switching.NotePlaybackStrain, switching.NotePlaybackHealthy);
         return true;
     }
 

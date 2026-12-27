@@ -65,7 +65,7 @@ public class StreamResolver(
         // from /mp are inserted into `pending` and picked up by FillWindow. With High
         // or Medium recommendations (rule 1) the slots are shared out by tier
         // (StreamTiers, TopTierHeadStart): High up to two, Medium one, finding the rest.
-        var gate = new SemaphoreSlim(concurrency, concurrency);
+        var gate = new SemaphoreSlim(concurrency + 1, concurrency + 1);
         var inFlight = new List<(Task<ResolveOutcome> Task, bool IsMp)>();
         var started = new HashSet<int>();
         var nextIndex = 0;
@@ -267,6 +267,23 @@ public class StreamResolver(
             }
         }
 
+        // Rule 16: a row holds its place while its health check runs, which needs no
+        // LocalService session. With playback long healthy, one more row is in hand, so the
+        // next /play starts as soon as a session is free. The throttle still allows two. Not
+        // while an MP page waits: its /mp must not queue behind the extra row.
+        int FbWindow()
+        {
+            if (raceThrottle?.PlaybackComfortable != true)
+                return concurrency;
+            for (var i = 0; i < pending.Count; i++)
+            {
+                if (!started.Contains(i) && V2PageUrl.IsV2Stream(pending[i]))
+                    return concurrency;
+            }
+
+            return concurrency + 1;
+        }
+
         bool HasUnstarted()
         {
             for (var i = 0; i < pending.Count; i++)
@@ -385,7 +402,7 @@ public class StreamResolver(
 
         void FillFb(bool tiersOnly)
         {
-            while (activeFb < concurrency)
+            while (activeFb < FbWindow())
             {
                 int? pick = null;
                 for (var i = nextIndex; i < pending.Count; i++)
