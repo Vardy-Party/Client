@@ -56,6 +56,12 @@ public class StreamHealth
     /// </summary>
     public Task WhenBitstreamSizeProbed { get; set; } = Task.CompletedTask;
 
+    /// <summary>
+    /// kbps worked out from the probed segment's size and EXTINF duration, when the size
+    /// probe's own response told both. Never costs a download of its own.
+    /// </summary>
+    public int? EstimatedBitrate { get; set; }
+
     /// <summary><c>1920x1080</c> when both probed dimensions are known.</summary>
     public string? GetProbedResolution()
     {

@@ -40,6 +40,11 @@ public class StreamHealthReport
     [JsonPropertyName("audioCodec")]
     public string? AudioCodec { get; set; } // e.g., "AAC", "AC-3" - sent once on first working report
 
+    /// <summary>True when the picture details come from a check made before playback.</summary>
+    [JsonPropertyName("preStream")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? PreStream { get; set; }
+
     [JsonPropertyName("timestamp")]
     public long Timestamp { get; set; }
 

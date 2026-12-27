@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reactive.Subjects;
 using Microsoft.Extensions.Logging;
 using VardyParty.Kernel;
@@ -984,7 +985,14 @@ public class StreamResolutionOrchestrator(
     private void JudgeRoute(EnrichedStream healthy) =>
         healthy.VpnMadePlayable = vpnRouteJudge?.VpnMadePlayable(healthy.Stream?.Url) == true;
 
-    private Task ReportHealthAsync(
+    /// <summary>How long a "working" report waits for the picture size probe.</summary>
+    internal TimeSpan SizeProbeReportWait { get; set; } = TimeSpan.FromSeconds(10);
+
+    // "working" reports waiting for their size probe: a later report for the same stream sends it first.
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _awaitingSize =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal async Task ReportHealthAsync(
         Game game,
         StreamModel stream,
         string status,
@@ -994,7 +1002,30 @@ public class StreamResolutionOrchestrator(
     {
         if (string.IsNullOrWhiteSpace(stream.Url))
         {
-            return Task.CompletedTask;
+            return;
+        }
+
+        // Stamped when the check gave its verdict, not when the report leaves.
+        var checkedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var key = StreamHealthIdentity.BuildStreamKey(stream.Url, StreamHealthIdentity.GetStreamName(stream));
+        // Every report here comes from a check made before (or instead of) playback.
+        var preStream = status == "working";
+        if (!preStream)
+        {
+            // Completing runs the waiting report up to its send, so the two stay in order.
+            if (_awaitingSize.TryRemove(key, out var waiting))
+                waiting.TrySetResult();
+        }
+        else if (health is { WhenBitstreamSizeProbed.IsCompleted: false })
+        {
+            // The verdict and playback are not waiting: only this report is. It is sent even if
+            // the search is cancelled meanwhile, without the size when the probe never finishes.
+            var sendNow = new TaskCompletionSource();
+            _awaitingSize[key] = sendNow;
+            using var limit = new CancellationTokenSource(SizeProbeReportWait);
+            await Task.WhenAny(health.WhenBitstreamSizeProbed, sendNow.Task, Task.Delay(Timeout.Infinite, limit.Token));
+            _awaitingSize.TryRemove(new KeyValuePair<string, TaskCompletionSource>(key, sendNow));
+            cancellationToken = CancellationToken.None;
         }
 
         var report = new StreamHealthReport
@@ -1003,12 +1034,14 @@ public class StreamResolutionOrchestrator(
             StreamName = StreamHealthIdentity.GetStreamName(stream),
             Status = status,
             Error = error,
-            Bitrate = health?.Bitrate,
-            Resolution = health?.Resolution,
+            // Only a size read from the video itself: the playlist's RESOLUTION is not a measurement.
+            Resolution = health?.GetProbedResolution(),
+            Bitrate = health?.Bitrate ?? health?.EstimatedBitrate,
+            PreStream = preStream ? true : null,
             Framerate = health?.FrameRate,
             VideoCodec = health?.VideoCodec,
             AudioCodec = health?.AudioCodec,
-            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Timestamp = checkedAt,
             SessionId = sessionIdProvider.SessionId,
             ClientOs = clientEnvironment.ClientOs,
             ClientVersion = clientEnvironment.ClientVersion,
@@ -1016,7 +1049,7 @@ public class StreamResolutionOrchestrator(
             LocalServiceVersion = clientEnvironment.LocalServiceVersion
         };
 
-        return streamHealthService.ReportHealthAsync(game.ApiLeague, game.Home, game.Away, report, cancellationToken);
+        await streamHealthService.ReportHealthAsync(game.ApiLeague, game.Home, game.Away, report, cancellationToken);
     }
 
     private async Task<PlaybackResult?> PlayStreamAsync(

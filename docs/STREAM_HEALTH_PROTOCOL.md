@@ -160,6 +160,7 @@ interface StreamMeta {
     framerate?: number;           // Frames per second (e.g., 30, 60), sent once on first "working" report
     videoCodec?: string;          // Video codec name (e.g., "H.264", "H.265"), sent once on first "working" report
     audioCodec?: string;          // Audio codec name (e.g., "AAC", "AC-3"), sent once on first "working" report
+    preStream?: boolean;          // true: picture details from a check made before playback
     timestamp: number;            // Date.now() when measured
     sessionId: string;            // UUID for this client session (generate once per page load)
 }
@@ -179,6 +180,8 @@ The optional video metadata fields should be populated **only on the first "work
 - `framerate`: Get from player's video track (e.g., 30, 60)
 - `videoCodec`: Get from player's video track and map to friendly name (e.g., "H.264" not "avc1")
 - `audioCodec`: Get from player's audio track and map to friendly name (e.g., "AAC" not "mp4a")
+
+**Pre-stream reports:** a `working` report sent after a check, before playback, carries `preStream: true`. Its `resolution` is read from the video itself (never the playlist `RESOLUTION`) and is left out when it could not be read. Its `bitrate` is the playlist bandwidth, or else an estimate from one segment's size and duration. The report may leave a few seconds after the verdict while the size is read; `timestamp` is the verdict's time. A pre-stream value must never overwrite one measured during playback.
 
 **Platform-Specific Metadata Extraction:**
 - **Android (Media3/ExoPlayer):** Access via `player.GetVideoFormat()` and `player.GetAudioFormat()`
