@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -119,17 +120,20 @@ public class PreStreamPictureEndToEndTests
         // Act
         await sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object)
             .WaitAsync(TimeSpan.FromSeconds(20));
-        for (var step = 0; step < 500 && posts.IsEmpty; step++)
+        for (var step = 0; step < 500 && !posts.Any(HasSize); step++)
             await Task.Delay(20);
 
-        // Assert
-        Assert.True(posts.TryDequeue(out var json));
-        using var report = JsonDocument.Parse(json!);
-        Assert.Equal("working", report.RootElement.GetProperty("status").GetString());
-        Assert.Equal("1280x720", report.RootElement.GetProperty("resolution").GetString());
-        Assert.Equal(2000, report.RootElement.GetProperty("bitrate").GetInt32());
-        Assert.True(report.RootElement.GetProperty("preStream").GetBoolean());
+        // Assert: the verdict first; the size with it, or after it in a report that is neither.
+        var sent = posts.Select(json => JsonDocument.Parse(json).RootElement).ToList();
+        Assert.Equal("working", sent[0].GetProperty("status").GetString());
+        var picture = Assert.Single(sent, report => report.TryGetProperty("resolution", out _));
+        Assert.Equal("1280x720", picture.GetProperty("resolution").GetString());
+        Assert.Equal(2000, picture.GetProperty("bitrate").GetInt32());
+        Assert.True(picture.GetProperty("preStream").GetBoolean());
+        Assert.Single(sent, report => report.GetProperty("status").GetString() == "working");
     }
+
+    private static bool HasSize(string json) => json.Contains("\"resolution\"", StringComparison.Ordinal);
 
     // Annex B start code and a 1280x720 baseline sequence parameter set.
     private static byte[] Sps720p() => Convert.FromHexString("000000016742001EF402802DC8");

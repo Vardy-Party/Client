@@ -181,7 +181,7 @@ The optional video metadata fields should be populated **only on the first "work
 - `videoCodec`: Get from player's video track and map to friendly name (e.g., "H.264" not "avc1")
 - `audioCodec`: Get from player's audio track and map to friendly name (e.g., "AAC" not "mp4a")
 
-**Pre-stream reports:** a `working` report sent after a check, before playback, carries `preStream: true`. Its `resolution` is read from the video itself (never the playlist `RESOLUTION`) and is left out when it could not be read. Its `bitrate` is the playlist bandwidth, or else an estimate from one segment's size and duration. The report may leave a few seconds after the verdict while the size is read; `timestamp` is the verdict's time. A pre-stream value must never overwrite one measured during playback.
+**Pre-stream reports:** a `working` report sent after a check, before playback, carries `preStream: true`. Its `resolution` is read from the video itself (never the playlist `RESOLUTION`) and is left out when it could not be read. Its `bitrate` is the playlist bandwidth, or else an estimate from one segment's size and duration. When the size is still being read at the verdict, the `working` report goes at once and the details follow in a second report with status `unknown` and `preStream: true` (same `timestamp`), which counts as neither a success nor a failure. A pre-stream value must never overwrite one measured during playback.
 
 **Platform-Specific Metadata Extraction:**
 - **Android (Media3/ExoPlayer):** Access via `player.GetVideoFormat()` and `player.GetAudioFormat()`

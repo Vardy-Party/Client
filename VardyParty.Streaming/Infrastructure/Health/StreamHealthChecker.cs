@@ -223,6 +223,9 @@ public class StreamHealthChecker(
                 .FirstOrDefault(segment => !string.IsNullOrWhiteSpace(segment));
             if (!string.IsNullOrEmpty(rewritten))
             {
+                // Which playlist line it came from is not known; the first duration stands for it.
+                var first = EnumerateSegmentUrls(content, url).FirstOrDefault();
+                bitstream.SegmentSeconds = first is null ? null : SegmentDuration(content, url, first);
                 logger.LogInformation(
                     "[StreamHealthChecker] Probing MP rewritten segment instead of playlist-relative URI: {Url}",
                     rewritten);
@@ -305,6 +308,10 @@ public class StreamHealthChecker(
     /// <summary>The EXTINF duration of one segment of a media playlist, or null.</summary>
     private static double? SegmentDuration(string content, string baseUrl, string segmentUrl)
     {
+        // Byte ranges: one file holds many segments, so its size says nothing about one of them.
+        if (content.Contains("#EXT-X-BYTERANGE", StringComparison.Ordinal))
+            return null;
+
         double? seconds = null;
         foreach (var raw in content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {

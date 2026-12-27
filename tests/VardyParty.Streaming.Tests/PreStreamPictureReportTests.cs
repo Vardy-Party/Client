@@ -22,7 +22,7 @@ public class PreStreamPictureReportTests
     private readonly TaskCompletionSource _probe = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     [Fact]
-    public async Task TheVerdictAndPlaybackDoNotWaitForThePictureSize()
+    public async Task TheVerdictGoesAtOnce_AndTheSizeFollowsAsNeitherSuccessNorFailure()
     {
         // Arrange
         var health = Health(playlistBitrate: null);
@@ -30,19 +30,22 @@ public class PreStreamPictureReportTests
 
         // Act
         await sut.StartAsync(Game(), _fixture.GetMock<IPlaybackLauncher>().Object).WaitAsync(TimeSpan.FromSeconds(10));
-        var sentBeforeTheProbe = Reports().Count;
+        var beforeTheProbe = Reports();
         health.ProbedVideoWidth = 1280;
         health.ProbedVideoHeight = 720;
         health.EstimatedBitrate = 2500;
         _probe.SetResult();
-        var report = await FirstReport();
+        var reports = await Reports(2);
 
         // Assert
-        Assert.Equal(0, sentBeforeTheProbe);
-        Assert.Equal("working", report.Status);
-        Assert.Equal("1280x720", report.Resolution);
-        Assert.Equal(2500, report.Bitrate);
-        Assert.True(report.PreStream);
+        var verdict = Assert.Single(beforeTheProbe);
+        Assert.Equal("working", verdict.Status);
+        Assert.Null(verdict.Resolution);
+        Assert.Equal("unknown", reports[1].Status);
+        Assert.Equal("1280x720", reports[1].Resolution);
+        Assert.Equal(2500, reports[1].Bitrate);
+        Assert.True(reports[1].PreStream);
+        Assert.Equal(verdict.Timestamp, reports[1].Timestamp);
     }
 
     [Fact]
@@ -56,7 +59,7 @@ public class PreStreamPictureReportTests
 
         // Act
         await sut.StartAsync(Game(), _fixture.GetMock<IPlaybackLauncher>().Object).WaitAsync(TimeSpan.FromSeconds(10));
-        var report = await FirstReport();
+        var report = (await Reports(1))[0];
 
         // Assert
         Assert.Null(report.Resolution);
@@ -64,42 +67,19 @@ public class PreStreamPictureReportTests
     }
 
     [Fact]
-    public async Task AProbeThatNeverFinishesStillSendsTheVerdict()
+    public async Task AProbeThatNeverFinishesSendsTheVerdictOnly()
     {
         // Arrange
-        var sut = Sut(Health(playlistBitrate: null), PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        var sut = Sut(Health(playlistBitrate: 3000), PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
         sut.SizeProbeReportWait = TimeSpan.FromMilliseconds(50);
+        var stream = _fixture.Create<StreamModel>();
 
         // Act
-        await sut.StartAsync(Game(), _fixture.GetMock<IPlaybackLauncher>().Object).WaitAsync(TimeSpan.FromSeconds(10));
-        var report = await FirstReport();
+        await sut.ReportHealthAsync(Game(), stream, "working", null, Health(playlistBitrate: 3000))
+            .WaitAsync(TimeSpan.FromSeconds(5));
 
         // Assert
-        Assert.Equal("working", report.Status);
-        Assert.Null(report.Resolution);
-    }
-
-    [Fact]
-    public async Task AFailureForTheSameStreamGoesAfterTheWorkingReportThatWasWaiting()
-    {
-        // Arrange: a working verdict is still waiting for its size.
-        var health = Health(playlistBitrate: null);
-        var sut = Sut(health, PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
-        var game = Game();
-        var stream = _fixture.Build<StreamModel>().With(s => s.Url, "https://pages.example.test/match").Create();
-        var working = sut.ReportHealthAsync(game, stream, "working", null, health);
-        var sentWhileWaiting = Reports().Count;
-
-        // Act
-        await sut.ReportHealthAsync(game, stream, "failed", "gone", health);
-        await working.WaitAsync(TimeSpan.FromSeconds(5));
-        var reports = Reports();
-
-        // Assert
-        Assert.Equal(0, sentWhileWaiting);
-        Assert.Equal(["working", "failed"], reports.Select(r => r.Status));
-        Assert.Null(reports[1].PreStream);
-        Assert.True(reports[0].Timestamp <= reports[1].Timestamp);
+        Assert.Equal("working", Assert.Single(Reports()).Status);
     }
 
     private Game Game() => _fixture.Build<Game>()
@@ -166,11 +146,11 @@ public class PreStreamPictureReportTests
             return _reports.ToList();
     }
 
-    private async Task<StreamHealthReport> FirstReport()
+    private async Task<List<StreamHealthReport>> Reports(int atLeast)
     {
-        for (var step = 0; step < 500 && Reports().Count == 0; step++)
+        for (var step = 0; step < 500 && Reports().Count < atLeast; step++)
             await Task.Delay(10);
-        return Reports()[0];
+        return Reports();
     }
 
     private static async IAsyncEnumerable<EnrichedStream> Yield(params EnrichedStream[] streams)

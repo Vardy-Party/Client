@@ -157,6 +157,28 @@ public class StreamHealthCheckerBitstreamSizeTests
         Assert.Null(health.Bitrate);
     }
 
+    [Fact]
+    public async Task AByteRangePlaylistGivesNoBitrate_ItsFileHoldsManySegments()
+    {
+        // Arrange
+        var ts = VideoBitstreamFixtures.MpegTs(
+            VideoBitstreamFixtures.AnnexB(VideoBitstreamFixtures.AvcSps(1280, 720)));
+        var handler = new ScriptedHandler();
+        var manifest = "http://streams.example.com/live.m3u8";
+        var file = "http://streams.example.com/all.ts";
+        handler.Playlist(manifest, "#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:1000@0\nall.ts\n");
+        handler.Head(file, "video/mp2t");
+        handler.GetBytes(file, ts);
+
+        // Act
+        var health = await Create(handler).CheckStreamHealthAsync(manifest, "http://player.example.com");
+        await health.WhenBitstreamSizeProbed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(1280, health.ProbedVideoWidth);
+        Assert.Null(health.EstimatedBitrate);
+    }
+
     private static StreamHealthChecker Create(HttpMessageHandler handler) =>
         new(new HttpClient(handler), NullLogger<StreamHealthChecker>.Instance,
             Options.Create(new StreamHealthSettings
