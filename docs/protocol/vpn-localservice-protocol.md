@@ -66,7 +66,10 @@ literally. Placeholders follow RFC 2606
 | `MaxIncompleteReloads` | 2 | SRV-V2-02 |
 | `WithoutVpnWindow` | 30 days | CLI-RB-02 |
 | `MeasureTunnelStartTimeout` | 20 seconds | CLI-MSR-03 |
-| `MeasureTunnelMaxLife` | 5 minutes | CLI-MSR-05 |
+| `MeasureTunnelAnswerTimeout` | 25 seconds | SRV-MSR-04 |
+| `MeasureTunnelCloseTimeout` | 5 seconds | SRV-MSR-04, CLI-MSR-08 |
+| `MeasureTunnelMaxLife` | 6 minutes (from `measure-opened`) | SRV-MSR-04, CLI-MSR-05 |
+| `MeasureWatcherIdle` | 60 seconds | CLI-MSR-05 |
 | `MeasureRunTimeout` | 20 minutes | SRV-MSR-06 |
 | `MinMeasureSamples` | 4 | SRV-MSR-06 |
 
@@ -104,7 +107,7 @@ only over HTTPS or loopback (SRV-SEC-02).
 | `GET /vpn/tunnel` (WebSocket) **secret** | C↔S | Identity Provider bearer + `X-Vardy-Connection` | Frames: S→C `open{id,host,port}`, `data`, `close{id}`; C→S `opened{id}`, `open-failed{id}`, `data`, `close{id}`. Measurement frames: §8. |
 | `POST /vpn/self-test` | C→S | `X-Vardy-Connection` | Hop report (`conf.valid`, `connection.id`, `tunnel.connected`, `exit.ready`, `proxy.open`, `egress.probe`) |
 | `POST /vpn/measure` **secret** | Owner→S | `X-Vardy-Connection` + `X-Vardy-Tunnel-Token`. Asking states that nothing is playing on the Exit. | 202 started · 401 `not-the-exit-owner` · 409 `already-running`, `playing`, `exit-not-ready`, `exit-cannot-measure`, `no-scraper`, `browser-installing`, `too-few-recent-links` |
-| `DELETE /vpn/measure` **secret** | Owner→S | token | 200 stopped · 401 |
+| `DELETE /vpn/measure` **secret** | Owner→S | token | 200 stopped (also when no run is under way) · 401 |
 | `GET /play/{url}` · `POST /mp` | C→S | `X-Vardy-Connection`; `X-Vardy-Vpn: 0` only while VPN preference is off | 200 stream · **503** while VPN is wanted and the Exit is not live |
 | Exit proxy `CONNECT <origin>:<port>` | S or Watcher → Owner | TLS pinned to `exitCertSha256`. The Identity Provider bearer or tunnel token is sent only after the handshake. | 200 tunnel · 403 privileged port · 502 refused upstream |
 
@@ -168,7 +171,7 @@ the foreground.
 ### Security
 
 - **SRV-SEC-01 MUST** refuse every `/vpn*`, `/play`, and `/mp` call without a valid stream-viewer Identity Provider bearer (401), and MUST reveal no Exit details when it does.
-- **SRV-SEC-02 MUST** serve the secret routes (`/vpn/profile`, `/vpn/enable`, `/vpn/ready`, `/vpn/stage`, `/vpn/disable`, `/vpn/tunnel`) only over HTTPS or from loopback (including IPv4-mapped loopback). Over the deprecated cleartext listener from a non-loopback peer they MUST answer **426** before any handler runs, as specified in §3.2. All other routes MAY remain available over that listener.
+- **SRV-SEC-02 MUST** serve the secret routes (`/vpn/profile`, `/vpn/enable`, `/vpn/ready`, `/vpn/stage`, `/vpn/disable`, `/vpn/tunnel`, `/vpn/measure`) only over HTTPS or from loopback (including IPv4-mapped loopback). Over the deprecated cleartext listener from a non-loopback peer they MUST answer **426** before any handler runs, as specified in §3.2. All other routes MAY remain available over that listener.
 - **SRV-SEC-03 MUST NOT** put the tunnel token or the profile on `GET /vpn` or in any log line.
 - **SRV-SEC-04 MUST** open the carrier on the Identity Provider bearer alone. Only the claim's tunnel token MAY mark the Exit ready.
 - **SRV-SEC-05 MUST NOT** restrict which remote hosts an authorised caller reaches through the Exit (no allow-list). The Exit MUST refuse only privileged service ports.
@@ -311,36 +314,58 @@ Measurement tunnel identifiers are separate from stream identifiers.
 | `measure-opened{id}` | Exit→S | The tunnel is ready for `open` frames. |
 | `measure-failed{id,reason}` | Exit→S | It did not start: `busy`, `playing`, `bad-peer`, `start-failed` or `not-exit`. |
 | `measure-close{id}` | S→Exit | Close it. |
-| `measure-closed{id,reason}` | Exit→S | It is closed: `requested`, `playing`, `time-limit`, `claim-ended` or `tunnel-exited`. |
+| `measure-closed{id,reason}` | Exit→S | It is closed: `requested`, `playing`, `time-limit`, `claim-ended`, `live-changed` or `tunnel-exited`. |
 | `open{id,host,port,tunnel}` | S→Exit | A relay open carried by measurement tunnel `tunnel`. Without `tunnel` it is carried by the live tunnel. `opened`, `open-failed`, `data` and `close` are unchanged. |
 
 A carrier that did not declare `measure` is never sent these frames or the
 `tunnel` field: a Client that does not know them would carry the open through
 the live tunnel.
 
+`measure-opened` states that the tunnel accepts `open` frames. It does not state
+that a handshake with the server has completed.
+
 ### 8.2 Status
 
-`measurement` on `GET /vpn` is null until a run starts. It carries `state`
-(`running`, `done`, `cancelled`, `failed`), `reason`, `startedAtUtc`,
-`finishedAtUtc`, `samples`, `current`, `servers[]` (`server`, `city`,
-`country`, `readable`, `tried`) and `recommended` (`server`, `city`,
-`country`, `endpoint`, `publicKey`, `change`, `reason`).
+`measurement` on `GET /vpn` is null until a run starts. It carries:
+
+| Field | Value |
+|---|---|
+| `state` | `running`, `done`, `cancelled` or `failed`. |
+| `reason` | Null, or one of the words below. |
+| `startedAtUtc`, `finishedAtUtc` | Times. `finishedAtUtc` is null while the run is under way. |
+| `samples` | The number of recent links in the run. |
+| `current` | The name of the server in use, a string. Null until it is known. |
+| `servers[]` | One object per server dealt with so far, the server in use first, then in the order tried: `server` (its name), `city`, `country`, `readable` (links whose playlist was read), `tried` (links tried; 0 for a server that was not measured). |
+| `recommended` | Null until a recommendation is made, else `server`, `city`, `country`, `endpoint` (address literal and port), `publicKey`, `change` (true when it is not the server in use), `reason`. |
+
+`reason` goes with `state` as follows:
+
+| `state` | `reason` |
+|---|---|
+| `running` | null |
+| `done` | null, or `timed-out` (the run ran out of time and recommends from the servers already measured) |
+| `cancelled` | `playback-started`, `stopped` (the Owner asked), `exit-changed`, `timed-out` |
+| `failed` | `current-server-unknown`, `relay-list-unavailable`, `no-server-measured`, `error` |
+
+`recommended.reason` is `better`, `current-good-enough` or `none-readable`.
 
 ### 8.3 Server requirements
 
 - **SRV-MSR-01 MUST** start a run only for the Owner presenting its token, whose own carrier declared `measure`, while no play request is running.
-- **SRV-MSR-02 MUST** stop a run when a play request arrives, when the Owner asks, or when the claim or carrier changes.
+- **SRV-MSR-02 MUST** stop a run when a play request arrives, when the Owner asks, when the claim or carrier changes, or when the Exit reports `playing`, `not-exit`, `claim-ended` or `live-changed`. A carrier that closes and opens again is a change.
 - **SRV-MSR-03 MUST NOT** ask for a measurement tunnel to the server the Exit is using, and MUST ask the far end which server that is before each tunnel.
-- **SRV-MSR-04 MUST** hold at most one measurement tunnel at a time, send `open` frames into it only after `measure-opened`, and close it when the server has been measured. It MUST send only the server's public key and address: never the profile or a key of its own.
+- **SRV-MSR-04 MUST** hold at most one measurement tunnel at a time, send `open` frames into it only after `measure-opened`, and close it when the server has been measured, before `MeasureTunnelMaxLife` ends. It MUST give up on an unanswered `measure-open` after `MeasureTunnelAnswerTimeout`, send `measure-close` for it, and wait no longer than `MeasureTunnelCloseTimeout` for `measure-closed`. It MUST send only the server's public key and address: never the profile or a key of its own.
 - **SRV-MSR-05 MUST NOT** fall back to the live tunnel or the direct network for a server whose measurement tunnel failed or closed.
-- **SRV-MSR-06 MUST** count a link for a server only when it resolves and its playlist can be read through that server, without reading media segments. A run needs at least `MinMeasureSamples` recent links and ends within `MeasureRunTimeout`.
+- **SRV-MSR-06 MUST** count a link for a server only when it resolves and its playlist can be read through that server, reading no media segments beyond what resolving the link itself fetches, and relaying none to any player. A run needs at least `MinMeasureSamples` recent links and ends within `MeasureRunTimeout`. A server no measurement tunnel started to MUST be reported with `tried: 0`; when no server but the one in use could be measured, the run MUST fail with `no-server-measured` and recommend nothing.
 - **SRV-MSR-07 MUST NOT** change the server in use. A recommendation is advice.
 
 ### 8.4 Exit requirements
 
-- **CLI-MSR-01 MUST** declare `measure` only on a carrier that is the Exit itself and only when the device can run a second tunnel.
-- **CLI-MSR-02 MUST** build the measurement tunnel from its own profile, replacing only the peer. It MUST accept only a well-formed public key and an address literal with a port, answering `bad-peer` otherwise, and MUST NOT let a frame add any other setting. Its key never leaves the device.
+- **CLI-MSR-01 MUST** declare `measure` only on a carrier that is the Exit itself and only when the device can run a second tunnel. The header is read only when a carrier connects: a Client that becomes the Exit while its carrier is open MUST close it and open it again with the header, and one that stops being the Exit MUST likewise reopen it without.
+- **CLI-MSR-02 MUST** build the measurement tunnel from its own profile, replacing only the public key and endpoint of the peer and keeping every other setting, except that a preshared key MUST be left out. It MUST answer `bad-peer` unless the public key is well formed and the endpoint is a public unicast address literal (not loopback, private, link-local or multicast) with a port, and MUST answer `bad-peer` for the public key or the endpoint address of the peer its live tunnel is using. It MUST NOT let a frame add any other setting. Its key never leaves the device.
 - **CLI-MSR-03 MUST** run one measurement tunnel at a time (`busy` for a second) and answer within `MeasureTunnelStartTimeout`.
-- **CLI-MSR-04 MUST** leave the live tunnel unchanged, and answer `open-failed` to an `open` naming a measurement tunnel that is not open: never the live tunnel or the direct network.
-- **CLI-MSR-05 MUST** close the measurement tunnel when playback starts on the device, when the carrier closes, when the claim ends, and after `MeasureTunnelMaxLife`, whether or not the Server asks. It MUST refuse `measure-open` while playing.
-- **CLI-MSR-06 MUST** hold measurement opens to the same dial cap as live opens, keeping each measurement tunnel's failure backoff separate, so one server's failures do not count against another.
+- **CLI-MSR-04 MUST** leave the live tunnel unchanged, and answer `open-failed` to an `open` naming a measurement tunnel that is not open: never the live tunnel or the direct network. It MUST resolve the host of such an `open` inside the measurement tunnel.
+- **CLI-MSR-05 MUST** close the measurement tunnel, whether or not the Server asks, when playing starts (`playing`), when the carrier closes, when the claim ends (`claim-ended`), when the live tunnel stops, restarts or changes profile (`live-changed`), and after `MeasureTunnelMaxLife` (`time-limit`). It MUST refuse `measure-open` while playing (`playing`). The Exit is playing while it plays anything itself, or while its exit proxy (§3.2) has carried a Watcher's traffic within the last `MeasureWatcherIdle`. Relay `open` frames on its own carrier are not a Watcher's traffic.
+- **CLI-MSR-06 MUST** make every measurement open wait for one of the `MaxConcurrentDials` slots it shares with live opens: the exemption from the cap in CLI-RLY-01 does not apply to it. Each measurement tunnel MUST have its own failure back-off and its own memory of the families that have opened, both empty at its start and discarded with it, so that nothing learnt through one tunnel, live or measurement, counts for or against another.
+- **CLI-MSR-07 MUST**, as Exit Owner, send `POST /vpn/measure` only while nothing is playing on the device. A Client that starts playback while it holds the tunnel token MUST send `DELETE /vpn/measure`, without delaying playback for the answer.
+- **CLI-MSR-08 MUST** answer every `measure-close` with `measure-closed` (`requested`) within `MeasureTunnelCloseTimeout`, including one for an identifier it does not hold. A tunnel still starting is abandoned and `measure-opened` MUST NOT follow. The relay streams of a closed measurement tunnel end with it. A `measure-open` that follows a `measure-close` MUST NOT be answered `busy` on account of the tunnel being closed.
