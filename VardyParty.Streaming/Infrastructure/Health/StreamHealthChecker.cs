@@ -1,3 +1,5 @@
+using System.Net;
+using System.Globalization;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -221,6 +223,9 @@ public class StreamHealthChecker(
                 .FirstOrDefault(segment => !string.IsNullOrWhiteSpace(segment));
             if (!string.IsNullOrEmpty(rewritten))
             {
+                // Which playlist line it came from is not known; the first duration stands for it.
+                var first = EnumerateSegmentUrls(content, url).FirstOrDefault();
+                bitstream.SegmentSeconds = first is null ? null : SegmentDuration(content, url, first);
                 logger.LogInformation(
                     "[StreamHealthChecker] Probing MP rewritten segment instead of playlist-relative URI: {Url}",
                     rewritten);
@@ -230,6 +235,7 @@ public class StreamHealthChecker(
             if (segmentUrls.Count == 0) return StreamHealthStatus.EmptyManifest;
 
             var segmentUrl = segmentUrls.FirstOrDefault(HlsMediaSegment.LooksLikeVideoSegment);
+            bitstream.SegmentSeconds = SegmentDuration(content, url, segmentUrl ?? segmentUrls[0]);
             if (string.IsNullOrEmpty(segmentUrl))
             {
                 // Image-looking URLs (TikTok CDN ~tplv-/.image) are either plain
@@ -298,6 +304,44 @@ public class StreamHealthChecker(
             }
         }
     }
+
+    /// <summary>The EXTINF duration of one segment of a media playlist, or null.</summary>
+    private static double? SegmentDuration(string content, string baseUrl, string segmentUrl)
+    {
+        // Byte ranges: one file holds many segments, so its size says nothing about one of them.
+        if (content.Contains("#EXT-X-BYTERANGE", StringComparison.Ordinal))
+            return null;
+
+        double? seconds = null;
+        foreach (var raw in content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = raw.Trim();
+            if (line.StartsWith("#EXTINF:", StringComparison.Ordinal))
+            {
+                var value = line["#EXTINF:".Length..].Split(',')[0];
+                seconds = double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+                    ? parsed
+                    : null;
+            }
+            else if (line.Length > 0 && !line.StartsWith('#'))
+            {
+                if (string.Equals(ResolveUrl(baseUrl, line), segmentUrl, StringComparison.Ordinal))
+                    return seconds;
+                seconds = null;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The whole segment's size as the ranged response states it, or null.</summary>
+    private static long? WholeLength(HttpResponseMessage response) =>
+        response.StatusCode == HttpStatusCode.PartialContent
+            ? response.Content.Headers.ContentRange?.Length
+            : response.Content.Headers.ContentLength;
+
+    private static int? Kbps(long? bytes, double? seconds) =>
+        bytes is > 0 && seconds is > 0 ? (int)Math.Round(bytes.Value * 8 / seconds.Value / 1000) : null;
 
     // Root-relative "/seg.ts" parses as file:/// on Android/Linux; the shared
     // resolver only treats explicit http(s) URLs as absolute (same on every platform).
@@ -412,6 +456,7 @@ public class StreamHealthChecker(
             if (SegmentPayload.IsPlayable(kind))
             {
                 bitstream.Prefix = prefix;
+                bitstream.PrefixBitrate = Kbps(WholeLength(response), bitstream.SegmentSeconds);
                 logger.LogInformation("[StreamHealthChecker] Segment {Url} classified {Kind} — healthy", url, kind);
                 return StreamHealthStatus.Healthy;
             }
@@ -563,6 +608,8 @@ public class StreamHealthChecker(
         public string? MapUrl;
         public bool Encrypted;
         public byte[]? Prefix;
+        public double? SegmentSeconds;
+        public int? PrefixBitrate;
     }
 
     /// <summary>
@@ -577,6 +624,7 @@ public class StreamHealthChecker(
         StreamHealthProbe? probe,
         CancellationToken cancellationToken)
     {
+        health.EstimatedBitrate = target.PrefixBitrate;
         if (TryApplyBitstreamSize(health, target.Prefix))
         {
             health.WhenBitstreamSizeProbed = Task.CompletedTask;
@@ -616,11 +664,13 @@ public class StreamHealthChecker(
             // until the first await.
             await Task.Yield();
 
-            if (await TryProbeBitstreamUrlAsync(health, target.MapUrl, refererUrl, probe, cancellationToken)
+            // The init segment is a header, not a length of video: no duration, no bitrate.
+            if (await TryProbeBitstreamUrlAsync(health, target.MapUrl, null, refererUrl, probe, cancellationToken)
                     .ConfigureAwait(false))
                 return;
 
-            await TryProbeBitstreamUrlAsync(health, target.SegmentUrl, refererUrl, probe, cancellationToken)
+            await TryProbeBitstreamUrlAsync(
+                    health, target.SegmentUrl, target.SegmentSeconds, refererUrl, probe, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -632,6 +682,7 @@ public class StreamHealthChecker(
     private async Task<bool> TryProbeBitstreamUrlAsync(
         StreamHealth health,
         string? url,
+        double? seconds,
         string refererUrl,
         StreamHealthProbe? probe,
         CancellationToken cancellationToken)
@@ -657,6 +708,7 @@ public class StreamHealthChecker(
             return false;
         }
 
+        health.EstimatedBitrate ??= Kbps(WholeLength(response), seconds);
         var prefix = await ReadPrefixAsync(response.Content, SegmentPayload.ProbeBytes, cts.Token)
             .ConfigureAwait(false);
         return TryApplyBitstreamSize(health, prefix);

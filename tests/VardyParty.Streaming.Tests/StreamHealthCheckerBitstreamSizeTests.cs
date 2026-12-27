@@ -128,6 +128,57 @@ public class StreamHealthCheckerBitstreamSizeTests
             r.Method == HttpMethod.Get && r.RequestUri!.ToString() == segment);
     }
 
+    [Theory]
+    [InlineData("seg.ts", true)]
+    [InlineData("seg.image", false)]
+    public async Task BitrateComesFromTheProbedSegmentsSizeAndDuration(string name, bool headAnswers)
+    {
+        // Arrange: a 1,000,000 byte segment of four seconds.
+        var body = new byte[1_000_000];
+        for (var packet = 0; packet < body.Length; packet += 188)
+            body[packet] = 0x47;
+        VideoBitstreamFixtures.MpegTs(
+            VideoBitstreamFixtures.AnnexB(VideoBitstreamFixtures.AvcSps(1280, 720))).CopyTo(body, 0);
+        var handler = new ScriptedHandler();
+        var manifest = "http://streams.example.com/live.m3u8";
+        var segment = $"http://streams.example.com/{name}";
+        handler.Playlist(manifest, $"#EXTM3U\n#EXTINF:4.000,\n{name}\n");
+        if (headAnswers)
+            handler.Head(segment, "video/mp2t");
+        handler.GetBytes(segment, body);
+
+        // Act
+        var health = await Create(handler).CheckStreamHealthAsync(manifest, "http://player.example.com");
+        await health.WhenBitstreamSizeProbed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(StreamHealthStatus.Healthy, health.Status);
+        Assert.Equal(2000, health.EstimatedBitrate);
+        Assert.Null(health.Bitrate);
+    }
+
+    [Fact]
+    public async Task AByteRangePlaylistGivesNoBitrate_ItsFileHoldsManySegments()
+    {
+        // Arrange
+        var ts = VideoBitstreamFixtures.MpegTs(
+            VideoBitstreamFixtures.AnnexB(VideoBitstreamFixtures.AvcSps(1280, 720)));
+        var handler = new ScriptedHandler();
+        var manifest = "http://streams.example.com/live.m3u8";
+        var file = "http://streams.example.com/all.ts";
+        handler.Playlist(manifest, "#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:1000@0\nall.ts\n");
+        handler.Head(file, "video/mp2t");
+        handler.GetBytes(file, ts);
+
+        // Act
+        var health = await Create(handler).CheckStreamHealthAsync(manifest, "http://player.example.com");
+        await health.WhenBitstreamSizeProbed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(1280, health.ProbedVideoWidth);
+        Assert.Null(health.EstimatedBitrate);
+    }
+
     private static StreamHealthChecker Create(HttpMessageHandler handler) =>
         new(new HttpClient(handler), NullLogger<StreamHealthChecker>.Instance,
             Options.Create(new StreamHealthSettings
