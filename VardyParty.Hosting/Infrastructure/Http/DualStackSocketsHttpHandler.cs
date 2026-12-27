@@ -196,7 +196,8 @@ public static class DualStackSocketsHttpHandler
         {
             var stream = await OpenAsync(host, port, hostNameResolver, vpnTransport, trace, cancellationToken).ConfigureAwait(false);
             trace.Enter("tls");
-            return stream;
+            var secured = string.Equals(context.InitialRequestMessage.RequestUri?.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+            return secured ? new ConnectTraceStream(stream, trace) : stream;
         }
         catch (Exception ex)
         {
@@ -243,13 +244,29 @@ public static class DualStackSocketsHttpHandler
 
         AddressConnect connect = trace is null
             ? ConnectSocketAsync
-            : (address, addressPort, token) =>
-            {
-                trace.Attempt(address);
-                return ConnectSocketAsync(address, addressPort, token);
-            };
+            : (address, addressPort, token) => TracedAsync(trace, address, addressPort, token);
         return await ConnectAsync(plan, port, connect, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private static async Task<Stream> TracedAsync(
+        ConnectTrace trace,
+        IPAddress address,
+        int port,
+        CancellationToken cancellationToken)
+    {
+        trace.Attempt(address);
+        try
+        {
+            var stream = await ConnectSocketAsync(address, port, cancellationToken).ConfigureAwait(false);
+            trace.AttemptEnded(address, null);
+            return stream;
+        }
+        catch (Exception ex)
+        {
+            trace.AttemptEnded(address, ex);
+            throw;
+        }
     }
 
     /// <summary>System DNS only — used when no DoH resolver is registered.</summary>

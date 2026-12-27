@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -47,12 +48,65 @@ public class ConnectTraceTests
         // Act
         trace.Enter("dns");
         trace.Attempt(IPAddress.Parse("192.0.2.10"));
+        trace.AttemptEnded(IPAddress.Parse("192.0.2.10"), new SocketException((int)SocketError.TimedOut));
         trace.Failed(new OperationCanceledException());
 
         // Assert
         var line = Assert.Single(_log.Lines);
         Assert.Contains("segments.fictional-lane.test:443 OperationCanceledException", line);
         Assert.Contains("tcp:192.0.2.10=", line);
+    }
+
+    [Fact]
+    public void RacingAddresses_AreEachTimedAndGivenTheirOwnOutcome()
+    {
+        // Arrange
+        var trace = new ConnectTrace(_log, "segments.fictional-lane.test", 443, TimeSpan.FromSeconds(30));
+        var six = IPAddress.Parse("2001:db8::1");
+        var four = IPAddress.Parse("192.0.2.9");
+
+        // Act: IPv4 starts after IPv6, fails first, and IPv6 then connects.
+        trace.Enter("dns");
+        trace.Attempt(six);
+        trace.Attempt(four);
+        trace.AttemptEnded(four, new SocketException((int)SocketError.ConnectionRefused));
+        Thread.Sleep(120);
+        trace.AttemptEnded(six, null);
+        trace.Failed(new IOException());
+
+        // Assert
+        var line = Assert.Single(_log.Lines);
+        Assert.Matches(@"tcp:192\.0\.2\.9=\d{1,2}ms\(SocketException\)", line);
+        Assert.Matches(@"tcp:2001:db8::1=\d{3,}ms\(connected\)", line);
+    }
+
+    [Theory]
+    [InlineData(50)]
+    [InlineData(600)]
+    public async Task ATlsHandshakeThatFails_IsReportedAsAFailure(int afterMilliseconds)
+    {
+        // Arrange: a server that accepts and then answers with something that is not TLS.
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var served = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync();
+            await Task.Delay(afterMilliseconds);
+            await socket.GetStream().WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\n\r\n"));
+            await Task.Delay(200);
+        });
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var client = Client(Loopback(), TimeSpan.FromSeconds(30));
+
+        // Act
+        await Assert.ThrowsAnyAsync<HttpRequestException>(
+            () => client.GetAsync($"https://segments.fictional-lane.test:{port}/a.ts"));
+        await served;
+
+        // Assert
+        var line = Assert.Single(_log.Lines);
+        Assert.Contains("tls failed", line);
+        Assert.Contains("tls=", line);
     }
 
     [Fact]
