@@ -128,8 +128,10 @@ public class PreStreamPictureEndToEndTests
         Assert.Equal("working", sent[0].GetProperty("status").GetString());
         var picture = Assert.Single(sent, report => report.TryGetProperty("resolution", out _));
         Assert.Equal("1280x720", picture.GetProperty("resolution").GetString());
-        Assert.Equal(2000, picture.GetProperty("bitrate").GetInt32());
         Assert.True(picture.GetProperty("preStream").GetBoolean());
+        // The estimate is sent once: with the verdict, or with the size that follows it.
+        var estimate = Assert.Single(sent, report => report.TryGetProperty("bitrate", out _));
+        Assert.Equal(2000, estimate.GetProperty("bitrate").GetInt32());
         Assert.Single(sent, report => report.GetProperty("status").GetString() == "working");
     }
 
