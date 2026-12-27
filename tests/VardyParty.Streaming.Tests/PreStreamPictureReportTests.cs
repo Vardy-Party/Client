@@ -82,6 +82,26 @@ public class PreStreamPictureReportTests
         Assert.Equal("working", Assert.Single(Reports()).Status);
     }
 
+    [Fact]
+    public async Task ASizeAlreadyInTheVerdictIsNotSentAgain()
+    {
+        // Arrange: the size is read, but the probe has not yet finished when the report is built.
+        var health = Health(playlistBitrate: 3000);
+        health.ProbedVideoWidth = 1280;
+        health.ProbedVideoHeight = 720;
+        var sut = Sut(health, PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        var reporting = sut.ReportHealthAsync(Game(), _fixture.Create<StreamModel>(), "working", null, health);
+
+        // Act
+        _probe.SetResult();
+        await reporting.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        var sent = Assert.Single(Reports());
+        Assert.Equal("1280x720", sent.Resolution);
+        Assert.Equal(3000, sent.Bitrate);
+    }
+
     private Game Game() => _fixture.Build<Game>()
         .With(g => g.Start, DateTime.UtcNow.AddMinutes(-10))
         .With(g => g.IsFinished, true)

@@ -1112,9 +1112,15 @@ public class StreamResolutionOrchestrator(
         await Task.WhenAny(health.WhenBitstreamSizeProbed, Task.Delay(Timeout.Infinite, limit.Token))
             .ConfigureAwait(false);
 
+        // Only what the verdict did not carry: the size can be read while the verdict is being built,
+        // and a bitrate sent twice would count twice.
         var resolution = health.GetProbedResolution();
         var bitrate = health.Bitrate ?? health.EstimatedBitrate;
-        if (resolution is null && (bitrate is null || bitrate == verdict.Bitrate))
+        if (bitrate == verdict.Bitrate)
+            bitrate = null;
+        if (resolution == verdict.Resolution)
+            resolution = null;
+        if (resolution is null && bitrate is null)
             return;
 
         await streamHealthService.ReportHealthAsync(game.ApiLeague, game.Home, game.Away, new StreamHealthReport
