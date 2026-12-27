@@ -57,7 +57,7 @@ public class StreamResolver(
             pending.Count, concurrency);
 
         // Yield each finished resolve immediately. FB rows run up to `concurrency`
-        // at once. MP rows have their own lane of one (docs/PROBE_SCHEDULING_RULES.md
+        // at once (one more when playback is comfortable, FbWindow). MP rows have their own lane of one (docs/PROBE_SCHEDULING_RULES.md
         // rules 3-4): LocalService is single-threaded for POST /mp, and an in-flight
         // /mp never takes an FB place. A seed that only lists chips is re-queued as
         // its first chip with the rest beside it (rules 5-6). First play is first
@@ -270,7 +270,8 @@ public class StreamResolver(
         // Rule 16: a row holds its place while its health check runs, which needs no
         // LocalService session. With playback long healthy, one more row is in hand, so the
         // next /play starts as soon as a session is free. The throttle still allows two. Not
-        // while an MP page waits: its /mp must not queue behind the extra row.
+        // while an MP page or chip waits here; a /mp seed from another run (the priority ask)
+        // goes ahead of the extra row in the throttle's queue.
         int FbWindow()
         {
             if (raceThrottle?.PlaybackComfortable != true)
@@ -326,9 +327,15 @@ public class StreamResolver(
                 ("fb_active", activeFb),
                 ("mp_active", activeMp));
             // TrackAsync releases the count even when the start throws before a task exists.
-            var task = WorkActivity.TrackAsync(
-                isMp ? "resolve-mp" : "resolve-fb",
-                () => isMp ? ResolveAndTestStreamAsync(stream, cancellationToken) : StartFbAsync(stream));
+            // The row beyond the usual window gives way to a /mp seed, from this run or another.
+            Task<ResolveOutcome> task;
+            using (!isMp && activeFb > concurrency ? raceThrottle?.MarkSpareRow() : null)
+            {
+                task = WorkActivity.TrackAsync(
+                    isMp ? "resolve-mp" : "resolve-fb",
+                    () => isMp ? ResolveAndTestStreamAsync(stream, cancellationToken) : StartFbAsync(stream));
+            }
+
             grantedAt[task] = grantMs;
             inFlight.Add((task, isMp));
         }

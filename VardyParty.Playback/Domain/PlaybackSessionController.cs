@@ -226,7 +226,13 @@ public sealed class PlaybackSessionController
         _currentUrl = url;
         // A retry of the same stream keeps its stalled time; another stream starts with none.
         if (!isRecoveryAttach && !string.Equals(previousUrl, url, StringComparison.OrdinalIgnoreCase))
+        {
             ResetStallClock();
+            // A new stream is loading: what the last one earned does not carry over (rule 16).
+            if (previousUrl is not null)
+                ReportStrain();
+        }
+
         _leftForSlownessAt = null;
         _playlistReload = null;
         _isPreparing = true;

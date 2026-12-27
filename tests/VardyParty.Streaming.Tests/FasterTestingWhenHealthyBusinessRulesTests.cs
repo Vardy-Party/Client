@@ -55,6 +55,44 @@ public class FasterTestingWhenHealthyBusinessRulesTests
     }
 
     [Fact]
+    public void AfterAGapInReportsTheMinuteStartsAgain()
+    {
+        // Arrange
+        var throttle = new ResolverRaceThrottle(_time);
+        PlayHealthy(throttle, 90);
+
+        // Act
+        _time.Advance(TimeSpan.FromSeconds(10));
+        PlayHealthy(throttle, 30);
+
+        // Assert
+        Assert.False(throttle.PlaybackComfortable);
+    }
+
+    [Fact]
+    public async Task AMpSeedThatAsksLaterIsServedBeforeTheExtraRow()
+    {
+        // Arrange: both sessions busy and the extra row already waiting.
+        var throttle = new ResolverRaceThrottle(_time);
+        var first = await throttle.EnterAsync(CancellationToken.None);
+        using var second = await throttle.EnterAsync(CancellationToken.None);
+        Task<IDisposable> extra;
+        using (throttle.MarkSpareRow())
+            extra = throttle.EnterAsync(CancellationToken.None);
+        using var seed = throttle.QueueTurn();
+        var refused = seed.TryEnter();
+
+        // Act
+        first.Dispose();
+        using var taken = seed.TryEnter();
+
+        // Assert
+        Assert.Null(refused);
+        Assert.NotNull(taken);
+        Assert.False(extra.IsCompleted);
+    }
+
+    [Fact]
     public void ReportsThatStopDoNotLeaveTestingSpedUp()
     {
         // Arrange
@@ -80,12 +118,24 @@ public class FasterTestingWhenHealthyBusinessRulesTests
         PlayHealthy(throttle, healthySeconds);
         _fixture.Inject(throttle);
         var asked = 0;
+        var answer = _fixture.Build<M3U8Response>().With(r => r.Url, "https://cdn.example.test/a.m3u8").Create();
+        var sessions = 0;
+        var mostSessions = 0;
         var play = _fixture.GetMock<ILocalLanPlayService>();
         play.Setup(s => s.IsAvailableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         play.Setup(s => s.ResolveM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .Callback(() => Interlocked.Increment(ref asked))
-            .ReturnsAsync(_fixture.Build<M3U8Response>().With(r => r.Url, "https://cdn.example.test/a.m3u8").Create());
+            .Returns(async () =>
+            {
+                // As LocalLanPlayService does: a /play holds one of the throttle's slots.
+                using var slot = await throttle.EnterAsync(CancellationToken.None);
+                var open = Interlocked.Increment(ref sessions);
+                mostSessions = Math.Max(mostSessions, open);
+                await Task.Delay(20);
+                Interlocked.Decrement(ref sessions);
+                Interlocked.Increment(ref asked);
+                return (M3U8Response?)answer;
+            });
         var health = new TaskCompletionSource<StreamHealth>();
         var checker = _fixture.GetMock<IStreamHealthChecker>();
         checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -126,6 +176,7 @@ public class FasterTestingWhenHealthyBusinessRulesTests
 
         // Assert
         Assert.Equal(expected, inHand);
+        Assert.InRange(mostSessions, 1, ResolverRaceThrottle.MaxConcurrent);
     }
 
     private void PlayHealthy(ResolverRaceThrottle throttle, int seconds)
