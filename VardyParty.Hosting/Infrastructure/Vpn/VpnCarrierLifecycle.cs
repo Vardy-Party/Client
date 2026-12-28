@@ -987,7 +987,7 @@ internal sealed class VpnCarrierLifecycle
         var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
         _state.ActiveLocalTunnelPort = boundPort;
         _status.StartTunnelStageMonitor();
-        await _profileStore.SaveAsync(_state.Conf, cancellationToken).ConfigureAwait(false);
+        await _profileStore.SaveAsync(_state.ConfToKeep!, cancellationToken).ConfigureAwait(false);
         // Fire and forget on purpose: the probe never faults, and awaiting it here would hold the gate for seconds.
         _ = _route.UseOwnTunnelRoute(boundPort);
 

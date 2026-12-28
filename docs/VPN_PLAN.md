@@ -421,12 +421,29 @@ It moves only when all of these hold:
   devices follow the exit owner as before. LocalService plays no part.
 - Nothing is playing and no Find runs (`ViewingActivity`; a Find started during
   the move waits for it), and no other device relays through this one.
+- No LocalService is fetching through this device's exit, on this machine or
+  another: no relay it asked for has opened or moved data, and nothing on this
+  device's own address has used the exit proxy, for 30 seconds
+  (`ExitPeerTracker.Window`). An idle open relay does not count.
 - The viewer has not picked a profile by hand. Replacing a profile already in
-  use is a hand pick; the first profile on a device is not. The menu offers
-  **Use the best server automatically** to undo it.
+  use is a hand pick, recorded once the profile has been applied; the first
+  profile on a device is not, and removing the picked profile ends the pick. The
+  menu offers **Use the best server automatically** to undo it.
 - The current profile is a plain (not multihop) profile for a relay in the list,
   and the recommended name is an active relay in that list.
 
 Traffic is blocked, never direct, while the tunnel restarts; if it will not
-restart, the previous profile is put back. A server that was tried is not tried
-again for an hour. `measuredAt` is not used: a recommendation has no expiry.
+restart, the previous profile is put back. A tunnel coming up says nothing about
+the server (WireGuard starts without a handshake), so the new route has to carry
+traffic within 45 seconds, or the previous profile is restarted. The new profile
+is saved only once that happens, so an app closed meanwhile starts on the
+previous one, and Finds wait until the matter is settled. A server that was tried
+is not tried again for an hour (the app does not remember this across a restart).
+`measuredAt` is not used: a recommendation has no expiry.
+
+Known limits:
+
+- A viewer on another device who pauses for more than 30 seconds, with no
+  connection held open, stops counting, so the exit can be moved under the pause.
+- A server that carried traffic and stops later is not replaced automatically:
+  nothing moves while the tunnel is not verified.

@@ -24,6 +24,7 @@ public sealed class VpnServerFollowerTests
     private readonly ViewingActivity _activity = new();
     private readonly FakeTimeProvider _time = new();
     private readonly List<string> _switches = [];
+    private bool _attempted = true;
 
     // ---- business rules ----
 
@@ -108,7 +109,7 @@ public sealed class VpnServerFollowerTests
         // Arrange
         var sut = Sut(ThereName);
         await _profiles.SaveAsync(Moved);
-        await sut.NoteProfilePickedByHandAsync(Conf());
+        await sut.SupplyHandPickedAsync(Conf(), () => _profiles.SaveAsync(Conf()));
         await sut.CheckAsync();
         var whilePinned = _switches.Count;
 
@@ -134,10 +135,71 @@ public sealed class VpnServerFollowerTests
         }
 
         // Act
-        await sut.NoteProfilePickedByHandAsync(Conf());
+        await sut.SupplyHandPickedAsync(Conf(), () => _profiles.SaveAsync(Conf()));
 
         // Assert
         Assert.False(sut.PickedByHand);
+    }
+
+    [Fact]
+    public async Task APickThatWasRolledBack_IsNotAHandPick()
+    {
+        // Arrange — the previous profile is still the saved one after applying.
+        var sut = Sut(ThereName);
+        await _profiles.SaveAsync(Moved);
+
+        // Act
+        await sut.SupplyHandPickedAsync(Conf(), () => Task.CompletedTask);
+
+        // Assert
+        Assert.False(sut.PickedByHand);
+    }
+
+    [Fact]
+    public async Task WhileAPickIsBeingApplied_NothingMoves()
+    {
+        // Arrange
+        var sut = Sut(ThereName);
+        var during = -1;
+
+        // Act
+        await sut.SupplyHandPickedAsync(Conf(), async () =>
+        {
+            await sut.CheckAsync();
+            during = _switches.Count;
+        });
+
+        // Assert
+        Assert.Equal(0, during);
+    }
+
+    [Fact]
+    public async Task WhileALocalServiceFetchesThroughThisDevice_NothingChanges()
+    {
+        // Arrange — a Find on the same machine leaves the count of other devices at zero.
+        var sut = Sut(ThereName);
+        _fixture.GetMock<IVpnServerSwitch>().SetupGet(t => t.LocalServiceUsingExit).Returns(true);
+
+        // Act
+        await sut.CheckAsync();
+
+        // Assert
+        Assert.Empty(_switches);
+    }
+
+    [Fact]
+    public async Task AMoveThatNeverRestartedTheTunnel_IsNotCountedAsTried()
+    {
+        // Arrange
+        var sut = Sut(ThereName);
+        _attempted = false;
+        await sut.CheckAsync();
+
+        // Act
+        await sut.CheckAsync();
+
+        // Assert
+        Assert.Equal(2, _switches.Count);
     }
 
     [Fact]
@@ -211,11 +273,12 @@ public sealed class VpnServerFollowerTests
         var tunnel = _fixture.GetMock<IVpnServerSwitch>();
         tunnel.SetupGet(t => t.OwnTunnelProfile).Returns(Conf());
         tunnel.SetupGet(t => t.ExitClientCount).Returns(0);
+        tunnel.SetupGet(t => t.LocalServiceUsingExit).Returns(false);
         tunnel.Setup(t => t.SwitchServerAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<bool>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, string moved, Func<bool> _, CancellationToken _) =>
             {
                 _switches.Add(moved);
-                return Task.CompletedTask;
+                return Task.FromResult(_attempted);
             });
         return new VpnServerFollower(
             api.Object, relays.Object, tunnel.Object, _profiles, _preferences, _activity,

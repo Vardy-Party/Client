@@ -95,6 +95,15 @@ internal sealed class VpnState
 
     public string? Conf { get; set; }
 
+    /// <summary>
+    /// Client#424: while this device tries a server whose route has not carried traffic yet, the profile
+    /// that did. It is what stays saved, and what a failed switch puts back.
+    /// </summary>
+    public string? ProvenConf { get; set; }
+
+    /// <summary>The profile to keep across a restart: never one on a server that is not proven.</summary>
+    public string? ConfToKeep => ProvenConf ?? Conf;
+
     public bool AttachedToLocalService { get; set; }
 
     /// <summary>The last poll or probe could not reach local-service. Says nothing about this device's own tunnel.</summary>

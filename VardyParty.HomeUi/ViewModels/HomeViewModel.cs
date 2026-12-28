@@ -668,8 +668,6 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
 
         _logger.LogInformation("VPN profile accepted ({Length} chars)", conf!.Length);
 
-        await NoteVpnProfilePickedByHandAsync(conf);
-
         // Saved first, so it stays on the list even if this exit will not come up.
         var saved = true;
         if (_vpnProfileLibrary is not null)
@@ -689,7 +687,7 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
             }
         }
 
-        await ApplyVpnProfileAsync(conf);
+        await ApplyHandPickedVpnProfileAsync(conf);
         await RefreshSavedVpnProfilesAsync();
         if (!saved)
         {
@@ -742,16 +740,24 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>Menu: makes a saved profile the active one.</summary>
     public async Task UseSavedVpnProfileAsync(string id)
     {
-        // Already the one in use: picking it again would only restart the tunnel.
-        if (_vpnProfileLibrary is null
-            || (UseVpnEnabled && SavedVpnProfiles.Any(p => p.Id == id && p.InUse && !p.OnRecommendedServer)))
+        if (_vpnProfileLibrary is null)
         {
             return;
         }
 
         string? conf;
+        SavedVpnProfile? inUse;
         try
         {
+            // Read again: the tunnel may have moved to another server since the menu drew the list.
+            inUse = (await _vpnProfileLibrary.ListAsync()).FirstOrDefault(p => p.Id == id && p.InUse);
+
+            // Already the one in use: picking it again would only restart the tunnel.
+            if (UseVpnEnabled && inUse is { OnRecommendedServer: false })
+            {
+                return;
+            }
+
             conf = await _vpnProfileLibrary.GetAsync(id);
         }
         catch (Exception ex)
@@ -767,8 +773,16 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        await NoteVpnProfilePickedByHandAsync(conf);
-        await ApplyVpnProfileAsync(conf);
+        // Use VPN off and the profile already in use: the viewer only turns it on, replacing nothing.
+        if (!UseVpnEnabled && inUse is not null)
+        {
+            await ApplyVpnProfileAsync(conf);
+        }
+        else
+        {
+            await ApplyHandPickedVpnProfileAsync(conf);
+        }
+
         await RefreshSavedVpnProfilesAsync();
     }
 
@@ -799,6 +813,12 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
             }
 
             await _vpnProfileLibrary.RemoveAsync(id);
+
+            // The hand pick was of the profile in use: without it there is nothing to hold.
+            if (inUse && _vpnServerChoice?.PickedByHand == true)
+            {
+                await _vpnServerChoice.ChooseAutomaticAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -851,16 +871,18 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
         Raise(nameof(ShowAutomaticVpnServer));
     }
 
-    private async Task NoteVpnProfilePickedByHandAsync(string conf)
+    /// <summary>Applies a profile the viewer chose; it is kept by hand only when it took.</summary>
+    private async Task ApplyHandPickedVpnProfileAsync(string conf)
     {
         if (_vpnServerChoice is null)
         {
+            await ApplyVpnProfileAsync(conf);
             return;
         }
 
         try
         {
-            await _vpnServerChoice.NoteProfilePickedByHandAsync(conf);
+            await _vpnServerChoice.SupplyHandPickedAsync(conf, () => ApplyVpnProfileAsync(conf));
         }
         catch (Exception ex)
         {
@@ -1748,6 +1770,16 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
         if (Interlocked.Exchange(ref _rediscoveryCts, null) is { } rediscovery)
         {
             try { rediscovery.Cancel(); } finally { rediscovery.Dispose(); }
+        }
+
+        if (_vpnServerChoice is not null)
+        {
+            _vpnServerChoice.Changed -= OnVpnServerChanged;
+        }
+
+        if (_vpnExit is not null)
+        {
+            _vpnExit.Updated -= OnVpnServerChanged;
         }
 
         _leagueFilter.Changed -= OnFilterChanged;

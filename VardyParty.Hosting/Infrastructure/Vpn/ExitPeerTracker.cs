@@ -23,6 +23,8 @@ public sealed class ExitPeerTracker
     private readonly Func<IPAddress, bool> _isOwnAddress;
     private readonly Dictionary<string, Peer> _peers = new(StringComparer.Ordinal);
     private int _lastCount;
+    private int _ownOpen;
+    private DateTimeOffset _ownSeen = DateTimeOffset.MinValue;
 
     /// <param name="now">Clock; defaults to UTC now.</param>
     /// <param name="isOwnAddress">Whether an address belongs to this device; defaults to its loopback and interface addresses.</param>
@@ -47,10 +49,26 @@ public sealed class ExitPeerTracker
         }
     }
 
+    /// <summary>
+    /// A caller on this device's own address (a LocalService on the same machine) holds a relayed
+    /// connection, or did within <see cref="Window"/>. Never part of <see cref="Count"/>.
+    /// </summary>
+    public bool OwnAddressActive
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _ownOpen > 0 || _now() - _ownSeen <= Window;
+            }
+        }
+    }
+
     public void Opened(string? peer)
     {
         if (!IsCountable(peer, out var key))
         {
+            NoteOwn(peer, 1);
             return;
         }
 
@@ -68,6 +86,7 @@ public sealed class ExitPeerTracker
     {
         if (!IsCountable(peer, out var key))
         {
+            NoteOwn(peer, -1);
             return;
         }
 
@@ -92,9 +111,25 @@ public sealed class ExitPeerTracker
         lock (_gate)
         {
             _peers.Clear();
+            _ownOpen = 0;
+            _ownSeen = DateTimeOffset.MinValue;
         }
 
         Notify();
+    }
+
+    private void NoteOwn(string? peer, int change)
+    {
+        if (string.IsNullOrWhiteSpace(peer))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _ownOpen = Math.Max(0, _ownOpen + change);
+            _ownSeen = _now();
+        }
     }
 
     /// <summary>False for an unknown caller and for this device's own addresses.</summary>

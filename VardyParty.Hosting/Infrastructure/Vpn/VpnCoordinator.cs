@@ -27,6 +27,9 @@ public interface IVpnExitHost
 
     /// <summary>Raised when <see cref="PeerCount"/> changes.</summary>
     event Action? PeersChanged;
+
+    /// <summary>A caller on this device's own address used the exit recently (see <see cref="ExitPeerTracker.OwnAddressActive"/>).</summary>
+    bool OwnAddressActive => false;
 }
 
 /// <summary>
@@ -70,6 +73,17 @@ public sealed class LanVpnExitHost : IVpnExitHost, IDisposable
     }
 
     public event Action? PeersChanged;
+
+    public bool OwnAddressActive
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _peers?.OwnAddressActive ?? false;
+            }
+        }
+    }
 
     /// <summary>
     /// Starts a new exit proxy and retires the previous one. A Start that is overtaken by a concurrent
@@ -471,6 +485,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     /// <summary>Other devices relaying through this device's exit; zero when this device is not the exit.</summary>
     public int ExitClientCount => _state.IsOwner ? _exit.PeerCount : 0;
+
+    /// <inheritdoc />
+    public bool LocalServiceUsingExit => _state.IsOwner && (_carrier.RelayedRecently || _exit.OwnAddressActive);
 
     public bool UsesRemoteExit => !_state.IsOwner && _state.HasAdoptedExit;
 
@@ -901,8 +918,64 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             : null;
 
     /// <inheritdoc />
-    public Task SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
+    public Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
         _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken);
+
+    /// <summary>How long a new server has to carry traffic before the previous one is put back.</summary>
+    internal TimeSpan ServerProofBudget { get; set; } = StageMonitorBudget;
+
+    private static readonly TimeSpan ServerProofPoll = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>True once traffic went through this device's own tunnel route, as installed now.</summary>
+    private bool IsOwnRouteProven =>
+        _realRouteInstalled && !_failClosedInstalled && Volatile.Read(ref _routeVerified) == 1;
+
+    private async Task<bool> ProveOwnRouteAsync(Func<bool> stillOn, CancellationToken cancellationToken)
+    {
+        var deadline = _time.GetUtcNow() + ServerProofBudget;
+        while (stillOn())
+        {
+            if (IsOwnRouteProven)
+            {
+                return true;
+            }
+
+            if (_time.GetUtcNow() >= deadline)
+            {
+                return false;
+            }
+
+            EnsureOwnRouteProof();
+            await Task.Delay(ServerProofPoll, _time, cancellationToken).ConfigureAwait(false);
+        }
+
+        return false;
+    }
+
+    /// <summary>Starts another check of the installed own-tunnel route when none is running.</summary>
+    private void EnsureOwnRouteProof()
+    {
+        IVpnDialer dialer;
+        int generation;
+        var port = _state.ActiveLocalTunnelPort;
+        lock (_routeLock)
+        {
+            if (port <= 0
+                || !_realRouteInstalled
+                || _failClosedInstalled
+                || Volatile.Read(ref _routeVerified) == 1
+                || _probeCts is not null
+                || _installedDialer is null)
+            {
+                return;
+            }
+
+            dialer = _installedDialer;
+            generation = _routeGeneration;
+        }
+
+        _ = ProbeInstalledRouteAsync(dialer, generation, port);
+    }
 
     public Task RefreshAsync(CancellationToken cancellationToken = default) =>
         _carrierLifecycle.RefreshAsync(cancellationToken);
@@ -2845,6 +2918,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     IVpnDialer IVpnRouteControl.CreateOwnTunnelDialer(int port) => CreateOwnTunnelDialer(port);
 
     bool IVpnRouteControl.OwnTunnelHoldsTheDefault() => OwnTunnelHoldsTheDefault();
+
+    Task<bool> IVpnRouteControl.ProveOwnRouteAsync(Func<bool> stillOn, CancellationToken cancellationToken) =>
+        ProveOwnRouteAsync(stillOn, cancellationToken);
 
     bool IVpnExitControl.KeepsKeyWhileFocused => KeepsKeyWhileFocused;
 

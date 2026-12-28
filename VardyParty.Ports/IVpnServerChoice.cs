@@ -14,10 +14,11 @@ public interface IVpnServerChoice
     void Start();
 
     /// <summary>
-    /// Call before supplying a profile the viewer chose. Replacing a profile already in use keeps the
-    /// new one until <see cref="ChooseAutomaticAsync"/>; the first profile on a device does not.
+    /// Supplies a profile the viewer chose, through <paramref name="apply"/>. Replacing a profile
+    /// already in use keeps the new one until <see cref="ChooseAutomaticAsync"/>, but only once it
+    /// has been applied; the first profile on a device does not.
     /// </summary>
-    Task NoteProfilePickedByHandAsync(string conf, CancellationToken cancellationToken = default);
+    Task SupplyHandPickedAsync(string conf, Func<Task> apply, CancellationToken cancellationToken = default);
 
     Task ChooseAutomaticAsync(CancellationToken cancellationToken = default);
 }

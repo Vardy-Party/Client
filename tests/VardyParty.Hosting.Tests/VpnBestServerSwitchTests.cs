@@ -30,8 +30,8 @@ public sealed partial class VpnProfileSwitchTests
 
         // Act
         follower.Start();
-        await Until(() => rig.TunnelStarts.Count == 2);
-        await Until(() => rig.Service.ExitReady);
+        await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
+        await Until(() => _activity.IsIdle);
 
         // Assert
         Assert.Equal(Moved, rig.TunnelStarts[1]);
@@ -39,6 +39,188 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Equal(Moved, await rig.Profiles.LoadAsync(CancellationToken.None));
         Assert.DoesNotContain(null, routes);
         Assert.True(rig.Sut.Enabled);
+    }
+
+    [Fact]
+    public async Task AServerThatCarriesNoTraffic_IsRolledBack_WithItsSavedProfile_AndNotTriedAgain()
+    {
+        // Arrange — the tunnel starts on the new server, but nothing gets through it.
+        var rig = await ConnectedRig();
+        rig.Carries = conf => conf != Moved;
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        using var follower = Follower(rig, HttpStatusCode.OK, ThereName);
+
+        // Act
+        await follower.CheckAsync();
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+        await follower.CheckAsync();
+
+        // Assert
+        Assert.Equal([VpnServerFixtures.Conf(), Moved, VpnServerFixtures.Conf()], rig.TunnelStarts);
+        Assert.Equal(VpnServerFixtures.Conf(), await rig.Profiles.LoadAsync(CancellationToken.None));
+        Assert.Equal(VpnServerFixtures.Conf(), rig.Service.StoredConf);
+        Assert.DoesNotContain(null, routes);
+        Assert.True(rig.Sut.Enabled);
+        Assert.Equal(VpnProfileSupply.ServerCarriedNothingStatus, rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task UntilTheNewRouteIsProven_AFindWaits()
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        var proven = false;
+        rig.Carries = conf => conf != Moved || proven;
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(20);
+        using var follower = Follower(rig, HttpStatusCode.OK, ThereName);
+        var move = follower.CheckAsync();
+        await Until(() => rig.TunnelStarts.Count == 2);
+        var find = _activity.BeginViewingAsync();
+        var startedWhileUnproven = find.IsCompleted;
+
+        // Act
+        proven = true;
+        await move;
+        using var viewing = await find;
+
+        // Assert
+        Assert.False(startedWhileUnproven);
+        Assert.Equal(Moved, await rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AnAppClosedBeforeTheNewRouteIsProven_RestartsOnThePreviousProfile()
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        rig.Carries = conf => conf != Moved;
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        using var follower = Follower(rig, HttpStatusCode.OK, ThereName);
+        using var closing = new CancellationTokenSource();
+        var move = follower.CheckAsync(closing.Token);
+        await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
+        await closing.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => move);
+        var saved = await rig.Profiles.LoadAsync(CancellationToken.None);
+        var restarted = NewRig();
+        await restarted.Profiles.SaveAsync(saved!);
+
+        // Act
+        await restarted.Sut.SetEnabledAsync(true);
+
+        // Assert
+        Assert.Equal(VpnServerFixtures.Conf(), saved);
+        Assert.Equal([VpnServerFixtures.Conf()], restarted.TunnelStarts);
+    }
+
+    [Fact]
+    public async Task UseVpnTurnedOffWhileTheNewRouteIsUnproven_StaysOff_WithThePreviousProfile()
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        rig.Carries = conf => conf != Moved;
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        var move = rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+        await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+        await move;
+
+        // Assert
+        Assert.False(rig.Sut.WantsVpn);
+        Assert.Equal(2, rig.TunnelStarts.Count);
+        Assert.Equal(VpnServerFixtures.Conf(), await rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AProfileSuppliedWhileTheNewRouteIsUnproven_IsKept()
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        var picked = VpnServerFixtures.Conf(VpnServerFixtures.Key(9), "192.0.2.99:51820");
+        rig.Carries = conf => conf != Moved;
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        var move = rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+        await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(picked);
+        await move;
+
+        // Assert
+        Assert.Equal(picked, rig.TunnelStarts[^1]);
+        Assert.Equal(picked, await rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AServerSwitchWhoseTunnelWillNotStart_RestoresThePreviousProfile_NeverDirect()
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        rig.OnTunnelStart = conf =>
+        {
+            if (conf == Moved)
+                throw new InvalidOperationException("tunnel failed to start");
+        };
+
+        // Act
+        var attempted = await rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+
+        // Assert
+        Assert.True(attempted);
+        Assert.DoesNotContain(null, routes);
+        Assert.True(rig.Sut.Enabled);
+        Assert.Equal(VpnServerFixtures.Conf(), rig.TunnelStarts[^1]);
+        Assert.Equal(VpnServerFixtures.Conf(), await rig.Profiles.LoadAsync(CancellationToken.None));
+        Assert.StartsWith("The VPN server was not changed:", rig.Sut.Status, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AServerSwitchWhoseAttachFails_NeverGoesDirect_AndKeepsOnlyAProvenServer(bool carries)
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        rig.Carries = conf => conf != Moved || carries;
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        rig.Service.RefuseReady = true;
+
+        // Act
+        await rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+
+        // Assert
+        var kept = carries ? Moved : VpnServerFixtures.Conf();
+        Assert.DoesNotContain(null, routes);
+        Assert.True(rig.Sut.Enabled);
+        Assert.Equal(kept, rig.TunnelStarts[^1]);
+        Assert.Equal(kept, await rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    private readonly ViewingActivity _activity = new();
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task WhileALocalServiceFetchesThroughThisExit_TheExitIsNotRestarted(bool carrierRelaying, bool ownAddress)
+    {
+        // Arrange — a Find on the same machine: no other device is counted.
+        var rig = await ConnectedRig();
+        _fixture.GetMock<IVpnCarrierHost>().SetupGet(c => c.RelayedRecently).Returns(carrierRelaying);
+        _fixture.GetMock<IVpnExitHost>().SetupGet(e => e.OwnAddressActive).Returns(ownAddress);
+        using var follower = Follower(rig, HttpStatusCode.OK, ThereName);
+
+        // Act
+        await follower.CheckAsync();
+
+        // Assert
+        Assert.Equal(0, rig.Sut.ExitClientCount);
+        Assert.Single(rig.TunnelStarts);
     }
 
     [Theory]
@@ -83,8 +265,11 @@ public sealed partial class VpnProfileSwitchTests
         var rig = NewRig();
         _fixture.GetMock<IVpnCarrierHost>().SetupGet(c => c.IsConnected).Returns(true);
         _fixture.GetMock<IVpnExitHost>().SetupGet(e => e.PeerCount).Returns(0);
+        rig.Carries = _ => true;
+        rig.Sut.RouteProbeBackoff = TimeSpan.Zero;
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(1);
         await rig.Sut.SupplyProfileAsync(VpnServerFixtures.Conf());
-        rig.Sut.MarkRouteVerified();
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
         return rig;
     }
 
@@ -104,7 +289,7 @@ public sealed partial class VpnProfileSwitchTests
             rig.Sut,
             rig.Profiles,
             new InMemoryVpnUsePreferencesStore(),
-            new ViewingActivity(),
+            _activity,
             NullLogger<VpnServerFollower>.Instance);
     }
 

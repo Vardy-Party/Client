@@ -151,7 +151,10 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
             }
 
             var entry = entries[index];
-            var forms = (entry.Moved ?? []).Where(m => !Same(m, moved)).Append(moved)
+            // The running form and the one being moved to go last, so repeated failed moves never evict them.
+            var forms = (entry.Moved ?? []).Where(m => !Same(m, running) && !Same(m, moved))
+                .Append(running)
+                .Append(moved)
                 .Where(m => !Same(m, entry.Conf))
                 .TakeLast(MovedForms)
                 .ToList();

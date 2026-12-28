@@ -15,14 +15,22 @@ public interface IVpnServerSwitch
     /// <summary>Other devices relaying through this device's exit.</summary>
     int ExitClientCount { get; }
 
+    /// <summary>
+    /// A LocalService is fetching through this device's exit: a relay it asked for moved data
+    /// recently, or it holds a connection to the exit proxy from this device's own address.
+    /// </summary>
+    bool LocalServiceUsingExit { get; }
+
     event Action? Changed;
 
     /// <summary>
     /// Restarts this device's tunnel on <paramref name="moved"/>, traffic blocked meanwhile. Does
     /// nothing unless it still runs <paramref name="running"/> and <paramref name="stillWanted"/>
-    /// holds. Never turns Use VPN on or saves a choice.
+    /// holds. Returns once the new route has carried traffic, or after a bounded wait has put
+    /// <paramref name="running"/> back; <paramref name="moved"/> is saved only once it is proven.
+    /// Never turns Use VPN on or saves a choice. False when the tunnel was not restarted.
     /// </summary>
-    Task SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default);
+    Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default);
 }
 
 /// <summary>The provider's public relay list.</summary>
@@ -64,6 +72,10 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     private DateTimeOffset _triedAt = DateTimeOffset.MinValue;
     private int _started;
     private int _disposed;
+    private int _handPicking;
+
+    /// <summary>Whether there is a tunnel to move (false: the head's coordinator cannot switch).</summary>
+    internal bool FollowsATunnel => _tunnel is not null;
 
     public VpnServerFollower(
         IBestVpnServerApi api,
@@ -103,16 +115,32 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         _ = RunAsync(_stopped.Token);
     }
 
-    public async Task NoteProfilePickedByHandAsync(string conf, CancellationToken cancellationToken = default)
+    public async Task SupplyHandPickedAsync(string conf, Func<Task> apply, CancellationToken cancellationToken = default)
     {
-        var current = await _profiles.LoadAsync(cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(current) || VpnProfileLibrary.Same(current, conf))
+        var previous = await LoadSavedAsync(cancellationToken).ConfigureAwait(false);
+        // Nothing moves while the pick is being applied, before it is recorded.
+        Interlocked.Increment(ref _handPicking);
+        try
         {
-            return;
-        }
+            await apply().ConfigureAwait(false);
+            var applied = await LoadSavedAsync(cancellationToken).ConfigureAwait(false);
+            // A pick that did not take was rolled back: the saved profile is not the picked one.
+            if (string.IsNullOrWhiteSpace(previous)
+                || string.IsNullOrWhiteSpace(applied)
+                || VpnProfileLibrary.Same(previous, conf)
+                || !VpnProfileLibrary.Same(applied, conf))
+            {
+                return;
+            }
 
-        _preferences.SaveServerPickedByHand(true);
-        Changed?.Invoke();
+            _preferences.SaveServerPickedByHand(true);
+            Changed?.Invoke();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _handPicking);
+            Wake();
+        }
     }
 
     public Task ChooseAutomaticAsync(CancellationToken cancellationToken = default)
@@ -161,8 +189,6 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
                 return;
             }
 
-            _tried = server;
-            _triedAt = now;
             if (_library is not null)
             {
                 // The saved entry keeps its name and its own server, and knows this one is it too.
@@ -170,7 +196,14 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             }
 
             _logger.LogInformation("Moving the VPN to the recommended server {Server}", VpnLogText.Clean(server));
-            await _tunnel.SwitchServerAsync(running, moved, MayMove, cancellationToken).ConfigureAwait(false);
+            var triedBefore = (_tried, _triedAt);
+            _tried = server;
+            _triedAt = now;
+            if (!await _tunnel.SwitchServerAsync(running, moved, MayMove, cancellationToken).ConfigureAwait(false))
+            {
+                // Never restarted on it (the viewer acted, or the claim could not be read): not tried.
+                (_tried, _triedAt) = triedBefore;
+            }
         }
         finally
         {
@@ -194,7 +227,24 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         _stopped.Cancel();
     }
 
-    private bool MayMove() => !PickedByHand && _tunnel is { ExitClientCount: 0 };
+    private bool MayMove() =>
+        !PickedByHand
+        && Volatile.Read(ref _handPicking) == 0
+        && _tunnel is { ExitClientCount: 0, LocalServiceUsingExit: false };
+
+    private async Task<string?> LoadSavedAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _profiles.LoadAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            // The pick is still applied; it is only not recorded as a hand pick.
+            _logger.LogWarning("Reading the saved VPN profile failed ({ExceptionType})", ex.GetType().Name);
+            return null;
+        }
+    }
 
     private void Wake()
     {

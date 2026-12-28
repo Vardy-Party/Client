@@ -45,6 +45,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
     private DateTimeOffset _failedAt = DateTimeOffset.MinValue;
     private Task? _inFlight;
     private readonly CancellationTokenSource _disposed = new();
+    private int _disposeCalls;
 
     public VpnExitDescriber(
         IHttpClientFactory factory,
@@ -189,8 +190,15 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
         }
     }
 
+    /// <summary>Safe to repeat: the container disposes it once per registration that resolved it.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeCalls, 1) == 1)
+        {
+            return;
+        }
+
+        _coordinator.Changed -= OnCoordinatorChanged;
         _disposed.Cancel();
         _disposed.Dispose();
     }

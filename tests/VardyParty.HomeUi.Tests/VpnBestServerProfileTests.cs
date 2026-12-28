@@ -65,7 +65,140 @@ public sealed class VpnBestServerProfileTests
         Assert.Null(_vaultText);
     }
 
+    [Fact]
+    public async Task RepeatedMovesThatDoNotTake_NeverForgetTheRunningForm()
+    {
+        // Arrange — on form 9, three further moves are recorded and none takes.
+        var library = Library();
+        await library.AddAsync(FakeConf(1));
+        await library.KeepServerVariantAsync(FakeConf(1), FakeConf(9));
+        await _active.SaveAsync(FakeConf(9));
+
+        // Act
+        foreach (var host in new[] { 10, 11, 12 })
+        {
+            await library.KeepServerVariantAsync(FakeConf(9), FakeConf(host));
+        }
+
+        var saved = await library.ListAsync();
+
+        // Assert
+        var entry = Assert.Single(saved);
+        Assert.True(entry.InUse);
+        Assert.Contains(FakeConf(9), await library.GetAllFormsAsync(entry.Id));
+    }
+
     // ---- business rules and e2e: the menu ----
+
+    [Fact]
+    public async Task RemovingAMovedEntry_ForgetsEveryForm_AndEndsTheHandPick()
+    {
+        // Arrange — Use VPN is off, so the profile in use can be removed.
+        var library = Library();
+        await library.AddAsync(FakeConf(1));
+        await library.KeepServerVariantAsync(FakeConf(1), FakeConf(9));
+        await _active.SaveAsync(FakeConf(9));
+        _preferences.SaveServerPickedByHand(true);
+        var vpn = Vpn();
+        vpn.SetupGet(v => v.WantsVpn).Returns(false);
+        using var follower = Follower(library);
+        var sut = NewSut(library, vpn.Object, follower);
+        await sut.RefreshSavedVpnProfilesAsync();
+
+        // Act
+        await sut.RemoveSavedVpnProfileAsync(sut.SavedVpnProfiles.Single().Id);
+
+        // Assert
+        vpn.Verify(v => v.ForgetProfileAsync(FakeConf(1), It.IsAny<CancellationToken>()), Times.Once);
+        vpn.Verify(v => v.ForgetProfileAsync(FakeConf(9), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Null(await _active.LoadAsync());
+        Assert.False(follower.PickedByHand);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APickIsKeptByHand_OnlyWhenItTook(bool took)
+    {
+        // Arrange — a pick that fails leaves the previous profile saved.
+        var library = Library();
+        await library.AddAsync(FakeConf(1));
+        await library.AddAsync(FakeConf(2));
+        await _active.SaveAsync(FakeConf(1));
+        var vpn = Vpn();
+        vpn.Setup(v => v.SupplyProfileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((string conf, CancellationToken _) => took ? _active.SaveAsync(conf) : Task.CompletedTask);
+        using var follower = Follower(library);
+        var sut = NewSut(library, vpn.Object, follower);
+        await sut.RefreshSavedVpnProfilesAsync();
+
+        // Act
+        await sut.UseSavedVpnProfileAsync(sut.SavedVpnProfiles.Single(p => !p.InUse).Id);
+
+        // Assert
+        Assert.Equal(took, follower.PickedByHand);
+    }
+
+    [Fact]
+    public async Task PickingTheProfileInUse_AfterTheTunnelMovedSinceTheListWasRead_GoesBackToItsOwnServer()
+    {
+        // Arrange
+        var library = Library();
+        await library.AddAsync(FakeConf(1));
+        await _active.SaveAsync(FakeConf(1));
+        var vpn = Vpn();
+        using var follower = Follower(library);
+        var sut = NewSut(library, vpn.Object, follower);
+        await sut.RefreshSavedVpnProfilesAsync();
+        await library.KeepServerVariantAsync(FakeConf(1), FakeConf(9));
+        await _active.SaveAsync(FakeConf(9));
+
+        // Act
+        await sut.UseSavedVpnProfileAsync(sut.SavedVpnProfiles.Single().Id);
+
+        // Assert
+        vpn.Verify(v => v.SupplyProfileAsync(FakeConf(1), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task TurningOnTheMovedProfileInUse_IsNotAHandPick()
+    {
+        // Arrange — Use VPN is off and the entry in use was moved to another server.
+        var library = Library();
+        await library.AddAsync(FakeConf(1));
+        await library.KeepServerVariantAsync(FakeConf(1), FakeConf(9));
+        await _active.SaveAsync(FakeConf(9));
+        var vpn = Vpn();
+        vpn.SetupGet(v => v.WantsVpn).Returns(false);
+        vpn.Setup(v => v.SupplyProfileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((string conf, CancellationToken _) => _active.SaveAsync(conf));
+        using var follower = Follower(library);
+        var sut = NewSut(library, vpn.Object, follower);
+        await sut.RefreshSavedVpnProfilesAsync();
+
+        // Act
+        await sut.UseSavedVpnProfileAsync(sut.SavedVpnProfiles.Single().Id);
+
+        // Assert
+        vpn.Verify(v => v.SupplyProfileAsync(FakeConf(1), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.False(follower.PickedByHand);
+    }
+
+    [Fact]
+    public void ADisposedViewModel_NoLongerListensForTheServer()
+    {
+        // Arrange
+        var choice = _fixture.GetMock<IVpnServerChoice>();
+        var exit = _fixture.GetMock<IVpnExitDescriber>();
+        var sut = NewSut(Library(), Vpn().Object, choice.Object, exit.Object);
+
+        // Act
+        sut.Dispose();
+
+        // Assert
+        choice.VerifyRemove(c => c.Changed -= It.IsAny<Action>(), Times.Once);
+        exit.VerifyRemove(e => e.Updated -= It.IsAny<Action>(), Times.Once);
+    }
 
     [Fact]
     public async Task PickingTheProfileInUse_OnARecommendedServer_GoesBackToItsOwnServer_AndStays()
@@ -76,6 +209,8 @@ public sealed class VpnBestServerProfileTests
         await library.KeepServerVariantAsync(FakeConf(1), FakeConf(9));
         await _active.SaveAsync(FakeConf(9));
         var vpn = Vpn();
+        vpn.Setup(v => v.SupplyProfileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((string conf, CancellationToken _) => _active.SaveAsync(conf));
         using var follower = Follower(library);
         var sut = NewSut(library, vpn.Object, follower);
         await sut.RefreshSavedVpnProfilesAsync();
