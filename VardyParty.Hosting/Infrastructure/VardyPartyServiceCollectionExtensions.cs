@@ -50,7 +50,11 @@ public static class VardyPartyServiceCollectionExtensions
             prewarmer.PlayingTokenReady += PlaybackRecoverySignals.RaisePlayingTokenReady;
             return prewarmer;
         });
-        services.AddSingleton<IStreamResolutionOrchestrator, StreamResolutionOrchestrator>();
+        services.TryAddSingleton<ViewingActivity>();
+        services.AddSingleton<StreamResolutionOrchestrator>();
+        services.AddSingleton<IStreamResolutionOrchestrator>(sp => new ViewingAwareStreamResolutionOrchestrator(
+            sp.GetRequiredService<StreamResolutionOrchestrator>(),
+            sp.GetRequiredService<ViewingActivity>()));
         services.AddSingleton<IStreamHealthReporter, StreamHealthReporter>();
         services.AddSingleton<ISessionIdProvider, SessionIdProvider>();
         services.AddSingleton<SelectionState>();

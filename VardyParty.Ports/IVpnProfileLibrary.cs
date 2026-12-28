@@ -5,6 +5,9 @@ public sealed record SavedVpnProfile(string Id, string Name, bool InUse)
 {
     public const int MaxNameLength = 40;
 
+    /// <summary>The tunnel runs this profile on the recommended server, not the one written in it.</summary>
+    public bool OnRecommendedServer { get; init; }
+
     public string Label => InUse ? Name + " (in use)" : Name;
 }
 
@@ -38,4 +41,15 @@ public interface IVpnProfileLibrary
     Task<string?> GetAsync(string id, CancellationToken cancellationToken = default);
 
     Task RemoveAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Records that <paramref name="moved"/> is the saved profile <paramref name="running"/> on another
+    /// server, so it is not listed as a new profile. Does nothing when <paramref name="running"/> is not saved.
+    /// </summary>
+    Task KeepServerVariantAsync(string running, string moved, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    /// <summary>Every form of one saved profile: as added, and on the servers it was moved to.</summary>
+    async Task<IReadOnlyList<string>> GetAllFormsAsync(string id, CancellationToken cancellationToken = default) =>
+        await GetAsync(id, cancellationToken).ConfigureAwait(false) is { } conf ? [conf] : [];
 }

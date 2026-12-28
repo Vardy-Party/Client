@@ -19,7 +19,16 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
         _active = active ?? throw new ArgumentNullException(nameof(active));
     }
 
-    private sealed record Entry(string Id, string Name, string Conf);
+    private sealed record Entry(string Id, string Name, string Conf)
+    {
+        /// <summary>This profile on other servers, newest last.</summary>
+        public List<string>? Moved { get; init; }
+
+        public bool Is(string conf) => Same(Conf, conf) || (Moved?.Exists(m => Same(m, conf)) ?? false);
+    }
+
+    /// <summary>The running form and the one being moved to, plus one to spare.</summary>
+    private const int MovedForms = 3;
 
     public async Task<IReadOnlyList<SavedVpnProfile>> ListAsync(CancellationToken cancellationToken = default)
     {
@@ -33,8 +42,11 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
                 await WriteAsync(entries, cancellationToken).ConfigureAwait(false);
             }
 
-            var inUse = string.IsNullOrWhiteSpace(active) ? null : Find(entries, active)?.Id;
-            return entries.ConvertAll(e => new SavedVpnProfile(e.Id, e.Name, e.Id == inUse));
+            var inUse = string.IsNullOrWhiteSpace(active) ? null : Find(entries, active);
+            return entries.ConvertAll(e => new SavedVpnProfile(e.Id, e.Name, e.Id == inUse?.Id)
+            {
+                OnRecommendedServer = e.Id == inUse?.Id && !Same(e.Conf, active!),
+            });
         }
         finally
         {
@@ -115,10 +127,54 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
 
             // Otherwise the next list would carry the removed profile straight back in.
             var active = await _active.LoadAsync(cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(active) && Same(active, entry.Conf))
+            if (!string.IsNullOrWhiteSpace(active) && entry.Is(active))
             {
                 await _active.ClearAsync(cancellationToken).ConfigureAwait(false);
             }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task KeepServerVariantAsync(string running, string moved, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var entries = await ReadAsync(cancellationToken).ConfigureAwait(false);
+            var index = entries.FindIndex(e => e.Is(running));
+            if (index < 0)
+            {
+                return;
+            }
+
+            var entry = entries[index];
+            // The running form and the one being moved to go last, so repeated failed moves never evict them.
+            var forms = (entry.Moved ?? []).Where(m => !Same(m, running) && !Same(m, moved))
+                .Append(running)
+                .Append(moved)
+                .Where(m => !Same(m, entry.Conf))
+                .TakeLast(MovedForms)
+                .ToList();
+            entries[index] = entry with { Moved = forms };
+            await WriteAsync(entries, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<string>> GetAllFormsAsync(string id, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var entries = await ReadAsync(cancellationToken).ConfigureAwait(false);
+            var entry = entries.Find(e => e.Id == id);
+            return entry is null ? [] : [entry.Conf, .. entry.Moved ?? []];
         }
         finally
         {
@@ -183,7 +239,7 @@ public sealed class VpnProfileLibrary : IVpnProfileLibrary
         return trimmed.Length > SavedVpnProfile.MaxNameLength ? trimmed[..SavedVpnProfile.MaxNameLength].TrimEnd() : trimmed;
     }
 
-    private static Entry? Find(List<Entry> entries, string conf) => entries.Find(e => Same(e.Conf, conf));
+    private static Entry? Find(List<Entry> entries, string conf) => entries.Find(e => e.Is(conf));
 
     private static Entry NewEntry(List<Entry> entries, string conf, string name)
     {

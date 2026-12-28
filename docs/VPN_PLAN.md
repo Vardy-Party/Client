@@ -405,3 +405,50 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
   never-adopted device too; its other traffic still follows the rule in "When traffic is blocked".
 - Startup logs one "VPN startup decision" line (choice, can-supply, has-profile, will-start and why);
   a wanted-but-no-exit state older than 10 s logs a warning (at most one a minute).
+
+## The best server (Client#424)
+
+The owner publishes the best server **name**, one value that all accounts read, from
+the tester tool; the Client only reads it and has no way to publish. It asks the API
+(`GET /api/vpn/best-server`, `{ "server": "<name>", "measuredAt": "<UTC>" }`,
+404 when none). `VpnServerFollower` looks the name up in the provider's public
+relay list and rewrites the `[Peer]` PublicKey and Endpoint of this device's own
+profile (`WireGuardPeerSwap`). `[Interface]` never changes and the API never
+supplies a key or address.
+
+It moves only when all of these hold:
+
+- Use VPN is on and this device runs a proven tunnel of its own. Watching
+  devices follow the exit owner as before. LocalService plays no part.
+- Nothing is playing and no Find runs (`ViewingActivity`; a Find started during
+  the move waits for it), and no other device relays through this one.
+- No LocalService is fetching through this device's exit, on this machine or
+  another: no relay it asked for has opened or moved data, and nothing on this
+  device's own address has used the exit proxy, for 30 seconds
+  (`ExitPeerTracker.Window`). An idle open relay does not count.
+- The viewer has not picked a profile by hand. Replacing a profile already in
+  use is a hand pick, recorded once the profile has been applied; the first
+  profile on a device is not, and removing the picked profile ends the pick. The
+  menu offers **Use the best server automatically** to undo it.
+- The current profile is a plain (not multihop) profile for a relay in the list,
+  and the recommended name is an active relay in that list.
+
+Traffic is blocked, never direct, while the tunnel restarts; if it will not
+restart, the previous profile is put back. A tunnel coming up says nothing about
+the server (WireGuard starts without a handshake), so the new route has to carry
+traffic within 45 seconds, or the previous profile is restarted. The new profile
+is saved only once that happens, so an app closed meanwhile starts on the
+previous one, and Finds wait until the matter is settled. A server that was tried
+is not tried again for an hour (the app does not remember this across a restart).
+A move never ends a Use VPN that is on only by default (no saved choice): the
+default does not go back to direct until a tunnel has verified traffic again,
+and a failed restart is retried with traffic blocked. A profile picked by hand
+that is refused while a new server is unproven changes nothing: the move goes on.
+`measuredAt` is not used: a recommendation has no expiry.
+
+Known limits:
+
+- A viewer on another device who pauses for more than 30 seconds, with no
+  connection held open, stops counting, so the exit can be moved under the pause.
+- A server that carried traffic and stops later is not replaced automatically:
+  nothing moves while the tunnel is not verified.

@@ -118,26 +118,121 @@ internal sealed class VpnProfileSupply
         await SupplyProfileAsync(_state.Conf, cancellationToken).ConfigureAwait(false);
     }
 
-    internal async Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default)
+    internal Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+        SupplyAsync(conf, null, null, cancellationToken);
+
+    /// <summary>
+    /// Client#424: the same switch, but only for the tunnel this device still runs on <paramref name="running"/>.
+    /// It never turns Use VPN on, saves a choice or adopts another device's exit.
+    /// </summary>
+    /// <remarks>
+    /// The tunnel coming up says nothing about the server: WireGuard starts without a handshake. The new route has
+    /// to carry traffic within a bounded time, or the previous profile is restarted. Until then the previous profile
+    /// is the one saved, so an app closed meanwhile starts on it again. The caller holds
+    /// <see cref="ViewingActivity"/> for the whole of this, so no Find starts on an unproven route.
+    /// </remarks>
+    internal async Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken)
     {
+        if (!await SupplyAsync(moved, running, stillWanted, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        bool StillOnMoved() =>
+            _state.UseVpn
+            && _state.IsOwner
+            && !_state.ExitRoleSuspended
+            && !string.IsNullOrWhiteSpace(_state.Conf)
+            && SameProfile(_state.Conf, moved);
+
+        var proven = await _route.ProveOwnRouteAsync(StillOnMoved, cancellationToken).ConfigureAwait(false);
+        var rolledBack = false;
+        if (!proven && StillOnMoved())
+        {
+            _logger.LogWarning("The new VPN server carried no traffic; restarting the previous profile");
+            rolledBack = await SupplyAsync(running, moved, () => true, cancellationToken).ConfigureAwait(false);
+        }
+
+        await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // The viewer may have supplied a profile meanwhile: theirs is already saved.
+            if (_state.ProvenConf is null)
+            {
+                return true;
+            }
+
+            _state.ProvenConf = null;
+            if (!string.IsNullOrWhiteSpace(_state.Conf) && SameProfile(_state.Conf, moved))
+            {
+                if (proven)
+                {
+                    await _profileStore.SaveAsync(moved, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Nothing runs it any more (Use VPN off, background, another device's exit).
+                    _state.Conf = running;
+                }
+            }
+            else if (rolledBack && _status.Enabled && _state.IsOwner)
+            {
+                _status.SetDiagnosticResult(ServerCarriedNothingStatus);
+            }
+        }
+        finally
+        {
+            _state.Gate.Release();
+        }
+
+        return true;
+    }
+
+    /// <summary>True when this device's tunnel was stopped to start <paramref name="conf"/>.</summary>
+    private async Task<bool> SupplyAsync(string conf, string? onlyReplacing, Func<bool>? stillWanted, CancellationToken cancellationToken)
+    {
+        // Client#424: a move the viewer did not ask for reports nothing when it does not happen.
+        var automatic = onlyReplacing is not null;
         if (!_supply.CanSupply)
         {
             _status.SetStatus("This device cannot supply a WireGuard profile.");
-            return;
+            return false;
         }
 
-        _status.SetUseVpn(true);
-        _route.HoldRouteBlock();
+        if (onlyReplacing is null)
+        {
+            _status.SetUseVpn(true);
+            _route.HoldRouteBlock();
+        }
 
         await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var stored = false;
+        var restarted = false;
         // Set while this device swaps its own running exit to another profile: the old claim to release if that fails.
         string? switchingClaimToken = null;
         // ... and the profile it was running, to put back.
         string? switchingFrom = null;
         try
         {
+            // The viewer may have acted while this waited for the gate.
+            if (onlyReplacing is not null
+                && !(_state.UseVpn
+                    && _state.IsOwner
+                    && !_state.ExitRoleSuspended
+                    && !string.IsNullOrWhiteSpace(_state.Conf)
+                    && SameProfile(_state.Conf, onlyReplacing)
+                    && stillWanted!()))
+            {
+                return false;
+            }
+
             _state.LastError = null;
+
+            // What to put back if this goes wrong: never a server that has carried nothing.
+            // It changes only where the running profile does: a refused pick leaves the move as it was.
+            var proven = _state.ProvenConf;
+            // Restoring the profile that ran before an unproven server.
+            var rollingBack = proven is not null && automatic && SameProfile(conf, proven);
 
             // Client#268: this device is the exit and a different profile was picked. Its own live exit is not one to
             // adopt: the tunnel restarts on the new profile and re-claims, without Use VPN off and on again.
@@ -152,10 +247,11 @@ internal sealed class VpnProfileSupply
                 // or claim the exit from the background: keep Use VPN on,
                 // keep the conf, block traffic; resume starts the tunnel.
                 _state.Conf = conf;
+                _state.ProvenConf = null;
                 await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
                 _route.UseRoute(FailClosedDialer.Instance);
                 _status.SetEnabledState(true, "VPN is on. Paused while the app is in the background.");
-                return;
+                return false;
             }
 
             // LocalService is the authority: if another Client already claimed
@@ -178,11 +274,15 @@ internal sealed class VpnProfileSupply
                     readFailure = ex;
                 }
 
-                if (switching && existing is null && _state.AttachedToLocalService)
+                if (switching && !rollingBack && existing is null && _state.AttachedToLocalService)
                 {
                     // Cannot tell whose claim is live: keep the running exit rather than guess.
-                    _status.SetDiagnosticResult(readFailure is VpnAuthException ? SwitchNotAuthorizedStatus : SwitchNotAppliedStatus);
-                    return;
+                    if (!automatic)
+                    {
+                        _status.SetDiagnosticResult(readFailure is VpnAuthException ? SwitchNotAuthorizedStatus : SwitchNotAppliedStatus);
+                    }
+
+                    return false;
                 }
 
                 if (VpnCoordinator.HasLiveExit(existing) && switching && _exits.IsThisDevicesLiveExit(existing!))
@@ -191,11 +291,17 @@ internal sealed class VpnProfileSupply
                 }
                 else if (VpnCoordinator.HasLiveExit(existing))
                 {
+                    if (automatic)
+                    {
+                        return false;
+                    }
+
                     _exits.ClearStaleClaimClock();
                     _state.Conf = conf;
+                    _state.ProvenConf = null;
                     await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
                     await _lifecycle.AdoptLiveExitAsync(existing!, cancellationToken).ConfigureAwait(false);
-                    return;
+                    return false;
                 }
                 else if (existing is { Enabled: true })
                 {
@@ -203,6 +309,7 @@ internal sealed class VpnProfileSupply
                     if (!switching)
                     {
                         _state.Conf = conf;
+                        _state.ProvenConf = null;
                         await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
                     }
 
@@ -220,8 +327,12 @@ internal sealed class VpnProfileSupply
                     else if (switching)
                     {
                         // The claim is another device's now: leave everything to the poll, change nothing.
-                        _status.SetDiagnosticResult(SwitchClaimTakenStatus);
-                        return;
+                        if (!automatic)
+                        {
+                            _status.SetDiagnosticResult(SwitchClaimTakenStatus);
+                        }
+
+                        return false;
                     }
                     else
                     {
@@ -231,7 +342,7 @@ internal sealed class VpnProfileSupply
                             // Claimed but ExitReady briefly false (owner WS blip): wait
                             // as a watcher instead of stealing the Mullvad key.
                             await _lifecycle.WaitForClaimedExitAsync(existing, cancellationToken).ConfigureAwait(false);
-                            return;
+                            return false;
                         }
 
                         takeoverStale = true;
@@ -242,20 +353,28 @@ internal sealed class VpnProfileSupply
                 }
             }
 
-            else if (switching && _state.AttachedToLocalService)
+            else if (switching && !rollingBack && _state.AttachedToLocalService)
             {
                 // The service stopped answering between the pick and the probe: do not go standalone over our own claim.
-                _status.SetDiagnosticResult(_state.LocalServiceUnreachable ? SwitchNotAppliedStatus : SwitchNotAuthorizedStatus);
-                return;
+                if (!automatic)
+                {
+                    _status.SetDiagnosticResult(_state.LocalServiceUnreachable ? SwitchNotAppliedStatus : SwitchNotAuthorizedStatus);
+                }
+
+                return false;
             }
 
+            restarted = true;
+            _state.ProvenConf = automatic ? proven ?? onlyReplacing : null;
+            // The viewer never chose, so only the unsaved default has VPN on: a move of ours must not end it.
+            _state.HeldThroughMove = automatic && _state.UseVpnChoice is null;
             if (switching)
             {
                 // Use VPN stays on: block this device's traffic while the exit restarts, never send it direct.
                 switchingClaimToken = _state.TunnelToken;
-                switchingFrom = _state.Conf;
+                switchingFrom = proven ?? _state.Conf;
                 _route.KeepRouteBlockedForSwitch();
-                _status.SetStatus("Switching the VPN profile…");
+                _status.SetStatus(automatic ? "Changing the VPN server…" : "Switching the VPN profile…");
                 _route.UseRoute(FailClosedDialer.Instance);
                 await _exits.StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
                 _state.ResetExit();
@@ -280,7 +399,11 @@ internal sealed class VpnProfileSupply
             _state.ActiveLocalTunnelPort = boundPort;
             _status.StartTunnelStageMonitor();
             _state.Conf = conf;
-            await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+            // An automatic move is saved by its caller once the new route has carried traffic.
+            if (!automatic)
+            {
+                await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
+            }
 
             // Route this device's own internet traffic through the local Mullvad tunnel immediately.
             _ = _route.UseOwnTunnelRoute(boundPort);
@@ -295,7 +418,7 @@ internal sealed class VpnProfileSupply
                 _status.SetEnabledFlag(true, "this device's tunnel is up (no local-service found)");
                 _logger.LogInformation("VPN is on in standalone mode on this device (no local-service found)");
                 _status.SetStatus("VPN is on (this device).");
-                return;
+                return true;
             }
 
             (VpnExitBinding Binding, VpnSnapshot Stored, VpnSnapshot Enabled) attached;
@@ -315,7 +438,7 @@ internal sealed class VpnProfileSupply
                 // need local-service, so stay on and let the poll re-attach.
                 await _lifecycle.StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
                 _route.ReleaseRouteBlock();
-                return;
+                return true;
             }
 
             var (binding, storedSnapshot, enabled) = attached;
@@ -355,7 +478,7 @@ internal sealed class VpnProfileSupply
                 if (VpnCoordinator.HasLiveExit(snapshot))
                 {
                     await _lifecycle.AdoptLiveExitAsync(snapshot!, CancellationToken.None).ConfigureAwait(false);
-                    return;
+                    return restarted;
                 }
 
                 if (snapshot is { Enabled: true })
@@ -366,13 +489,13 @@ internal sealed class VpnProfileSupply
                         // Stale past grace: caller already started a local tunnel;
                         // fall through is not available here — wait one poll tick.
                         await _lifecycle.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
-                        return;
+                        return restarted;
                     }
 
                     // Same claim window as the pre-start GET branch: enabled but
                     // ExitReady briefly false — wait fail-closed, do not turn VPN off.
                     await _lifecycle.WaitForClaimedExitAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
-                    return;
+                    return restarted;
                 }
             }
             catch (Exception adoptEx) when (adoptEx is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
@@ -389,7 +512,7 @@ internal sealed class VpnProfileSupply
         catch (Exception ex) when (switchingFrom is not null
             && ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
-            await RestorePreviousProfileAsync(switchingFrom, switchingClaimToken, stored, ex).ConfigureAwait(false);
+            await RestorePreviousProfileAsync(switchingFrom, switchingClaimToken, stored, automatic, ex).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
@@ -417,6 +540,8 @@ internal sealed class VpnProfileSupply
         {
             _state.Gate.Release();
         }
+
+        return restarted;
     }
 
     /// <summary>
@@ -424,7 +549,7 @@ internal sealed class VpnProfileSupply
     /// it, traffic blocked in between. If that fails too, Use VPN stays on and blocked, and the poll retries.
     /// Caller holds the gate.
     /// </summary>
-    private async Task RestorePreviousProfileAsync(string previous, string? claimToken, bool stored, Exception failure)
+    private async Task RestorePreviousProfileAsync(string previous, string? claimToken, bool stored, bool automatic, Exception failure)
     {
         _logger.LogWarning(failure, "VPN profile switch failed; restarting the previous profile");
         try
@@ -457,11 +582,13 @@ internal sealed class VpnProfileSupply
             _logger.LogWarning(ex, "The previous VPN profile did not restart either");
         }
 
-        var notApplied = "The new WireGuard profile was not applied: " + failure.Message.TrimEnd('.') + ".";
+        var notApplied = (automatic ? "The VPN server was not changed: " : "The new WireGuard profile was not applied: ")
+            + failure.Message.TrimEnd('.') + ".";
         if (_status.Enabled && _state.IsOwner)
         {
             _route.ReleaseRouteBlock();
-            _status.SetDiagnosticResult(notApplied + " Still using the previous one.");
+            _status.SetDiagnosticResult(notApplied + " Still using the previous one."
+                + (automatic ? " It will be tried again later." : ""));
             return;
         }
 
@@ -473,6 +600,9 @@ internal sealed class VpnProfileSupply
         _status.SetStatus(_state.LastError);
         _status.ScheduleSelfTestDiagnostics();
     }
+
+    internal const string ServerCarriedNothingStatus =
+        "The new VPN server carried no traffic. Back on the previous one; it will be tried again later.";
 
     private const string SwitchNotAuthorizedStatus =
         "The new WireGuard profile was not applied: the local service refused the request. The current exit keeps running; check you are signed in and try again.";

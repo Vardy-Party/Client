@@ -18,6 +18,21 @@ public sealed class FileVpnUsePreferencesStoreTests : IDisposable
     }
 
     [Fact]
+    public void SaveUseVpn_KeepsTheHandPickedServer()
+    {
+        // Arrange
+        var path = Path.Combine(_root, "vpn-use-preferences.json");
+        var sut = new FileVpnUsePreferencesStore(path);
+        sut.SaveServerPickedByHand(true);
+
+        // Act
+        sut.SaveUseVpn(false);
+
+        // Assert
+        Assert.True(new FileVpnUsePreferencesStore(path).LoadServerPickedByHand());
+    }
+
+    [Fact]
     public void LoadUseVpn_WhenFileIsMissing_ReturnsNoChoice()
     {
         // Arrange

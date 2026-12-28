@@ -18,7 +18,7 @@ namespace VardyParty.Hosting;
 /// closing cannot fail it for the others. <see cref="EnsureFreshAsync"/>
 /// never throws, so heads can call it fire-and-forget.
 /// </summary>
-public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
+public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDisposable
 {
     public const string HttpName = "VpnRelayList";
 
@@ -45,6 +45,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
     private DateTimeOffset _failedAt = DateTimeOffset.MinValue;
     private Task? _inFlight;
     private readonly CancellationTokenSource _disposed = new();
+    private int _disposeCalls;
 
     public VpnExitDescriber(
         IHttpClientFactory factory,
@@ -160,8 +161,44 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
         }
     }
 
+    public async Task<IReadOnlyList<MullvadRelay>?> GetRelaysAsync(CancellationToken cancellationToken = default)
+    {
+        Task? fetch;
+        lock (_gate)
+        {
+            fetch = _inFlight;
+            var now = _time.GetUtcNow();
+            // Only through a proven route: never direct.
+            if (fetch is null
+                && !_disposed.IsCancellationRequested
+                && _coordinator.ConnectionState == VpnConnectionState.Connected
+                && (_relays is null || now - _relaysAt >= RelayListTtl)
+                && now - _failedAt >= FailureRetry)
+            {
+                fetch = _inFlight = Task.Run(FetchAsync);
+            }
+        }
+
+        if (fetch is not null)
+        {
+            await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        lock (_gate)
+        {
+            return _relays;
+        }
+    }
+
+    /// <summary>Safe to repeat: the container disposes it once per registration that resolved it.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeCalls, 1) == 1)
+        {
+            return;
+        }
+
+        _coordinator.Changed -= OnCoordinatorChanged;
         _disposed.Cancel();
         _disposed.Dispose();
     }

@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using VardyParty.Ports;
 using VardyParty.TestSupport;
@@ -17,7 +18,7 @@ public sealed class VpnCarrierLifecycleTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
-    private (VpnCoordinator Coordinator, VpnCarrierLifecycle Sut) NewSut(bool canSupply = false)
+    private (VpnCoordinator Coordinator, VpnCarrierLifecycle Sut) NewSut(bool canSupply = false, TimeProvider? time = null)
     {
         var coordinator = new VpnCoordinator(
             _fixture.GetMock<IVpnDirectory>().Object,
@@ -27,6 +28,7 @@ public sealed class VpnCarrierLifecycleTests
             new VpnClientTransport(),
             new FixedVpnSupplyGate(canSupply, canPromptForProfile: false),
             NullLogger<VpnCoordinator>.Instance,
+            time: time,
             ownRouteDialerFactory: TestOwnRoute.Refusing);
         return (coordinator, coordinator.CreateCarrierLifecycle());
     }
@@ -85,6 +87,30 @@ public sealed class VpnCarrierLifecycleTests
 
         // Assert
         Assert.False(found);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task RefreshAsync_WithNoSavedChoiceAndAnUnverifiedTunnel_KeepsVpnOnOnlyWhileAServerMoveHoldsIt(
+        bool heldThroughMove,
+        bool expectedOn)
+    {
+        // Arrange
+        var time = new FakeTimeProvider();
+        var (coordinator, sut) = NewSut(canSupply: true, time);
+        using var _ = coordinator;
+        coordinator.State.BecomeOwner();
+        coordinator.State.UseVpn = true;
+        coordinator.State.HeldThroughMove = heldThroughMove;
+        await sut.RefreshAsync(CancellationToken.None);
+        time.Advance(VpnCoordinator.StageMonitorBudget);
+
+        // Act
+        await sut.RefreshAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(expectedOn, coordinator.WantsVpn);
     }
 
     [Fact]

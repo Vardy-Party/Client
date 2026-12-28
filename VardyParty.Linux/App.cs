@@ -25,6 +25,7 @@ public class App : Application
         // Start the VPN watcher once for the process (not from a view model
         // constructor). Start is idempotent, so a second window is harmless.
         _services.GetService<VardyParty.Ports.IVpnCoordinator>()?.Start();
+        _services.GetService<VardyParty.Ports.IVpnServerChoice>()?.Start();
 
         var window = new Window(page)
         {

@@ -447,6 +447,14 @@ public partial class HomeView : ContentView
         await vm.ResetLocalServiceTrustAsync();
     }
 
+    private async void OnAutomaticVpnServerClicked(object? sender, EventArgs e)
+    {
+        if (ViewModel is { } viewModel)
+        {
+            await viewModel.UseAutomaticVpnServerAsync();
+        }
+    }
+
     private async void OnVpnDiagnosticsClicked(object? sender, EventArgs e)
     {
         if (BindingContext is HomeViewModel vm)

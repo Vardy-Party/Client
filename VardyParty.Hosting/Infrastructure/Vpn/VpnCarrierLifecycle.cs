@@ -296,13 +296,14 @@ internal sealed class VpnCarrierLifecycle
                     _state.UseVpn = true;
                     _directory.SetUseVpn(true);
                 }
-                else if (!autoOn && _state.UseVpn)
+                else if (!autoOn && _state.UseVpn && !_state.HeldThroughMove)
                 {
                     _logger.LogWarning("VPN default turned off: the exit is no longer available or its traffic is not verified (no saved choice)");
                     await _exits.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
                     return;
                 }
                 else if (!autoOn
+                    && !_state.HeldThroughMove
                     && snapshot.HasProfile
                     && _supply.CanSupply
                     && !_state.IsOwner
@@ -370,7 +371,7 @@ internal sealed class VpnCarrierLifecycle
                 // after the viewer's own Off (_useVpn is then false and the poll returned above),
                 // never from the background, never when a live exit exists (that branch adopts it),
                 // and a failed start backs off instead of spinning.
-                if (!reclaimReleasedClaim && _state.UseVpnChoice == true && _state.UseVpn && !_status.Enabled)
+                if (!reclaimReleasedClaim && _state.KeepsVpnOn && _state.UseVpn && !_status.Enabled)
                 {
                     // (A suspended exit role never reaches here: the poll returns at its first line.)
                     _status.LogSavedOnDecision(snapshot);
@@ -672,7 +673,7 @@ internal sealed class VpnCarrierLifecycle
 
     private bool MayStartSavedOnWithoutService(Exception exception) =>
         IsNoServiceAnswer(exception)
-        && _state.UseVpnChoice == true
+        && _state.KeepsVpnOn
         && _state.UseVpn
         && _supply.CanSupply
         && !_status.Enabled
@@ -987,7 +988,7 @@ internal sealed class VpnCarrierLifecycle
         var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
         _state.ActiveLocalTunnelPort = boundPort;
         _status.StartTunnelStageMonitor();
-        await _profileStore.SaveAsync(_state.Conf, cancellationToken).ConfigureAwait(false);
+        await _profileStore.SaveAsync(_state.ConfToKeep!, cancellationToken).ConfigureAwait(false);
         // Fire and forget on purpose: the probe never faults, and awaiting it here would hold the gate for seconds.
         _ = _route.UseOwnTunnelRoute(boundPort);
 

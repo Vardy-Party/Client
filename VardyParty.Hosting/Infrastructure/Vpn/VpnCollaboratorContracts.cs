@@ -39,6 +39,12 @@ internal interface IVpnRouteControl
     void EnsureAdopterProof();
     IVpnDialer CreateOwnTunnelDialer(int port);
     bool OwnTunnelHoldsTheDefault();
+
+    /// <summary>
+    /// Client#424: waits a bounded time for traffic through this device's own tunnel route, checking again
+    /// while it waits. False when the time ran out or <paramref name="stillOn"/> stopped holding.
+    /// </summary>
+    Task<bool> ProveOwnRouteAsync(Func<bool> stillOn, CancellationToken cancellationToken);
 }
 
 /// <summary>The exit claim and tunnel actions the VPN collaborators ask <see cref="VpnCoordinator"/> for.</summary>

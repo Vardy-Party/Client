@@ -13,6 +13,8 @@ public sealed record MullvadRelay(string Hostname, string? City, string? Country
     public string? Ipv4 { get; init; }
 
     public string? Ipv6 { get; init; }
+
+    public bool Active { get; init; } = true;
 }
 
 /// <summary>
@@ -56,6 +58,7 @@ public static class WireGuardRelayList
                 PublicKey = Str(relay, "public_key"),
                 Ipv4 = Str(relay, "ipv4_addr_in"),
                 Ipv6 = Str(relay, "ipv6_addr_in"),
+                Active = !relay.TryGetProperty("active", out var active) || active.ValueKind != JsonValueKind.False,
             });
         }
 

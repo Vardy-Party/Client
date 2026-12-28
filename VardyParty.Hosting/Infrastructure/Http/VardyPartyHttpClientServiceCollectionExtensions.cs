@@ -68,10 +68,39 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.AddHttpClient(GeoLocationProbe.HttpName)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(5));
-        services.TryAddSingleton<IVpnExitDescriber, VpnExitDescriber>();
+        services.TryAddSingleton<VpnExitDescriber>();
+        services.TryAddSingleton<IVpnExitDescriber>(sp => sp.GetRequiredService<VpnExitDescriber>());
+        services.TryAddSingleton<IVpnRelayList>(sp => sp.GetRequiredService<VpnExitDescriber>());
         services.AddHttpClient(VpnExitDescriber.HttpName)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
             .ConfigureHttpClient(client => client.Timeout = VpnExitDescriber.FetchTimeout);
+        // Client#424: the best VPN server, applied to this device's own tunnel.
+        services.TryAddSingleton<ViewingActivity>();
+        services.TryAddSingleton<IBestVpnServerApi, BestVpnServerApi>();
+        services.TryAddSingleton<IVpnServerChoice>(sp => new VpnServerFollower(
+            sp.GetRequiredService<IBestVpnServerApi>(),
+            sp.GetRequiredService<IVpnRelayList>(),
+            sp.GetService<IVpnCoordinator>() as IVpnServerSwitch,
+            sp.GetRequiredService<IVpnProfileStore>(),
+            sp.GetRequiredService<IVpnUsePreferencesStore>(),
+            sp.GetRequiredService<ViewingActivity>(),
+            sp.GetRequiredService<ILogger<VpnServerFollower>>(),
+            sp.GetService<IVpnProfileLibrary>()));
+        services.AddHttpClient(BestVpnServerApi.HttpName)
+            .AddHttpMessageHandler<Auth0ApiTokenHandler>()
+            .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, ignoreSslCertificateErrors))
+            .ConfigureHttpClient((sp, client) =>
+            {
+                var baseUrl = sp.GetRequiredService<IOptions<APISettings>>().Value.HeadlessBaseUrl
+                    ?.Trim()
+                    .TrimEnd('/');
+                if (!string.IsNullOrWhiteSpace(baseUrl))
+                {
+                    client.BaseAddress = new Uri(baseUrl + "/");
+                }
+
+                client.Timeout = TimeSpan.FromSeconds(20);
+            });
         services.TryAddSingleton<IDnsOverHttpsEndpoint, CloudflareDnsOverHttpsEndpoint>();
         services.AddSingleton<CloudflareDnsOverHttpsClient>();
         services.AddSingleton<IDnsOverHttpsClient>(sp => sp.GetRequiredService<CloudflareDnsOverHttpsClient>());

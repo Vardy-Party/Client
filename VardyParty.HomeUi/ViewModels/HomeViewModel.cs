@@ -28,6 +28,8 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
     private readonly IVpnProfileInput? _vpnProfileInput;
     private readonly IVpnProfileScanner? _vpnProfileScanner;
     private readonly IVpnProfileLibrary? _vpnProfileLibrary;
+    private readonly IVpnServerChoice? _vpnServerChoice;
+    private readonly IVpnExitDescriber? _vpnExit;
     private readonly IVpnProfileNamePrompt? _vpnProfileNamePrompt;
     private bool _scanningVpnProfile;
     private readonly IVpnProfileValidator? _vpnProfileValidator;
@@ -131,8 +133,22 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
         IVpnProfileNamePrompt? vpnProfileNamePrompt = null,
         PresenceSession? presence = null,
         INicknameService? nicknames = null,
-        IPresenceRuntime? presenceRuntime = null)
+        IPresenceRuntime? presenceRuntime = null,
+        IVpnServerChoice? vpnServerChoice = null,
+        IVpnExitDescriber? vpnExit = null)
     {
+        _vpnServerChoice = vpnServerChoice;
+        _vpnExit = vpnExit;
+        if (_vpnServerChoice is not null)
+        {
+            _vpnServerChoice.Changed += OnVpnServerChanged;
+        }
+
+        if (_vpnExit is not null)
+        {
+            _vpnExit.Updated += OnVpnServerChanged;
+        }
+
         _vpnProfileScanner = vpnProfileScanner;
         _vpnProfileLibrary = vpnProfileLibrary;
         _vpnProfileNamePrompt = vpnProfileNamePrompt;
@@ -671,7 +687,7 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
             }
         }
 
-        await ApplyVpnProfileAsync(conf);
+        await ApplyHandPickedVpnProfileAsync(conf);
         await RefreshSavedVpnProfilesAsync();
         if (!saved)
         {
@@ -724,15 +740,24 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>Menu: makes a saved profile the active one.</summary>
     public async Task UseSavedVpnProfileAsync(string id)
     {
-        // Already the one in use: picking it again would only restart the tunnel.
-        if (_vpnProfileLibrary is null || (UseVpnEnabled && SavedVpnProfiles.Any(p => p.Id == id && p.InUse)))
+        if (_vpnProfileLibrary is null)
         {
             return;
         }
 
         string? conf;
+        SavedVpnProfile? inUse;
         try
         {
+            // Read again: the tunnel may have moved to another server since the menu drew the list.
+            inUse = (await _vpnProfileLibrary.ListAsync()).FirstOrDefault(p => p.Id == id && p.InUse);
+
+            // Already the one in use: picking it again would only restart the tunnel.
+            if (UseVpnEnabled && inUse is { OnRecommendedServer: false })
+            {
+                return;
+            }
+
             conf = await _vpnProfileLibrary.GetAsync(id);
         }
         catch (Exception ex)
@@ -748,7 +773,16 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        await ApplyVpnProfileAsync(conf);
+        // Use VPN off and the profile already in use: the viewer only turns it on, replacing nothing.
+        if (!UseVpnEnabled && inUse is not null)
+        {
+            await ApplyVpnProfileAsync(conf);
+        }
+        else
+        {
+            await ApplyHandPickedVpnProfileAsync(conf);
+        }
+
         await RefreshSavedVpnProfilesAsync();
     }
 
@@ -770,12 +804,21 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
                 return;
             }
 
-            if (inUse && _vpn is not null && await _vpnProfileLibrary.GetAsync(id) is { } conf)
+            if (inUse && _vpn is not null)
             {
-                await _vpn.ForgetProfileAsync(conf);
+                foreach (var conf in await _vpnProfileLibrary.GetAllFormsAsync(id))
+                {
+                    await _vpn.ForgetProfileAsync(conf);
+                }
             }
 
             await _vpnProfileLibrary.RemoveAsync(id);
+
+            // The hand pick was of the profile in use: without it there is nothing to hold.
+            if (inUse && _vpnServerChoice?.PickedByHand == true)
+            {
+                await _vpnServerChoice.ChooseAutomaticAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -788,6 +831,64 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public bool HasVpnStatus => VpnStatus.Length > 0;
+
+    /// <summary>Menu: the server the VPN uses, and whether the viewer's own pick is holding it.</summary>
+    public string VpnServerText
+    {
+        get
+        {
+            if (!UseVpnEnabled || _vpnExit?.Current?.ExitLabel is not { } server)
+            {
+                return "";
+            }
+
+            return "VPN server: " + server
+                + (_vpnServerChoice?.PickedByHand == true && _vpn?.UsesRemoteExit != true ? " (picked by hand)" : "");
+        }
+    }
+
+    public bool ShowVpnServer => VpnServerText.Length > 0;
+
+    public bool ShowAutomaticVpnServer => ShowVpnProfilePicker && _vpnServerChoice?.PickedByHand == true;
+
+    /// <summary>Menu: go back to following the best server.</summary>
+    public Task UseAutomaticVpnServerAsync() => _vpnServerChoice?.ChooseAutomaticAsync() ?? Task.CompletedTask;
+
+    private void OnVpnServerChanged()
+    {
+        lock (_pendingLock)
+        {
+            _pendingUpdateUi.Enqueue(RaiseVpnServer);
+        }
+
+        NotifyWorkQueued();
+    }
+
+    private void RaiseVpnServer()
+    {
+        Raise(nameof(VpnServerText));
+        Raise(nameof(ShowVpnServer));
+        Raise(nameof(ShowAutomaticVpnServer));
+    }
+
+    /// <summary>Applies a profile the viewer chose; it is kept by hand only when it took.</summary>
+    private async Task ApplyHandPickedVpnProfileAsync(string conf)
+    {
+        if (_vpnServerChoice is null)
+        {
+            await ApplyVpnProfileAsync(conf);
+            return;
+        }
+
+        try
+        {
+            await _vpnServerChoice.SupplyHandPickedAsync(conf, () => ApplyVpnProfileAsync(conf));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Recording the hand-picked VPN profile failed ({ExceptionType})", ex.GetType().Name);
+        }
+    }
 
     /// <summary>
     /// The homepage VPN chip. Driven by the coordinator's
@@ -1253,6 +1354,11 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
                 Raise(nameof(DnsOverHttpsOpacity));
                 RefreshUnreachableBannerForVpn();
                 SearchAgainIfTheExitConnected();
+                RaiseVpnServer();
+                if (_vpn?.ConnectionState == VpnConnectionState.Connected)
+                {
+                    _ = _vpnExit?.EnsureFreshAsync();
+                }
             });
         }
 
@@ -1664,6 +1770,16 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
         if (Interlocked.Exchange(ref _rediscoveryCts, null) is { } rediscovery)
         {
             try { rediscovery.Cancel(); } finally { rediscovery.Dispose(); }
+        }
+
+        if (_vpnServerChoice is not null)
+        {
+            _vpnServerChoice.Changed -= OnVpnServerChanged;
+        }
+
+        if (_vpnExit is not null)
+        {
+            _vpnExit.Updated -= OnVpnServerChanged;
         }
 
         _leagueFilter.Changed -= OnFilterChanged;

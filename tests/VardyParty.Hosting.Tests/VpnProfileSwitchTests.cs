@@ -23,7 +23,7 @@ namespace VardyParty.Hosting.Tests;
 /// straight away, without Use VPN off and on again. The device's own traffic is blocked while the tunnel
 /// restarts (never sent direct), and another device's exit is still never taken.
 /// </summary>
-public sealed class VpnProfileSwitchTests
+public sealed partial class VpnProfileSwitchTests
 {
     private const string Host = "192.0.2.20";
     private const int Port = 48732;
@@ -493,7 +493,7 @@ public sealed class VpnProfileSwitchTests
         Assert.Equal(0, rig.Service.Releases);
     }
 
-    private Rig NewRig()
+    private Rig NewRig(TimeProvider? time = null)
     {
         var service = new FakeLocalService();
         var lan = _fixture.GetMock<ILocalLanPlayService>();
@@ -508,11 +508,14 @@ public sealed class VpnProfileSwitchTests
         exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VpnExitBinding(Host, Port, Pin));
         exit.Setup(e => e.SelectHost(It.IsAny<string>())).Returns(Host);
+        exit.SetupGet(e => e.OwnAddressActive).Returns(false);
         var carrier = _fixture.GetMock<IVpnCarrierHost>();
+        carrier.SetupGet(c => c.RelayedRecently).Returns(false);
         carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         var transport = new VpnClientTransport();
         var profiles = new InMemoryVpnProfileStore();
+        Rig? rig = null;
         var sut = new VpnCoordinator(
             directory,
             exit.Object,
@@ -522,8 +525,9 @@ public sealed class VpnProfileSwitchTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profiles,
-            ownRouteDialerFactory: TestOwnRoute.Refusing);
-        var rig = new Rig(sut, service, transport, profiles);
+            time: time,
+            ownRouteDialerFactory: _ => new RunningServerDialer(() => rig!));
+        rig = new Rig(sut, service, transport, profiles);
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns((string conf, int _, CancellationToken _) =>
             {
@@ -547,6 +551,18 @@ public sealed class VpnProfileSwitchTests
         public List<string> TunnelStarts { get; } = [];
 
         public Action<string>? OnTunnelStart { get; set; }
+
+        /// <summary>Whether traffic gets through the server of a profile; null refuses every dial.</summary>
+        public Func<string, bool>? Carries { get; set; }
+    }
+
+    /// <summary>A dial through the rig's tunnel, on whichever profile it was last started with.</summary>
+    private sealed class RunningServerDialer(Func<Rig> rig) : IVpnDialer
+    {
+        public Task<System.IO.Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
+            rig().Carries?.Invoke(rig().TunnelStarts[^1]) == true
+                ? Task.FromResult<System.IO.Stream>(new System.IO.MemoryStream())
+                : Task.FromException<System.IO.Stream>(new System.IO.IOException("the server carries nothing"));
     }
 
     /// <summary>The claim rules of local-service's VPN API: a live claim is only replaced with takeover.</summary>
@@ -595,6 +611,9 @@ public sealed class VpnProfileSwitchTests
         public int SelfTests { get; private set; }
 
         public void DropReady() => ExitReady = false;
+
+        /// <summary>The service already holds a profile, as a household's does before this device starts.</summary>
+        public void HoldProfile(string conf) => StoredConf = conf;
 
         public void RunByAnotherDevice(string device, string host, int port)
         {

@@ -24,6 +24,12 @@ public interface IVpnCarrierHost
 {
     bool IsConnected { get; }
 
+    /// <summary>
+    /// A relay LocalService asked for opened or moved data within <see cref="ExitPeerTracker.Window"/>:
+    /// it is fetching through this device's tunnel now. An idle open connection does not count.
+    /// </summary>
+    bool RelayedRecently => false;
+
     bool Serves(string listenHost, int listenPort, string? exitCertSha256);
 
     Task StartAsync(VpnCarrierRequest request, CancellationToken cancellationToken);
@@ -87,6 +93,21 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
     private Task? _task;
     private VpnCarrierRequest? _request;
     private bool _connected;
+    private long _relayedAtTicks;
+
+    /// <summary>Clock for <see cref="RelayedRecently"/>.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    public bool RelayedRecently
+    {
+        get
+        {
+            var at = Interlocked.Read(ref _relayedAtTicks);
+            return at != 0 && Clock.GetUtcNow().UtcTicks - at <= ExitPeerTracker.Window.Ticks;
+        }
+    }
+
+    private void NoteRelayActivity() => Interlocked.Exchange(ref _relayedAtTicks, Clock.GetUtcNow().UtcTicks);
 
     public bool IsConnected
     {
@@ -346,12 +367,15 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
                         cancellationToken);
                 }
                 else if (VpnRelayFrames.TryDecodeData(bytes, out var streamId, out var payload)
-                         && links.TryGetValue(streamId, out var link)
-                         && !link.TryQueue(payload))
+                         && links.TryGetValue(streamId, out var link))
                 {
-                    logger?.LogWarning("[VpnCarrier] relay {Id} dropped: the exit is not taking its data", streamId);
-                    CloseLink(streamId, links, pendingOpens);
-                    TrySendCloseInBackground(socket, send, streamId);
+                    NoteRelayActivity();
+                    if (!link.TryQueue(payload))
+                    {
+                        logger?.LogWarning("[VpnCarrier] relay {Id} dropped: the exit is not taking its data", streamId);
+                        CloseLink(streamId, links, pendingOpens);
+                        TrySendCloseInBackground(socket, send, streamId);
+                    }
                 }
             }
         }
@@ -436,6 +460,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
 
         var host = frame.TryGetProperty("host", out var hostEl) ? hostEl.GetString() : null;
         var port = frame.TryGetProperty("port", out var portEl) && portEl.TryGetInt32(out var parsed) ? parsed : 0;
+        NoteRelayActivity();
         var taskId = allocateTaskId();
         var task = Task.Run(
             async () =>
@@ -595,7 +620,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
             return;
         }
 
-        await CopyToSocketAsync(socket, send, links, id, stream, RelayThrottle, cancellationToken).ConfigureAwait(false);
+        await CopyToSocketAsync(socket, send, links, id, stream, RelayThrottle, NoteRelayActivity, cancellationToken).ConfigureAwait(false);
     }
 
     private void LogCountsIfDue()
@@ -645,6 +670,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
         int id,
         Stream stream,
         VpnRelayThrottle throttle,
+        Action relayed,
         CancellationToken cancellationToken)
     {
         var buffer = new byte[VpnRelayFrames.MaxPayload];
@@ -658,6 +684,7 @@ public sealed class VpnTunnelCarrier(ILogger<VpnTunnelCarrier>? logger = null) :
                     break;
                 }
 
+                relayed();
                 await throttle.WaitAsync(read, cancellationToken).ConfigureAwait(false);
                 var frame = VpnRelayFrames.EncodeData(id, buffer.AsSpan(0, read));
                 await send.RunAsync(
