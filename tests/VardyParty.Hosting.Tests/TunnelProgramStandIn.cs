@@ -46,15 +46,21 @@ internal sealed class TunnelProgramStandIn
 
     public string ExitFlag { get; }
 
-    /// <summary>Waits for the config of a start in progress and listens on the port it names.</summary>
-    public async Task<Listener> ListenOnTheConfiguredPortAsync(bool asTheProgram)
+    /// <summary>The line the real program writes when it refuses a request method.</summary>
+    public const string Refusal = "unsupported protocol: ";
+
+    /// <summary>
+    /// Waits for the config of a start in progress and listens on the port it names. <paramref name="says"/> is
+    /// written before the request's method in the line the program reports.
+    /// </summary>
+    public async Task<Listener> ListenOnTheConfiguredPortAsync(bool asTheProgram, string says = Refusal)
     {
         for (var i = 0; i < 500; i++)
         {
             var config = Directory.GetFiles(_root, "wireproxy.conf", SearchOption.AllDirectories).FirstOrDefault();
             if (config is not null && BindPort(config) is { } port)
             {
-                return new Listener(port, asTheProgram ? _say : null);
+                return new Listener(port, asTheProgram ? _say : null, says);
             }
 
             await Task.Delay(10);
@@ -81,11 +87,13 @@ internal sealed class TunnelProgramStandIn
         private readonly TcpListener _listener;
         private readonly CancellationTokenSource _stop = new();
         private readonly string? _say;
+        private readonly string _says;
         private readonly List<string> _requests = [];
 
-        public Listener(int port, string? say)
+        public Listener(int port, string? say, string says = Refusal)
         {
             _say = say;
+            _says = says;
             _listener = new TcpListener(IPAddress.Loopback, port);
             _listener.Start();
             _ = Task.Run(AcceptAsync);
@@ -108,29 +116,42 @@ internal sealed class TunnelProgramStandIn
             {
                 while (!_stop.IsCancellationRequested)
                 {
-                    using var client = await _listener.AcceptTcpClientAsync(_stop.Token);
-                    await using var stream = client.GetStream();
-                    var buffer = new byte[1024];
-                    var read = await stream.ReadAsync(buffer, _stop.Token);
-                    var request = Encoding.ASCII.GetString(buffer, 0, read);
-                    lock (_requests)
+                    try
                     {
-                        _requests.Add(request);
+                        await ServeOneAsync();
                     }
-
-                    if (_say is not null)
+                    catch (Exception ex) when (ex is IOException or SocketException && !_stop.IsCancellationRequested)
                     {
-                        Say("unsupported protocol: " + request.Split(' ')[0]);
+                        // The host gave up on that one connection; the next is served.
                     }
-
-                    // A foreign listener sends the request straight back: an answer that names it proves nothing.
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 405 Method Not Allowed\r\n\r\n" + request), _stop.Token);
                 }
             }
-            catch (Exception ex) when (ex is OperationCanceledException or SocketException or IOException or ObjectDisposedException)
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException or IOException
+                                           or ObjectDisposedException or InvalidOperationException)
             {
                 // The test has finished with it.
             }
+        }
+
+        private async Task ServeOneAsync()
+        {
+            using var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+            await using var stream = client.GetStream();
+            var buffer = new byte[1024];
+            var read = await stream.ReadAsync(buffer, _stop.Token);
+            var request = Encoding.ASCII.GetString(buffer, 0, read);
+            lock (_requests)
+            {
+                _requests.Add(request);
+            }
+
+            if (_say is not null)
+            {
+                Say(_says + request.Split(' ')[0]);
+            }
+
+            // A foreign listener sends the request straight back: an answer that names it proves nothing.
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 405 Method Not Allowed\r\n\r\n" + request), _stop.Token);
         }
 
         private void Say(string line)

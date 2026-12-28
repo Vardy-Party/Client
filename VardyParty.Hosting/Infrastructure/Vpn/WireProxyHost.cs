@@ -537,20 +537,30 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         await Task.CompletedTask;
     }
 
-    private void OnProcessExited(Process process)
+    internal void OnProcessExited(Process process)
     {
         // StopAsync and the watchdog clear _process first, so a deliberate stop
         // must not look like a crash. Only the still-current process counts.
         bool unexpected;
         StringBuilder? stderr;
+        CancellationTokenSource? watchdog;
         lock (_lifecycle)
         {
             unexpected = ReferenceEquals(_process, process);
             stderr = unexpected ? _stderr : null;
+            // This run's watchdog only: a late exit from a stopped run must not cancel the next run's.
+            watchdog = unexpected ? _watchdogCts : null;
         }
 
         // After the check above: the cancelled watchdog clears _process.
-        CancelWatchdog();
+        try
+        {
+            watchdog?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
 
         if (unexpected)
         {
@@ -1105,8 +1115,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         }
     }
 
-    /// <summary>Whether the program's own output has named this start's probe method.</summary>
-    private sealed class ReadyProbe(string method)
+    /// <summary>Whether the program's own output has refused this start's probe method.</summary>
+    internal sealed class ReadyProbe(string method)
     {
         private volatile bool _seen;
 
@@ -1114,10 +1124,14 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         public bool Seen => _seen;
 
-        /// <summary>True when the line is about this probe, so it is kept out of status text and logs.</summary>
+        /// <summary>
+        /// True when the line is the program refusing this probe, so it is kept out of status text and logs.
+        /// A <c>-i</c> info port request prints its path, which whoever asks chooses, so those lines never count.
+        /// </summary>
         public bool Observe(string line)
         {
-            if (!line.Contains(Method, StringComparison.Ordinal))
+            if (line.Contains("Health metric request", StringComparison.Ordinal)
+                || !line.Contains("unsupported protocol: " + Method, StringComparison.Ordinal))
             {
                 return false;
             }

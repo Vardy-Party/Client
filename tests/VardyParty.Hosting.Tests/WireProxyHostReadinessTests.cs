@@ -1,7 +1,11 @@
 using System;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -94,6 +98,84 @@ public sealed class WireProxyHostReadinessTests : IDisposable
         Assert.EndsWith(" / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", second, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("2026/01/02 03:04:05 unsupported protocol: {0}", true)]
+    [InlineData("2026/01/02 03:04:05 Health metric request: /{0}", false)]
+    [InlineData("2026/01/02 03:04:05 Health metric request: /unsupported protocol: {0}", false)]
+    [InlineData("2026/01/02 03:04:05 read request failed: {0}", false)]
+    public void OnlyTheProgramsRefusalOfTheMethod_Counts(string format, bool expected)
+    {
+        // Arrange
+        var sut = new WireProxyHost.ReadyProbe(WireProxyHost.ReadyProbePrefix + _fixture.Create<Guid>().ToString("N"));
+        var line = string.Format(CultureInfo.InvariantCulture, format, sut.Method);
+
+        // Act
+        var observed = sut.Observe(line);
+
+        // Assert
+        Assert.Equal(expected, observed);
+        Assert.Equal(expected, sut.Seen);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task AProgramThatOnlyPrintsTheMethodAsAnInfoPortPath_IsNotReady()
+    {
+        // Arrange
+        using var sut = new WireProxyHost(_program.Path, workRoot: _root);
+        var starting = sut.StartAsync(Profile(), await UnansweredLoopbackPort.PickAsync(), CancellationToken.None);
+        using var listener = await _program.ListenOnTheConfiguredPortAsync(
+            asTheProgram: true, says: "Health metric request: /");
+
+        // Act
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => starting);
+
+        // Assert
+        Assert.Contains("did not become ready", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task ALateExitFromAStoppedRun_LeavesTheCurrentProgramRunningAndWatched()
+    {
+        // Arrange
+        using var sut = new WireProxyHost(_program.Path, workRoot: _root);
+        var raised = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        sut.ExitedUnexpectedly += () => raised.TrySetResult();
+        await StartAsProgramAsync(sut);
+        using var stopped = new Process();
+
+        // Act
+        sut.OnProcessExited(stopped);
+        await Task.Delay(500);
+        var portAfterTheLateExit = sut.HttpPort;
+        File.WriteAllText(_program.ExitFlag, "");
+
+        // Assert
+        Assert.NotEqual(0, portAfterTheLateExit);
+        await raised.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact(Timeout = 30000)]
+    public async Task TheStandIn_KeepsServingAfterAConnectionIsReset()
+    {
+        // Arrange
+        var port = await UnansweredLoopbackPort.PickAsync();
+        using var listener = new TunnelProgramStandIn.Listener(port, say: null);
+        using (var reset = new TcpClient())
+        {
+            await reset.ConnectAsync(IPAddress.Loopback, port);
+            reset.LingerState = new LingerOption(true, 0);
+        }
+
+        // Act
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        await client.GetStream().WriteAsync("GET / HTTP/1.1\r\n\r\n"u8.ToArray());
+        var read = await client.GetStream().ReadAsync(new byte[64]);
+
+        // Assert
+        Assert.True(read > 0);
+    }
+
     // ---- business rule: a check that fails never leaves traffic going direct ----
 
     [Fact(Timeout = 60000)]
@@ -158,6 +240,27 @@ public sealed class WireProxyHostReadinessTests : IDisposable
         // Assert
         Assert.False(coordinator.Enabled);
         Assert.Contains("did not become ready", error?.Message ?? coordinator.Status, StringComparison.Ordinal);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task EndToEnd_ALateExitFromAStoppedRun_LeavesTheRoutedTunnelRunning()
+    {
+        // Arrange
+        var host = new WireProxyHost(_program.Path, workRoot: _root);
+        using var tunnel = new OnAnUnansweredPort(host);
+        using var coordinator = Coordinator(tunnel, new VpnClientTransport());
+        var supplying = coordinator.CreateProfileSupply().SupplyProfileAsync(Profile());
+        using var program = await _program.ListenOnTheConfiguredPortAsync(asTheProgram: true);
+        await supplying;
+        using var stopped = new Process();
+
+        // Act
+        host.OnProcessExited(stopped);
+        await Task.Delay(500);
+
+        // Assert
+        Assert.True(coordinator.Enabled);
+        Assert.NotEqual(0, tunnel.HttpPort);
     }
 
     private VpnCoordinator Coordinator(IVpnTunnelProgram tunnel, VpnClientTransport transport)
