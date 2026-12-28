@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -129,7 +131,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(HangingProgram("ERROR: bind refused for 203.0.113.7:51820"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), UnansweredLoopbackPort.Pick(), CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => StartOnAnUnansweredPortAsync(sut));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);
@@ -145,7 +147,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(ExitingProgram("ERROR: unable to create TUN device"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), UnansweredLoopbackPort.Pick(), CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => StartOnAnUnansweredPortAsync(sut));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);
@@ -162,7 +164,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(ExitingProgram($"ERROR: peer {_key} at 192.0.2.10:51820"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), UnansweredLoopbackPort.Pick(), CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => StartOnAnUnansweredPortAsync(sut));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);
@@ -181,54 +183,60 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var client = new TcpClient();
 
         // Act
-        var port = UnansweredLoopbackPort.Pick();
+        var port = await UnansweredLoopbackPort.PickAsync();
         var error = await Record.ExceptionAsync(() => client.ConnectAsync(IPAddress.Loopback, port));
 
         // Assert
-        Assert.InRange(port, 1024, 32767);
+        Assert.InRange(port, UnansweredLoopbackPort.First, UnansweredLoopbackPort.Last);
         Assert.NotEqual(VpnCoordinator.WireProxyHttpPort, port);
         Assert.IsType<SocketException>(error);
     }
 
+    [Fact]
+    public async Task TheUnansweredPort_SkipsOneAnotherProgramAnswersOnEveryAddress()
+    {
+        // Arrange
+        var held = await UnansweredLoopbackPort.PickAsync();
+        using var other = new TcpListener(IPAddress.Any, held);
+        other.Start();
+
+        // Act
+        var port = await UnansweredLoopbackPort.PickAsync();
+
+        // Assert
+        Assert.NotEqual(held, port);
+    }
+
     /// <summary>
-    /// Business rule: a tunnel whose program never listens is never reported started, however many other
-    /// listeners this machine opens while it is waited for.
+    /// Business rule: a start that must fail is waited for on a port no other listener is given. Asking for
+    /// port 0 again (Client#427) puts the wait on a port from the system's own range, which fails here.
     /// </summary>
     [Fact(Timeout = 60000)]
-    public async Task AProgramThatNeverListens_IsNotReportedStartedWhileOtherListenersOpen()
+    public async Task AStartThatMustFail_IsWaitedForOnAPortNoOtherListenerIsGiven()
     {
         // Arrange
         var logger = new RecordingLogger();
-        using var sut = new WireProxyHost(HangingProgram(_fixture.Create<string>()), logger, _root);
-        var port = UnansweredLoopbackPort.Pick();
-        var others = new List<TcpListener>();
+        using var sut = new WireProxyHost(ExitingProgram(_fixture.Create<string>()), logger, _root);
 
         // Act
-        var starting = sut.StartAsync(Profile(), port, CancellationToken.None);
-        while (!starting.IsCompleted && others.Count < 200)
-        {
-            var other = new TcpListener(IPAddress.Loopback, 0);
-            other.Start();
-            others.Add(other);
-            await Task.Delay(10);
-        }
-
-        var error = await Record.ExceptionAsync(() => starting);
+        await Record.ExceptionAsync(() => StartOnAnUnansweredPortAsync(sut));
 
         // Assert
-        Assert.IsType<InvalidOperationException>(error);
-        Assert.DoesNotContain(others, other => ((IPEndPoint)other.LocalEndpoint).Port == port);
-        Assert.Contains($"loopback port {port}", Assert.Single(logger.Warnings), StringComparison.Ordinal);
-        others.ForEach(other => other.Stop());
+        AssertWaitedOnAnUnansweredPort(Assert.Single(logger.Warnings));
     }
 
-    /// <summary>End to end: Use VPN's own supply path, the real tunnel host and a program that hangs.</summary>
+    /// <summary>
+    /// End to end: Use VPN's own supply path, the real tunnel host and a program that hangs. The tunnel is
+    /// started on an unanswered port whatever the coordinator asks for: 25345 can be busy, and the host
+    /// then takes a port from the system's range.
+    /// </summary>
     [Fact(Timeout = 60000)]
     public async Task SupplyingAProfileWhoseTunnelHangs_FailsAndLogsWhatTheProgramSaid()
     {
         // Arrange
         var logger = new RecordingLogger();
-        using var tunnel = new WireProxyHost(HangingProgram("ERROR: waiting on the network"), logger, _root);
+        using var tunnel = new OnAnUnansweredPort(
+            new WireProxyHost(HangingProgram("ERROR: waiting on the network"), logger, _root));
         var factory = _fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName)).Returns(() => new HttpClient());
         using var sut = new VpnCoordinator(
@@ -247,7 +255,35 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         // Assert
         Assert.False(sut.Enabled);
         Assert.Contains("did not become ready", error?.Message ?? sut.Status, StringComparison.Ordinal);
-        Assert.Contains(logger.Warnings, w => w.Contains("waiting on the network", StringComparison.Ordinal));
+        AssertWaitedOnAnUnansweredPort(
+            Assert.Single(logger.Warnings, w => w.Contains("waiting on the network", StringComparison.Ordinal)));
+    }
+
+    private async Task StartOnAnUnansweredPortAsync(WireProxyHost sut) =>
+        await sut.StartAsync(Profile(), await UnansweredLoopbackPort.PickAsync(), CancellationToken.None);
+
+    private static void AssertWaitedOnAnUnansweredPort(string warning)
+    {
+        var port = int.Parse(Regex.Match(warning, @"loopback port (\d+)").Groups[1].Value, CultureInfo.InvariantCulture);
+        Assert.InRange(port, UnansweredLoopbackPort.First, UnansweredLoopbackPort.Last);
+    }
+
+    private sealed class OnAnUnansweredPort(WireProxyHost inner) : IVpnTunnelProgram
+    {
+        public int HttpPort => inner.HttpPort;
+
+        public event Action? ExitedUnexpectedly
+        {
+            add => inner.ExitedUnexpectedly += value;
+            remove => inner.ExitedUnexpectedly -= value;
+        }
+
+        public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken) =>
+            await inner.StartAsync(conf, await UnansweredLoopbackPort.PickAsync(), cancellationToken);
+
+        public Task StopAsync() => inner.StopAsync();
+
+        public void Dispose() => inner.Dispose();
     }
 
     private string Profile() =>
