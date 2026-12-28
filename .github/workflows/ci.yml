@@ -135,7 +135,7 @@ jobs:
             echo "::endgroup::"
           done < <(find tests -name "*Tests.csproj" -type f -print0)
       # Anyone can download an artifact of a public repo, and nothing masks it. The diag log copies
-      # the test host's error output, so a log that holds a token is removed before the upload.
+      # what tests print and their failure messages, so a file that holds a token is removed first.
       - name: Check test logs for tokens
         id: test-logs
         if: failure()
@@ -152,15 +152,20 @@ jobs:
             printf '%s\n' "$token" >> "$values"
             printf 'x-access-token:%s' "$token" | base64 -w0 >> "$values"
             echo >> "$values"
+            printf '%s:%s' "$GITHUB_REPOSITORY_OWNER" "$token" | base64 -w0 >> "$values"
+            echo >> "$values"
           done
           # grep ends 1 for no match; a match or an error both keep the file back.
           held() { local rc=0; grep -qa "$@" || rc=$?; [ "$rc" -ne 1 ]; }
+          # A list first: set -e does not see find fail inside a process substitution.
+          files="$(mktemp)"
+          find "$dir" -type f -print0 > "$files"
           while IFS= read -r -d '' file; do
             if held -F -f "$values" "$file" || held -E 'gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}' "$file"; then
               echo "::warning::Not uploading ${file#"$dir"/}: it may hold a token"
               rm -f "$file"
             fi
-          done < <(find "$dir" -type f -print0)
+          done < "$files"
       - name: Upload test crash logs
         if: failure() && steps.test-logs.outcome == 'success'
         uses: actions/upload-artifact@v7
