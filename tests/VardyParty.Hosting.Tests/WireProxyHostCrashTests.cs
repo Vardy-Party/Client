@@ -1,9 +1,6 @@
 ﻿using System;
 using System.IO;
 using System.Linq;
-using System.Net;
-using System.Net.Sockets;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -41,14 +38,14 @@ public sealed class WireProxyHostCrashTests : IDisposable
     public async Task ATunnelProgramThatExitsAfterListening_RaisesExitedUnexpectedly()
     {
         // Arrange
-        var exitFlag = Path.Combine(_root, "exit");
-        using var sut = new WireProxyHost(FakeProgram(exitFlag), workRoot: _root);
+        var program = new TunnelProgramStandIn(_root);
+        using var sut = new WireProxyHost(program.Path, workRoot: _root);
         var raised = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         sut.ExitedUnexpectedly += () => raised.TrySetResult();
-        using var listening = await StartListeningAsProgramAsync(sut);
+        using var listening = await StartListeningAsProgramAsync(sut, program);
 
         // Act
-        File.WriteAllText(exitFlag, "");
+        File.WriteAllText(program.ExitFlag, "");
 
         // Assert
         await raised.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -58,10 +55,11 @@ public sealed class WireProxyHostCrashTests : IDisposable
     public async Task ADeliberateStop_DoesNotRaiseExitedUnexpectedly()
     {
         // Arrange
-        using var sut = new WireProxyHost(FakeProgram(Path.Combine(_root, "exit")), workRoot: _root);
+        var program = new TunnelProgramStandIn(_root);
+        using var sut = new WireProxyHost(program.Path, workRoot: _root);
         var raised = 0;
         sut.ExitedUnexpectedly += () => Interlocked.Increment(ref raised);
-        using var listening = await StartListeningAsProgramAsync(sut);
+        using var listening = await StartListeningAsProgramAsync(sut, program);
 
         // Act
         await sut.StopAsync();
@@ -71,40 +69,13 @@ public sealed class WireProxyHostCrashTests : IDisposable
         Assert.Equal(0, Volatile.Read(ref raised));
     }
 
-    /// <summary>Starts the host and, once it has written the config, listens on the port named there.</summary>
-    private async Task<TcpListener> StartListeningAsProgramAsync(WireProxyHost sut)
+    /// <summary>Starts the host with a listener that is the program's socket.</summary>
+    private async Task<TunnelProgramStandIn.Listener> StartListeningAsProgramAsync(WireProxyHost sut, TunnelProgramStandIn program)
     {
         var starting = sut.StartAsync(Profile(), 0, CancellationToken.None);
-        TcpListener? listener = null;
-        for (var i = 0; i < 500 && listener is null; i++)
-        {
-            var config = Directory.GetFiles(_root, "wireproxy.conf", SearchOption.AllDirectories).FirstOrDefault();
-            var port = config is null ? null : BindPort(config);
-            if (port is { } named)
-            {
-                listener = new TcpListener(IPAddress.Loopback, named);
-                listener.Start();
-                break;
-            }
-
-            await Task.Delay(10);
-        }
-
+        var listener = await program.ListenOnTheConfiguredPortAsync(asTheProgram: true);
         await starting;
-        return listener!;
-    }
-
-    private static int? BindPort(string config)
-    {
-        try
-        {
-            var match = Regex.Match(File.ReadAllText(config), @"BindAddress\s*=\s*127\.0\.0\.1:(\d+)");
-            return match.Success ? int.Parse(match.Groups[1].Value) : null;
-        }
-        catch (IOException)
-        {
-            return null; // still being written
-        }
+        return listener;
     }
 
     private string Profile()
@@ -112,21 +83,5 @@ public sealed class WireProxyHostCrashTests : IDisposable
         var key = Convert.ToBase64String(Enumerable.Repeat((byte)_fixture.Create<int>(), 32).ToArray());
         return $"[Interface]\nPrivateKey = {key}\nAddress = 192.0.2.2/32\n\n"
                + $"[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.1:51820\n";
-    }
-
-    private string FakeProgram(string exitFlag)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            var script = Path.Combine(_root, "tunnel.cmd");
-            File.WriteAllText(script,
-                $"@echo off\r\n:wait\r\nif exist \"{exitFlag}\" exit 3\r\nping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n");
-            return script;
-        }
-
-        var shell = Path.Combine(_root, "tunnel.sh");
-        File.WriteAllText(shell, $"#!/bin/sh\nwhile [ ! -f '{exitFlag}' ]; do sleep 0.1; done\nexit 3\n");
-        File.SetUnixFileMode(shell, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        return shell;
     }
 }

@@ -22,6 +22,7 @@ namespace VardyParty.Hosting.Tests;
 /// Client#364: the tunnel program failed to become ready and the log did not say why. A failed start now logs
 /// whether the program left or hung and what it printed, without keys or addresses.
 /// </summary>
+[Collection(UnansweredLoopbackPort.Collection)]
 public sealed class WireProxyHostStartFailureTests : IDisposable
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
@@ -225,11 +226,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         AssertWaitedOnAnUnansweredPort(Assert.Single(logger.Warnings));
     }
 
-    /// <summary>
-    /// End to end: Use VPN's own supply path, the real tunnel host and a program that hangs. The tunnel is
-    /// started on an unanswered port whatever the coordinator asks for: 25345 can be busy, and the host
-    /// then takes a port from the system's range.
-    /// </summary>
+    /// <summary>End to end: Use VPN's own supply path, the real tunnel host and a program that hangs.</summary>
     [Fact(Timeout = 60000)]
     public async Task SupplyingAProfileWhoseTunnelHangs_FailsAndLogsWhatTheProgramSaid()
     {
@@ -266,24 +263,6 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
     {
         var port = int.Parse(Regex.Match(warning, @"loopback port (\d+)").Groups[1].Value, CultureInfo.InvariantCulture);
         Assert.InRange(port, UnansweredLoopbackPort.First, UnansweredLoopbackPort.Last);
-    }
-
-    private sealed class OnAnUnansweredPort(WireProxyHost inner) : IVpnTunnelProgram
-    {
-        public int HttpPort => inner.HttpPort;
-
-        public event Action? ExitedUnexpectedly
-        {
-            add => inner.ExitedUnexpectedly += value;
-            remove => inner.ExitedUnexpectedly -= value;
-        }
-
-        public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken) =>
-            await inner.StartAsync(conf, await UnansweredLoopbackPort.PickAsync(), cancellationToken);
-
-        public Task StopAsync() => inner.StopAsync();
-
-        public void Dispose() => inner.Dispose();
     }
 
     private string Profile() =>

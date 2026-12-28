@@ -2,7 +2,8 @@
 <#
 .SYNOPSIS
   Runs a built wireproxy against a tunnel on this machine and checks that it
-  says why it could not open a host (local-service#49).
+  says why it could not open a host (local-service#49), and that it writes the
+  refusal of an unknown request method that the Client waits for (Client#430).
 
 .DESCRIPTION
   Two copies of the program form a WireGuard tunnel over 127.0.0.1: nothing
@@ -118,6 +119,30 @@ BindAddress = 127.0.0.1:$nearPort
         }
 
         Write-Host "OK $authority -> $($cases[$authority])"
+    }
+
+    # WireProxyHost counts a start as ready only when stderr has this line.
+    $method = "VARDYREADY" + [guid]::NewGuid().ToString("N")
+    $client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", $nearPort)
+    try {
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 10000
+        $request = [System.Text.Encoding]::ASCII.GetBytes("$method / HTTP/1.1`r`nHost: 127.0.0.1`r`n`r`n")
+        $stream.Write($request, 0, $request.Length)
+        # The program leaves this connection open, so read its answer once rather than to the end.
+        $null = $stream.Read([byte[]]::new(64), 0, 64)
+
+        $line = "unsupported protocol: $method"
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not ([string](Get-Content -LiteralPath (Join-Path $work "near.err") -Raw)).Contains($line)) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw "wireproxy did not write '$line' to stderr" }
+            Start-Sleep -Milliseconds 200
+        }
+
+        Write-Host "OK unknown method -> '$line'"
+    }
+    finally {
+        $client.Dispose()
     }
 }
 finally {
