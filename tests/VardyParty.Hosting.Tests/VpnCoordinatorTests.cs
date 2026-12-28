@@ -46,7 +46,7 @@ public sealed class VpnCoordinatorTests
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
             .Callback(() => order.Add("store"))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .Callback(() => order.Add("enable"))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
@@ -103,7 +103,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
@@ -130,7 +130,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         carrier.Verify(
             c => c.StartAsync(
-                It.Is<VpnCarrierRequest>(r => r.LocalExit is TestOwnRoute.RefusingDialer),
+                It.Is<VpnCarrierRequest>(r => ((VpnCoordinator.OwnTunnelExitDialer)r.LocalExit!).Inner is TestOwnRoute.RefusingDialer),
                 It.IsAny<CancellationToken>()),
             Times.Once);
     }
@@ -149,7 +149,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
             .ReturnsAsync(false);
@@ -857,7 +857,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(false, false, false, null, null, null, null, null));
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), It.IsAny<bool>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        directory.Setup(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ThrowsAsync(new IOException("local-service went away"));
         // Keep the follow-up self-test from replacing the status under test.
         directory.Setup(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()))
@@ -903,7 +903,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Good Eel", "192.0.2.10:51820", "192.0.2.30", 40000, "their-token", ExitCertSha256: TestPin));
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), It.IsAny<bool>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var carrier = _fixture.GetMock<IVpnCarrierHost>();
@@ -3078,7 +3078,7 @@ public sealed class VpnCoordinatorTests
         directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>())).ReturnsAsync(conf);
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), true))
             .ReturnsAsync(new VpnSnapshot(false, true, false, "Good Eel", "192.0.2.10:51820", null, null, null));
-        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "new-token", ExitCertSha256: TestPin));
         directory.Setup(d => d.MarkReadyAsync(true, "new-token", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         directory.Setup(d => d.AccessTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("access-token");
@@ -5062,7 +5062,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(true, true, false, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, null));
         ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()))
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         ctx.Directory.Invocations.Clear();
         ctx.Tunnel.Invocations.Clear();
@@ -5185,7 +5185,7 @@ public sealed class VpnCoordinatorTests
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(existing);
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>(), It.IsAny<bool>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
             .ReturnsAsync(markReady);
@@ -5788,7 +5788,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "new-token", ExitCertSha256: TestPin));
         ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()))
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
 
         // Act
@@ -5821,7 +5821,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token", ExitCertSha256: TestPin));
         ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()))
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         ctx.Tunnel.Invocations.Clear();
         ctx.Directory.Invocations.Clear();
@@ -5857,7 +5857,7 @@ public sealed class VpnCoordinatorTests
             .ReturnsAsync(new VpnSnapshot(true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "tv-token", ExitCertSha256: TestPin));
         ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         ctx.Tunnel.Invocations.Clear();
         ctx.Directory.Invocations.Clear();
@@ -6120,7 +6120,7 @@ public sealed class VpnCoordinatorTests
             .Returns(() => Task.FromResult<VpnSnapshot?>(directorySnapshot));
         directory.Setup(d => d.StoreAsync(conf, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>()))
+        directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         directory.Setup(d => d.MarkReadyAsync(true, "tunnel-token", It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
@@ -6478,7 +6478,7 @@ public sealed class VpnCoordinatorTests
                 OwnerKeepsKey: true));
         ctx.Directory.Setup(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
-        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>()))
+        ctx.Directory.Setup(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, true, It.IsAny<string?>(), It.IsAny<string?>()))
             .ReturnsAsync(Snapshot(enabled: true, token: "tunnel-token"));
         ctx.Tunnel.Invocations.Clear();
         ctx.Directory.Invocations.Clear();
@@ -6638,7 +6638,8 @@ public sealed class VpnCoordinatorTests
             CancellationToken cancellationToken,
             bool takeover = false,
             bool ownerKeepsKey = false,
-            string? exitCertSha256 = null)
+            string? exitCertSha256 = null,
+            string? tunnelToken = null)
         {
             state.EnableCalls++;
             if (takeover)

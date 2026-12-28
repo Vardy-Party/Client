@@ -66,6 +66,7 @@ internal sealed class VpnState
     {
         Role = VpnRole.None;
         AttachedToLocalService = false;
+        ReattachPending = false;
         LocalServiceUnreachable = false;
         LocalServiceMisses = 0;
         LastAttachFailure = null;
@@ -115,6 +116,12 @@ internal sealed class VpnState
     public string? ConfToKeep => ProvenConf ?? Conf;
 
     public bool AttachedToLocalService { get; set; }
+
+    /// <summary>
+    /// Client#436: attaching the exit again after a tunnel restart failed; the claim is still held and the poll
+    /// tries again.
+    /// </summary>
+    public bool ReattachPending { get; set; }
 
     /// <summary>The last poll or probe could not reach local-service. Says nothing about this device's own tunnel.</summary>
     public bool LocalServiceUnreachable

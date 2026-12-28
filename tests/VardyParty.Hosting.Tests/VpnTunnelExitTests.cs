@@ -1,0 +1,629 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using AutoFixture;
+using Moq;
+using VardyParty.Ports;
+using VardyParty.TestSupport;
+using Xunit;
+using Rig = VardyParty.Hosting.Tests.VpnCoordinatorScenarioTests.Rig;
+
+namespace VardyParty.Hosting.Tests;
+
+/// <summary>
+/// Client#436: the tunnel program exits while something else is still starting VPN. The exit is acted on and VPN is
+/// never reported on for a dead tunnel. With a saved On, which these turn-ons save, traffic stays blocked until a
+/// tunnel runs again; the unsaved default still goes back to direct after 45 s (Client#438).
+/// Tests that look at the blocked state hold the restart's wait, so the restart cannot slip past them.
+/// </summary>
+public sealed class VpnTunnelExitTests
+{
+    private const string Reconnecting = "VPN is reconnecting.";
+
+    private static readonly TimeSpan Cap = TimeSpan.FromSeconds(30);
+
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+
+    /// <summary>Counts starts; the start numbers in <paramref name="dieOn"/> exit before they return.</summary>
+    private static Func<int> CountStarts(Rig rig, params int[] dieOn)
+    {
+        var starts = 0;
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                if (Array.IndexOf(dieOn, Interlocked.Increment(ref starts)) >= 0)
+                {
+                    rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+                }
+
+                return Task.CompletedTask;
+            });
+        return () => Volatile.Read(ref starts);
+    }
+
+    /// <summary>Holds every restart attempt until the returned source is completed.</summary>
+    private static TaskCompletionSource HoldRestarts(Rig rig)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Sut.RestartDelay = (_, cancellationToken) => release.Task.WaitAsync(cancellationToken);
+        return release;
+    }
+
+    private static async Task WaitForAsync(Func<bool> condition)
+    {
+        using var cap = new CancellationTokenSource(Cap);
+        while (!condition())
+        {
+            await Task.Delay(20, cap.Token);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExitDuringTheFirstTurnOn_WithASavedOn_LeavesTrafficBlockedAndVpnNotReportedOn(bool noLocalService)
+    {
+        // Arrange
+        var route = new VpnCoordinatorScenarioTests.OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        rig.Service.Down = noLocalService;
+        var starts = CountStarts(rig, 1);
+        HoldRestarts(rig);
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+
+        // Assert
+        Assert.Equal(1, starts());
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+        Assert.Equal(Reconnecting, rig.Sut.Status);
+        Assert.Equal(0, route.Dials);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnExitDuringTheFirstTurnOn_IsFollowedByARestartThatConnects(bool noLocalService)
+    {
+        // Arrange
+        var route = new VpnCoordinatorScenarioTests.OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        rig.Service.Down = noLocalService;
+        var starts = CountStarts(rig, 1);
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(2, starts());
+        Assert.True(rig.Sut.Enabled);
+        Assert.NotSame(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task AnExitWhileTheExitIsBeingAttached_BlocksTheInstalledRouteAtOnce()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture);
+        var starts = CountStarts(rig);
+        IVpnDialer? duringAttach = null;
+        var restart = HoldRestarts(rig);
+        rig.Service.OnEnable = () =>
+        {
+            if (duringAttach is null)
+            {
+                rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+                duringAttach = rig.Transport.CurrentDialer;
+            }
+        };
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        var status = rig.Sut.Status;
+        restart.SetResult();
+        await WaitForAsync(() => starts() == 2 && rig.Sut.Status != Reconnecting);
+
+        // Assert
+        Assert.Same(FailClosedDialer.Instance, duringAttach);
+        Assert.Equal(Reconnecting, status);
+    }
+
+    [Fact]
+    public async Task AnExitWhileTakingTheExitOver_RestartsTheTunnel()
+    {
+        // Arrange
+        var store = new InMemoryVpnProfileStore();
+        await store.SaveAsync(VpnCoordinatorScenarioTests.Conf(), CancellationToken.None);
+        var route = new VpnCoordinatorScenarioTests.OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, store: store, ownRoute: route.Factory);
+        rig.Service.Current = new VpnSnapshot(
+            true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
+            ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        await rig.Sut.SetEnabledAsync(true);
+        var starts = CountStarts(rig, 1);
+        var restart = HoldRestarts(rig);
+
+        // Act
+        rig.Service.Current = new VpnSnapshot(false, true, false, "Blue Heron", "192.0.2.10:51820", null, null, null);
+        await rig.Sut.RefreshAsync();
+        var afterTakeover = rig.Sut.ConnectionState;
+        restart.SetResult();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, afterTakeover);
+        Assert.Equal(2, starts());
+    }
+
+    [Fact]
+    public async Task AnExitDuringARestart_IsNotIgnored()
+    {
+        // Arrange
+        var route = new VpnCoordinatorScenarioTests.OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        var starts = CountStarts(rig, 2);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        var dialsBefore = route.Dials;
+
+        // Act
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        await WaitForAsync(() => starts() == 3);
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+
+        // Assert
+        Assert.Equal(dialsBefore + 1, route.Dials);
+        Assert.NotSame(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task TurningVpnOffAfterAnExitDuringTurnOn_DoesNotRestartTheTunnel()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture);
+        var starts = CountStarts(rig, 1);
+        var restart = HoldRestarts(rig);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+        restart.SetResult();
+        await WaitForAsync(() => !rig.Sut.IsTunnelRestartRunning);
+
+        // Assert
+        Assert.Equal(1, starts());
+        Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
+    }
+
+    /// <summary>This device is attached as the exit and connected; the restart after the next exit is held.</summary>
+    private async Task<(Rig Rig, TaskCompletionSource Restart)> AttachedExitAsync(
+        Func<int, IVpnDialer>? ownRoute = null,
+        VpnCoordinatorScenarioTests.LogCapture? logger = null)
+    {
+        var rig = new Rig(_fixture, ownRoute: ownRoute ?? new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory, logger: logger);
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        return (rig, HoldRestarts(rig));
+    }
+
+    [Fact]
+    public async Task AnExitWhileAPollHoldsTheGate_IsSaidAtOnce()
+    {
+        // Arrange
+        var (rig, _) = await AttachedExitAsync();
+        using var owned = rig;
+        var poll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Service.GetHold = poll;
+        var polling = rig.Sut.RefreshAsync();
+        await rig.Service.GetHeld.Task.WaitAsync(Cap);
+
+        // Act
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        var status = rig.Sut.Status;
+        poll.SetResult();
+        await polling;
+
+        // Assert
+        Assert.Equal(Reconnecting, status);
+        Assert.Equal(Reconnecting, rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task PollsWhileTheTunnelIsGone_AnnounceNothingNew()
+    {
+        // Arrange
+        var (rig, _) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        await rig.Sut.RefreshAsync();
+        var announced = rig.Log.Count;
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(announced, rig.Log.Count);
+        Assert.Equal(Reconnecting, rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task APollDuringTheBackoff_DoesNotOfferTheDeadTunnelAsTheLanExit()
+    {
+        // Arrange
+        var route = new VpnCoordinatorScenarioTests.OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        rig.Service.Down = true;
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        HoldRestarts(rig);
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        rig.Service.Down = false;
+        rig.Service.EnableFailure = new InvalidOperationException(_fixture.Create<string>());
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(0, rig.Service.Stores);
+        Assert.Equal(0, rig.Service.Enables);
+        Assert.Equal(Reconnecting, rig.Sut.Status);
+    }
+
+    [Theory]
+    [InlineData("VPN is on (this device). Reconnecting to local-service (retrying).")]
+    [InlineData("VPN is on (this device). local-service reports: no answer")]
+    [InlineData("VPN is on. Exit is not ready yet.")]
+    [InlineData(VpnCoordinator.NoLocalServiceStatus)]
+    public async Task WhileTheTunnelIsGone_NoStatusLineSaysVpnIsOn(string line)
+    {
+        // Arrange
+        var (rig, _) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+
+        // Act
+        ((IVpnStatusSink)rig.Sut).SetStatus(line);
+
+        // Assert
+        Assert.Equal(Reconnecting, rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ARestartOnAnotherPortThatCannotReattach_LeavesNothingDiallingTheOldPort_AndThePollAttachesAgain()
+    {
+        // Arrange
+        const int newPort = 25999;
+        var dialled = new List<int>();
+        var (rig, restart) = await AttachedExitAsync(port =>
+        {
+            var dialer = AutoMoqFixture.Create().GetMock<IVpnDialer>();
+            dialer.Setup(d => d.DialAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    lock (dialled)
+                    {
+                        dialled.Add(port);
+                    }
+
+                    return Task.FromResult<Stream>(new MemoryStream());
+                });
+            return dialer.Object;
+        });
+        using var owned = rig;
+        var lanExit = ((VpnCarrierRequest)rig.Carrier.Invocations
+            .Single(i => i.Method.Name == nameof(IVpnCarrierHost.StartAsync)).Arguments[0]).LocalExit!;
+        rig.Tunnel.SetupGet(t => t.HttpPort).Returns(newPort);
+        rig.Service.EnableFailure = new InvalidOperationException(_fixture.Create<string>());
+        rig.Carrier.Invocations.Clear();
+        rig.Exit.Invocations.Clear();
+
+        // Act
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        restart.SetResult();
+        await WaitForAsync(() => !rig.Sut.IsTunnelRestartRunning);
+        lock (dialled)
+        {
+            dialled.Clear();
+        }
+
+        await lanExit.DialAsync("example.test", 443, CancellationToken.None);
+        var reached = dialled.ToArray();
+        var releases = rig.Service.Disables;
+        var carrierStops = rig.Carrier.Invocations.Count(i => i.Method.Name == nameof(IVpnCarrierHost.StopAsync));
+        rig.Service.EnableFailure = null;
+        var enables = rig.Service.Enables;
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Contains(newPort, reached);
+        Assert.DoesNotContain(VpnCoordinator.WireProxyHttpPort, reached);
+        Assert.Equal(0, releases);
+        Assert.True(carrierStops > 0);
+        Assert.Equal(enables + 1, rig.Service.Enables);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    /// <summary>Restarts the tunnel once with the re-attach set up to fail, and waits for that attempt to end.</summary>
+    private static async Task RestartOnceAsync(Rig rig, TaskCompletionSource restart)
+    {
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        restart.SetResult();
+        await WaitForAsync(() => !rig.Sut.IsTunnelRestartRunning);
+    }
+
+    private static VpnSnapshot AnotherDevicesExit() => new(
+        true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
+        ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedReattach_KeepsTheClaim_AndTheNextPollAttaches(bool failsAfterEnable)
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        if (failsAfterEnable)
+        {
+            rig.Carrier.SetupSequence(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException(_fixture.Create<string>()))
+                .Returns(Task.CompletedTask);
+        }
+        else
+        {
+            rig.Service.EnableFailure = new InvalidOperationException(_fixture.Create<string>());
+        }
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+        var releases = rig.Service.Disables;
+        var statusAfterFailure = rig.Sut.Status;
+        rig.Service.EnableFailure = null;
+        var enables = rig.Service.Enables;
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(0, releases);
+        Assert.StartsWith("VPN is on (this device). Reconnecting", statusAfterFailure);
+        Assert.Equal(enables + 1, rig.Service.Enables);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ARestartOfTheAttachedExit_RotatesItsOwnClaimAndStaysTheExit()
+    {
+        // Arrange — the claim is still enabled, so local-service refuses anyone who does not present its token.
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        var token = rig.Service.Current!.TunnelToken;
+        var enables = rig.Service.Enables;
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+
+        // Assert
+        Assert.Equal(enables + 1, rig.Service.Enables);
+        Assert.Equal(token, rig.Service.Current!.TunnelToken);
+        Assert.True(rig.Service.Current.ExitReady);
+        Assert.Equal(0, rig.Service.Disables);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ARetryThatKeepsFailingTheSameWay_IsLoggedOnce()
+    {
+        // Arrange
+        var log = new VpnCoordinatorScenarioTests.LogCapture();
+        var (rig, restart) = await AttachedExitAsync(logger: log);
+        using var owned = rig;
+        rig.Service.EnableFailure = new InvalidOperationException(_fixture.Create<string>());
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Single(log.Warnings, w => w.StartsWith("VPN exit could not be attached again", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TurningVpnOffAfterAReattachThatFailedPastEnable_ReleasesWithTheLatestToken(bool releaseFails)
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException(_fixture.Create<string>()));
+        await RestartOnceAsync(rig, restart);
+        var latest = rig.Service.Current!.TunnelToken;
+        if (releaseFails)
+        {
+            rig.Service.DisableFailure = new IOException(_fixture.Create<string>());
+        }
+
+        rig.Exit.Invocations.Clear();
+        rig.Carrier.Invocations.Clear();
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.Equal(latest, rig.Service.ReleasedToken);
+        Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
+        rig.Exit.Verify(e => e.StopAsync(), Times.AtLeastOnce);
+        rig.Carrier.Verify(c => c.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task AReattachRefusedBecauseAnotherDeviceHoldsTheExit_StandsDownAtOnce()
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Sut.RemoteDialerFactory = (_, _, _) => AutoMoqFixture.Create().GetMock<IVpnDialer>().Object;
+        rig.Service.OnEnable = () => rig.Service.Current = AnotherDevicesExit();
+        rig.Service.EnableFailure = new VpnExitInUseException("Red Kite");
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+        await WaitForAsync(() => rig.Sut.UsesRemoteExit);
+
+        // Assert
+        Assert.True(rig.Sut.UsesRemoteExit);
+        Assert.Equal(0, rig.Service.Disables);
+    }
+
+    [Fact]
+    public async Task ADeadStandaloneTunnel_StillStandsDownForAnotherDevicesLiveExit()
+    {
+        // Arrange
+        var route = new VpnCoordinatorScenarioTests.OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => AutoMoqFixture.Create().GetMock<IVpnDialer>().Object;
+        rig.Service.Down = true;
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        HoldRestarts(rig);
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        rig.Service.Down = false;
+        rig.Service.Current = AnotherDevicesExit();
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Sut.UsesRemoteExit);
+        Assert.Equal(0, rig.Service.Enables);
+    }
+
+    [Fact]
+    public async Task APollWhileTheAttachedExitsTunnelIsGone_DoesNotMarkItReady()
+    {
+        // Arrange
+        var (rig, _) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(false);
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        rig.Service.Current = rig.Service.Current! with { ExitReady = false };
+        rig.Carrier.Invocations.Clear();
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(rig.Service.Current!.ExitReady);
+        rig.Carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    // ---- end to end: the real WireProxyDialer over a loopback stand-in for the tunnel program ----------
+
+    [Fact]
+    public async Task EndToEnd_AnExitDuringTurnOn_SendsNothingToTheProgramThatTakesItsPort()
+    {
+        // Arrange
+        using var program = new LoopbackProgram();
+        using var rig = new Rig(_fixture, ownRoute: port => new WireProxyDialer(port));
+        rig.Tunnel.SetupGet(t => t.HttpPort).Returns(() => program.Port);
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                program.Start();
+                return Task.CompletedTask;
+            });
+        IVpnDialer? lanExit = null;
+        rig.Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback<IVpnDialer, string, CancellationToken>((dialer, _, _) => lanExit = dialer)
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        TcpListener? squatter = null;
+        var restart = HoldRestarts(rig);
+        rig.Service.OnEnable = () =>
+        {
+            if (squatter is null)
+            {
+                // Let the route check reach the living program first, so only traffic sent after the exit counts.
+                SpinWait.SpinUntil(() => rig.Sut.IsRouteVerified, Cap);
+                squatter = program.ExitAndLoseThePort();
+                rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+            }
+        };
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        // A dial that wrongly reaches the other program is never answered; cap it so that fails, not hangs.
+        using var dialCap = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var fromThisDevice = await Record.ExceptionAsync(() =>
+            rig.Transport.CurrentDialer!.DialAsync("example.test", 443, dialCap.Token));
+        var fromTheLan = await Record.ExceptionAsync(() =>
+            lanExit!.DialAsync("example.test", 443, dialCap.Token));
+        var reachedTheSquatter = squatter!.Pending();
+        restart.SetResult();
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        squatter.Stop();
+
+        // Assert
+        Assert.IsType<IOException>(fromThisDevice);
+        Assert.IsType<IOException>(fromTheLan);
+        Assert.False(reachedTheSquatter);
+        Assert.Equal(program.Port, Assert.IsType<WireProxyDialer>(rig.Transport.CurrentDialer).HttpPort);
+    }
+
+    /// <summary>The tunnel program's HTTP listener on loopback: it accepts every CONNECT. No packet leaves the machine.</summary>
+    private sealed class LoopbackProgram : IDisposable
+    {
+        private readonly List<TcpListener> _listeners = [];
+
+        public int Port { get; private set; }
+
+        public void Start()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            _listeners.Add(listener);
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _ = Task.Run(() => AcceptAsync(listener));
+        }
+
+        /// <summary>Stops listening and hands the same port to another listener.</summary>
+        public TcpListener ExitAndLoseThePort()
+        {
+            _listeners[^1].Stop();
+            var other = new TcpListener(IPAddress.Loopback, Port);
+            other.Start();
+            return other;
+        }
+
+        public void Dispose() => _listeners.ForEach(l => l.Stop());
+
+        private static async Task AcceptAsync(TcpListener listener)
+        {
+            try
+            {
+                while (true)
+                {
+                    using var client = await listener.AcceptTcpClientAsync();
+                    await using var stream = client.GetStream();
+                    var buffer = new byte[1024];
+                    await stream.ReadAtLeastAsync(buffer, 4, throwOnEndOfStream: false);
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n"));
+                }
+            }
+            catch (Exception ex) when (ex is SocketException or IOException or ObjectDisposedException or InvalidOperationException)
+            {
+                // Stopped.
+            }
+        }
+    }
+}
