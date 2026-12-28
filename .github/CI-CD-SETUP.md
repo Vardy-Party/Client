@@ -203,6 +203,8 @@ During CI builds, all platform builds are available as workflow artifacts:
 2. Scroll to "Artifacts" section
 3. Download the desired platform build
 
+When the unit test job fails, for a crash or an ordinary test failure, `test-crash-logs-<attempt>` holds its `Sequence.xml` and vstest diag logs (kept 5 days).
+
 ## Best Practices
 
 > **Skip-CI tokens:** a skip-CI token (the bracketed `skip ci`, `ci skip`, `no ci`,
