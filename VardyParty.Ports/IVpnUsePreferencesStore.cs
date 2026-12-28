@@ -17,6 +17,13 @@ public interface IVpnUsePreferencesStore
     bool? LoadUseVpn();
 
     void SaveUseVpn(bool enabled);
+
+    /// <summary>The viewer picked a VPN profile by hand, so it is not moved to the recommended server.</summary>
+    bool LoadServerPickedByHand() => false;
+
+    void SaveServerPickedByHand(bool pickedByHand)
+    {
+    }
 }
 
 /// <summary>Non-persistent store (tests / heads without storage). No choice until one is saved.</summary>
@@ -27,6 +34,12 @@ public sealed class InMemoryVpnUsePreferencesStore : IVpnUsePreferencesStore
     public bool? LoadUseVpn() => _enabled;
 
     public void SaveUseVpn(bool enabled) => _enabled = enabled;
+
+    private bool _pickedByHand;
+
+    public bool LoadServerPickedByHand() => _pickedByHand;
+
+    public void SaveServerPickedByHand(bool pickedByHand) => _pickedByHand = pickedByHand;
 }
 
 /// <summary>JSON-file store for the "Use VPN" choice (Linux desktop head).</summary>
@@ -54,7 +67,27 @@ public sealed class FileVpnUsePreferencesStore : IVpnUsePreferencesStore
     {
         lock (_gate)
         {
-            Save(new Model { UseVpn = enabled });
+            var model = Load();
+            model.UseVpn = enabled;
+            Save(model);
+        }
+    }
+
+    public bool LoadServerPickedByHand()
+    {
+        lock (_gate)
+        {
+            return Load().ServerPickedByHand;
+        }
+    }
+
+    public void SaveServerPickedByHand(bool pickedByHand)
+    {
+        lock (_gate)
+        {
+            var model = Load();
+            model.ServerPickedByHand = pickedByHand;
+            Save(model);
         }
     }
 
@@ -125,5 +158,7 @@ public sealed class FileVpnUsePreferencesStore : IVpnUsePreferencesStore
     private sealed class Model
     {
         public bool? UseVpn { get; set; }
+
+        public bool ServerPickedByHand { get; set; }
     }
 }

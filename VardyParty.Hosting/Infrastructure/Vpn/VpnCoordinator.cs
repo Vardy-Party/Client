@@ -251,7 +251,7 @@ public sealed class FailClosedDialer : IVpnDialer
 /// holds (<c>GET /vpn/profile</c>) and never asks for a file. The private key
 /// is never logged.
 /// </summary>
-public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteControl, IVpnExitControl, IDisposable
+public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteControl, IVpnExitControl, IVpnServerSwitch, IDisposable
 {
     private readonly IVpnDirectory _directory;
     private readonly IVpnExitHost _exit;
@@ -889,6 +889,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             _state.Gate.Release();
         }
     }
+
+    /// <inheritdoc />
+    public string? OwnTunnelProfile =>
+        _state.UseVpn
+        && _state.IsOwner
+        && !_state.ExitRoleSuspended
+        && Volatile.Read(ref _restartInProgress) == 0
+        && ConnectionState == VpnConnectionState.Connected
+            ? _state.Conf
+            : null;
+
+    /// <inheritdoc />
+    public Task SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
+        _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken);
 
     public Task RefreshAsync(CancellationToken cancellationToken = default) =>
         _carrierLifecycle.RefreshAsync(cancellationToken);

@@ -118,7 +118,17 @@ internal sealed class VpnProfileSupply
         await SupplyProfileAsync(_state.Conf, cancellationToken).ConfigureAwait(false);
     }
 
-    internal async Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default)
+    internal Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default) =>
+        SupplyAsync(conf, null, null, cancellationToken);
+
+    /// <summary>
+    /// Client#424: the same switch, but only for the tunnel this device still runs on <paramref name="running"/>.
+    /// It never turns Use VPN on, saves a choice or adopts another device's exit.
+    /// </summary>
+    internal Task SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken) =>
+        SupplyAsync(moved, running, stillWanted, cancellationToken);
+
+    private async Task SupplyAsync(string conf, string? onlyReplacing, Func<bool>? stillWanted, CancellationToken cancellationToken)
     {
         if (!_supply.CanSupply)
         {
@@ -126,8 +136,11 @@ internal sealed class VpnProfileSupply
             return;
         }
 
-        _status.SetUseVpn(true);
-        _route.HoldRouteBlock();
+        if (onlyReplacing is null)
+        {
+            _status.SetUseVpn(true);
+            _route.HoldRouteBlock();
+        }
 
         await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var stored = false;
@@ -137,6 +150,18 @@ internal sealed class VpnProfileSupply
         string? switchingFrom = null;
         try
         {
+            // The viewer may have acted while this waited for the gate.
+            if (onlyReplacing is not null
+                && !(_state.UseVpn
+                    && _state.IsOwner
+                    && !_state.ExitRoleSuspended
+                    && !string.IsNullOrWhiteSpace(_state.Conf)
+                    && SameProfile(_state.Conf, onlyReplacing)
+                    && stillWanted!()))
+            {
+                return;
+            }
+
             _state.LastError = null;
 
             // Client#268: this device is the exit and a different profile was picked. Its own live exit is not one to
@@ -191,6 +216,11 @@ internal sealed class VpnProfileSupply
                 }
                 else if (VpnCoordinator.HasLiveExit(existing))
                 {
+                    if (onlyReplacing is not null)
+                    {
+                        return;
+                    }
+
                     _exits.ClearStaleClaimClock();
                     _state.Conf = conf;
                     await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);

@@ -374,6 +374,7 @@ public static class MauiProgram
         // Start the VPN watcher once for the process (not from a view model
         // constructor). The first poll runs immediately.
         app.Services.GetService<VardyParty.Ports.IVpnCoordinator>()?.Start();
+        app.Services.GetService<VardyParty.Ports.IVpnServerChoice>()?.Start();
 
         return app;
     }

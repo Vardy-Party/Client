@@ -41,6 +41,7 @@ public class FirstPartyHttpClientsRoutingTests
         typeof(IRemoteComputeController).Name,
         LocalServiceUpdateService.HttpClientName,
         typeof(INicknameService).Name,
+        BestVpnServerApi.HttpName,
     };
 
     /// <summary>Token-less public metadata clients: VPN while a verified exit exists, direct otherwise.</summary>

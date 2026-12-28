@@ -23,7 +23,7 @@ namespace VardyParty.Hosting.Tests;
 /// straight away, without Use VPN off and on again. The device's own traffic is blocked while the tunnel
 /// restarts (never sent direct), and another device's exit is still never taken.
 /// </summary>
-public sealed class VpnProfileSwitchTests
+public sealed partial class VpnProfileSwitchTests
 {
     private const string Host = "192.0.2.20";
     private const int Port = 48732;

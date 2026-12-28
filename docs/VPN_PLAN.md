@@ -405,3 +405,28 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
   never-adopted device too; its other traffic still follows the rule in "When traffic is blocked".
 - Startup logs one "VPN startup decision" line (choice, can-supply, has-profile, will-start and why);
   a wanted-but-no-exit state older than 10 s logs a warning (at most one a minute).
+
+## The account's best server (Client#424)
+
+A server tester publishes the best server **name** per account to the API
+(`GET /api/vpn/best-server`, `{ "server": "<name>", "measuredAt": "<UTC>" }`,
+404 when none). `VpnServerFollower` looks the name up in the provider's public
+relay list and rewrites the `[Peer]` PublicKey and Endpoint of this device's own
+profile (`WireGuardPeerSwap`). `[Interface]` never changes and the API never
+supplies a key or address.
+
+It moves only when all of these hold:
+
+- Use VPN is on and this device runs a proven tunnel of its own. Watching
+  devices follow the exit owner as before. LocalService plays no part.
+- Nothing is playing and no Find runs (`ViewingActivity`; a Find started during
+  the move waits for it), and no other device relays through this one.
+- The viewer has not picked a profile by hand. Replacing a profile already in
+  use is a hand pick; the first profile on a device is not. The menu offers
+  **Use the best server automatically** to undo it.
+- The current profile is a plain (not multihop) profile for a relay in the list,
+  and the recommended name is an active relay in that list.
+
+Traffic is blocked, never direct, while the tunnel restarts; if it will not
+restart, the previous profile is put back. A server that was tried is not tried
+again for an hour. `measuredAt` is not used: a recommendation has no expiry.

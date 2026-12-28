@@ -18,7 +18,7 @@ namespace VardyParty.Hosting;
 /// closing cannot fail it for the others. <see cref="EnsureFreshAsync"/>
 /// never throws, so heads can call it fire-and-forget.
 /// </summary>
-public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
+public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDisposable
 {
     public const string HttpName = "VpnRelayList";
 
@@ -157,6 +157,35 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IDisposable
         {
             // Fire-and-forget callers: never leave an unobserved exception.
             _logger.LogWarning(ex, "VPN exit description refresh failed");
+        }
+    }
+
+    public async Task<IReadOnlyList<MullvadRelay>?> GetRelaysAsync(CancellationToken cancellationToken = default)
+    {
+        Task? fetch;
+        lock (_gate)
+        {
+            fetch = _inFlight;
+            var now = _time.GetUtcNow();
+            // Only through a proven route: never direct.
+            if (fetch is null
+                && !_disposed.IsCancellationRequested
+                && _coordinator.ConnectionState == VpnConnectionState.Connected
+                && (_relays is null || now - _relaysAt >= RelayListTtl)
+                && now - _failedAt >= FailureRetry)
+            {
+                fetch = _inFlight = Task.Run(FetchAsync);
+            }
+        }
+
+        if (fetch is not null)
+        {
+            await fetch.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        lock (_gate)
+        {
+            return _relays;
         }
     }
 
