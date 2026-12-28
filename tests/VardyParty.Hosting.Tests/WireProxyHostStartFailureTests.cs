@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
@@ -127,7 +129,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(HangingProgram("ERROR: bind refused for 203.0.113.7:51820"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), 0, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), UnansweredLoopbackPort.Pick(), CancellationToken.None));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);
@@ -143,7 +145,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(ExitingProgram("ERROR: unable to create TUN device"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), 0, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), UnansweredLoopbackPort.Pick(), CancellationToken.None));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);
@@ -160,12 +162,64 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(ExitingProgram($"ERROR: peer {_key} at 192.0.2.10:51820"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), 0, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.StartAsync(Profile(), UnansweredLoopbackPort.Pick(), CancellationToken.None));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);
         Assert.DoesNotContain(_key, warning, StringComparison.Ordinal);
         Assert.DoesNotContain("192.0.2.10", warning, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Client#427: the port a never-listening program is waited for on comes from below the system's own ranges,
+    /// so no other listener on this machine is given it.
+    /// </summary>
+    [Fact]
+    public async Task TheUnansweredPort_IsBelowTheSystemsRangesAndRefusesConnections()
+    {
+        // Arrange
+        using var client = new TcpClient();
+
+        // Act
+        var port = UnansweredLoopbackPort.Pick();
+        var error = await Record.ExceptionAsync(() => client.ConnectAsync(IPAddress.Loopback, port));
+
+        // Assert
+        Assert.InRange(port, 1024, 32767);
+        Assert.NotEqual(VpnCoordinator.WireProxyHttpPort, port);
+        Assert.IsType<SocketException>(error);
+    }
+
+    /// <summary>
+    /// Business rule: a tunnel whose program never listens is never reported started, however many other
+    /// listeners this machine opens while it is waited for.
+    /// </summary>
+    [Fact(Timeout = 60000)]
+    public async Task AProgramThatNeverListens_IsNotReportedStartedWhileOtherListenersOpen()
+    {
+        // Arrange
+        var logger = new RecordingLogger();
+        using var sut = new WireProxyHost(HangingProgram(_fixture.Create<string>()), logger, _root);
+        var port = UnansweredLoopbackPort.Pick();
+        var others = new List<TcpListener>();
+
+        // Act
+        var starting = sut.StartAsync(Profile(), port, CancellationToken.None);
+        while (!starting.IsCompleted && others.Count < 200)
+        {
+            var other = new TcpListener(IPAddress.Loopback, 0);
+            other.Start();
+            others.Add(other);
+            await Task.Delay(10);
+        }
+
+        var error = await Record.ExceptionAsync(() => starting);
+
+        // Assert
+        Assert.IsType<InvalidOperationException>(error);
+        Assert.DoesNotContain(others, other => ((IPEndPoint)other.LocalEndpoint).Port == port);
+        Assert.Contains($"loopback port {port}", Assert.Single(logger.Warnings), StringComparison.Ordinal);
+        others.ForEach(other => other.Stop());
     }
 
     /// <summary>End to end: Use VPN's own supply path, the real tunnel host and a program that hangs.</summary>
