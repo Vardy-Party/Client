@@ -157,7 +157,11 @@ public interface IVpnDirectory
 
     Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false);
 
-    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken, bool takeover = false, bool ownerKeepsKey = false, string? exitCertSha256 = null);
+    /// <param name="tunnelToken">
+    /// The token of the claim this device already holds. local-service refuses to rotate an enabled claim, without
+    /// takeover, for anyone who does not present it.
+    /// </param>
+    Task<VpnSnapshot> EnableAsync(string listenHost, int listenPort, CancellationToken cancellationToken, bool takeover = false, bool ownerKeepsKey = false, string? exitCertSha256 = null, string? tunnelToken = null);
 
     Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken);
 
@@ -260,13 +264,15 @@ public sealed class VpnHttpDirectory(
         CancellationToken cancellationToken,
         bool takeover = false,
         bool ownerKeepsKey = false,
-        string? exitCertSha256 = null)
+        string? exitCertSha256 = null,
+        string? tunnelToken = null)
     {
         var snapshot = await SendAsync<VpnSnapshot>(
             HttpMethod.Post,
             "/vpn/enable",
             new { listenHost, listenPort, takeover, ownerKeepsKey, exitCertSha256 },
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            tunnelToken).ConfigureAwait(false);
         return snapshot ?? throw new InvalidOperationException("local-service did not enable VPN.");
     }
 

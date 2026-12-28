@@ -322,6 +322,28 @@ public sealed class VpnHttpDirectoryTests
         Assert.Equal("VPN self-test failed at egress.probe: " + VardyParty.Kernel.VpnRefusalText.EgressSameNetworkText, line);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("tunnel-token-1")]
+    public async Task EnableAsync_SendsTheHeldTunnelTokenOnlyWhenThereIsOne(string? held)
+    {
+        // Arrange — local-service rotates an enabled claim only for the token it issued.
+        HttpRequestMessage? seen = null;
+        var sut = NewSut(request =>
+        {
+            seen = request;
+            return Task.FromResult(Reply(HttpStatusCode.OK, "{\"enabled\":true,\"tunnelToken\":\"tunnel-token-1\"}"));
+        });
+
+        // Act
+        await sut.EnableAsync("192.0.2.20", 48732, CancellationToken.None, tunnelToken: held);
+
+        // Assert
+        Assert.Equal("/vpn/enable", seen!.RequestUri!.AbsolutePath);
+        var sent = seen.Headers.TryGetValues(VpnProtocol.TunnelTokenHeader, out var values) ? Assert.Single(values) : null;
+        Assert.Equal(held, sent);
+    }
+
     [Fact]
     public async Task DisableOwnClaimAsync_ReleasesTheClaimWithTheTunnelTokenHeader()
     {

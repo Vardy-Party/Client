@@ -106,8 +106,12 @@ public sealed class VpnCoordinatorScenarioTests
         public Task DisableOwnClaimAsync(string tunnelToken, CancellationToken cancellationToken)
         {
             ReleasedToken = tunnelToken;
-            return DisableAsync(cancellationToken);
+            return ReleaseAsync(tunnelToken, takeover: false, cancellationToken);
         }
+
+        /// <summary>local-service's rule: while a focused key holder's exit is live, only its own token may act on it.</summary>
+        private bool IsLiveKeyHolder(string? tunnelToken) =>
+            Current is { Enabled: true, ExitReady: true, OwnerKeepsKey: true } claim && claim.TunnelToken != tunnelToken;
 
         /// <summary>Whether the last release was sent from a thread-pool thread.</summary>
         public bool? DisabledOnPoolThread { get; private set; }
@@ -168,7 +172,8 @@ public sealed class VpnCoordinatorScenarioTests
             CancellationToken cancellationToken,
             bool takeover = false,
             bool ownerKeepsKey = false,
-            string? exitCertSha256 = null)
+            string? exitCertSha256 = null,
+            string? tunnelToken = null)
         {
             if (Down)
             {
@@ -187,23 +192,37 @@ public sealed class VpnCoordinatorScenarioTests
                 throw failure;
             }
 
+            // local-service: an enabled claim is rotated only for its own token (which it keeps); a takeover, or an
+            // enable of a claim that is off, mints a new one. Either way the exit is not ready until marked.
+            var rotate = Current is { Enabled: true } && !takeover;
+            if (IsLiveKeyHolder(tunnelToken) || (rotate && Current!.TunnelToken != tunnelToken))
+            {
+                throw new VpnExitInUseException(Current!.ExitDevice);
+            }
+
+            var token = rotate ? Current!.TunnelToken : TokenlessEnable ? null : "token-" + Enables;
             Current = new VpnSnapshot(
                 true, true, false, "Blue Heron", "192.0.2.10:51820", listenHost, listenPort,
-                TokenlessEnable ? null : "token-" + Enables, OwnerKeepsKey: ownerKeepsKey, ExitCertSha256: exitCertSha256);
+                token, OwnerKeepsKey: ownerKeepsKey, ExitCertSha256: exitCertSha256);
             return Task.FromResult(Current);
         }
 
         public Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken)
         {
-            if (Current is { } current)
+            // local-service: only an enabled claim, and only for its own token.
+            if (Current is not { Enabled: true } current || current.TunnelToken != tunnelToken)
             {
-                Current = current with { ExitReady = ready };
+                throw new InvalidOperationException("local-service refused the ready mark.");
             }
 
+            Current = current with { ExitReady = ready };
             return Task.FromResult(true);
         }
 
-        public Task DisableAsync(CancellationToken cancellationToken, bool takeover = false)
+        public Task DisableAsync(CancellationToken cancellationToken, bool takeover = false) =>
+            ReleaseAsync(null, takeover, cancellationToken);
+
+        private Task ReleaseAsync(string? tunnelToken, bool takeover, CancellationToken cancellationToken)
         {
             Disables++;
             DisabledOnPoolThread = Thread.CurrentThread.IsThreadPoolThread;
@@ -215,6 +234,12 @@ public sealed class VpnCoordinatorScenarioTests
             if (DisableFailure is { } disableFailure)
             {
                 throw disableFailure;
+            }
+
+            // local-service: an enabled claim ends only for its own token, or a takeover of one that is not a live key holder.
+            if (Current is { Enabled: true } claim && claim.TunnelToken != tunnelToken && (!takeover || IsLiveKeyHolder(tunnelToken)))
+            {
+                throw new VpnExitInUseException(claim.ExitDevice);
             }
 
             Current = (Current ?? Blank()) with

@@ -204,9 +204,11 @@ public sealed class VpnTunnelExitTests
     }
 
     /// <summary>This device is attached as the exit and connected; the restart after the next exit is held.</summary>
-    private async Task<(Rig Rig, TaskCompletionSource Restart)> AttachedExitAsync(Func<int, IVpnDialer>? ownRoute = null)
+    private async Task<(Rig Rig, TaskCompletionSource Restart)> AttachedExitAsync(
+        Func<int, IVpnDialer>? ownRoute = null,
+        VpnCoordinatorScenarioTests.LogCapture? logger = null)
     {
-        var rig = new Rig(_fixture, ownRoute: ownRoute ?? new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        var rig = new Rig(_fixture, ownRoute: ownRoute ?? new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory, logger: logger);
         rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
         await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
         await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
@@ -395,6 +397,44 @@ public sealed class VpnTunnelExitTests
         Assert.StartsWith("VPN is on (this device). Reconnecting", statusAfterFailure);
         Assert.Equal(enables + 1, rig.Service.Enables);
         Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ARestartOfTheAttachedExit_RotatesItsOwnClaimAndStaysTheExit()
+    {
+        // Arrange — the claim is still enabled, so local-service refuses anyone who does not present its token.
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        var token = rig.Service.Current!.TunnelToken;
+        var enables = rig.Service.Enables;
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+
+        // Assert
+        Assert.Equal(enables + 1, rig.Service.Enables);
+        Assert.Equal(token, rig.Service.Current!.TunnelToken);
+        Assert.True(rig.Service.Current.ExitReady);
+        Assert.Equal(0, rig.Service.Disables);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ARetryThatKeepsFailingTheSameWay_IsLoggedOnce()
+    {
+        // Arrange
+        var log = new VpnCoordinatorScenarioTests.LogCapture();
+        var (rig, restart) = await AttachedExitAsync(logger: log);
+        using var owned = rig;
+        rig.Service.EnableFailure = new InvalidOperationException(_fixture.Create<string>());
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Single(log.Warnings, w => w.StartsWith("VPN exit could not be attached again", StringComparison.Ordinal));
     }
 
     [Theory]

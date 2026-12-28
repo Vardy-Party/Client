@@ -767,7 +767,8 @@ internal sealed class VpnCarrierLifecycle
                     cancellationToken,
                     takeover,
                     ownerKeepsKey: _exits.KeepsKeyWhileFocused,
-                    exitCertSha256: binding.CertSha256)
+                    exitCertSha256: binding.CertSha256,
+                    tunnelToken: reattach ? _state.TunnelToken : null)
                 .ConfigureAwait(false);
             claimToken = enabled.TunnelToken;
             if (string.IsNullOrWhiteSpace(claimToken))
@@ -829,14 +830,21 @@ internal sealed class VpnCarrierLifecycle
         try
         {
             await AttachExitToLocalServiceAsync(_state.Conf!, port, cancellationToken).ConfigureAwait(false);
+            _state.LastAttachFailure = null;
             return null;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             _state.ReattachPending = true;
             await _carrier.StopAsync().ConfigureAwait(false);
-            _logger.LogWarning("VPN exit could not be attached again; trying at the next poll: {Failure}",
-                VpnLogText.Clean(ex.GetType().Name + ": " + ex.Message));
+            var failure = ex.GetType().Name + ": " + ex.Message;
+            if (!string.Equals(_state.LastAttachFailure, failure, StringComparison.Ordinal))
+            {
+                _state.LastAttachFailure = failure;
+                _logger.LogWarning("VPN exit could not be attached again; trying at the next poll: {Failure}",
+                    VpnLogText.Clean(failure));
+            }
+
             _status.NoteProfileRefusal(ex);
             _status.SetEnabledState(true, _status.OwnTunnelOnlyStatus());
             return ex;
