@@ -120,14 +120,57 @@ jobs:
             dotnet build "$proj" -c Release -warnaserror
             echo "::endgroup::"
           done < <(find tests -name "*Tests.csproj" -type f -print0)
+      # Client#429: a test host that dies names no test. --blame records the tests in flight in
+      # Sequence.xml, and --diag the host's exit code. Not --blame-crash: it also writes a memory
+      # dump, which holds the process environment. A project that passes drops its logs.
       - name: Run unit tests
         run: |
           set -euo pipefail
           while IFS= read -r -d '' proj; do
             echo "::group::Test ${proj}"
-            dotnet test "$proj" -c Release --no-build --verbosity normal
+            logs="${RUNNER_TEMP}/test-logs/$(basename "$proj" .csproj)"
+            dotnet test "$proj" -c Release --no-build --verbosity normal \
+              --blame --results-directory "$logs" --diag "$logs/diag/log.txt"
+            rm -rf "$logs"
             echo "::endgroup::"
           done < <(find tests -name "*Tests.csproj" -type f -print0)
+      # Anyone can download an artifact of a public repo, and nothing masks it. The diag log copies
+      # the test host's error output, so a log that holds a token is removed before the upload.
+      - name: Check test logs for tokens
+        id: test-logs
+        if: failure()
+        env:
+          NUGET_READ_TOKEN: ${{ secrets.NUGET_READ_TOKEN }}
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/test-logs"
+          [ -d "$dir" ] || exit 0
+          values="$(mktemp)"
+          for token in "${NUGET_READ_TOKEN}" "${JOB_TOKEN}"; do
+            [ -n "$token" ] || continue
+            printf '%s\n' "$token" >> "$values"
+            printf 'x-access-token:%s' "$token" | base64 -w0 >> "$values"
+            echo >> "$values"
+          done
+          # grep ends 1 for no match; a match or an error both keep the file back.
+          held() { local rc=0; grep -qa "$@" || rc=$?; [ "$rc" -ne 1 ]; }
+          while IFS= read -r -d '' file; do
+            if held -F -f "$values" "$file" || held -E 'gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}' "$file"; then
+              echo "::warning::Not uploading ${file#"$dir"/}: it may hold a token"
+              rm -f "$file"
+            fi
+          done < <(find "$dir" -type f -print0)
+      - name: Upload test crash logs
+        if: failure() && steps.test-logs.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-crash-logs-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/test-logs/**/Sequence*.xml
+            ${{ runner.temp }}/test-logs/**/diag/log*.txt
+          if-no-files-found: ignore
+          retention-days: 5
 
   code-quality:
     name: Code Quality
