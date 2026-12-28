@@ -130,7 +130,7 @@ public sealed class VpnCoordinatorTests
         // Assert
         carrier.Verify(
             c => c.StartAsync(
-                It.Is<VpnCarrierRequest>(r => r.LocalExit is TestOwnRoute.RefusingDialer),
+                It.Is<VpnCarrierRequest>(r => ((VpnCoordinator.OwnTunnelExitDialer)r.LocalExit!).Inner is TestOwnRoute.RefusingDialer),
                 It.IsAny<CancellationToken>()),
             Times.Once);
     }
