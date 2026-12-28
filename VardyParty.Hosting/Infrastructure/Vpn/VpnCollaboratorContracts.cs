@@ -36,6 +36,9 @@ internal interface IVpnRouteControl
     void KeepRouteBlockedForSwitch();
 
     void RestoreOwnerRouteIfBlocked();
+
+    /// <summary>This device's tunnel program exited and no tunnel has started or been stopped since (Client#436).</summary>
+    bool TunnelHasExited { get; }
     void EnsureAdopterProof();
     IVpnDialer CreateOwnTunnelDialer(int port);
     bool OwnTunnelHoldsTheDefault();

@@ -10,8 +10,10 @@ namespace VardyParty.Hosting;
 internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
 {
     private readonly IVpnTunnelProgram _inner;
+    private readonly object _gate = new();
     private int _exits;
     private int _replaced;
+    private bool _stopped;
 
     public TrackedVpnTunnel(IVpnTunnelProgram inner)
     {
@@ -38,16 +40,27 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
     public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken)
     {
         // Counted before the start: an exit during it belongs to the new run. A failed start replaces nothing.
-        var before = Exits;
+        int before;
+        lock (_gate)
+        {
+            _stopped = false;
+            before = _exits;
+        }
+
         await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
         Volatile.Write(ref _replaced, before);
     }
 
-    public async Task StopAsync()
+    public Task StopAsync()
     {
-        var before = Exits;
-        await _inner.StopAsync().ConfigureAwait(false);
-        Volatile.Write(ref _replaced, before);
+        // The program raises its exit outside its own lock, so one can still arrive after this stop.
+        lock (_gate)
+        {
+            _stopped = true;
+            Volatile.Write(ref _replaced, _exits);
+        }
+
+        return _inner.StopAsync();
     }
 
     public Task<WireGuardTunnelStats?> ReadStatsAsync(CancellationToken cancellationToken) =>
@@ -61,7 +74,16 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
 
     private void OnExited()
     {
-        Interlocked.Increment(ref _exits);
+        lock (_gate)
+        {
+            if (_stopped)
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _exits);
+        }
+
         ExitedUnexpectedly?.Invoke();
     }
 }

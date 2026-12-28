@@ -1837,20 +1837,27 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     private readonly Func<int, IVpnDialer> _ownRouteDialerFactory;
 
     internal IVpnDialer CreateOwnTunnelDialer(int port) =>
-        new OwnTunnelExitDialer(_ownRouteDialerFactory(port), _tunnel);
+        new OwnTunnelExitDialer(port, _ownRouteDialerFactory, _tunnel);
 
     /// <summary>
-    /// What the LAN exit dials through. While the tunnel program is gone it refuses, so nobody's traffic is sent
-    /// to a loopback port another program could take (Client#436).
+    /// What the LAN exit dials through. It refuses while the tunnel program is gone, and follows a restart to
+    /// another port, so nobody's traffic is sent to a loopback port another program could take (Client#436).
     /// </summary>
-    internal sealed class OwnTunnelExitDialer(IVpnDialer inner, TrackedVpnTunnel tunnel) : IVpnDialer
+    internal sealed class OwnTunnelExitDialer(int builtPort, Func<int, IVpnDialer> factory, TrackedVpnTunnel tunnel) : IVpnDialer
     {
-        public IVpnDialer Inner => inner;
+        public IVpnDialer Inner { get; } = factory(builtPort);
 
-        public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken) =>
-            tunnel.HasExited
-                ? FailClosedDialer.Instance.DialAsync(host, port, cancellationToken)
-                : inner.DialAsync(host, port, cancellationToken);
+        public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken)
+        {
+            if (tunnel.HasExited)
+            {
+                return FailClosedDialer.Instance.DialAsync(host, port, cancellationToken);
+            }
+
+            var current = tunnel.HttpPort;
+            var dialer = current > 0 && current != builtPort ? factory(current) : Inner;
+            return dialer.DialAsync(host, port, cancellationToken);
+        }
     }
 
     /// <summary>
@@ -2198,6 +2205,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             return;
         }
 
+        status = StatusForTunnel(status);
         var changed = Enabled != enabled || !string.Equals(Status, status, StringComparison.Ordinal);
         SetEnabledFlag(enabled, status);
         if (changed)
@@ -2273,6 +2281,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     private void OnTunnelExitedUnexpectedly()
     {
+        // A stop or a new start may have replaced the run since the exit was counted.
+        if (!_tunnel.HasExited)
+        {
+            return;
+        }
+
         // Block at once, whatever holds the gate. A route not installed yet is blocked by UseOwnTunnelRoute.
         lock (_routeLock)
         {
@@ -2283,8 +2297,24 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         }
 
         PublishStateIfMoved();
+
+        // Said at once: the restart may wait for a poll that holds the gate.
+        if (IsRestartWanted)
+        {
+            SetStatus(ReconnectingStatus);
+        }
+
         StartTunnelRestart();
     }
+
+    /// <summary>VPN is on with this device as the exit, so a dead tunnel is to be started again.</summary>
+    private bool IsRestartWanted => Enabled && _state.IsOwner && !string.IsNullOrWhiteSpace(_state.Conf);
+
+    /// <summary>A restart is under way (tests wait for it to end instead of sleeping).</summary>
+    internal bool IsTunnelRestartRunning => Volatile.Read(ref _restartInProgress) == 1;
+
+    /// <summary>The wait before a restart attempt; tests hold it so the blocked state cannot slip past them.</summary>
+    internal Func<TimeSpan, CancellationToken, Task> RestartDelay { get; set; } = Task.Delay;
 
     private void StartTunnelRestart()
     {
@@ -2299,7 +2329,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     /// <summary>
     /// The tunnel process died on its own. Restart it with backoff, failing
     /// closed (no dialer resolves, nothing goes direct) while we retry. The
-    /// user turning VPN off is the stop condition. A start in progress holds
+    /// user turning VPN off is the stop condition, as is the unsaved default
+    /// going back to direct (<see cref="OwnTunnelHoldsTheDefault"/>). A start in progress holds
     /// <see cref="VpnState.Gate"/>, so whether this device is the exit is only
     /// asked once it has finished (Client#436).
     /// </summary>
@@ -2311,7 +2342,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         bool StillWanted()
         {
             seen = _tunnel.Exits;
-            return _tunnel.HasExited && Enabled && _state.IsOwner && !string.IsNullOrWhiteSpace(_state.Conf);
+            return _tunnel.HasExited && IsRestartWanted;
         }
 
         try
@@ -2336,7 +2367,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
                 // Back off before every attempt, not only after failed starts,
                 // so a tunnel that becomes ready and dies again cannot spin.
-                await Task.Delay(_restartBackoff.NextDelay(DateTimeOffset.UtcNow), _watch.Token).ConfigureAwait(false);
+                await RestartDelay(_restartBackoff.NextDelay(DateTimeOffset.UtcNow), _watch.Token).ConfigureAwait(false);
 
                 try
                 {
@@ -2361,6 +2392,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             return;
                         }
 
+                        var reattachFailed = false;
                         if (_state.AttachedToLocalService)
                         {
                             try
@@ -2374,9 +2406,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             }
                             catch (Exception ex) when (!_watch.IsCancellationRequested)
                             {
-                                // Own tunnel still serves us; the next refresh
-                                // re-attaches once the service is reachable again.
-                                _logger.LogDebug(ex, "LAN exit re-attach after tunnel restart failed");
+                                await DropExitAfterFailedReattachAsync(ex).ConfigureAwait(false);
+                                reattachFailed = true;
                             }
                         }
 
@@ -2388,7 +2419,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             continue;
                         }
 
-                        SetStatus(_state.AttachedToLocalService ? ExitStatus(null) : "VPN is on (this device).");
+                        // A failed re-attach has already said why.
+                        if (!reattachFailed)
+                        {
+                            SetStatus(_state.AttachedToLocalService ? ExitStatus(null) : "VPN is on (this device).");
+                        }
+
                         return;
                     }
                     finally
@@ -2414,6 +2450,34 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             {
                 StartTunnelRestart();
             }
+        }
+    }
+
+    /// <summary>
+    /// The restarted tunnel could not be attached as the LAN exit again (caller holds the gate). What the LAN
+    /// was told may name a listener or port that is gone, so the claim is given up and this device carries on
+    /// with its own tunnel; the poll attaches afresh (Client#436).
+    /// </summary>
+    private async Task DropExitAfterFailedReattachAsync(Exception failure)
+    {
+        if (!string.IsNullOrWhiteSpace(_state.TunnelToken))
+        {
+            try
+            {
+                await _directory.DisableOwnClaimAsync(_state.TunnelToken, _watch.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+            {
+                // The claim is another device's now, or local-service is gone and its owner-gone grace applies.
+                _logger.LogInformation(ex, "VPN exit release after a failed re-attach did not apply");
+            }
+        }
+
+        await _carrierLifecycle.StayOnOwnTunnelAfterAttachFailureAsync(failure).ConfigureAwait(false);
+        if (KeepsKeyWhileFocused)
+        {
+            // A device that keeps the key retries on the next poll, before another device may take the claim.
+            _state.NextDeferredAttachUtc = DateTimeOffset.MinValue;
         }
     }
 
@@ -2479,14 +2543,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     private const string ReconnectingStatus = "VPN is reconnecting.";
 
+    /// <summary>No line says VPN is on, or only that local-service is missing, while the tunnel is gone.</summary>
+    private string StatusForTunnel(string status) =>
+        _tunnel.HasExited
+        && (status.StartsWith("VPN is on", StringComparison.Ordinal)
+            || string.Equals(status, NoLocalServiceStatus, StringComparison.Ordinal))
+            ? ReconnectingStatus
+            : status;
+
     private void SetStatus(string status)
     {
-        if (_tunnel.HasExited && IsNominalConnectedStatus(status))
-        {
-            status = ReconnectingStatus;
-        }
-
-        Status = status;
+        Status = StatusForTunnel(status);
         _publisher.Record(PublishKey());
         LogPhaseIfChanged();
         ReportExitStageIfOwner();
@@ -3002,6 +3069,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     IVpnDialer IVpnRouteControl.CreateOwnTunnelDialer(int port) => CreateOwnTunnelDialer(port);
 
     bool IVpnRouteControl.OwnTunnelHoldsTheDefault() => OwnTunnelHoldsTheDefault();
+    bool IVpnRouteControl.TunnelHasExited => _tunnel.HasExited;
 
     Task<bool> IVpnRouteControl.ProveOwnRouteAsync(Func<bool> stillOn, CancellationToken cancellationToken) =>
         ProveOwnRouteAsync(stillOn, cancellationToken);

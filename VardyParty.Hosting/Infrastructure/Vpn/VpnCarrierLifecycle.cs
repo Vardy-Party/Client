@@ -116,7 +116,9 @@ internal sealed class VpnCarrierLifecycle
 
                 if (_time.GetUtcNow() < _state.NextDeferredAttachUtc
                     || string.IsNullOrWhiteSpace(_state.Conf)
-                    || _state.ActiveLocalTunnelPort <= 0)
+                    || _state.ActiveLocalTunnelPort <= 0
+                    // Client#436: never offer the LAN an exit whose tunnel is gone.
+                    || _route.TunnelHasExited)
                 {
                     return;
                 }

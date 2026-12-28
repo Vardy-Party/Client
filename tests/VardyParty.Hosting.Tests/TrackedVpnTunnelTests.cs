@@ -75,6 +75,25 @@ public sealed class TrackedVpnTunnelTests
     }
 
     [Fact]
+    public async Task AnExitArrivingAfterADeliberateStop_IsNotCountedOrPassedOn()
+    {
+        // Arrange
+        var inner = _fixture.GetMock<IVpnTunnelProgram>();
+        var sut = new TrackedVpnTunnel(inner.Object);
+        var raised = 0;
+        sut.ExitedUnexpectedly += () => raised++;
+        await sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None);
+        await sut.StopAsync();
+
+        // Act
+        inner.Raise(t => t.ExitedUnexpectedly += null);
+
+        // Assert
+        Assert.False(sut.HasExited);
+        Assert.Equal(0, raised);
+    }
+
+    [Fact]
     public async Task AFailedStart_KeepsTheExit()
     {
         // Arrange
