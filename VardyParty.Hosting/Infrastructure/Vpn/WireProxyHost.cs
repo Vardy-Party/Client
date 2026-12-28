@@ -125,6 +125,9 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
     private const string WorkDirectoryPrefix = "vardy-vpn-";
 
+    /// <summary>Starts the made-up request method the readiness check sends (Client#430).</summary>
+    internal const string ReadyProbePrefix = "VARDYREADY";
+
     /// <summary>Shown when the operating system refuses to run the tunnel program.</summary>
     public const string CouldNotBeStarted = "The VPN program could not be started on this device.";
 
@@ -334,6 +337,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         var stderr = new StringBuilder(capacity: 512);
         var startLog = new TunnelStartLog();
+        var probe = new ReadyProbe(ReadyProbePrefix + Guid.NewGuid().ToString("N"));
         var process = new Process
         {
             StartInfo = new ProcessStartInfo
@@ -352,7 +356,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         process.ErrorDataReceived += (_, e) =>
         {
-            if (string.IsNullOrEmpty(e.Data))
+            if (string.IsNullOrEmpty(e.Data) || probe.Observe(e.Data))
             {
                 return;
             }
@@ -378,6 +382,11 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         };
         process.OutputDataReceived += (_, e) =>
         {
+            if (e.Data is not null && probe.Observe(e.Data))
+            {
+                return;
+            }
+
             OnTunnelOutput(e.Data);
             startLog.Add(e.Data);
         };
@@ -417,7 +426,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         var started = Stopwatch.StartNew();
         try
         {
-            await WaitForListenerAsync(process, bindPort, () =>
+            await WaitForListenerAsync(process, bindPort, probe, () =>
             {
                 lock (stderr)
                 {
@@ -530,8 +539,6 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
     private void OnProcessExited(Process process)
     {
-        CancelWatchdog();
-
         // StopAsync and the watchdog clear _process first, so a deliberate stop
         // must not look like a crash. Only the still-current process counts.
         bool unexpected;
@@ -541,6 +548,9 @@ public sealed class WireProxyHost : IVpnTunnelProgram
             unexpected = ReferenceEquals(_process, process);
             stderr = unexpected ? _stderr : null;
         }
+
+        // After the check above: the cancelled watchdog clears _process.
+        CancelWatchdog();
 
         if (unexpected)
         {
@@ -589,8 +599,9 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
         try
         {
-            process.EnableRaisingEvents = true;
+            // Subscribed first: a program that has already exited raises Exited from the line that enables it.
             process.Exited += (_, _) => OnProcessExited(process);
+            process.EnableRaisingEvents = true;
         }
         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
@@ -927,9 +938,15 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         }
     }
 
+    /// <summary>
+    /// Client#430: ready means the started program answered on <paramref name="port"/>. Another program can
+    /// hold the port, so an answer alone proves nothing: each try sends a request with a method made up for
+    /// this start, and only the program that reads it names that method in the output this host reads.
+    /// </summary>
     private static async Task WaitForListenerAsync(
         Process process,
         int port,
+        ReadyProbe probe,
         Func<string> stderrSnapshot,
         CancellationToken cancellationToken)
     {
@@ -941,7 +958,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 throw new InvalidOperationException(StoppedMessage(process, stderrSnapshot()));
             }
 
-            if (await CanConnectLoopbackAsync(port, cancellationToken).ConfigureAwait(false))
+            if (probe.Seen)
             {
                 return;
             }
@@ -951,6 +968,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
                 throw new InvalidOperationException("The WireGuard tunnel program did not become ready.");
             }
 
+            await SendReadyProbeAsync(port, probe.Method, cancellationToken).ConfigureAwait(false);
             await Task.Delay(ReadyPollInterval, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -1059,23 +1077,53 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         return string.Join('\n', lines);
     }
 
-    private static async Task<bool> CanConnectLoopbackAsync(int port, CancellationToken cancellationToken)
+    /// <summary>
+    /// Sends <paramref name="method"/> to whatever listens on the loopback port. The tunnel program refuses an
+    /// unknown method without dialling anywhere. The request names no destination and carries nothing private.
+    /// </summary>
+    private static async Task SendReadyProbeAsync(int port, string method, CancellationToken cancellationToken)
     {
-        using var probe = new TcpClient();
+        using var client = new TcpClient();
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(150));
-            await probe.ConnectAsync(IPAddress.Loopback, port, timeoutCts.Token).ConfigureAwait(false);
-            return true;
+            await client.ConnectAsync(IPAddress.Loopback, port, timeoutCts.Token).ConfigureAwait(false);
+            await using var stream = client.GetStream();
+            var request = Encoding.ASCII.GetBytes(method + " / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            await stream.WriteAsync(request, timeoutCts.Token).ConfigureAwait(false);
+            // Waits for the refusal so the request is read before the socket closes.
+            await stream.ReadAsync(new byte[64], timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return false;
+            // Nothing answered in time; the next try asks again.
         }
-        catch (SocketException)
+        catch (Exception ex) when (ex is SocketException or IOException)
         {
-            return false;
+            // Nothing listens yet, or it hung up.
+        }
+    }
+
+    /// <summary>Whether the program's own output has named this start's probe method.</summary>
+    private sealed class ReadyProbe(string method)
+    {
+        private volatile bool _seen;
+
+        public string Method { get; } = method;
+
+        public bool Seen => _seen;
+
+        /// <summary>True when the line is about this probe, so it is kept out of status text and logs.</summary>
+        public bool Observe(string line)
+        {
+            if (!line.Contains(Method, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            _seen = true;
+            return true;
         }
     }
 
