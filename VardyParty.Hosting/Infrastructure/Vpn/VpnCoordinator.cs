@@ -2338,6 +2338,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     {
         // The exits already taken into account; one that arrives later starts another run.
         var seen = 0;
+        var keyInUse = false;
 
         bool StillWanted()
         {
@@ -2392,24 +2393,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             return;
                         }
 
-                        var reattachFailed = false;
-                        if (_state.AttachedToLocalService)
-                        {
-                            try
-                            {
-                                // The LAN exit proxy must point at the new port.
-                                var (binding, _, enabled) = await _carrierLifecycle.AttachExitToLocalServiceAsync(_state.Conf!, port, _watch.Token).ConfigureAwait(false);
-                                _state.ExitHost = binding.Host;
-                                _state.ExitPort = binding.Port;
-                                _state.TunnelToken = enabled.TunnelToken;
-                                _state.ExitCertSha256 = binding.CertSha256;
-                            }
-                            catch (Exception ex) when (!_watch.IsCancellationRequested)
-                            {
-                                await DropExitAfterFailedReattachAsync(ex).ConfigureAwait(false);
-                                reattachFailed = true;
-                            }
-                        }
+                        // The LAN exit proxy must point at the new port.
+                        var failure = _state.AttachedToLocalService
+                            ? await _carrierLifecycle.ReattachExitAsync(port, _watch.Token).ConfigureAwait(false)
+                            : null;
+                        keyInUse = failure is VpnExitInUseException;
 
                         _ = UseOwnTunnelRoute(port);
                         _restartBackoff.MarkStarted(DateTimeOffset.UtcNow);
@@ -2420,7 +2408,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                         }
 
                         // A failed re-attach has already said why.
-                        if (!reattachFailed)
+                        if (failure is null)
                         {
                             SetStatus(_state.AttachedToLocalService ? ExitStatus(null) : "VPN is on (this device).");
                         }
@@ -2446,38 +2434,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         finally
         {
             Volatile.Write(ref _restartInProgress, 0);
+            if (keyInUse && !_watch.IsCancellationRequested)
+            {
+                _ = RefreshSafeAsync(_watch.Token);
+            }
+
             if (_tunnel.Exits != seen && !_watch.IsCancellationRequested)
             {
                 StartTunnelRestart();
             }
-        }
-    }
-
-    /// <summary>
-    /// The restarted tunnel could not be attached as the LAN exit again (caller holds the gate). What the LAN
-    /// was told may name a listener or port that is gone, so the claim is given up and this device carries on
-    /// with its own tunnel; the poll attaches afresh (Client#436).
-    /// </summary>
-    private async Task DropExitAfterFailedReattachAsync(Exception failure)
-    {
-        if (!string.IsNullOrWhiteSpace(_state.TunnelToken))
-        {
-            try
-            {
-                await _directory.DisableOwnClaimAsync(_state.TunnelToken, _watch.Token).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
-            {
-                // The claim is another device's now, or local-service is gone and its owner-gone grace applies.
-                _logger.LogInformation(ex, "VPN exit release after a failed re-attach did not apply");
-            }
-        }
-
-        await _carrierLifecycle.StayOnOwnTunnelAfterAttachFailureAsync(failure).ConfigureAwait(false);
-        if (KeepsKeyWhileFocused)
-        {
-            // A device that keeps the key retries on the next poll, before another device may take the claim.
-            _state.NextDeferredAttachUtc = DateTimeOffset.MinValue;
         }
     }
 

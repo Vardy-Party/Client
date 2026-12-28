@@ -338,20 +338,154 @@ public sealed class VpnTunnelExitTests
         var reached = dialled.ToArray();
         var releases = rig.Service.Disables;
         var carrierStops = rig.Carrier.Invocations.Count(i => i.Method.Name == nameof(IVpnCarrierHost.StopAsync));
-        var exitStops = rig.Exit.Invocations.Count(i => i.Method.Name == nameof(IVpnExitHost.StopAsync));
         rig.Service.EnableFailure = null;
         var enables = rig.Service.Enables;
-        rig.Time.Advance(VpnCoordinator.DeferredAttachRetry);
         await rig.Sut.RefreshAsync();
 
         // Assert
         Assert.Contains(newPort, reached);
         Assert.DoesNotContain(VpnCoordinator.WireProxyHttpPort, reached);
-        Assert.Equal(1, releases);
+        Assert.Equal(0, releases);
         Assert.True(carrierStops > 0);
-        Assert.True(exitStops > 0);
         Assert.Equal(enables + 1, rig.Service.Enables);
         Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    /// <summary>Restarts the tunnel once with the re-attach set up to fail, and waits for that attempt to end.</summary>
+    private static async Task RestartOnceAsync(Rig rig, TaskCompletionSource restart)
+    {
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        restart.SetResult();
+        await WaitForAsync(() => !rig.Sut.IsTunnelRestartRunning);
+    }
+
+    private static VpnSnapshot AnotherDevicesExit() => new(
+        true, true, true, "Red Kite", "192.0.2.12:51820", "192.0.2.30", 48800, "their-token",
+        ExitCertSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedReattach_KeepsTheClaim_AndTheNextPollAttaches(bool failsAfterEnable)
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        if (failsAfterEnable)
+        {
+            rig.Carrier.SetupSequence(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException(_fixture.Create<string>()))
+                .Returns(Task.CompletedTask);
+        }
+        else
+        {
+            rig.Service.EnableFailure = new InvalidOperationException(_fixture.Create<string>());
+        }
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+        var releases = rig.Service.Disables;
+        var statusAfterFailure = rig.Sut.Status;
+        rig.Service.EnableFailure = null;
+        var enables = rig.Service.Enables;
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(0, releases);
+        Assert.StartsWith("VPN is on (this device). Reconnecting", statusAfterFailure);
+        Assert.Equal(enables + 1, rig.Service.Enables);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TurningVpnOffAfterAReattachThatFailedPastEnable_ReleasesWithTheLatestToken(bool releaseFails)
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException(_fixture.Create<string>()));
+        await RestartOnceAsync(rig, restart);
+        var latest = rig.Service.Current!.TunnelToken;
+        if (releaseFails)
+        {
+            rig.Service.DisableFailure = new IOException(_fixture.Create<string>());
+        }
+
+        rig.Exit.Invocations.Clear();
+        rig.Carrier.Invocations.Clear();
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.Equal(latest, rig.Service.ReleasedToken);
+        Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
+        rig.Exit.Verify(e => e.StopAsync(), Times.AtLeastOnce);
+        rig.Carrier.Verify(c => c.StopAsync(), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task AReattachRefusedBecauseAnotherDeviceHoldsTheExit_StandsDownAtOnce()
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Sut.RemoteDialerFactory = (_, _, _) => AutoMoqFixture.Create().GetMock<IVpnDialer>().Object;
+        rig.Service.OnEnable = () => rig.Service.Current = AnotherDevicesExit();
+        rig.Service.EnableFailure = new VpnExitInUseException("Red Kite");
+
+        // Act
+        await RestartOnceAsync(rig, restart);
+        await WaitForAsync(() => rig.Sut.UsesRemoteExit);
+
+        // Assert
+        Assert.True(rig.Sut.UsesRemoteExit);
+        Assert.Equal(0, rig.Service.Disables);
+    }
+
+    [Fact]
+    public async Task ADeadStandaloneTunnel_StillStandsDownForAnotherDevicesLiveExit()
+    {
+        // Arrange
+        var route = new VpnCoordinatorScenarioTests.OwnRoute(_fixture);
+        using var rig = new Rig(_fixture, ownRoute: route.Factory);
+        rig.Sut.RemoteDialerFactory = (_, _, _) => AutoMoqFixture.Create().GetMock<IVpnDialer>().Object;
+        rig.Service.Down = true;
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        HoldRestarts(rig);
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        rig.Service.Down = false;
+        rig.Service.Current = AnotherDevicesExit();
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Sut.UsesRemoteExit);
+        Assert.Equal(0, rig.Service.Enables);
+    }
+
+    [Fact]
+    public async Task APollWhileTheAttachedExitsTunnelIsGone_DoesNotMarkItReady()
+    {
+        // Arrange
+        var (rig, _) = await AttachedExitAsync();
+        using var owned = rig;
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(false);
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        rig.Service.Current = rig.Service.Current! with { ExitReady = false };
+        rig.Carrier.Invocations.Clear();
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(rig.Service.Current!.ExitReady);
+        rig.Carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     // ---- end to end: the real WireProxyDialer over a loopback stand-in for the tunnel program ----------

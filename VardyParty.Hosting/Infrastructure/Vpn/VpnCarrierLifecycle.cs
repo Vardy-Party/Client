@@ -116,9 +116,7 @@ internal sealed class VpnCarrierLifecycle
 
                 if (_time.GetUtcNow() < _state.NextDeferredAttachUtc
                     || string.IsNullOrWhiteSpace(_state.Conf)
-                    || _state.ActiveLocalTunnelPort <= 0
-                    // Client#436: never offer the LAN an exit whose tunnel is gone.
-                    || _route.TunnelHasExited)
+                    || _state.ActiveLocalTunnelPort <= 0)
                 {
                     return;
                 }
@@ -184,6 +182,12 @@ internal sealed class VpnCarrierLifecycle
                     _exits.ClearStaleClaimClock();
                     reclaimOwn = _exits.IsOwnClaim(current)
                         || (keepsKey && current is { Enabled: true } && !_exits.IsOtherKeyHolder(current));
+                }
+
+                // Client#436: never offer the LAN an exit whose tunnel is gone. Standing down above still applies.
+                if (_route.TunnelHasExited)
+                {
+                    return;
                 }
 
                 // Reserve before attaching so a failure backs off instead of
@@ -500,6 +504,22 @@ internal sealed class VpnCarrierLifecycle
             if (stillOurExit)
             {
                 _route.RestoreOwnerRouteIfBlocked();
+                if (_route.TunnelHasExited)
+                {
+                    // Client#436: nothing is restarted or marked ready for a tunnel that is gone.
+                    return;
+                }
+
+                if (_state.ReattachPending)
+                {
+                    if (await ReattachExitAsync(_state.ActiveLocalTunnelPort, cancellationToken).ConfigureAwait(false) is null)
+                    {
+                        _status.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot.ExitDevice));
+                    }
+
+                    return;
+                }
+
                 var healthy = snapshot.ExitReady
                     && snapshot.CarrierConnected != false
                     && _carrier.IsConnected
@@ -755,6 +775,15 @@ internal sealed class VpnCarrierLifecycle
                 throw new InvalidOperationException("local-service did not provide a tunnel token.");
             }
 
+            if (reattach)
+            {
+                // The claim is this new one whatever happens next, so this is what a later release or retry uses.
+                _state.ExitHost = binding.Host;
+                _state.ExitPort = binding.Port;
+                _state.TunnelToken = claimToken;
+                _state.ExitCertSha256 = binding.CertSha256;
+            }
+
             _exit.UseToken(claimToken);
             _state.ExitDialer = exitDialer;
             await StartCarrierAsync(binding.Host, binding.Port, claimToken, cancellationToken, binding.CertSha256, exitDialer).ConfigureAwait(false);
@@ -786,7 +815,32 @@ internal sealed class VpnCarrierLifecycle
             throw;
         }
 
+        _state.ReattachPending = false;
         return (binding, storedSnapshot, enabled);
+    }
+
+    /// <summary>
+    /// Client#436: attaches the exit again after a tunnel restart (caller holds the gate). On failure the claim and
+    /// its latest token are kept, so no watching device can take the shared key while this tunnel is up; the carrier
+    /// is closed, which leaves the claim not ready, and the next poll tries again.
+    /// </summary>
+    internal async Task<Exception?> ReattachExitAsync(int port, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await AttachExitToLocalServiceAsync(_state.Conf!, port, cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _state.ReattachPending = true;
+            await _carrier.StopAsync().ConfigureAwait(false);
+            _logger.LogWarning("VPN exit could not be attached again; trying at the next poll: {Failure}",
+                VpnLogText.Clean(ex.GetType().Name + ": " + ex.Message));
+            _status.NoteProfileRefusal(ex);
+            _status.SetEnabledState(true, _status.OwnTunnelOnlyStatus());
+            return ex;
+        }
     }
 
     /// <summary>

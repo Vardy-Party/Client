@@ -100,6 +100,15 @@ public sealed class VpnCoordinatorScenarioTests
 
         public int Disables { get; private set; }
 
+        /// <summary>The tunnel token of the last release that named one.</summary>
+        public string? ReleasedToken { get; private set; }
+
+        public Task DisableOwnClaimAsync(string tunnelToken, CancellationToken cancellationToken)
+        {
+            ReleasedToken = tunnelToken;
+            return DisableAsync(cancellationToken);
+        }
+
         /// <summary>Whether the last release was sent from a thread-pool thread.</summary>
         public bool? DisabledOnPoolThread { get; private set; }
 
