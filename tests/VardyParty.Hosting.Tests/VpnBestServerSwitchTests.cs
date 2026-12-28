@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using VardyParty.Ports;
 using VardyParty.TestSupport;
@@ -154,6 +155,121 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Equal(picked, await rig.Profiles.LoadAsync(CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WithNoSavedChoice_AMoveThatIsRolledBack_NeverGoesDirect(bool previousAnswersAgain)
+    {
+        // Arrange — the unsaved default turned Use VPN on: the service holds a profile and nobody has chosen.
+        var time = new FakeTimeProvider();
+        var rig = NewRig(time);
+        NobodyElseUsesTheExit();
+        rig.Service.HoldProfile(VpnServerFixtures.Conf());
+        await rig.Profiles.SaveAsync(VpnServerFixtures.Conf());
+        rig.Carries = _ => true;
+        rig.Sut.RouteProbeBackoff = TimeSpan.Zero;
+        await rig.Sut.RefreshAsync();
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        // The new server carries nothing; the previous one answers again, or stays slow to.
+        rig.Carries = conf => previousAnswersAgain && conf != Moved;
+        var move = rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+        await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
+        await rig.Sut.RefreshAsync(); // a poll while the new server is unproven
+        await Until(() =>
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            return move.IsCompleted;
+        });
+        await move;
+        if (previousAnswersAgain)
+        {
+            await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+        }
+
+        // Act — a poll after the unsaved default's grace would have run out.
+        time.Advance(VpnCoordinator.StageMonitorBudget);
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(!previousAnswersAgain, rig.Sut.State.HeldThroughMove); // verified traffic ends the hold
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.True(rig.Transport.IsActive);
+        Assert.DoesNotContain(null, routes);
+        Assert.Equal(VpnServerFixtures.Conf(), rig.TunnelStarts[^1]);
+        Assert.Equal(VpnServerFixtures.Conf(), await rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task WithNoSavedChoice_AMoveWhoseTunnelsWillNotStart_StaysOnAndRetriesThePreviousServer()
+    {
+        // Arrange
+        var time = new FakeTimeProvider();
+        var rig = NewRig(time);
+        NobodyElseUsesTheExit();
+        rig.Service.HoldProfile(VpnServerFixtures.Conf());
+        await rig.Profiles.SaveAsync(VpnServerFixtures.Conf());
+        rig.Carries = _ => true;
+        rig.Sut.RouteProbeBackoff = TimeSpan.Zero;
+        await rig.Sut.RefreshAsync();
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+        var routes = new List<IVpnDialer?>();
+        rig.Transport.Changed += () => routes.Add(rig.Transport.CurrentDialer);
+        rig.OnTunnelStart = _ => throw new InvalidOperationException("tunnel failed to start");
+        await rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+        rig.OnTunnelStart = null;
+
+        // Act — polls after the unsaved default's grace and the retry pause have run out.
+        for (var poll = 0; poll < 3; poll++)
+        {
+            time.Advance(VpnCoordinator.StageMonitorBudget + VpnCoordinator.AutoStartRetry);
+            await rig.Sut.RefreshAsync();
+        }
+
+        // Assert
+        Assert.True(rig.Sut.WantsVpn);
+        Assert.DoesNotContain(null, routes);
+        Assert.True(rig.Transport.IsActive);
+        Assert.Equal(VpnServerFixtures.Conf(), rig.TunnelStarts[^1]);
+        Assert.Equal(VpnServerFixtures.Conf(), await rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APickTheServiceRefuses_WhileTheNewServerIsUnproven_DoesNotChangeWhatIsKept(bool carries)
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        var proven = false;
+        rig.Carries = conf => conf != Moved || proven;
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(carries ? 60 : 3);
+        var failRestartOnce = !carries;
+        var move = rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+        await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
+        rig.Service.Unreachable = true;
+        await rig.Sut.SupplyProfileAsync(VpnServerFixtures.Conf(VpnServerFixtures.Key(9), "192.0.2.99:51820"));
+        rig.Service.Unreachable = false;
+        rig.OnTunnelStart = conf =>
+        {
+            if (failRestartOnce && conf == VpnServerFixtures.Conf())
+            {
+                failRestartOnce = false;
+                throw new InvalidOperationException("tunnel failed to start");
+            }
+        };
+
+        // Act
+        proven = carries;
+        await move;
+
+        // Assert
+        var kept = carries ? Moved : VpnServerFixtures.Conf();
+        Assert.Equal(kept, await rig.Profiles.LoadAsync(CancellationToken.None));
+        Assert.Equal(kept, rig.TunnelStarts[^1]);
+    }
+
     [Fact]
     public async Task AServerSwitchWhoseTunnelWillNotStart_RestoresThePreviousProfile_NeverDirect()
     {
@@ -264,13 +380,19 @@ public sealed partial class VpnProfileSwitchTests
     {
         var rig = NewRig();
         _fixture.GetMock<IVpnCarrierHost>().SetupGet(c => c.IsConnected).Returns(true);
-        _fixture.GetMock<IVpnExitHost>().SetupGet(e => e.PeerCount).Returns(0);
+        NobodyElseUsesTheExit();
         rig.Carries = _ => true;
         rig.Sut.RouteProbeBackoff = TimeSpan.Zero;
         rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(1);
         await rig.Sut.SupplyProfileAsync(VpnServerFixtures.Conf());
         await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
         return rig;
+    }
+
+    private void NobodyElseUsesTheExit()
+    {
+        _fixture.GetMock<IVpnCarrierHost>().SetupGet(c => c.IsConnected).Returns(true);
+        _fixture.GetMock<IVpnExitHost>().SetupGet(e => e.PeerCount).Returns(0);
     }
 
     private VpnServerFollower Follower(Rig rig, HttpStatusCode status, string server)

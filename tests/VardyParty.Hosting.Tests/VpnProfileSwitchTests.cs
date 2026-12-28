@@ -493,7 +493,7 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Equal(0, rig.Service.Releases);
     }
 
-    private Rig NewRig()
+    private Rig NewRig(TimeProvider? time = null)
     {
         var service = new FakeLocalService();
         var lan = _fixture.GetMock<ILocalLanPlayService>();
@@ -525,6 +525,7 @@ public sealed partial class VpnProfileSwitchTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profiles,
+            time: time,
             ownRouteDialerFactory: _ => new RunningServerDialer(() => rig!));
         rig = new Rig(sut, service, transport, profiles);
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
@@ -610,6 +611,9 @@ public sealed partial class VpnProfileSwitchTests
         public int SelfTests { get; private set; }
 
         public void DropReady() => ExitReady = false;
+
+        /// <summary>The service already holds a profile, as a household's does before this device starts.</summary>
+        public void HoldProfile(string conf) => StoredConf = conf;
 
         public void RunByAnotherDevice(string device, string host, int port)
         {

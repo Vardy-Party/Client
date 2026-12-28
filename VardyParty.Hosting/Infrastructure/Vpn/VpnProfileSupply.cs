@@ -229,8 +229,8 @@ internal sealed class VpnProfileSupply
             _state.LastError = null;
 
             // What to put back if this goes wrong: never a server that has carried nothing.
+            // It changes only where the running profile does: a refused pick leaves the move as it was.
             var proven = _state.ProvenConf;
-            _state.ProvenConf = automatic ? proven ?? onlyReplacing : null;
             // Restoring the profile that ran before an unproven server.
             var rollingBack = proven is not null && automatic && SameProfile(conf, proven);
 
@@ -247,6 +247,7 @@ internal sealed class VpnProfileSupply
                 // or claim the exit from the background: keep Use VPN on,
                 // keep the conf, block traffic; resume starts the tunnel.
                 _state.Conf = conf;
+                _state.ProvenConf = null;
                 await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
                 _route.UseRoute(FailClosedDialer.Instance);
                 _status.SetEnabledState(true, "VPN is on. Paused while the app is in the background.");
@@ -297,6 +298,7 @@ internal sealed class VpnProfileSupply
 
                     _exits.ClearStaleClaimClock();
                     _state.Conf = conf;
+                    _state.ProvenConf = null;
                     await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
                     await _lifecycle.AdoptLiveExitAsync(existing!, cancellationToken).ConfigureAwait(false);
                     return false;
@@ -307,6 +309,7 @@ internal sealed class VpnProfileSupply
                     if (!switching)
                     {
                         _state.Conf = conf;
+                        _state.ProvenConf = null;
                         await _profileStore.SaveAsync(conf, cancellationToken).ConfigureAwait(false);
                     }
 
@@ -362,6 +365,9 @@ internal sealed class VpnProfileSupply
             }
 
             restarted = true;
+            _state.ProvenConf = automatic ? proven ?? onlyReplacing : null;
+            // The viewer never chose, so only the unsaved default has VPN on: a move of ours must not end it.
+            _state.HeldThroughMove = automatic && _state.UseVpnChoice is null;
             if (switching)
             {
                 // Use VPN stays on: block this device's traffic while the exit restarts, never send it direct.

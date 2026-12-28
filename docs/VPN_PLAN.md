@@ -439,6 +439,10 @@ traffic within 45 seconds, or the previous profile is restarted. The new profile
 is saved only once that happens, so an app closed meanwhile starts on the
 previous one, and Finds wait until the matter is settled. A server that was tried
 is not tried again for an hour (the app does not remember this across a restart).
+A move never ends a Use VPN that is on only by default (no saved choice): the
+default does not go back to direct until a tunnel has verified traffic again,
+and a failed restart is retried with traffic blocked. A profile picked by hand
+that is refused while a new server is unproven changes nothing: the move goes on.
 `measuredAt` is not used: a recommendation has no expiry.
 
 Known limits:

@@ -1382,6 +1382,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         if (Volatile.Read(ref _routeVerified) == 1)
         {
             _autoUnverifiedSinceUtc = null;
+            _state.HeldThroughMove = false;
+            return true;
+        }
+
+        if (_state.HeldThroughMove)
+        {
+            // Client#424: no grace runs while a server move holds VPN on; see VpnState.HeldThroughMove.
+            _autoUnverifiedSinceUtc = null;
             return true;
         }
 
@@ -1425,6 +1433,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         // LocalService keeps failing every play call closed for a VPN nobody wants.
         var ownClaimToken = _state.IsOwner ? _state.TunnelToken : null;
         _autoUnverifiedSinceUtc = null;
+        _state.HeldThroughMove = false;
         if (persist)
         {
             SetUseVpn(false);

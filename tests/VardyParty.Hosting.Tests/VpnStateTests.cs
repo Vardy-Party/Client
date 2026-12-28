@@ -42,6 +42,24 @@ public sealed class VpnStateTests
         Assert.Equal(expected, sut.Role);
     }
 
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(null, true, true)]
+    [InlineData(null, false, false)]
+    [InlineData(false, false, false)]
+    public void KeepsVpnOn_ForASavedOnOrAServerMove(bool? choice, bool heldThroughMove, bool expected)
+    {
+        // Arrange
+        var sut = _fixture.Build<VpnState>().OmitAutoProperties().Create();
+        sut.UseVpnChoice = choice;
+
+        // Act
+        sut.HeldThroughMove = heldThroughMove;
+
+        // Assert
+        Assert.Equal(expected, sut.KeepsVpnOn);
+    }
+
     [Fact]
     public void ResetExit_ForgetsTheRoleAndTheExit_ButKeepsTheUsersChoiceAndProfile()
     {

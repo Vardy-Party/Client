@@ -93,6 +93,16 @@ internal sealed class VpnState
     /// </summary>
     public bool? UseVpnChoice { get; set; }
 
+    /// <summary>
+    /// Client#424: this device moved servers while the default had VPN on, and no tunnel has verified traffic
+    /// since. A move the viewer did not ask for never sends them direct, so until then VPN is held as a saved On
+    /// is. Never persisted.
+    /// </summary>
+    public bool HeldThroughMove { get; set; }
+
+    /// <summary>VPN is to be started again after a failed start: the viewer saved On, or a server move holds it on.</summary>
+    public bool KeepsVpnOn => UseVpnChoice == true || HeldThroughMove;
+
     public string? Conf { get; set; }
 
     /// <summary>
