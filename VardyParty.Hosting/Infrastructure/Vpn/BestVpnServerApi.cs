@@ -5,7 +5,7 @@ namespace VardyParty.Hosting;
 
 public interface IBestVpnServerApi
 {
-    /// <summary>The server name recommended for this account, or null when there is none or it cannot be read.</summary>
+    /// <summary>The recommended server name, or null when there is none or it cannot be read.</summary>
     Task<string?> GetAsync(CancellationToken cancellationToken);
 }
 

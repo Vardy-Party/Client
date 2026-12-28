@@ -15,7 +15,7 @@ using static VardyParty.Hosting.Tests.VpnServerFixtures;
 
 namespace VardyParty.Hosting.Tests;
 
-/// <summary>Client#424: when this device's tunnel may move to the account's best server.</summary>
+/// <summary>Client#424: when this device's tunnel may move to the best server.</summary>
 public sealed class VpnServerFollowerTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();

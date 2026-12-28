@@ -1,7 +1,7 @@
 namespace VardyParty.Ports;
 
 /// <summary>
-/// Whether this device follows the account's best VPN server (Client#424) or keeps a profile the
+/// Whether this device follows the best VPN server (Client#424) or keeps a profile the
 /// viewer picked by hand. Automatic until a hand pick replaces a profile already in use.
 /// </summary>
 public interface IVpnServerChoice

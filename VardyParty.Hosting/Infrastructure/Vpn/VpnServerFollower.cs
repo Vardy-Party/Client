@@ -41,7 +41,7 @@ public interface IVpnRelayList
 }
 
 /// <summary>
-/// Applies the account's best VPN server (Client#424) to this device's own tunnel. It moves only
+/// Applies the best VPN server (Client#424) to this device's own tunnel. It moves only
 /// while nothing is playing, no Find runs and no other device relays through this one. It does
 /// nothing when the viewer picked a profile by hand, when there is no recommendation, or when the
 /// name is not in the provider's list.

@@ -406,9 +406,10 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
 - Startup logs one "VPN startup decision" line (choice, can-supply, has-profile, will-start and why);
   a wanted-but-no-exit state older than 10 s logs a warning (at most one a minute).
 
-## The account's best server (Client#424)
+## The best server (Client#424)
 
-A server tester publishes the best server **name** per account to the API
+The owner publishes the best server **name**, one value that all accounts read, from
+the tester tool; the Client only reads it and has no way to publish. It asks the API
 (`GET /api/vpn/best-server`, `{ "server": "<name>", "measuredAt": "<UTC>" }`,
 404 when none). `VpnServerFollower` looks the name up in the provider's public
 relay list and rewrites the `[Peer]` PublicKey and Endpoint of this device's own

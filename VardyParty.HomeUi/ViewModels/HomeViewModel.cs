@@ -851,7 +851,7 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public bool ShowAutomaticVpnServer => ShowVpnProfilePicker && _vpnServerChoice?.PickedByHand == true;
 
-    /// <summary>Menu: go back to following the account's best server.</summary>
+    /// <summary>Menu: go back to following the best server.</summary>
     public Task UseAutomaticVpnServerAsync() => _vpnServerChoice?.ChooseAutomaticAsync() ?? Task.CompletedTask;
 
     private void OnVpnServerChanged()
