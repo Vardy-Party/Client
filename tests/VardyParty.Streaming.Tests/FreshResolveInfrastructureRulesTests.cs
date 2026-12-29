@@ -201,7 +201,7 @@ public class FreshResolveInfrastructureRulesTests
     }
 
     [Fact]
-    public async Task CachedUrlFails_FreshRetryHitsLocalServiceDown_DefersAndReportsNothing()
+    public async Task CachedUrlFails_FreshRetryTimesOutOnAServiceThatIsUp_DefersAndReportsNothing()
     {
         const string cached = "https://cdn.example.test/live/cached.m3u8?token=old";
         PoolRow(cached);
@@ -214,7 +214,9 @@ public class FreshResolveInfrastructureRulesTests
         var outcome = await CreateSut().StartAsync(_fixture.Create<Game>(), _player.Object);
 
         Assert.Equal(1 + InfrastructureRetryPolicy.FreshResolveDelays.Length, _resolves);
-        Assert.True(outcome.LocalServiceUnavailable);
+        // The service answers its health check: slow, not unavailable (Client#432).
+        Assert.True(outcome.LocalServiceSlow);
+        Assert.False(outcome.LocalServiceUnavailable);
         Assert.Single(_switching.GetHealthyStreams());
         AssertNothingReportedFailed();
     }
@@ -290,6 +292,11 @@ public class FreshResolveInfrastructureRulesTests
         var only = Assert.Single(rows);
         Assert.Equal(StreamResolutionStatus.Deferred, only.Status);
         Assert.Equal(expected, only.DeferReason);
+        Assert.Equal(reason == LocalServiceUnavailableReason.CallTimeout, only.ServiceSlow);
+        Assert.Equal(
+            reason is LocalServiceUnavailableReason.CallTimeout or LocalServiceUnavailableReason.ConnectionFailed
+                or LocalServiceUnavailableReason.EndpointUnknown,
+            only.RequestUnanswered);
     }
 
     [Fact]

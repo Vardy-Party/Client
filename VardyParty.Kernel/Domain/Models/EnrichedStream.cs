@@ -76,6 +76,18 @@ public class EnrichedStream
     /// </summary>
     public StreamDeferReason DeferReason { get; set; }
 
+    /// <summary>
+    /// The request for this deferred row was never answered (timeout, connection failure, no
+    /// endpoint), so the row does not count as "tested".
+    /// </summary>
+    public bool RequestUnanswered { get; set; }
+
+    /// <summary>
+    /// The deferred row's request timed out on a local service that is up and may still be
+    /// working on it: slow, not unavailable.
+    /// </summary>
+    public bool ServiceSlow { get; set; }
+
     /// <summary>On a row deferred for <see cref="StreamDeferReason.VpnRefused"/>: viewer wording for LocalService's refusal.</summary>
     public string? VpnRefusalText { get; set; }
 

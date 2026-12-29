@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -166,6 +167,73 @@ public class NothingFoundBusinessRulesTests
         Assert.DoesNotContain(StreamResolutionOrchestrator.NothingYetStatus, _statuses);
     }
 
+    [Fact]
+    public async Task AServiceThatIsUpButSlow_IsNotCalledUnavailable_AndNothingCountsAsTested()
+    {
+        // Arrange: the game is past the live window, so the search ends once every page has had its turn.
+        var row = Row(StreamResolutionStatus.Deferred, StreamDeferReason.LocalService);
+        row.ServiceSlow = true;
+        row.RequestUnanswered = true;
+        Answers(() => Yield(row));
+        var progress = new List<StreamResolutionProgress>();
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+        sut.ProgressUpdated.Subscribe(new Updates(progress));
+
+        // Act
+        var outcome = await sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+
+        // Assert
+        Assert.True(outcome.LocalServiceSlow);
+        Assert.False(outcome.LocalServiceUnavailable);
+        Assert.All(progress, p => Assert.Equal(0, p.StreamsTested));
+        Assert.DoesNotContain("Local service unavailable", _statuses);
+    }
+
+    [Fact]
+    public async Task ARowAnsweredOnALaterAsk_CountsAsTestedThen()
+    {
+        // Arrange
+        var unanswered = Row(StreamResolutionStatus.Deferred, StreamDeferReason.LocalService);
+        unanswered.RequestUnanswered = true;
+        var calls = 0;
+        Answers(() => Yield(Interlocked.Increment(ref calls) == 1
+            ? unanswered
+            : Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        var progress = new List<StreamResolutionProgress>();
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+        sut.ProgressUpdated.Subscribe(new Updates(progress));
+
+        // Act
+        var outcome = await sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+
+        // Assert
+        Assert.True(outcome.NoWorkingStreams);
+        Assert.Equal(1, progress[^1].StreamsTested);
+    }
+
+    [Fact]
+    public async Task WhileWaitingForTheNextAsk_TheCountdownIsPublished()
+    {
+        // Arrange
+        Answers(() => Yield(Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        var progress = new List<StreamResolutionProgress>();
+        var sut = Sut((_, ct) => Task.Delay(5, ct));
+        sut.ProgressUpdated.Subscribe(new Updates(progress));
+        using var cancel = new CancellationTokenSource();
+
+        // Act
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        var counted = await AsyncWait.UntilAsync(() =>
+            progress.ToArray().Any(p => p is { StillChecking: true, NextCheckInSeconds: 29 }));
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(counted, string.Join(" | ", progress.ToArray().Select(p => p.NextCheckInSeconds)));
+    }
+
     private StreamResolutionOrchestrator Sut(Func<TimeSpan, CancellationToken, Task> betweenAsks)
     {
         var sut = _fixture.Create<StreamResolutionOrchestrator>();
@@ -205,6 +273,19 @@ public class NothingFoundBusinessRulesTests
     {
         await release.WaitAsync(ct);
         yield return row;
+    }
+
+    private sealed class Updates(List<StreamResolutionProgress> updates) : IObserver<StreamResolutionProgress>
+    {
+        public void OnNext(StreamResolutionProgress value) => updates.Add(value);
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
     }
 
     private sealed class Statuses(List<string> statuses) : IObserver<StreamResolutionProgress>

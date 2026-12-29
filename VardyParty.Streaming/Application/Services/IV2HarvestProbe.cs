@@ -48,6 +48,14 @@ public interface IV2HarvestProbe
     string? V2ChipHandover(string pageUrl, string? chip) => null;
 
     /// <summary>
+    /// When a harvest for <paramref name="pageUrl"/> is still running with nothing listed (the seed
+    /// gave up waiting, the request is still open): completes once LocalService answers (a chip
+    /// list, a chip or the end of the harvest, which the Client caps at its own harvest timeout).
+    /// Null when nothing is pending.
+    /// </summary>
+    Task? PendingV2Answer(string pageUrl) => null;
+
+    /// <summary>
     /// Chip labels the running harvest has listed for <paramref name="pageUrl"/>.
     /// Used to fan out rows when chips arrive after the seed was already deferred.
     /// </summary>

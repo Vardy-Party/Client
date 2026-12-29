@@ -65,6 +65,20 @@ public class StreamResolutionOutcomeUxTests
     }
 
     [Fact]
+    public void Plan_SlowLocalService_DoesNotSayUnavailable()
+    {
+        // Arrange
+        var outcome = new StreamResolutionOutcome { LocalServiceSlow = true };
+
+        // Act
+        var plan = StreamResolutionOutcomeUx.Plan(outcome);
+
+        // Assert
+        Assert.Equal(StreamResolutionOutcomeUx.LocalServiceSlowMessage, plan.ErrorMessage);
+        Assert.DoesNotContain("unavailable", plan.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Plan_NoWorkingStreams_ClearsSelectionAndSaysSo()
     {
         var plan = StreamResolutionOutcomeUx.Plan(new StreamResolutionOutcome { NoWorkingStreams = true });

@@ -1,3 +1,4 @@
+using VardyParty.Kernel;
 using VardyParty.Presentation;
 using Xunit;
 
@@ -87,7 +88,7 @@ public class StreamResolveOverlayProgressTests
     [InlineData("No streams found", true)]
     [InlineData("No healthy streams found — try again or pick another game", true)]
     [InlineData("Local service unavailable. Ensure VardyParty Local Service is running on your LAN.", true)]
-    [InlineData("No working streams found - still checking", true)]
+    [InlineData("No working streams found - still checking", false)]
     [InlineData("Searching for streams...", false)]
     [InlineData(null, false)]
     public void IsExhaustedStatus_MatchesOrchestratorCopy(string? status, bool expected)
@@ -108,6 +109,82 @@ public class StreamResolveOverlayProgressTests
     {
         Assert.Equal(expected, StreamResolveOverlayProgress.ShouldShowStatusSubtitle(status));
     }
+
+    [Fact]
+    public void View_WhileWaitingToCheckAgain_StopsTheBarAndCountsDown()
+    {
+        // Arrange
+        var progress = StillChecking(tested: 1, total: 1, nextCheck: 40);
+
+        // Act
+        var view = StreamResolveOverlayProgress.View(progress);
+
+        // Assert
+        Assert.Equal("Finding streams...", view.Title);
+        Assert.Equal("Nothing yet, checking again in 40s", view.StatusLine);
+        Assert.False(view.Spinning);
+        Assert.True(view.ShowBar);
+        Assert.Equal(StreamResolveOverlayProgress.WaitingFraction, view.Fraction);
+    }
+
+    [Fact]
+    public void View_WhileCheckingAgain_MovesAndKeepsTheHeading()
+    {
+        // Arrange
+        var progress = StillChecking(tested: 1, total: 1, nextCheck: null);
+
+        // Act
+        var view = StreamResolveOverlayProgress.View(progress);
+
+        // Assert
+        Assert.Equal("Finding streams...", view.Title);
+        Assert.Equal(StreamResolutionProgress.NothingYetStatus, view.StatusLine);
+        Assert.True(view.Spinning);
+        Assert.False(view.ShowBar);
+    }
+
+    [Fact]
+    public void View_WhenEveryStreamHasHadItsTurnButTheSearchRuns_IsNotAFullBar()
+    {
+        // Arrange
+        var progress = new StreamResolutionProgress
+        {
+            IsResolving = true, Status = "Searching for streams...", TotalStreams = 2, StreamsTested = 2
+        };
+
+        // Act
+        var view = StreamResolveOverlayProgress.View(progress);
+
+        // Assert
+        Assert.True(view.Spinning);
+        Assert.False(view.ShowBar);
+    }
+
+    [Theory]
+    [InlineData("No working streams found", 1)]
+    [InlineData("Local service has not answered yet", 0)]
+    [InlineData("Local service unavailable", 0)]
+    public void View_OnceTheSearchHasEnded_DoesNotSpin(string status, int total)
+    {
+        // Arrange
+        var progress = new StreamResolutionProgress { Status = status, TotalStreams = total };
+
+        // Act
+        var view = StreamResolveOverlayProgress.View(progress);
+
+        // Assert
+        Assert.False(view.Spinning);
+    }
+
+    private static StreamResolutionProgress StillChecking(int tested, int total, int? nextCheck) => new()
+    {
+        IsResolving = true,
+        Status = StreamResolutionProgress.NothingYetStatus,
+        TotalStreams = total,
+        StreamsTested = tested,
+        StillChecking = true,
+        NextCheckInSeconds = nextCheck
+    };
 
     [Fact]
     public void DetailLine_KeepsTheMatchupWhenTheStatusOnlyRepeatsTheTitle()

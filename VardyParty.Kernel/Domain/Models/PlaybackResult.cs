@@ -32,6 +32,9 @@ public static class PlaybackCloseReasons
     /// </summary>
     public const string LocalServiceUnavailable = "Local service unavailable";
 
+    /// <summary>The local service is up but did not answer in time: slow, not unavailable.</summary>
+    public const string LocalServiceSlow = "Local service has not answered yet";
+
     /// <summary>
     /// The session ended because the stream's CDN could not be reached (connect
     /// refused or timed out, reset, TLS) after the same-stream retries. Not a
@@ -83,7 +86,13 @@ public class PlaybackResult
     [JsonIgnore]
     public bool IsLocalServiceUnavailable =>
         (Message ?? string.Empty).Contains(PlaybackCloseReasons.LocalServiceUnavailable, StringComparison.OrdinalIgnoreCase)
+        || IsLocalServiceSlow
         || IsCdnUnreachable;
+
+    /// <summary>The fresh resolve timed out on a service that is up (<see cref="PlaybackCloseReasons.LocalServiceSlow"/>).</summary>
+    [JsonIgnore]
+    public bool IsLocalServiceSlow =>
+        (Message ?? string.Empty).Contains(PlaybackCloseReasons.LocalServiceSlow, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The player gave up because the CDN could not be reached (see

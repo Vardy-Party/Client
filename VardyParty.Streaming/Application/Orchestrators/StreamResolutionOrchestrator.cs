@@ -128,8 +128,17 @@ public class StreamResolutionOrchestrator(
     private string _status = string.Empty;
 
     /// <summary>Said while nothing plays and the background asks carry on (Client#414).</summary>
-    internal const string NothingYetStatus = "No working streams found - still checking";
+    internal const string NothingYetStatus = StreamResolutionProgress.NothingYetStatus;
     private string? _announcedDeadEnd;
+
+    /// <summary>Said while the first ask for a page is still open after the other rows are done.</summary>
+    internal const string WaitingForAnswerStatus = "Still waiting for the local service to answer";
+
+    /// <summary>The search ended with asks the service (which is up) had not answered.</summary>
+    internal const string SlowAnswerStatus = PlaybackCloseReasons.LocalServiceSlow;
+
+    private bool _awaitingAnswer;
+    private int? _nextCheckInSeconds;
 
     /// <summary>Replaces <see cref="NothingYetStatus"/> once a later ask finds a stream. It has to
     /// be a line of its own: the overlay keeps the old one when a status only repeats its title.</summary>
@@ -233,6 +242,8 @@ public class StreamResolutionOrchestrator(
 
         _isResolving = true;
         _announcedDeadEnd = null;
+        _awaitingAnswer = false;
+        _nextCheckInSeconds = null;
         _status = SearchingStatus();
         PublishProgress();
 
@@ -312,7 +323,7 @@ public class StreamResolutionOrchestrator(
             lock (playbackLock)
             {
                 // A later ask found one: the "nothing found" message no longer holds.
-                if (_announcedDeadEnd is not null && _status == _announcedDeadEnd)
+                if ((_announcedDeadEnd is not null && _status == _announcedDeadEnd) || _status == WaitingForAnswerStatus)
                     _status = StreamFoundStatus;
                 _announcedDeadEnd = null;
                 var poolBefore = streamSwitchingService.GetHealthyStreams();
@@ -382,6 +393,9 @@ public class StreamResolutionOrchestrator(
         // no chips). A verdict on the page, not a transient miss: neither live ask re-asks
         // them this session (docs/STREAM_PLAYBACK_RULES.md, "Confirmed-empty /mp pages").
         var confirmedEmpty = new List<StreamModel>();
+        // Rows whose request was never answered (not yet "tested"), and rows whose service was only slow.
+        var unansweredRows = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
+        var slowRows = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
         // LocalService refused a row because this Client wants VPN and the service has no live exit.
         var vpnRefusedSeen = false;
         // LocalService is starting (its browser is still installing): rows wait, none is tested or failed.
@@ -427,8 +441,21 @@ public class StreamResolutionOrchestrator(
                     DeferReason: StreamDeferReason.ServiceNotReady,
                 };
 
-                // A refusal says nothing about the stream, so it is never "tested".
-                if (!requeued && !vpnRefused && !notReady)
+                var unanswered = enrichedStream is { Status: StreamResolutionStatus.Deferred, RequestUnanswered: true };
+                if (enrichedStream is { Status: StreamResolutionStatus.Deferred, ServiceSlow: true })
+                    slowRows.Add(enrichedStream.Stream);
+                else
+                    slowRows.Remove(enrichedStream.Stream);
+
+                // A refusal says nothing about the stream, so it is never "tested"; nor is a request
+                // nobody answered. That row counts once a later ask answers it.
+                if (unanswered)
+                {
+                    if (!requeued)
+                        unansweredRows.Add(enrichedStream.Stream);
+                }
+                else if (!vpnRefused && !notReady
+                         && (unansweredRows.Remove(enrichedStream.Stream) || !requeued))
                 {
                     streamCount++;
                     _streamsTested++;
@@ -604,6 +631,55 @@ public class StreamResolutionOrchestrator(
                         {
                             DeferUnwalked(retry, retried);
                             break;
+                        }
+                    }
+                }
+
+                // The seed gave up after its own short wait, but the request is still open. With nothing
+                // to play, wait as long as LocalService takes to answer it (at most the harvest timeout)
+                // instead of calling the service unavailable.
+                if (localLanPlayService is IV2HarvestProbe pendingProbe)
+                {
+                    var waitedPages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    while (_healthyStreamCount == 0 && playbackTask == null)
+                    {
+                        Task? pending = null;
+                        foreach (var row in deferred.Where(slowRows.Contains))
+                        {
+                            if (waitedPages.Contains(row.Url))
+                                continue;
+                            pending = pendingProbe.PendingV2Answer(row.Url);
+                            if (pending is null)
+                                continue;
+                            waitedPages.Add(row.Url);
+                            break;
+                        }
+
+                        if (pending is null)
+                            break;
+
+                        lock (playbackLock)
+                        {
+                            if (hasPlayedFirstStream)
+                                break;
+                            _awaitingAnswer = true;
+                            _status = WaitingForAnswerStatus;
+                        }
+
+                        PublishProgress();
+                        await pending.WaitAsync(enumerationCts.Token).ConfigureAwait(false);
+                        _awaitingAnswer = false;
+                        if (await ViewerLeftAsync())
+                            return outcome;
+
+                        var late = deferred.Where(slowRows.Contains).ToList();
+                        deferred.RemoveAll(slowRows.Contains);
+                        await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
+                                           late, 2, enumerationCts.Token).WithCancellation(enumerationCts.Token))
+                        {
+                            if (await ViewerLeftAsync())
+                                return outcome;
+                            Accept(enrichedStream, requeued: true);
                         }
                     }
                 }
@@ -892,10 +968,17 @@ public class StreamResolutionOrchestrator(
                 // no "failed" report, the row stays in the pool, and the outcome
                 // says "local service unavailable" (same as deferred rows).
                 logger.LogWarning("[StreamResolution] Playback deferred - {Message}", playbackResult.Message);
+                // "Slow" only while the service still answers; otherwise it is unavailable.
+                var slow = playbackResult.IsLocalServiceSlow
+                           && localLanPlayService != null
+                           && await localLanPlayService.IsAvailableAsync(cancellationToken);
                 _status = playbackResult.IsCdnUnreachable
                     ? PlaybackCloseReasons.CdnUnreachable
-                    : PlaybackCloseReasons.LocalServiceUnavailable;
-                outcome.LocalServiceUnavailable = !playbackResult.IsCdnUnreachable;
+                    : slow
+                        ? SlowAnswerStatus
+                        : PlaybackCloseReasons.LocalServiceUnavailable;
+                outcome.LocalServiceSlow = slow;
+                outcome.LocalServiceUnavailable = !playbackResult.IsCdnUnreachable && !slow;
                 PublishProgress();
             }
             else if (playbackResult != null && !playbackResult.Success)
@@ -937,6 +1020,15 @@ public class StreamResolutionOrchestrator(
                 // The service is up but still installing its browser: say so, not "unavailable".
                 _status = ServiceStartingStatus;
                 outcome.LocalServiceUnavailable = true;
+            }
+            else if (outcome.DeferredStreamCount > 0
+                     && deferred.All(slowRows.Contains)
+                     && localLanPlayService is { UsesRemoteCompute: false }
+                     && await localLanPlayService.IsAvailableAsync(cancellationToken))
+            {
+                // Up, and still working on it: slow is not unavailable.
+                _status = SlowAnswerStatus;
+                outcome.LocalServiceSlow = true;
             }
             else if (outcome.DeferredStreamCount > 0)
             {
@@ -1030,6 +1122,8 @@ public class StreamResolutionOrchestrator(
         _sameStreamPages = 0;
         _isResolving = false;
         _status = string.Empty;
+        _awaitingAnswer = false;
+        _nextCheckInSeconds = null;
         _progressSubject.OnNext(new StreamResolutionProgress());
     }
 
@@ -2277,7 +2371,10 @@ public class StreamResolutionOrchestrator(
         logger.LogWarning(
             "[StreamResolution] Fresh resolve for {Channel} deferred - local service unavailable: {Message}",
             enrichedStream.Stream?.Channel, ex.Message);
-        return PlaybackResult.Completed($"{PlaybackCloseReasons.LocalServiceUnavailable}: {ex.Message}", true);
+        var reason = ex is LocalServiceUnavailableException { Reason: LocalServiceUnavailableReason.CallTimeout }
+            ? PlaybackCloseReasons.LocalServiceSlow
+            : PlaybackCloseReasons.LocalServiceUnavailable;
+        return PlaybackResult.Completed($"{reason}: {ex.Message}", true);
     }
 
 
@@ -2524,7 +2621,8 @@ public class StreamResolutionOrchestrator(
                             delay, workingCount, playback, cancellationToken,
                             abandonWhenScanning: !LivePageRefreshPolicy.KeepScanning(working),
                             sessionOpen: () => GameStillOpen(game),
-                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()))
+                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()),
+                            onRemaining: NoteNextCheck)
                         .ConfigureAwait(false))
                         return;
                 }
@@ -2555,7 +2653,8 @@ public class StreamResolutionOrchestrator(
                             pause, workingCount, playback, cancellationToken,
                             abandonWhenScanning: !LivePageRefreshPolicy.KeepScanning(sweepWorking),
                             sessionOpen: () => GameStillOpen(game),
-                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()))
+                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()),
+                            onRemaining: NoteNextCheck)
                         .ConfigureAwait(false))
                         return;
                     continue;
@@ -2838,7 +2937,45 @@ public class StreamResolutionOrchestrator(
         Func<bool> sessionOpen,
         Func<TimeSpan>? untilKickoff = null,
         Task? wakeEarly = null,
-        bool stopWhenBackedUp = false)
+        bool stopWhenBackedUp = false,
+        Action<TimeSpan?>? onRemaining = null)
+    {
+        try
+        {
+            return await WaitSweepSlicesAsync(
+                    delay, workingCount, playback, cancellationToken, abandonWhenScanning, sessionOpen,
+                    untilKickoff, wakeEarly, stopWhenBackedUp, onRemaining)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            onRemaining?.Invoke(null);
+        }
+    }
+
+    /// <summary>The countdown to the next ask, shown while nothing plays.</summary>
+    private void NoteNextCheck(TimeSpan? remaining)
+    {
+        int? seconds = remaining is { } left ? (int)Math.Ceiling(left.TotalSeconds) : null;
+        if (_nextCheckInSeconds == seconds)
+            return;
+
+        _nextCheckInSeconds = seconds;
+        if (_announcedDeadEnd is not null)
+            PublishProgress();
+    }
+
+    private async Task<bool> WaitSweepSlicesAsync(
+        TimeSpan delay,
+        Func<int> workingCount,
+        Func<Task<PlaybackResult?>?> playback,
+        CancellationToken cancellationToken,
+        bool abandonWhenScanning,
+        Func<bool> sessionOpen,
+        Func<TimeSpan>? untilKickoff,
+        Task? wakeEarly,
+        bool stopWhenBackedUp,
+        Action<TimeSpan?>? onRemaining)
     {
         // If this wait began before kickoff while still hunting, wake as soon as
         // kickoff lands so v2/MP pages can be asked without finishing ScanFloor.
@@ -2867,6 +3004,7 @@ public class StreamResolutionOrchestrator(
             if (wakeEarly is { IsCompleted: true })
                 return true;
 
+            onRemaining?.Invoke(remaining);
             var slice = remaining > TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : remaining;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var waiting = LiveRefreshDelayAsync(slice, linked.Token);
@@ -2963,6 +3101,9 @@ public class StreamResolutionOrchestrator(
         }
     }
 
+    private bool StillChecking =>
+        _isResolving && _healthyStreamCount == 0 && (_awaitingAnswer || _announcedDeadEnd is not null);
+
     private void PublishProgress()
     {
         _progressSubject.OnNext(new StreamResolutionProgress
@@ -2972,7 +3113,9 @@ public class StreamResolutionOrchestrator(
             TotalStreams = _totalStreams,
             StreamsTested = _streamsTested,
             HealthyStreams = _healthyStreamCount,
-            SameStreamPages = _sameStreamPages
+            SameStreamPages = _sameStreamPages,
+            StillChecking = StillChecking,
+            NextCheckInSeconds = StillChecking ? _nextCheckInSeconds : null
         });
     }
 

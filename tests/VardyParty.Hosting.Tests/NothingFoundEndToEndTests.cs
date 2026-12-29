@@ -82,12 +82,13 @@ public class NothingFoundEndToEndTests
         sut.UtcNow = () => game.Start.AddMinutes(1);
         sut.DelayAsync = (_, _) => Task.CompletedTask;
         sut.LiveRefreshDelayAsync = (_, ct) => nextAsk.Task.WaitAsync(ct);
-        // The overlay line, as the hosts keep it: a status without a detail leaves the old one.
+        // The overlay's status line, as the hosts paint it.
         var overlay = new Overlay();
         sut.ProgressUpdated.Subscribe(overlay);
         using var cancel = new CancellationTokenSource();
         var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
-        var said = await UntilAsync(() => StreamResolveOverlayProgress.IsExhaustedStatus(overlay.Line));
+        var said = await UntilAsync(() => overlay.Line.StartsWith("Nothing yet", StringComparison.Ordinal)
+            || overlay.Line == StreamResolutionProgress.NothingYetStatus);
 
         // Act
         online = true;
@@ -101,7 +102,7 @@ public class NothingFoundEndToEndTests
         // Assert
         Assert.True(said);
         Assert.True(played);
-        Assert.False(StreamResolveOverlayProgress.IsExhaustedStatus(line), line);
+        Assert.Equal("Stream found", line);
     }
 
     private static async Task<bool> UntilAsync(Func<bool> condition)
@@ -116,7 +117,7 @@ public class NothingFoundEndToEndTests
         public string Line { get; private set; } = string.Empty;
 
         public void OnNext(StreamResolutionProgress value) =>
-            Line = StreamResolveOverlayProgress.DetailLine(value.Status) ?? Line;
+            Line = StreamResolveOverlayProgress.View(value).StatusLine;
 
         public void OnError(Exception error)
         {

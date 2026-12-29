@@ -88,6 +88,10 @@
                            FontAttributes="Bold"
                            TextColor="White"
                            HorizontalTextAlignment="Center" />
+                    <Label x:Name="ResolveGameLabel"
+                           FontSize="15"
+                           TextColor="#8A93A6"
+                           HorizontalTextAlignment="Center" />
                     <Label x:Name="ResolveStatusLabel"
                            IsVisible="False"
                            FontSize="15"
