@@ -102,6 +102,12 @@ internal sealed class VpnCarrierLifecycle
                 return;
             }
 
+            if (IsReattaching)
+            {
+                await PollPendingReattachAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             // Standalone mode (this device is running local wireproxy without local-service):
             // keep local VPN active, and attach to local-service if it appears on the LAN.
             if (_state.IsOwner && !_state.AttachedToLocalService)
@@ -726,7 +732,10 @@ internal sealed class VpnCarrierLifecycle
         string conf,
         int boundPort,
         CancellationToken cancellationToken,
-        bool takeover = false)
+        bool takeover = false,
+        bool reattach = false,
+        bool storeAgain = false,
+        Func<CancellationToken, Task>? beforeReady = null)
     {
         var exitDialer = _route.CreateOwnTunnelDialer(boundPort);
         var binding = await _exit.StartAsync(
@@ -734,15 +743,15 @@ internal sealed class VpnCarrierLifecycle
             _directory.ServiceBaseUrl!,
             cancellationToken).ConfigureAwait(false);
 
-        // Re-attach after our own tunnel restart: profile is already stored and
-        // still Enabled. PUT would 409 (in use). Only rotate listen + token.
-        var reattach = _state.IsOwner && _state.AttachedToLocalService && !takeover;
+        // Re-attach after our own tunnel restart (reattach): the claim is kept and nothing is torn down or released
+        // on failure. While the claim is still Enabled the profile is stored already and a PUT would 409 (in use),
+        // so only listen and token rotate; a claim that is off, or one being taken back, is stored again.
         VpnSnapshot storedSnapshot;
         VpnSnapshot enabled;
         string? claimToken = null;
         try
         {
-            if (reattach)
+            if (reattach && !storeAgain && !takeover)
             {
                 storedSnapshot = await _directory.GetAsync(cancellationToken).ConfigureAwait(false)
                     ?? new VpnSnapshot(true, true, false, null, null, null, null, null);
@@ -756,7 +765,11 @@ internal sealed class VpnCarrierLifecycle
                 catch
                 {
                     // Nothing was stored, so there is nothing to disable.
-                    await StopHalfAttachedExitAsync().ConfigureAwait(false);
+                    if (!reattach)
+                    {
+                        await StopHalfAttachedExitAsync().ConfigureAwait(false);
+                    }
+
                     throw;
                 }
             }
@@ -768,7 +781,7 @@ internal sealed class VpnCarrierLifecycle
                     takeover,
                     ownerKeepsKey: _exits.KeepsKeyWhileFocused,
                     exitCertSha256: binding.CertSha256,
-                    tunnelToken: reattach ? _state.TunnelToken : null)
+                    tunnelToken: reattach && !takeover ? _state.TunnelToken : null)
                 .ConfigureAwait(false);
             claimToken = enabled.TunnelToken;
             if (string.IsNullOrWhiteSpace(claimToken))
@@ -788,6 +801,11 @@ internal sealed class VpnCarrierLifecycle
             _exit.UseToken(claimToken);
             _state.ExitDialer = exitDialer;
             await StartCarrierAsync(binding.Host, binding.Port, claimToken, cancellationToken, binding.CertSha256, exitDialer).ConfigureAwait(false);
+            if (beforeReady is not null)
+            {
+                await beforeReady(cancellationToken).ConfigureAwait(false);
+            }
+
             var exitReady = await _directory.MarkReadyAsync(true, claimToken, cancellationToken).ConfigureAwait(false);
             if (!exitReady)
             {
@@ -817,26 +835,174 @@ internal sealed class VpnCarrierLifecycle
         }
 
         _state.ReattachPending = false;
+        // A tunnel that exited again during this attach keeps the deadline.
+        if (!_route.TunnelHasExited)
+        {
+            _state.DisarmReattachDeadline();
+        }
+
         return (binding, storedSnapshot, enabled);
     }
 
     /// <summary>
-    /// Client#436: attaches the exit again after a tunnel restart (caller holds the gate). On failure the claim and
-    /// its latest token are kept, so no watching device can take the shared key while this tunnel is up; the carrier
-    /// is closed, which leaves the claim not ready, and the next poll tries again.
+    /// How long after the tunnel exits this device may run a tunnel without having attached again (Client#439).
+    /// Another device takes over a claim that has not been ready for <see cref="VpnCoordinator.StaleClaimGrace"/>,
+    /// and local-service releases one whose owner has been gone that long; the claim cannot have stopped being
+    /// ready before the exit, so stopping here leaves the difference as margin.
     /// </summary>
-    internal async Task<Exception?> ReattachExitAsync(int port, CancellationToken cancellationToken)
+    internal static readonly TimeSpan ReattachStopAfter = VpnCoordinator.StaleClaimGrace - TimeSpan.FromSeconds(10);
+
+    private const string StoppedUntilAttachedStatus =
+        "VPN is on. This device could not rejoin local-service, so its tunnel is stopped and traffic is blocked (retrying).";
+
+    private const string TunnelWouldNotStartStatus =
+        "VPN is on. This device's VPN tunnel would not start, so traffic is blocked (retrying).";
+
+    /// <summary>This device is the exit and has yet to attach again after its tunnel exited.</summary>
+    private bool IsReattaching =>
+        _state is { IsOwner: true, AttachedToLocalService: true }
+        && (_state.ReattachPending || _state.HasReattachDeadline || _state.TunnelStoppedUntilAttached);
+
+    /// <summary>
+    /// Starts the one deadline after which this device's tunnel is stopped, unless it has attached again. Safe to
+    /// repeat: a running deadline is not moved.
+    /// </summary>
+    internal void ArmReattachDeadline()
+    {
+        if (_state.HasReattachDeadline || _state.TunnelStoppedUntilAttached)
+        {
+            return;
+        }
+
+        var deadline = new CancellationTokenSource(ReattachStopAfter, _time);
+        if (!_state.TryArmReattachDeadline(deadline))
+        {
+            deadline.Dispose();
+            return;
+        }
+
+        deadline.Token.Register(() => OnReattachOverdue(deadline));
+    }
+
+    /// <summary>
+    /// Runs on the timer, without the gate, so nothing that holds it (a poll, an attach, a carrier closing) can
+    /// keep the tunnel running: block and stop first, then tidy up under the gate.
+    /// </summary>
+    private void OnReattachOverdue(CancellationTokenSource deadline)
+    {
+        // One step with disarm: an attach, or Use VPN going off, that disarmed first leaves tunnel and route alone,
+        // and one that disarms afterwards sees the stop and undoes or keeps it in its own order.
+        var stopTunnel = false;
+        _state.TryFireReattachDeadline(deadline, () =>
+        {
+            if (_state.UseVpn && _state.IsOwner)
+            {
+                _state.TunnelStoppedUntilAttached = true;
+                _route.UseRoute(FailClosedDialer.Instance);
+                stopTunnel = true;
+            }
+        });
+        if (stopTunnel)
+        {
+            _logger.LogWarning("VPN exit could not be attached again in time; this device's tunnel is stopped and traffic is blocked");
+            _ = StopOverdueTunnelAsync();
+        }
+    }
+
+    private async Task StopOverdueTunnelAsync()
     {
         try
         {
-            await AttachExitToLocalServiceAsync(_state.Conf!, port, cancellationToken).ConfigureAwait(false);
+            await _tunnel.StopAsync().ConfigureAwait(false);
+            await _state.Gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_state.TunnelStoppedUntilAttached)
+                {
+                    await StopTunnelUntilAttachedAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _state.Gate.Release();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // The app is closing.
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or WebSocketException)
+        {
+            _logger.LogWarning(ex, "VPN tunnel or exit did not stop cleanly; the next poll tries again");
+        }
+    }
+
+    /// <summary>
+    /// Client#436: attaches the exit again after a tunnel restart (caller holds the gate). On failure the claim and
+    /// its latest token are kept, the carrier is closed, which leaves the claim not ready, and the next poll tries
+    /// again. Client#439: a tunnel stopped by <see cref="ArmReattachDeadline"/> is started again only once
+    /// local-service has accepted this device's claim and its carrier is up, and before the exit is marked ready.
+    /// </summary>
+    internal async Task<Exception?> ReattachExitAsync(
+        int port,
+        CancellationToken cancellationToken,
+        bool takeover = false,
+        bool storeAgain = false)
+    {
+        var stopped = _state.TunnelStoppedUntilAttached;
+        ArmReattachDeadline();
+
+        // Each attempt is bounded, so none holds the gate for good; while the tunnel runs, the deadline bounds it too.
+        using var budget = new CancellationTokenSource(ReattachStopAfter, _time);
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            budget.Token,
+            _state.ReattachDeadlineToken);
+        var deadlinePassed = _state.ReattachDeadlineToken;
+        var tunnelFailed = false;
+
+        async Task StartStoppedTunnelAsync(CancellationToken token)
+        {
+            if (!_state.TunnelStoppedUntilAttached)
+            {
+                return;
+            }
+
+            try
+            {
+                await _tunnel.StartAsync(_state.Conf!, VpnCoordinator.WireProxyHttpPort, token).ConfigureAwait(false);
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                tunnelFailed = true;
+                throw;
+            }
+
+            var bound = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
+            _state.ActiveLocalTunnelPort = bound;
+            _state.TunnelStoppedUntilAttached = false;
+            stopped = true;
+            _status.StartTunnelStageMonitor();
+            _ = _route.UseOwnTunnelRoute(bound);
+        }
+
+        try
+        {
+            await AttachExitToLocalServiceAsync(
+                    _state.Conf!,
+                    port,
+                    attempt.Token,
+                    takeover,
+                    reattach: true,
+                    storeAgain,
+                    StartStoppedTunnelAsync)
+                .ConfigureAwait(false);
             _state.LastAttachFailure = null;
             return null;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             _state.ReattachPending = true;
-            await _carrier.StopAsync().ConfigureAwait(false);
             var failure = ex.GetType().Name + ": " + ex.Message;
             if (!string.Equals(_state.LastAttachFailure, failure, StringComparison.Ordinal))
             {
@@ -846,8 +1012,107 @@ internal sealed class VpnCarrierLifecycle
             }
 
             _status.NoteProfileRefusal(ex);
-            _status.SetEnabledState(true, _status.OwnTunnelOnlyStatus());
+            // A tunnel this attempt started is stopped again: it may not run without the claim.
+            if (stopped || _state.TunnelStoppedUntilAttached || deadlinePassed.IsCancellationRequested)
+            {
+                await StopTunnelUntilAttachedAsync(tunnelFailed ? TunnelWouldNotStartStatus : StoppedUntilAttachedStatus)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await _carrier.StopAsync().ConfigureAwait(false);
+                _status.SetEnabledState(true, _status.OwnTunnelOnlyStatus());
+            }
+
             return ex;
+        }
+    }
+
+    /// <summary>
+    /// Client#439: blocks this device's traffic and stops its tunnel, LAN exit and carrier. The claim is left to
+    /// local-service; the polls try to attach again. Caller holds the gate. Safe to repeat.
+    /// </summary>
+    internal async Task StopTunnelUntilAttachedAsync(string status = StoppedUntilAttachedStatus)
+    {
+        _state.TunnelStoppedUntilAttached = true;
+        // Nothing left to stop later, and the next exit must be able to arm a fresh one.
+        _state.DisarmReattachDeadline();
+        _route.UseRoute(FailClosedDialer.Instance);
+        await _exits.StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
+        _status.SetEnabledState(true, status);
+    }
+
+    /// <summary>
+    /// A poll while the exit has to attach again (caller holds the gate). Another device's claim ends this device's:
+    /// it stops its tunnel and watches, unless it is a focused key holder with a running tunnel, which takes the
+    /// claim back. Otherwise it tries to attach again.
+    /// </summary>
+    private async Task PollPendingReattachAsync(CancellationToken cancellationToken)
+    {
+        if (_state.UseVpnChoice is null && !_route.OwnTunnelHoldsTheDefault())
+        {
+            _logger.LogWarning("VPN default turned off: this device's tunnel did not verify traffic (no saved choice)");
+            await _exits.TurnOffUnsavedDefaultAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        VpnSnapshot? snapshot;
+        try
+        {
+            using var budget = new CancellationTokenSource(ReattachStopAfter / 4, _time);
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
+            snapshot = await _directory.GetAsync(read.Token).ConfigureAwait(false);
+            _state.LastSnapshot = snapshot;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "VPN exit claim could not be read while attaching again");
+            return;
+        }
+
+        var stopped = _state.TunnelStoppedUntilAttached;
+        var takeBack = false;
+        if (snapshot is { Enabled: true, ListenHost: { Length: > 0 } host }
+            && !string.Equals(host, _state.ExitHost, StringComparison.Ordinal))
+        {
+            // The documented focused rule: a key holder in front keeps its tunnel and takes its claim back.
+            takeBack = !stopped && _exits.KeepsKeyWhileFocused && !_exits.IsOtherKeyHolder(snapshot);
+            if (!takeBack)
+            {
+                if (VpnCoordinator.HasLiveExit(snapshot))
+                {
+                    await StandDownForLiveExitAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await WaitForClaimedExitAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                }
+
+                return;
+            }
+        }
+
+        if (!stopped)
+        {
+            // The restart attaches once the new program is up.
+            if (_route.TunnelHasExited)
+            {
+                return;
+            }
+
+            _route.RestoreOwnerRouteIfBlocked();
+        }
+
+        // local-service may have lost the profile (a claim that is off): it is stored again before the enable.
+        var failure = await ReattachExitAsync(
+                _state.ActiveLocalTunnelPort,
+                cancellationToken,
+                takeBack,
+                storeAgain: snapshot is { Enabled: false })
+            .ConfigureAwait(false);
+        if (failure is null)
+        {
+            _status.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot?.ExitDevice));
         }
     }
 
@@ -981,13 +1246,14 @@ internal sealed class VpnCarrierLifecycle
     internal async Task WaitForClaimedExitAsync(VpnSnapshot snapshot, CancellationToken cancellationToken)
     {
         _exits.NoteStaleClaim();
-        await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+        // Blocked before the tunnel stops, so there is no moment with no route (direct).
+        _route.UseRoute(FailClosedDialer.Instance);
+        await _exits.StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
         _state.ResetExit();
         _state.StepDownAsOwner();
         _state.AttachedToLocalService = false;
         _state.LastSnapshot = snapshot;
         _state.Adopt();
-        _route.UseRoute(FailClosedDialer.Instance);
         // The exit's name is the WireGuard identity every Client shares, not a device: it stays in the log
         // only, and the user sees a plain wait with its bound.
         _status.SetEnabledFlag(true, "waiting for the exit to be released");
@@ -1175,6 +1441,8 @@ internal sealed class VpnCarrierLifecycle
 
         _exits.ClearStaleClaimClock();
         _state.AttachedToLocalService = false;
+        _state.ReattachPending = false;
+        _state.DisarmReattachDeadline();
         _state.Adopt();
         _state.ExitHost = null;
         _state.ExitPort = null;

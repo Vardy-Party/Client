@@ -127,8 +127,53 @@ public sealed class VpnCoordinatorScenarioTests
 
         public string? ServiceBaseUrl => BaseUrl;
 
+        private TimeProvider? _releaseClock;
+        private bool _ownerSeen;
+        private DateTimeOffset? _ownerGoneSince;
+
+        /// <summary>The LAN exit does not answer local-service's connection, so it is not marked ready.</summary>
+        public bool ExitProxyUnreachable { get; set; }
+
+        /// <summary>local-service's rule: a claim whose owner was seen ready and then lost is released 30 s later.</summary>
+        public void ReleaseGoneOwnersBy(TimeProvider time) => _releaseClock = time;
+
+        private void SweepGoneOwner()
+        {
+            if (_releaseClock is not { } clock || !_ownerSeen || Current is not { Enabled: true, ExitReady: false })
+            {
+                _ownerGoneSince = null;
+                return;
+            }
+
+            _ownerGoneSince ??= clock.GetUtcNow();
+            if (clock.GetUtcNow() - _ownerGoneSince >= TimeSpan.FromSeconds(30))
+            {
+                Current = Released(Current);
+                NewClaim();
+            }
+        }
+
+        private static VpnSnapshot Released(VpnSnapshot claim) => claim with
+        {
+            Enabled = false,
+            ExitReady = false,
+            ListenHost = null,
+            ListenPort = null,
+            TunnelToken = null,
+            ExitCertSha256 = null,
+        };
+
+        /// <summary>A claim that begins or ends has had no owner seen; such a claim is never released by the clock.</summary>
+        private void NewClaim()
+        {
+            _ownerSeen = false;
+            _ownerGoneSince = null;
+        }
+
         public async Task<VpnSnapshot?> GetAsync(CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            SweepGoneOwner();
             Gets++;
             if (GetHold is { } hold)
             {
@@ -156,13 +201,15 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Down)
             {
                 throw new InvalidOperationException("local-service was not found.");
             }
 
             Stores++;
-            Current = (Current ?? Blank()) with { HasProfile = true, ExitDevice = "Blue Heron", ServerLabel = "192.0.2.10:51820" };
+            NewClaim();
+            Current = (Current is { } stored ? Released(stored) : Blank()) with { HasProfile = true, ExitDevice = "Blue Heron", ServerLabel = "192.0.2.10:51820" };
             return Task.FromResult(Current);
         }
 
@@ -175,6 +222,7 @@ public sealed class VpnCoordinatorScenarioTests
             string? exitCertSha256 = null,
             string? tunnelToken = null)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Down)
             {
                 throw new InvalidOperationException("local-service was not found.");
@@ -192,6 +240,12 @@ public sealed class VpnCoordinatorScenarioTests
                 throw failure;
             }
 
+            SweepGoneOwner();
+            if (Current is not { HasProfile: true })
+            {
+                throw new InvalidOperationException("WireGuard profile is not stored");
+            }
+
             // local-service: an enabled claim is rotated only for its own token (which it keeps); a takeover, or an
             // enable of a claim that is off, mints a new one. Either way the exit is not ready until marked.
             var rotate = Current is { Enabled: true } && !takeover;
@@ -201,6 +255,7 @@ public sealed class VpnCoordinatorScenarioTests
             }
 
             var token = rotate ? Current!.TunnelToken : TokenlessEnable ? null : "token-" + Enables;
+            NewClaim();
             Current = new VpnSnapshot(
                 true, true, false, "Blue Heron", "192.0.2.10:51820", listenHost, listenPort,
                 token, OwnerKeepsKey: ownerKeepsKey, ExitCertSha256: exitCertSha256);
@@ -209,11 +264,21 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // local-service: only an enabled claim, and only for its own token.
             if (Current is not { Enabled: true } current || current.TunnelToken != tunnelToken)
             {
                 throw new InvalidOperationException("local-service refused the ready mark.");
             }
+
+            if (ready && ExitProxyUnreachable)
+            {
+                Current = current with { ExitReady = false };
+                NewClaim();
+                throw new InvalidOperationException("local-service could not reach the exit.");
+            }
+
+            _ownerSeen |= ready;
 
             Current = current with { ExitReady = ready };
             return Task.FromResult(true);
@@ -242,15 +307,8 @@ public sealed class VpnCoordinatorScenarioTests
                 throw new VpnExitInUseException(claim.ExitDevice);
             }
 
-            Current = (Current ?? Blank()) with
-            {
-                Enabled = false,
-                ExitReady = false,
-                ListenHost = null,
-                ListenPort = null,
-                TunnelToken = null,
-                ExitCertSha256 = null,
-            };
+            NewClaim();
+            Current = Released(Current ?? Blank());
             return Task.CompletedTask;
         }
 
@@ -305,7 +363,7 @@ public sealed class VpnCoordinatorScenarioTests
 
     internal sealed class Rig : IDisposable
     {
-        public Rig(IFixture fixture, bool canSupply = true, IVpnUsePreferencesStore? prefs = null, IVpnProfileStore? store = null, FakeTimeProvider? time = null, FakeLocalService? service = null, Func<int, IVpnDialer>? ownRoute = null, ILogger<VpnCoordinator>? logger = null, TimeSpan? closeBudget = null)
+        public Rig(IFixture fixture, bool canSupply = true, IVpnUsePreferencesStore? prefs = null, IVpnProfileStore? store = null, FakeTimeProvider? time = null, FakeLocalService? service = null, Func<int, IVpnDialer>? ownRoute = null, ILogger<VpnCoordinator>? logger = null, TimeSpan? closeBudget = null, bool keepsKey = false)
         {
             Service = service ?? new FakeLocalService();
             Time = time ?? new FakeTimeProvider(new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero));
@@ -314,15 +372,19 @@ public sealed class VpnCoordinatorScenarioTests
             Exit = fixture.GetMock<IVpnExitHost>();
             Exit.Setup(e => e.SelectHost(BaseUrl)).Returns("192.0.2.20");
             Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), BaseUrl, It.IsAny<CancellationToken>()))
-                .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, Pin));
+                .Returns((IVpnDialer _, string _, CancellationToken cancellationToken) =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return Task.FromResult(new VpnExitBinding("192.0.2.20", 48732, Pin));
+                });
             Carrier = fixture.GetMock<IVpnCarrierHost>();
             Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
-                .Returns(Task.CompletedTask);
+                .Returns((VpnCarrierRequest _, CancellationToken cancellationToken) => Unless(cancellationToken));
             Carrier.SetupGet(c => c.IsConnected).Returns(true);
             Tunnel = fixture.GetMock<IVpnTunnelProgram>();
             Tunnel.SetupGet(t => t.HttpPort).Returns(25345);
             Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns(Task.CompletedTask);
+                .Returns((string _, int _, CancellationToken cancellationToken) => Unless(cancellationToken));
             Tunnel.Setup(t => t.ReadStatsAsync(It.IsAny<CancellationToken>()))
                 .ReturnsAsync((WireGuardTunnelStats?)null);
             Transport = new VpnClientTransport();
@@ -332,7 +394,7 @@ public sealed class VpnCoordinatorScenarioTests
                 Carrier.Object,
                 Tunnel.Object,
                 Transport,
-                new FixedVpnSupplyGate(canSupply, canPromptForProfile: false),
+                new FixedVpnSupplyGate(canSupply, canPromptForProfile: false, keepsKey),
                 logger ?? NullLogger<VpnCoordinator>.Instance,
                 Store,
                 usePreferences: Prefs,
@@ -343,6 +405,13 @@ public sealed class VpnCoordinatorScenarioTests
                 CloseReleaseBudget = closeBudget ?? TimeSpan.FromSeconds(2),
             };
             Log = new StateLog(Sut);
+        }
+
+        /// <summary>A collaborator that honours its token, as the real ones do: cancelled means it did nothing.</summary>
+        public static Task Unless(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
         }
 
         public FakeLocalService Service { get; }
