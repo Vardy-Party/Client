@@ -62,7 +62,10 @@ public sealed class AppReturnEndToEndTests
             Options.Create(new BbcFixturesSettings { RefreshSchedule = 3600, CallTimeoutSeconds = 5, MaxRetries = 0 }),
             Options.Create(new GamesApiSettings
             {
-                RefreshSchedule = 3600, CallTimeoutSeconds = 5, M3U8CallTimeoutSeconds = 5, MaxRetries = 0
+                RefreshSchedule = 3600,
+                CallTimeoutSeconds = 5,
+                M3U8CallTimeoutSeconds = 5,
+                MaxRetries = 0
             }),
             NullLogger<EnrichedGameService>.Instance);
         var lan = _fixture.GetMock<ILocalLanPlayService>();
