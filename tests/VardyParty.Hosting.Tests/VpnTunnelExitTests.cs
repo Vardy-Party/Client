@@ -1643,12 +1643,12 @@ public sealed class VpnTunnelExitTests
 
     // ---- Client#453: an answered error is a failed attach; nothing answered is not --------------
 
-    private Exception AnsweredError(int kind) => kind switch
+    private Exception AnsweredError(int kind) => VpnLocalServiceReachability.MarkAnswered<Exception>(kind switch
     {
-        0 => new InvalidOperationException("Not signed in."),
+        0 => new InvalidOperationException(_fixture.Create<string>()),
         1 => new VpnAuthException(_fixture.Create<string>()),
         _ => new HttpRequestException(_fixture.Create<string>()),
-    };
+    });
 
     private Exception NothingAnswered() =>
         VpnLocalServiceReachability.MarkUnreachable(new HttpRequestException(_fixture.Create<string>()));
@@ -1741,6 +1741,45 @@ public sealed class VpnTunnelExitTests
         // Assert
         Assert.False(tunnel.Value);
         Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task ADeviceThatNeverJoined_RunsAloneAgain_WhenNothingAnswersAfterAnAnsweredError()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.GetFailure = AnsweredError(0);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        rig.Service.GetFailure = NothingAnswered();
+
+        // Act
+        await PollAsync(rig, 2);
+
+        // Assert
+        Assert.True(tunnel.Value);
+        Assert.NotSame(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+        Assert.Equal("VPN is on (this device).", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task AClaimThatChangesHandsBeforeTheTakeoverRetry_IsNotTakenOver()
+    {
+        // Arrange — an enable whose answer was lost left a claim with a token this device never heard.
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        rig.Service.Current = new VpnSnapshot(false, true, false, "Blue Heron", "192.0.2.10:51820", null, null, null);
+        rig.Service.EnableAnswerLost = new HttpRequestException(_fixture.Create<string>());
+        await PollAsync(rig, 1);
+        rig.Service.OnEnable = () => rig.Service.Current = AnotherDevicesExit();
+
+        // Act
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.Equal(0, rig.Service.TakeoverEnables);
+        Assert.Equal("their-token", rig.Service.Current!.TunnelToken);
     }
 
     /// <summary>The household rule: the device local-service does not answer properly gives way to one it accepts.</summary>

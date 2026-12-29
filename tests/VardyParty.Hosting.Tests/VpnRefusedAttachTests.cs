@@ -86,6 +86,7 @@ public sealed class VpnRefusedAttachTests
     [Theory]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
     [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
     public async Task ALocalServiceThatAnswersAnErrorAtTurnOn_StopsTheTunnel_ThroughTheRealDirectory(HttpStatusCode error)
     {
         // Arrange
@@ -126,6 +127,53 @@ public sealed class VpnRefusedAttachTests
         Assert.False(running);
         Assert.True(sut.Enabled);
         Assert.Same(FailClosedDialer.Instance, transport.CurrentDialer);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WithNoTokenAndNothingAnswering_TheTunnelRunsAlone(bool tokenRefreshFails)
+    {
+        // Arrange — away from home: the last good address is still handed out and no token can be had.
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.Setup(l => l.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>())).ReturnsAsync(ServiceUrl);
+        var factory = _fixture.GetMock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName))
+            .Returns(() => new HttpClient(new FixtureService(_ => throw new HttpRequestException(HttpRequestError.ConnectionError))));
+        var tokens = _fixture.GetMock<IAuthTokenProvider>();
+        var token = tokens.Setup(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>()));
+        if (tokenRefreshFails)
+        {
+            token.ThrowsAsync(new HttpRequestException(_fixture.Create<string>()));
+        }
+        else
+        {
+            token.ReturnsAsync((string?)null);
+        }
+
+        var directory = new VpnHttpDirectory(factory.Object, lan.Object, tokens.Object, _fixture.Create<LocalServiceConnection>());
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        tunnel.Setup(t => t.ReadStatsAsync(It.IsAny<CancellationToken>())).ReturnsAsync((WireGuardTunnelStats?)null);
+        var key = Convert.ToBase64String(new byte[32]);
+        var conf = $"[Interface]\nPrivateKey = {key}\nAddress = 10.64.0.2/32\n\n"
+            + $"[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.10:51820\n";
+        using var sut = new VpnCoordinator(
+            directory,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            new VpnClientTransport(),
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            time: new FakeTimeProvider(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.Equal("VPN is on (this device).", sut.Status);
     }
 
     private static Task<HttpResponseMessage> Answer(HttpRequestMessage request, bool refusing)

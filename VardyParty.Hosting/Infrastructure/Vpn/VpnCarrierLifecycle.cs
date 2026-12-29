@@ -155,13 +155,13 @@ internal sealed class VpnCarrierLifecycle
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
                 {
-                    if (IsNoServiceAnswer(ex))
+                    if (VpnLocalServiceReachability.IsAnswered(ex))
                     {
-                        _state.NextDeferredAttachUtc = _time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
+                        await StopAfterAttachFailureAsync(ex).ConfigureAwait(false);
                     }
                     else
                     {
-                        await StopAfterAttachFailureAsync(ex).ConfigureAwait(false);
+                        _state.NextDeferredAttachUtc = _time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
                     }
 
                     return;
@@ -676,6 +676,8 @@ internal sealed class VpnCarrierLifecycle
         }
     }
 
+    private int _unansweredSinceStop;
+
     /// <summary>Polls in a row that found no local-service while a saved On waited to start.</summary>
     private int _savedOnMisses;
 
@@ -698,7 +700,7 @@ internal sealed class VpnCarrierLifecycle
 
     /// <summary>
     /// Whether a local-service is there to attach to. <c>Refused</c> is the error it answered with (Client#453); it is
-    /// null when nothing answered, which includes a refused certificate, to which nothing is sent.
+    /// null when it gave no answer: nothing there, a refused certificate, or nothing sent (no token).
     /// </summary>
     internal async Task<(bool Found, Exception? Refused)> ProbeLocalServiceAsync(CancellationToken cancellationToken)
     {
@@ -713,7 +715,7 @@ internal sealed class VpnCarrierLifecycle
         {
             // Only "nothing answered" is no local service; a refusal means it is there.
             _state.LocalServiceUnreachable = VpnLocalServiceReachability.IsUnreachable(ex);
-            return (false, IsNoServiceAnswer(ex) ? null : ex);
+            return (false, VpnLocalServiceReachability.IsAnswered(ex) ? ex : null);
         }
     }
 
@@ -1063,15 +1065,40 @@ internal sealed class VpnCarrierLifecycle
             snapshot = await _directory.GetAsync(read.Token).ConfigureAwait(false);
             _state.LastSnapshot = snapshot;
             _state.LocalServiceUnreachable = false;
+            _unansweredSinceStop = 0;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             _state.LocalServiceUnreachable = VpnLocalServiceReachability.IsUnreachable(ex);
             _logger.LogDebug(ex, "VPN exit claim could not be read while attaching again");
+            // Client#453: a device that never had a claim runs alone again once nothing answers, twice in a row as a
+            // saved On does (Client#294).
+            _unansweredSinceStop = IsNoServiceAnswer(ex) ? _unansweredSinceStop + 1 : 0;
+            if (_unansweredSinceStop >= 2 && _state is { TunnelStoppedUntilAttached: true, ExitHost: null })
+            {
+                _unansweredSinceStop = 0;
+                await _exits.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             return;
         }
 
         await ActOnClaimAsync(snapshot, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> IsStillOwnClaimAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var budget = new CancellationTokenSource(ReattachStopAfter / 4, _time);
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
+            return _exits.IsOwnClaim(await _directory.GetAsync(read.Token).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "VPN exit claim could not be read before taking it back");
+            return false;
+        }
     }
 
     /// <summary>
@@ -1133,7 +1160,9 @@ internal sealed class VpnCarrierLifecycle
                 storeAgain: snapshot is { Enabled: false })
             .ConfigureAwait(false);
         // This device's own claim refused the token held: the enable that rotated it applied and its answer was lost.
-        if (failure is VpnExitInUseException && ownClaim && !takeBack)
+        // The claim is read again first: another device may have taken it since, and it is not taken over.
+        if (failure is VpnExitInUseException && ownClaim && !takeBack
+            && await IsStillOwnClaimAsync(cancellationToken).ConfigureAwait(false))
         {
             failure = await ReattachExitAsync(_state.ActiveLocalTunnelPort, cancellationToken, takeover: true)
                 .ConfigureAwait(false);
