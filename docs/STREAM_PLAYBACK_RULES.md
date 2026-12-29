@@ -766,7 +766,7 @@ On Android the player log also records `First frame sent to the surface` once pe
 
 - `StreamResolver` retries `LocalServiceUnavailableException` after 2s and 5s; then the row is `StreamResolutionStatus.Deferred` ("Waiting for local service...") with no siblings.
 - `StreamResolutionOrchestrator` never reports a Deferred row and never waits on it for first play; it is re-queued after 5s and 15s. Rows still deferred set `StreamResolutionOutcome.DeferredStreamCount`; with no healthy stream the outcome is `LocalServiceUnavailable`, not "no working streams", or `LocalServiceSlow` when every such row only ran out our own wait on a service that still answers (Client#432).
-- A `/v2` request still open after the re-queue passes is waited for beside the dead-end message, the sweep and the CDN rechecks, and its rows are asked again when it answers. A stream found meanwhile ends the wait and leaves the request running. Leaving the game cancels it.
+- A `/v2` request still open after the re-queue passes is waited for beside the dead-end message, the sweep and the CDN rechecks, and its rows are asked again when it answers. A stream found meanwhile does not end the wait (it can still fail to open), and a player that gives up as CDN unreachable is rechecked without waiting for it. Leaving the game cancels the request.
 - Healthy rows are reported `working` (was `unknown`).
 
 ### Why a row is `Deferred` because of the local service

@@ -461,6 +461,56 @@ public class NothingFoundBusinessRulesTests
     }
 
     [Fact]
+    public async Task AStreamFoundMeanwhileThatFailsToOpen_LeavesTheLateAnswerToPlay()
+    {
+        // Arrange: the sweep finds a stream while the answer is out, and it does not open.
+        var pending = PendingAnswer(out _);
+        // No fresh link either: the row has failed.
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((M3U8Response?)null);
+        var opens = 0;
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(() => Interlocked.Increment(ref opens) == 1
+                ? Task.FromResult(PlaybackResult.Completed("Playback error: never established", recoverable: true))
+                : viewer.Task);
+        var found = false;
+        Answers(rows => rows.Select(r => found
+            ? Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r)
+            : Slow(r)));
+        var sweep = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sut = Sut(async (_, ct) =>
+        {
+            await sweep.Task.WaitAsync(ct);
+            await Task.Delay(1, ct);
+        });
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => _statuses.Contains(StreamResolutionOrchestrator.NothingYetStatus));
+        found = true;
+        sweep.SetResult();
+        var failed = await AsyncWait.UntilAsync(() =>
+            _statuses.Any(s => s.StartsWith("All available streams failed", StringComparison.Ordinal)));
+
+        // Act
+        pending.SetResult();
+        var played = await AsyncWait.UntilAsync(() => opens == 2);
+        viewer.SetResult(PlaybackResult.Completed("User closed"));
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(failed, string.Join(" | ", _statuses));
+        Assert.True(played, string.Join(" | ", _statuses));
+    }
+
+    [Fact]
     public async Task ALateAnswerThatCannotReachTheCdn_IsRechecked()
     {
         // Arrange
