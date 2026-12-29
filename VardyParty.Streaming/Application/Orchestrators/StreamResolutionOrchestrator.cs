@@ -128,8 +128,17 @@ public class StreamResolutionOrchestrator(
     private string _status = string.Empty;
 
     /// <summary>Said while nothing plays and the background asks carry on (Client#414).</summary>
-    internal const string NothingYetStatus = "No working streams found - still checking";
+    internal const string NothingYetStatus = StreamResolutionProgress.NothingYetStatus;
     private string? _announcedDeadEnd;
+
+    /// <summary>Said while the first ask for a page is still open after the other rows are done.</summary>
+    internal const string WaitingForAnswerStatus = "Still waiting for the local service to answer";
+
+    /// <summary>The search ended with asks the service (which is up) had not answered.</summary>
+    internal const string SlowAnswerStatus = PlaybackCloseReasons.LocalServiceSlow;
+
+    private bool _awaitingAnswer;
+    private int? _nextCheckInSeconds;
 
     /// <summary>Replaces <see cref="NothingYetStatus"/> once a later ask finds a stream. It has to
     /// be a line of its own: the overlay keeps the old one when a status only repeats its title.</summary>
@@ -140,7 +149,7 @@ public class StreamResolutionOrchestrator(
     internal const string VpnRefusedStatus = VpnRefusalText.ExitOfflineText;
 
     /// <summary>The local service is up but still installing its browser (Client#248): not "unavailable", no stream failed.</summary>
-    internal const string ServiceStartingStatus = "Local service is starting: its browser is still installing. Try again in a minute.";
+    internal const string ServiceStartingStatus = StreamResolutionProgress.ServiceStartingStatus;
 
     /// <summary>Status line when the video engine cannot run (a player result, not a stream verdict).</summary>
     internal const string PlayerUnavailableStatus = "Video player unavailable";
@@ -233,6 +242,8 @@ public class StreamResolutionOrchestrator(
 
         _isResolving = true;
         _announcedDeadEnd = null;
+        _awaitingAnswer = false;
+        _nextCheckInSeconds = null;
         _status = SearchingStatus();
         PublishProgress();
 
@@ -240,6 +251,8 @@ public class StreamResolutionOrchestrator(
         var hasPlayedFirstStream = false;
         var streamCount = 0;
         Task<PlaybackResult?>? playbackTask = null;
+        // Completes, and is replaced, each time a playback chain starts (after playbackTask is set).
+        var playbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         if (localLanPlayService != null
             && !localLanPlayService.UsesRemoteCompute
@@ -304,6 +317,8 @@ public class StreamResolutionOrchestrator(
                 firstPlayDiag,
                 startHold);
             _ = CancelEnumerationWhenViewerLeaves(playbackTask, enumerationCts);
+            Interlocked.Exchange(ref playbackStarted, new(TaskCreationOptions.RunContinuationsAsynchronously))
+                .TrySetResult();
         }
 
         void JoinPool(EnrichedStream readyStream)
@@ -312,7 +327,7 @@ public class StreamResolutionOrchestrator(
             lock (playbackLock)
             {
                 // A later ask found one: the "nothing found" message no longer holds.
-                if (_announcedDeadEnd is not null && _status == _announcedDeadEnd)
+                if ((_announcedDeadEnd is not null && _status == _announcedDeadEnd) || _status == WaitingForAnswerStatus)
                     _status = StreamFoundStatus;
                 _announcedDeadEnd = null;
                 var poolBefore = streamSwitchingService.GetHealthyStreams();
@@ -375,6 +390,7 @@ public class StreamResolutionOrchestrator(
         var probeGate = new SemaphoreSlim(1, 1);
         var liveScan = Task.CompletedTask;
         var priorityAsk = Task.CompletedTask;
+        var lateAnswers = Task.CompletedTask;
         var deferred = new List<StreamModel>();
         var cdnDeferred = new List<StreamModel>();
         var cdnInFlight = new List<StreamModel>();
@@ -382,6 +398,9 @@ public class StreamResolutionOrchestrator(
         // no chips). A verdict on the page, not a transient miss: neither live ask re-asks
         // them this session (docs/STREAM_PLAYBACK_RULES.md, "Confirmed-empty /mp pages").
         var confirmedEmpty = new List<StreamModel>();
+        // Rows whose request was never answered (not yet "tested"), and rows whose service was only slow.
+        var unansweredRows = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
+        var slowRows = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
         // LocalService refused a row because this Client wants VPN and the service has no live exit.
         var vpnRefusedSeen = false;
         // LocalService is starting (its browser is still installing): rows wait, none is tested or failed.
@@ -411,9 +430,41 @@ public class StreamResolutionOrchestrator(
                 return true;
             }
 
+            void CountTested(int rows)
+            {
+                Interlocked.Add(ref streamCount, rows);
+                Interlocked.Add(ref _streamsTested, rows);
+                PublishProgress();
+            }
+
+            // A page asked again on a copy of its row (priority ask, sweep): an answer for it counts
+            // the catalog row that was still unanswered.
+            void CountAnsweredPage(EnrichedStream answer)
+            {
+                if (answer.Stream is null
+                    || answer is { Status: StreamResolutionStatus.Deferred, RequestUnanswered: true }
+                    || answer is
+                    {
+                        Status: StreamResolutionStatus.Deferred,
+                        DeferReason: StreamDeferReason.VpnRefused or StreamDeferReason.ServiceNotReady,
+                    })
+                    return;
+
+                var page = StreamHealthIdentity.NormalizeStreamUrl(answer.Stream.Url);
+                int rows;
+                lock (unansweredRows)
+                    rows = unansweredRows.RemoveWhere(row => StreamHealthIdentity.NormalizeStreamUrl(row.Url) == page);
+                if (rows > 0)
+                    CountTested(rows);
+            }
+
             // True when LocalService refused this row for a Client that wants VPN while it has no
             // live exit: the walk stops at the first one (the rest would only be refused too).
-            bool Accept(EnrichedStream enrichedStream, bool requeued)
+            bool Accept(
+                EnrichedStream enrichedStream,
+                bool requeued,
+                HashSet<StreamModel>? asked = null,
+                bool skipPooled = false)
             {
                 var vpnRefused = enrichedStream is
                 {
@@ -427,12 +478,34 @@ public class StreamResolutionOrchestrator(
                     DeferReason: StreamDeferReason.ServiceNotReady,
                 };
 
-                // A refusal says nothing about the stream, so it is never "tested".
-                if (!requeued && !vpnRefused && !notReady)
+                var unanswered = enrichedStream is { Status: StreamResolutionStatus.Deferred, RequestUnanswered: true };
+                lock (deferred)
                 {
-                    streamCount++;
-                    _streamsTested++;
-                    PublishProgress();
+                    if (enrichedStream is { Status: StreamResolutionStatus.Deferred, ServiceSlow: true })
+                        slowRows.Add(enrichedStream.Stream);
+                    else
+                        slowRows.Remove(enrichedStream.Stream);
+                }
+
+                // A refusal says nothing about the stream, so it is never "tested"; nor is a request
+                // nobody answered. That row counts once a later ask answers it. A row this pass found
+                // (a chip listed late) is new, like a first-pass row.
+                var newRow = asked is not null && !asked.Contains(enrichedStream.Stream);
+                if (unanswered)
+                {
+                    if (!requeued || newRow)
+                    {
+                        lock (unansweredRows)
+                            unansweredRows.Add(enrichedStream.Stream);
+                    }
+                }
+                else if (!vpnRefused && !notReady)
+                {
+                    bool wasUnanswered;
+                    lock (unansweredRows)
+                        wasUnanswered = unansweredRows.Remove(enrichedStream.Stream);
+                    if (wasUnanswered || !requeued || newRow)
+                        CountTested(1);
                 }
 
                 switch (enrichedStream.Status)
@@ -449,7 +522,9 @@ public class StreamResolutionOrchestrator(
                         JudgeRoute(enrichedStream);
                         _ = ReportHealthAsync(game, enrichedStream.Stream, "working", null, enrichedStream.Health,
                             cancellationToken);
-                        JoinPool(enrichedStream);
+                        // A late answer for a page the sweep has already added is the same row again.
+                        if (!skipPooled || !PoolAlreadyHas(playbackLock, enrichedStream.Stream))
+                            JoinPool(enrichedStream);
                         break;
                     case StreamResolutionStatus.Deferred:
                         // An infrastructure failure: nothing about the stream is
@@ -462,7 +537,11 @@ public class StreamResolutionOrchestrator(
                                 cdnDeferred.Add(enrichedStream.Stream);
                         }
                         else
-                            deferred.Add(enrichedStream.Stream);
+                        {
+                            lock (deferred)
+                                deferred.Add(enrichedStream.Stream);
+                        }
+
                         break;
                 }
 
@@ -492,10 +571,120 @@ public class StreamResolutionOrchestrator(
             // (never failed, never dropped) and are asked again on the next re-queue pass.
             void DeferUnwalked(IEnumerable<StreamModel> all, HashSet<StreamModel> walked)
             {
-                foreach (var row in all)
+                lock (deferred)
                 {
-                    if (!walked.Contains(row) && !deferred.Contains(row))
-                        deferred.Add(row);
+                    foreach (var row in all)
+                    {
+                        if (!walked.Contains(row) && !deferred.Contains(row))
+                            deferred.Add(row);
+                    }
+                }
+            }
+
+            // Asks rows again: the re-queue passes and the late answer. True when the viewer has left.
+            async Task<bool> AskAgainAsync(List<StreamModel> rows, bool late)
+            {
+                // Only the last asks' answers say how the search ended (Client#303): a refusal while the exit
+                // was still connecting says nothing once later asks get through. The late answer asks only
+                // the slow rows, so another row's refusal still stands.
+                if (!late)
+                {
+                    vpnRefusedSeen = false;
+                    vpnRefusalText = null;
+                    serviceNotReadySeen = false;
+                }
+
+                var asked = new HashSet<StreamModel>(rows, ReferenceEqualityComparer.Instance);
+                var walked = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
+                var totalBefore = _totalStreams;
+                var askedCount = rows.Count;
+
+                void OnTotal(int total)
+                {
+                    if (totalBefore <= 0)
+                        return;
+                    _totalStreams = totalBefore + Math.Max(0, total - askedCount);
+                    PublishProgress();
+                }
+
+                // The late answer runs beside the sweep and the CDN rechecks, so it takes their turn.
+                var answers = late
+                    ? ResolveExclusive(rows, 2, probeGate, enumerationCts.Token, OnTotal)
+                    : streamResolver.ResolveStreamsIncrementallyAsync(rows, 2, enumerationCts.Token, OnTotal);
+                await foreach (var enrichedStream in answers.WithCancellation(enumerationCts.Token))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (await ViewerLeftAsync())
+                        return true;
+
+                    walked.Add(enrichedStream.Stream);
+                    if (Accept(enrichedStream, requeued: true, asked, skipPooled: late))
+                    {
+                        DeferUnwalked(rows, walked);
+                        break;
+                    }
+                }
+
+                return false;
+            }
+
+            // The seed gave up after its own short wait, but the request is still open. Ask those rows
+            // again when LocalService does answer (at most the harvest timeout), whatever plays
+            // meanwhile: a stream found first can still fail. Runs beside the dead-end message, the
+            // sweep and the CDN rechecks, and holds none of them back.
+            async Task WaitForLateAnswersAsync()
+            {
+                if (localLanPlayService is not IV2HarvestProbe pendingProbe)
+                    return;
+
+                var waitedPages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                while (true)
+                {
+                    Task? pending = null;
+                    var page = string.Empty;
+                    List<StreamModel> waiting;
+                    lock (deferred)
+                        waiting = deferred.Where(slowRows.Contains).ToList();
+                    foreach (var row in waiting)
+                    {
+                        if (waitedPages.Contains(row.Url))
+                            continue;
+                        pending = pendingProbe.PendingV2Answer(row.Url);
+                        if (pending is null)
+                            continue;
+                        page = row.Url;
+                        waitedPages.Add(page);
+                        break;
+                    }
+
+                    if (pending is null)
+                        return;
+
+                    // Wanted while we wait: leaving the match cancels the request.
+                    using var want = pendingProbe.WantV2Page(page, enumerationCts.Token);
+                    lock (playbackLock)
+                    {
+                        _awaitingAnswer = true;
+                        // "Nothing yet" (the live game's message) already says it.
+                        if (_announcedDeadEnd is null && _healthyStreamCount == 0)
+                            _status = WaitingForAnswerStatus;
+                    }
+
+                    PublishProgress();
+                    await pending.WaitAsync(enumerationCts.Token).ConfigureAwait(false);
+                    _awaitingAnswer = false;
+                    if (await ViewerLeftAsync())
+                        return;
+
+                    List<StreamModel> lateRows;
+                    lock (deferred)
+                    {
+                        lateRows = deferred.Where(slowRows.Contains).ToList();
+                        deferred.RemoveAll(slowRows.Contains);
+                    }
+
+                    if (await AskAgainAsync(lateRows, late: true))
+                        return;
                 }
             }
 
@@ -525,6 +714,7 @@ public class StreamResolutionOrchestrator(
                 },
                 playbackLock,
                 OnSweepHealthy,
+                CountAnsweredPage,
                 () => playbackTask,
                 probeGate,
                 firstPassDone.Task,
@@ -579,11 +769,6 @@ public class StreamResolutionOrchestrator(
                 {
                     var retry = deferred.ToList();
                     deferred.Clear();
-                    // Only the last pass' answers say how the search ended (Client#303): a refusal while the exit
-                    // was still connecting says nothing once later asks get through.
-                    vpnRefusedSeen = false;
-                    vpnRefusalText = null;
-                    serviceNotReadySeen = false;
                     logger.LogInformation(
                         "[StreamResolution] Re-queueing {Count} stream(s) deferred by local-service unavailability (pass {Pass}/{Max}) in {Delay}s",
                         retry.Count, pass + 1, DeferredRequeueDelays.Length, DeferredRequeueDelays[pass].TotalSeconds);
@@ -591,30 +776,11 @@ public class StreamResolutionOrchestrator(
                     if (await ViewerLeftAsync())
                         return outcome;
 
-                    var retried = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
-                    await foreach (var enrichedStream in streamResolver.ResolveStreamsIncrementallyAsync(
-                                       retry, 2, enumerationCts.Token).WithCancellation(enumerationCts.Token))
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (await ViewerLeftAsync())
-                            return outcome;
-
-                        retried.Add(enrichedStream.Stream);
-                        if (Accept(enrichedStream, requeued: true))
-                        {
-                            DeferUnwalked(retry, retried);
-                            break;
-                        }
-                    }
+                    if (await AskAgainAsync(retry, late: false))
+                        return outcome;
                 }
 
                 outcome.DeferredStreamCount = deferred.Count;
-                if (deferred.Count > 0)
-                {
-                    logger.LogWarning(
-                        "[StreamResolution] {Count} stream(s) still deferred after re-queue passes; local service unavailable (not reported, not dropped)",
-                        deferred.Count);
-                }
             }
             finally
             {
@@ -673,95 +839,146 @@ public class StreamResolutionOrchestrator(
                     },
                     playbackLock,
                     OnSweepHealthy,
+                    CountAnsweredPage,
                     () => playbackTask,
                     probeGate,
                     enumerationCts.Token,
                     OnSweepRoundAsync);
+            lateAnswers = WaitForLateAnswersAsync();
 
-            // CDN unreachable is never dead (Deferred): while fewer than two streams work,
-            // the first NoBackupBurstAttempts rechecks wait FirstRecheckWithoutBackup (30s), then
-            // the 2/5/10 min ladder applies (also once a backup exists).
-            // A row that comes back Healthy joins the pool through Accept (appended, stable
-            // numbering). Playback that is already running carries on meanwhile.
-            if (cdnDeferred.Count > 0)
+            // The last playback the pool-row recheck below has seen end.
+            Task<PlaybackResult?>? rechecked = null;
+
+            // Waits for the late answer, but not past a player that gave up as CDN unreachable:
+            // that row's recheck comes next.
+            async Task LateAnswersOrCdnGiveUpAsync()
             {
-                var viewerLeft = await CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
-                    cdnDeferred,
-                    (rows, token) => ResolveExclusive(rows, 2, probeGate, token),
-                    row => Accept(row, requeued: true),
-                    () => playbackTask,
-                    ViewerLeftAsync,
-                    () => CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()),
-                    CdnRecheckDelayAsync,
-                    OnCdnRecheckWaiting,
-                    logger,
-                    enumerationCts.Token,
-                    noBackup: () => _healthyStreamCount < 2,
-                    inFlight: cdnInFlight).ConfigureAwait(false);
-                if (viewerLeft)
-                    return outcome;
+                while (!lateAnswers.IsCompleted)
+                {
+                    var started = Volatile.Read(ref playbackStarted).Task;
+                    var playing = playbackTask;
+                    if (playing is { IsCompleted: true } && !ReferenceEquals(playing, rechecked)
+                        && (await playing.ConfigureAwait(false))?.IsCdnUnreachable == true)
+                        return;
+                    await Task.WhenAny(lateAnswers, playing is { IsCompleted: false } ? playing : started)
+                        .ConfigureAwait(false);
+                }
 
-                cancellationToken.ThrowIfCancellationRequested();
-                lock (cdnDeferred)
-                    outcome.CdnUnreachableStreamCount = cdnDeferred.Count;
+                await lateAnswers.ConfigureAwait(false);
             }
 
-            // The player gave up on its last row(s) as CDN unreachable
-            // (PlaybackCloseReasons.CdnUnreachable). Those rows stay in the pool,
-            // unreported, and are rechecked in the background on the same back-off.
-            // A row that comes back healthy starts playback again on its own pool
-            // row (same channel number); one now proven dead is reported and dropped;
-            // one still unreachable waits for the next round.
-            while (playbackTask != null && CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()))
+            // Round again while a late answer can still bring a CDN-unreachable row or a new playback.
+            while (true)
             {
-                var ended = playbackTask;
-                var endedResult = await ended.ConfigureAwait(false);
-                if (endedResult is not { Success: false, ViewerLeft: false, IsCdnUnreachable: true }
-                    || cancellationToken.IsCancellationRequested)
+                // CDN unreachable is never dead (Deferred): while fewer than two streams work,
+                // the first NoBackupBurstAttempts rechecks wait FirstRecheckWithoutBackup (30s), then
+                // the 2/5/10 min ladder applies (also once a backup exists).
+                // A row that comes back Healthy joins the pool through Accept (appended, stable
+                // numbering). Playback that is already running carries on meanwhile.
+                // A late answer can add CDN-unreachable rows after rechecks ended, so go round until it is
+                // done and none are left.
+                for (var again = false; ; again = true)
                 {
-                    break;
+                    if (cdnDeferred.Count == 0)
+                        await LateAnswersOrCdnGiveUpAsync().ConfigureAwait(false);
+                    // Once rechecks are no longer wanted, a further round would only leave the rows again.
+                    if (cdnDeferred.Count == 0
+                        || (again && !CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow())))
+                        break;
+
+                    var viewerLeft = await CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
+                        cdnDeferred,
+                        (rows, token) => ResolveExclusive(rows, 2, probeGate, token),
+                        row => Accept(row, requeued: true),
+                        () => playbackTask,
+                        ViewerLeftAsync,
+                        () => CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()),
+                        CdnRecheckDelayAsync,
+                        OnCdnRecheckWaiting,
+                        logger,
+                        enumerationCts.Token,
+                        noBackup: () => _healthyStreamCount < 2,
+                        inFlight: cdnInFlight).ConfigureAwait(false);
+                    if (viewerLeft)
+                        return outcome;
+
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                var poolRows = new Dictionary<StreamModel, EnrichedStream>(ReferenceEqualityComparer.Instance);
-                lock (playbackLock)
+                await LateAnswersOrCdnGiveUpAsync().ConfigureAwait(false);
+                lock (cdnDeferred)
+                    outcome.CdnUnreachableStreamCount = cdnDeferred.Count;
+                outcome.DeferredStreamCount = deferred.Count;
+                if (deferred.Count > 0)
                 {
-                    foreach (var row in streamSwitchingService.GetHealthyStreams())
+                    logger.LogWarning(
+                        "[StreamResolution] {Count} stream(s) still deferred after re-queue passes; local service unavailable (not reported, not dropped)",
+                        deferred.Count);
+                }
+
+                // The player gave up on its last row(s) as CDN unreachable
+                // (PlaybackCloseReasons.CdnUnreachable). Those rows stay in the pool,
+                // unreported, and are rechecked in the background on the same back-off.
+                // A row that comes back healthy starts playback again on its own pool
+                // row (same channel number); one now proven dead is reported and dropped;
+                // one still unreachable waits for the next round.
+                while (playbackTask != null && CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()))
+                {
+                    var ended = playbackTask;
+                    rechecked = ended;
+                    var endedResult = await ended.ConfigureAwait(false);
+                    if (endedResult is not { Success: false, ViewerLeft: false, IsCdnUnreachable: true }
+                        || cancellationToken.IsCancellationRequested)
                     {
-                        if (row.Stream != null)
-                            poolRows.TryAdd(row.Stream, row);
+                        break;
                     }
+
+                    var poolRows = new Dictionary<StreamModel, EnrichedStream>(ReferenceEqualityComparer.Instance);
+                    lock (playbackLock)
+                    {
+                        foreach (var row in streamSwitchingService.GetHealthyStreams())
+                        {
+                            if (row.Stream != null)
+                                poolRows.TryAdd(row.Stream, row);
+                        }
+                    }
+
+                    if (poolRows.Count == 0)
+                        break;
+
+                    var pending = poolRows.Keys.ToList();
+                    logger.LogInformation(
+                        "[StreamResolution] Player gave up on {Count} pool row(s) as CDN unreachable; rechecking in the background (not reported, not dropped)",
+                        pending.Count);
+                    _status = CdnReachabilityPolicy.RecheckingMessage;
+                    PublishProgress();
+
+                    var viewerLeftDuringRecheck = await CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
+                        pending,
+                        (rows, token) => ResolveExclusive(rows, 2, probeGate, token),
+                        row => AcceptPoolRecheck(row, poolRows, pending),
+                        () => playbackTask,
+                        ViewerLeftAsync,
+                        () => CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()),
+                        CdnRecheckDelayAsync,
+                        OnCdnRecheckWaiting,
+                        logger,
+                        enumerationCts.Token).ConfigureAwait(false);
+                    if (viewerLeftDuringRecheck)
+                        return outcome;
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    lock (pending)
+                        outcome.CdnUnreachableStreamCount = pending.Count;
+
+                    // Nothing restarted (still unreachable, or the game ended): stop here.
+                    if (ReferenceEquals(playbackTask, ended))
+                        break;
                 }
 
-                if (poolRows.Count == 0)
-                    break;
-
-                var pending = poolRows.Keys.ToList();
-                logger.LogInformation(
-                    "[StreamResolution] Player gave up on {Count} pool row(s) as CDN unreachable; rechecking in the background (not reported, not dropped)",
-                    pending.Count);
-                _status = CdnReachabilityPolicy.RecheckingMessage;
-                PublishProgress();
-
-                var viewerLeftDuringRecheck = await CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
-                    pending,
-                    (rows, token) => ResolveExclusive(rows, 2, probeGate, token),
-                    row => AcceptPoolRecheck(row, poolRows, pending),
-                    () => playbackTask,
-                    ViewerLeftAsync,
-                    () => CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()),
-                    CdnRecheckDelayAsync,
-                    OnCdnRecheckWaiting,
-                    logger,
-                    enumerationCts.Token).ConfigureAwait(false);
-                if (viewerLeftDuringRecheck)
-                    return outcome;
-
-                cancellationToken.ThrowIfCancellationRequested();
-                lock (pending)
-                    outcome.CdnUnreachableStreamCount = pending.Count;
-
-                // Nothing restarted (still unreachable, or the game ended): stop here.
-                if (ReferenceEquals(playbackTask, ended))
+                await LateAnswersOrCdnGiveUpAsync().ConfigureAwait(false);
+                if (!CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow())
+                    || (lateAnswers.IsCompleted && cdnDeferred.Count == 0 && ReferenceEquals(playbackTask, rechecked)))
                     break;
             }
 
@@ -855,7 +1072,7 @@ public class StreamResolutionOrchestrator(
             // A fault in either must not fail the playback outcome.
             try
             {
-                await Task.WhenAll(priorityAsk, liveScan).ConfigureAwait(false);
+                await Task.WhenAll(priorityAsk, liveScan, lateAnswers).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -892,10 +1109,17 @@ public class StreamResolutionOrchestrator(
                 // no "failed" report, the row stays in the pool, and the outcome
                 // says "local service unavailable" (same as deferred rows).
                 logger.LogWarning("[StreamResolution] Playback deferred - {Message}", playbackResult.Message);
+                // "Slow" only while the service still answers; otherwise it is unavailable.
+                var slow = playbackResult.IsLocalServiceSlow
+                           && localLanPlayService != null
+                           && await localLanPlayService.IsAvailableAsync(cancellationToken);
                 _status = playbackResult.IsCdnUnreachable
                     ? PlaybackCloseReasons.CdnUnreachable
-                    : PlaybackCloseReasons.LocalServiceUnavailable;
-                outcome.LocalServiceUnavailable = !playbackResult.IsCdnUnreachable;
+                    : slow
+                        ? SlowAnswerStatus
+                        : PlaybackCloseReasons.LocalServiceUnavailable;
+                outcome.LocalServiceSlow = slow;
+                outcome.LocalServiceUnavailable = !playbackResult.IsCdnUnreachable && !slow;
                 PublishProgress();
             }
             else if (playbackResult != null && !playbackResult.Success)
@@ -937,6 +1161,15 @@ public class StreamResolutionOrchestrator(
                 // The service is up but still installing its browser: say so, not "unavailable".
                 _status = ServiceStartingStatus;
                 outcome.LocalServiceUnavailable = true;
+            }
+            else if (outcome.DeferredStreamCount > 0
+                     && deferred.All(slowRows.Contains)
+                     && localLanPlayService is { UsesRemoteCompute: false }
+                     && await localLanPlayService.IsAvailableAsync(cancellationToken))
+            {
+                // Up, and still working on it: slow is not unavailable.
+                _status = SlowAnswerStatus;
+                outcome.LocalServiceSlow = true;
             }
             else if (outcome.DeferredStreamCount > 0)
             {
@@ -1030,6 +1263,8 @@ public class StreamResolutionOrchestrator(
         _sameStreamPages = 0;
         _isResolving = false;
         _status = string.Empty;
+        _awaitingAnswer = false;
+        _nextCheckInSeconds = null;
         _progressSubject.OnNext(new StreamResolutionProgress());
     }
 
@@ -1460,7 +1695,7 @@ public class StreamResolutionOrchestrator(
                 // Keep the current stream and the next row: nothing was proven dead.
                 logger.LogWarning("[StreamResolution] Next stream {Channel} deferred - local service unavailable: {Message}",
                     nextStream.Stream.Channel, ex.Message);
-                _status = "Switch failed - local service unavailable";
+                _status = PlaybackCloseReasons.SwitchFailed(ex);
                 PublishProgress();
                 return;
             }
@@ -1802,7 +2037,7 @@ public class StreamResolutionOrchestrator(
         // the probes already running (rule 12).
         using var raceHold = startHold is null ? raceThrottle?.BeginRace() : null;
 
-        Task<(M3U8Response? Response, RaceLegState State, bool Infrastructure)>? partnerTask = null;
+        Task<(M3U8Response? Response, RaceLegState State, InfrastructureUnavailableException? Infrastructure)>? partnerTask = null;
         if (partner?.Stream is not null)
         {
             partnerTask = ResolvePartnerWarmAsync(game, partner, playbackLock, cancellationToken);
@@ -1810,7 +2045,7 @@ public class StreamResolutionOrchestrator(
 
         M3U8Response? response = null;
         RaceLegState state;
-        var infrastructure = false;
+        InfrastructureUnavailableException? infrastructure = null;
         try
         {
             // Recommended leg shares InfrastructureRetryPolicy with ResolveFreshPlaybackOntoAsync.
@@ -1822,10 +2057,10 @@ public class StreamResolutionOrchestrator(
             else
                 state = await ClassifyRaceLegAsync(response, cancellationToken).ConfigureAwait(false);
         }
-        catch (InfrastructureUnavailableException)
+        catch (InfrastructureUnavailableException ex)
         {
             state = RaceLegState.Infrastructure;
-            infrastructure = true;
+            infrastructure = ex;
         }
         finally
         {
@@ -1879,9 +2114,9 @@ public class StreamResolutionOrchestrator(
             return new RaceStart(
                 true,
                 null,
-                infrastructure
+                infrastructure is not null
                     ? PlaybackResult.Completed(
-                        $"{PlaybackCloseReasons.LocalServiceUnavailable}: open-recommended infrastructure", true)
+                        $"{PlaybackCloseReasons.For(infrastructure)}: open-recommended infrastructure", true)
                     : PlaybackResult.Completed("Failed to resolve m3u8", true));
         }
 
@@ -1903,7 +2138,7 @@ public class StreamResolutionOrchestrator(
         if (partnerTask is not null && partner is not null)
         {
             var (partnerResponse, partnerState, partnerInfra) = await partnerTask.ConfigureAwait(false);
-            infrastructure |= partnerInfra;
+            infrastructure ??= partnerInfra;
             if (FirstPlayOpenStrategy.ShouldWarmPartnerLeg(partnerState)
                 && partnerResponse is not null
                 && !string.IsNullOrWhiteSpace(partnerResponse.Url))
@@ -1932,9 +2167,9 @@ public class StreamResolutionOrchestrator(
         return new RaceStart(
             true,
             null,
-            infrastructure
+            infrastructure is not null
                 ? PlaybackResult.Completed(
-                    $"{PlaybackCloseReasons.LocalServiceUnavailable}: open-recommended infrastructure", true)
+                    $"{PlaybackCloseReasons.For(infrastructure)}: open-recommended infrastructure", true)
                 : PlaybackResult.Completed("Failed to resolve m3u8", true));
     }
 
@@ -1942,18 +2177,18 @@ public class StreamResolutionOrchestrator(
     /// Second-slot partner <c>/play</c> for Next capacity — does not gate first picture
     /// when recommended already opened (<see cref="FirstPlayOpenStrategy"/>).
     /// </summary>
-    private async Task<(M3U8Response? Response, RaceLegState State, bool Infrastructure)> ResolvePartnerWarmAsync(
+    private async Task<(M3U8Response? Response, RaceLegState State, InfrastructureUnavailableException? Infrastructure)> ResolvePartnerWarmAsync(
         Game game,
         EnrichedStream partner,
         object playbackLock,
         CancellationToken cancellationToken)
     {
         if (warmUrls is null || partner.Stream is null)
-            return (null, RaceLegState.Empty, false);
+            return (null, RaceLegState.Empty, null);
 
         M3U8Response? response = null;
         var state = RaceLegState.Empty;
-        var infrastructure = false;
+        InfrastructureUnavailableException? infrastructure = null;
         try
         {
             response = await ResolveRaceLegAsync(partner, cancellationToken).ConfigureAwait(false);
@@ -1988,9 +2223,9 @@ public class StreamResolutionOrchestrator(
                     RemoveFromPool(partner);
             }
         }
-        catch (InfrastructureUnavailableException)
+        catch (InfrastructureUnavailableException ex)
         {
-            infrastructure = true;
+            infrastructure = ex;
             state = RaceLegState.Infrastructure;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -2000,7 +2235,7 @@ public class StreamResolutionOrchestrator(
         catch (Exception ex)
         {
             logger.LogDebug(ex, "[StreamResolution] Partner warm failed for {Channel}", partner.Stream.Channel);
-            infrastructure = true;
+            infrastructure = new InfrastructureUnavailableException(ex.Message, ex);
             state = RaceLegState.Infrastructure;
         }
         finally
@@ -2013,7 +2248,7 @@ public class StreamResolutionOrchestrator(
     }
 
     private static async Task ObservePartnerWarmAsync(
-        Task<(M3U8Response? Response, RaceLegState State, bool Infrastructure)> partnerTask,
+        Task<(M3U8Response? Response, RaceLegState State, InfrastructureUnavailableException? Infrastructure)> partnerTask,
         string? _)
     {
         try
@@ -2277,7 +2512,7 @@ public class StreamResolutionOrchestrator(
         logger.LogWarning(
             "[StreamResolution] Fresh resolve for {Channel} deferred - local service unavailable: {Message}",
             enrichedStream.Stream?.Channel, ex.Message);
-        return PlaybackResult.Completed($"{PlaybackCloseReasons.LocalServiceUnavailable}: {ex.Message}", true);
+        return PlaybackResult.Completed($"{PlaybackCloseReasons.For(ex)}: {ex.Message}", true);
     }
 
 
@@ -2296,6 +2531,7 @@ public class StreamResolutionOrchestrator(
         Func<int> workingCount,
         object playbackLock,
         Action<EnrichedStream> onHealthy,
+        Action<EnrichedStream> onAnswer,
         Func<Task<PlaybackResult?>?> playback,
         SemaphoreSlim probeGate,
         Task firstPassDone,
@@ -2394,6 +2630,7 @@ public class StreamResolutionOrchestrator(
                         {
                             priorityVerdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
+                            onAnswer(enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
                             if (PoolAlreadyHas(playbackLock, enriched.Stream))
@@ -2476,6 +2713,7 @@ public class StreamResolutionOrchestrator(
         Func<int> workingCount,
         object playbackLock,
         Action<EnrichedStream> onHealthy,
+        Action<EnrichedStream> onAnswer,
         Func<Task<PlaybackResult?>?> playback,
         SemaphoreSlim probeGate,
         CancellationToken cancellationToken,
@@ -2524,7 +2762,8 @@ public class StreamResolutionOrchestrator(
                             delay, workingCount, playback, cancellationToken,
                             abandonWhenScanning: !LivePageRefreshPolicy.KeepScanning(working),
                             sessionOpen: () => GameStillOpen(game),
-                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()))
+                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()),
+                            onRemaining: NoteNextCheck)
                         .ConfigureAwait(false))
                         return;
                 }
@@ -2555,7 +2794,8 @@ public class StreamResolutionOrchestrator(
                             pause, workingCount, playback, cancellationToken,
                             abandonWhenScanning: !LivePageRefreshPolicy.KeepScanning(sweepWorking),
                             sessionOpen: () => GameStillOpen(game),
-                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()))
+                            untilKickoff: () => LivePageRefreshPolicy.UntilKickoff(game, UtcNow()),
+                            onRemaining: NoteNextCheck)
                         .ConfigureAwait(false))
                         return;
                     continue;
@@ -2609,6 +2849,7 @@ public class StreamResolutionOrchestrator(
                         {
                             verdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
+                            onAnswer(enriched);
                             if (enriched.Status != StreamResolutionStatus.Healthy || enriched.Stream == null)
                                 continue;
                             if (PoolAlreadyHas(playbackLock, enriched.Stream))
@@ -2838,7 +3079,45 @@ public class StreamResolutionOrchestrator(
         Func<bool> sessionOpen,
         Func<TimeSpan>? untilKickoff = null,
         Task? wakeEarly = null,
-        bool stopWhenBackedUp = false)
+        bool stopWhenBackedUp = false,
+        Action<TimeSpan?>? onRemaining = null)
+    {
+        try
+        {
+            return await WaitSweepSlicesAsync(
+                    delay, workingCount, playback, cancellationToken, abandonWhenScanning, sessionOpen,
+                    untilKickoff, wakeEarly, stopWhenBackedUp, onRemaining)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            onRemaining?.Invoke(null);
+        }
+    }
+
+    /// <summary>The countdown to the next ask, shown while nothing plays.</summary>
+    private void NoteNextCheck(TimeSpan? remaining)
+    {
+        int? seconds = remaining is { } left ? (int)Math.Ceiling(left.TotalSeconds) : null;
+        if (_nextCheckInSeconds == seconds)
+            return;
+
+        _nextCheckInSeconds = seconds;
+        if (_announcedDeadEnd is not null)
+            PublishProgress();
+    }
+
+    private async Task<bool> WaitSweepSlicesAsync(
+        TimeSpan delay,
+        Func<int> workingCount,
+        Func<Task<PlaybackResult?>?> playback,
+        CancellationToken cancellationToken,
+        bool abandonWhenScanning,
+        Func<bool> sessionOpen,
+        Func<TimeSpan>? untilKickoff,
+        Task? wakeEarly,
+        bool stopWhenBackedUp,
+        Action<TimeSpan?>? onRemaining)
     {
         // If this wait began before kickoff while still hunting, wake as soon as
         // kickoff lands so v2/MP pages can be asked without finishing ScanFloor.
@@ -2867,6 +3146,7 @@ public class StreamResolutionOrchestrator(
             if (wakeEarly is { IsCompleted: true })
                 return true;
 
+            onRemaining?.Invoke(remaining);
             var slice = remaining > TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : remaining;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var waiting = LiveRefreshDelayAsync(slice, linked.Token);
@@ -2942,7 +3222,8 @@ public class StreamResolutionOrchestrator(
         List<StreamModel> rows,
         int batchSize,
         SemaphoreSlim probeGate,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken,
+        Action<int>? onTotalStreamsKnown = null)
     {
         var acquired = false;
         try
@@ -2950,7 +3231,7 @@ public class StreamResolutionOrchestrator(
             await probeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             acquired = true;
             await foreach (var row in streamResolver
-                               .ResolveStreamsIncrementallyAsync(rows, batchSize, cancellationToken)
+                               .ResolveStreamsIncrementallyAsync(rows, batchSize, cancellationToken, onTotalStreamsKnown)
                                .ConfigureAwait(false))
             {
                 yield return row;
@@ -2963,6 +3244,9 @@ public class StreamResolutionOrchestrator(
         }
     }
 
+    private bool StillChecking =>
+        _isResolving && _healthyStreamCount == 0 && (_awaitingAnswer || _announcedDeadEnd is not null);
+
     private void PublishProgress()
     {
         _progressSubject.OnNext(new StreamResolutionProgress
@@ -2972,7 +3256,9 @@ public class StreamResolutionOrchestrator(
             TotalStreams = _totalStreams,
             StreamsTested = _streamsTested,
             HealthyStreams = _healthyStreamCount,
-            SameStreamPages = _sameStreamPages
+            SameStreamPages = _sameStreamPages,
+            StillChecking = StillChecking,
+            NextCheckInSeconds = StillChecking ? _nextCheckInSeconds : null
         });
     }
 

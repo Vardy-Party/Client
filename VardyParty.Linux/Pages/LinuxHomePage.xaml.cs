@@ -1909,8 +1909,10 @@ public partial class LinuxHomePage : ContentPage
         }
 
         ResolveTitleLabel.Text = "Finding streams...";
-        ResolveStatusLabel.Text = subtitle;
-        ResolveStatusLabel.IsVisible = true;
+        ResolveTitleLabel.IsVisible = true;
+        ResolveGameLabel.Text = subtitle;
+        ResolveStatusLabel.Text = string.Empty;
+        ResolveStatusLabel.IsVisible = false;
         ApplyResolveWaitVisual(indeterminate: true, fraction: 0);
         var count = StreamResolveOverlayProgress.FormatCountLabel(
             streamsTested: 0, healthyStreams: 0, totalStreams: 0, indeterminate: true);
@@ -1934,31 +1936,14 @@ public partial class LinuxHomePage : ContentPage
             showOverlay = _resolveOverlayOpen;
         }
 
-        var isNoHealthy = StreamResolveOverlayProgress.IsExhaustedStatus(progress.Status);
-        var indeterminate = StreamResolveOverlayProgress.IsIndeterminate(progress.TotalStreams, isNoHealthy);
-
-        ResolveTitleLabel.Text = isNoHealthy
-            ? string.Empty
-            : progress.Status == "Playing..." ? "Now Playing" : "Finding streams...";
-        ResolveTitleLabel.IsVisible = ResolveTitleLabel.Text.Length > 0;
-        var detail = StreamResolveOverlayProgress.DetailLine(progress.Status);
-        if (detail is not null)
-        {
-            ResolveStatusLabel.Text = detail;
-            ResolveStatusLabel.IsVisible = true;
-        }
-
-        ApplyResolveWaitVisual(
-            indeterminate,
-            StreamResolveOverlayProgress.Fraction(progress.StreamsTested, progress.TotalStreams));
-        var count = StreamResolveOverlayProgress.FormatCountLabel(
-            progress.StreamsTested,
-            progress.HealthyStreams,
-            progress.TotalStreams,
-            indeterminate,
-            progress.SameStreamPages);
-        ResolveCountLabel.Text = count;
-        ResolveCountLabel.IsVisible = count.Length > 0;
+        var view = StreamResolveOverlayProgress.View(progress);
+        ResolveTitleLabel.Text = view.Title;
+        ResolveTitleLabel.IsVisible = view.Title.Length > 0;
+        ResolveStatusLabel.Text = view.StatusLine;
+        ResolveStatusLabel.IsVisible = view.StatusLine.Length > 0;
+        ApplyResolveWaitVisual(view.Spinning, view.Fraction);
+        ResolveCountLabel.Text = view.CountLabel;
+        ResolveCountLabel.IsVisible = view.CountLabel.Length > 0;
         // Keep the modal up for the whole owned session — progress.IsResolving
         // alone can go false on first subscribe while we still owe the overlay.
         // showOverlay was read under the ownership lock with the generation.

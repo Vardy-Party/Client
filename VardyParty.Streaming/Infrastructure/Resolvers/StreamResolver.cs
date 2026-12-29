@@ -818,6 +818,10 @@ public class StreamResolver(
                 // stream. Never Failed, never reported; the orchestrator re-queues it.
                 enriched.Status = StreamResolutionStatus.Deferred;
                 enriched.DeferReason = StreamDeferReason.LocalService;
+                enriched.ServiceSlow = ex.Reason == LocalServiceUnavailableReason.CallTimeout;
+                enriched.RequestUnanswered = ex.Reason is LocalServiceUnavailableReason.CallTimeout
+                    or LocalServiceUnavailableReason.ConnectionFailed
+                    or LocalServiceUnavailableReason.EndpointUnknown;
                 enriched.ErrorMessage = $"Local service unavailable ({ex.Reason}): {ex.Message}";
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);

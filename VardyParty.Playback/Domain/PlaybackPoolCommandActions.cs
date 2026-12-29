@@ -482,7 +482,8 @@ public sealed class PlaybackPoolCommandActions(
             // Retries exhausted (or MP disabled / auth): defer, never report or drop.
             if (generation != session.Snapshot.AttachGeneration || session.IsLeavingSlowStream)
                 return;
-            applyCommand(PlaybackCommand.FromEffects(session.NotifyFreshResolveInfrastructureUnavailable(ex.Message)));
+            applyCommand(PlaybackCommand.FromEffects(session.NotifyFreshResolveInfrastructureUnavailable(
+                $"{PlaybackCloseReasons.For(ex)}: {ex.Message}")));
         }
         catch (Exception ex)
         {

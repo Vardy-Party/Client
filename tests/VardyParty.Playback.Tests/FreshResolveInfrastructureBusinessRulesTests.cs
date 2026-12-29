@@ -23,6 +23,11 @@ public class FreshResolveInfrastructureBusinessRulesTests
         public override bool IsRetryable => retryable;
     }
 
+    private sealed class Slow() : InfrastructureUnavailableException("GET /play exceeded 20s")
+    {
+        public override bool IsServiceSlow => true;
+    }
+
     private readonly DateTimeOffset _now = new(2026, 10, 31, 16, 35, 0, TimeSpan.Zero);
 
     private static EnrichedStream Row(string channel, string url) => new()
@@ -123,6 +128,26 @@ public class FreshResolveInfrastructureBusinessRulesTests
         Assert.Equal(InfrastructureRetryPolicy.FreshResolveDelays, sut.Delays);
         Assert.Empty(sut.Attaches);
         AssertDeferredNotDropped(sut);
+    }
+
+    [Fact]
+    public async Task FailedStartRetry_ServiceOnlySlow_ClosesAsSlow_NotUnavailable()
+    {
+        // Arrange
+        var session = new PlaybackSessionController(() => _now);
+        session.BeginAttach("http://oak-lane-cached.m3u8", usedCachedUrl: true);
+        var sut = Create(_ => throw new Slow(), session);
+
+        // Act
+        await sut.Actions.RetryFreshResolveAsync();
+
+        // Assert
+        var cmd = Assert.Single(sut.Applies);
+        var result = PlaybackResult.Completed(cmd.CloseReason!, true);
+        Assert.True(result.IsLocalServiceSlow);
+        Assert.DoesNotContain(PlaybackCloseReasons.LocalServiceUnavailable, cmd.CloseReason);
+        Assert.False(cmd.ReportFailed);
+        Assert.False(cmd.RemoveCurrentFromPool);
     }
 
     [Fact]
