@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Time.Testing;
 using VardyParty.Kernel;
 using VardyParty.Streaming;
 using Xunit;
@@ -30,6 +31,67 @@ public sealed class V2HarvestSessionTests
         Url = $"https://stream.example.test/{label.Replace(' ', '-')}.m3u8",
         RewrittenSegments = [$"https://cdn.example.test/{label.Replace(' ', '-')}.exe?_s2=1"]
     };
+
+    [Theory]
+    [InlineData("queued", V2PendingPhase.Queued)]
+    [InlineData("resolving", V2PendingPhase.Resolving)]
+    public void ProgressLine_SetsThePhase_AndTellsWatchersOnce(string phase, V2PendingPhase expected)
+    {
+        // Arrange
+        var harvest = new V2HarvestSession();
+        var told = 0;
+        using var watch = harvest.WatchPhase(() => told++);
+        var line = V2Ndjson.ParseLine($$"""{"type":"progress","phase":"{{phase}}","elapsedSeconds":10}""")!;
+
+        // Act
+        harvest.Apply(line);
+        harvest.Apply(line);
+
+        // Assert
+        Assert.Equal(expected, harvest.Phase);
+        Assert.Equal(1, told);
+        Assert.False(harvest.IsCompleted);
+        Assert.False(harvest.Listed.IsCompleted);
+    }
+
+    [Fact]
+    public async Task ProgressLines_DoNotRestartTheStallClock()
+    {
+        // Arrange
+        var time = new FakeTimeProvider(Start);
+        var harvest = new V2HarvestSession(time);
+        harvest.Apply(new V2PlayEvent { Type = "chips", Streams = ["Chip A"] });
+        var waiting = harvest.WaitForAsync("Chip A", CancellationToken.None);
+
+        // Act
+        time.Advance(harvest.ProbeReadyWait - TimeSpan.FromSeconds(1));
+        harvest.Apply(new V2PlayEvent { Type = "progress", Phase = "resolving" });
+        time.Advance(TimeSpan.FromSeconds(1));
+
+        // Assert
+        var fault = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => waiting);
+        Assert.Equal(LocalServiceUnavailableReason.CallTimeout, fault.Reason);
+    }
+
+    [Fact]
+    public async Task TimeLimitLine_IsSlow_AndChipsAlreadySentStayUsable()
+    {
+        // Arrange
+        var harvest = new V2HarvestSession { EndpointPath = V2PageUrl.EndpointV2 };
+        harvest.Apply(new V2PlayEvent { Type = "chips", Streams = ["Chip A", "Chip B"] });
+        harvest.Apply(ProbeReady("Chip A"));
+
+        // Act
+        harvest.Apply(V2Ndjson.ParseLine(
+            """{"type":"error","statusCode":504,"error":"v2 time limit reached before the page was finished","reason":"time-limit"}""")!);
+
+        // Assert
+        Assert.Equal(LocalServiceUnavailableReason.CallTimeout, harvest.Fault?.Reason);
+        Assert.True(harvest.Fault?.IsServiceSlow);
+        Assert.NotNull(await harvest.WaitForAsync("Chip A", CancellationToken.None));
+        var unsent = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => harvest.WaitForAsync("Chip B", CancellationToken.None));
+        Assert.True(unsent.IsServiceSlow);
+    }
 
     [Fact]
     public async Task Fail_WaitersWithoutPlaylist_ThrowInfrastructure_NotNull()

@@ -313,6 +313,41 @@ public class NothingFoundBusinessRulesTests
     }
 
     [Fact]
+    public async Task WhileAnAnswerIsAwaited_TheViewerIsToldWhetherTheRequestIsQueuedOrBeingResolved()
+    {
+        // Arrange: the request starts behind another one.
+        var pending = PendingAnswer(out _);
+        var phase = V2PendingPhase.Queued;
+        Action? changed = null;
+        _play.Setup(p => p.CurrentV2Phase()).Returns(() => phase);
+        _play.Setup(p => p.WatchV2Phase(It.IsAny<Action>()))
+            .Returns((Action onChange) =>
+            {
+                changed = onChange;
+                return Mock.Of<IDisposable>();
+            });
+        var answered = false;
+        Answers(rows => rows.Select(r => answered ? Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r) : Slow(r)));
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        var queued = await AsyncWait.UntilAsync(() =>
+            _statuses.Contains(StreamResolutionOrchestrator.QueuedAnswerStatus));
+
+        // Act: its turn comes.
+        phase = V2PendingPhase.Resolving;
+        changed?.Invoke();
+        var resolving = _statuses.Contains(StreamResolutionOrchestrator.ResolvingAnswerStatus);
+        answered = true;
+        pending.SetResult();
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.True(queued, string.Join(" | ", _statuses));
+        Assert.True(resolving, string.Join(" | ", _statuses));
+    }
+
+    [Fact]
     public async Task ChipsListedByALateAnswer_AreInTheTotalAndCountedAsTested()
     {
         // Arrange

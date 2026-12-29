@@ -55,6 +55,12 @@ public interface IV2HarvestProbe
     /// </summary>
     Task? PendingV2Answer(string pageUrl) => null;
 
+    /// <summary>What LocalService last said the running harvest is doing.</summary>
+    V2PendingPhase CurrentV2Phase() => V2PendingPhase.Unknown;
+
+    /// <summary>Calls <paramref name="changed"/> when <see cref="CurrentV2Phase"/> changes, until disposed.</summary>
+    IDisposable? WatchV2Phase(Action changed) => null;
+
     /// <summary>
     /// Chip labels the running harvest has listed for <paramref name="pageUrl"/>.
     /// Used to fan out rows when chips arrive after the seed was already deferred.

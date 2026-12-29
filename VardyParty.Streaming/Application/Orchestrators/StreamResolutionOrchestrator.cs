@@ -134,6 +134,24 @@ public class StreamResolutionOrchestrator(
     /// <summary>Said while the first ask for a page is still open after the other rows are done.</summary>
     internal const string WaitingForAnswerStatus = "Still waiting for the local service to answer";
 
+    /// <summary>The same wait when LocalService's progress lines say the request is behind another one.</summary>
+    internal const string QueuedAnswerStatus = "Waiting for the local service to finish another search";
+
+    /// <summary>The same wait when LocalService's progress lines say it is working on this page.</summary>
+    internal const string ResolvingAnswerStatus = "The local service is still looking at this page";
+
+    private static bool IsWaitingStatus(string status) =>
+        status is WaitingForAnswerStatus or QueuedAnswerStatus or ResolvingAnswerStatus;
+
+    /// <summary>Queued or resolving when LocalService's progress lines have said so.</summary>
+    private string WaitingStatus() =>
+        (localLanPlayService as IV2HarvestProbe)?.CurrentV2Phase() switch
+        {
+            V2PendingPhase.Queued => QueuedAnswerStatus,
+            V2PendingPhase.Resolving => ResolvingAnswerStatus,
+            _ => WaitingForAnswerStatus,
+        };
+
     /// <summary>The search ended with asks the service (which is up) had not answered.</summary>
     internal const string SlowAnswerStatus = PlaybackCloseReasons.LocalServiceSlow;
 
@@ -289,6 +307,26 @@ public class StreamResolutionOrchestrator(
         // with the flag check so a row is never added between "pool empty" and
         // "flag set" without starting playback.
         var playbackLock = new object();
+
+        // LocalService's progress lines say whether the open request is queued or being resolved.
+        // Only the searching and waiting lines are replaced, and only while nothing plays.
+        void ShowPhase()
+        {
+            lock (playbackLock)
+            {
+                if (!_isResolving || _healthyStreamCount > 0
+                    || !(IsWaitingStatus(_status) || _status == SearchingStatus()))
+                    return;
+                var status = WaitingStatus();
+                if (status == _status)
+                    return;
+                _status = status;
+            }
+
+            PublishProgress();
+        }
+
+        using var phaseWatch = (localLanPlayService as IV2HarvestProbe)?.WatchV2Phase(ShowPhase);
         var awaitingPlayableRow = false;
 
         // First-play delay diagnostics: wall clock from 1st/2nd healthy → race → Exo open.
@@ -327,7 +365,7 @@ public class StreamResolutionOrchestrator(
             lock (playbackLock)
             {
                 // A later ask found one: the "nothing found" message no longer holds.
-                if ((_announcedDeadEnd is not null && _status == _announcedDeadEnd) || _status == WaitingForAnswerStatus)
+                if ((_announcedDeadEnd is not null && _status == _announcedDeadEnd) || IsWaitingStatus(_status))
                     _status = StreamFoundStatus;
                 _announcedDeadEnd = null;
                 var poolBefore = streamSwitchingService.GetHealthyStreams();
@@ -667,12 +705,13 @@ public class StreamResolutionOrchestrator(
                         _awaitingAnswer = true;
                         // "Nothing yet" (the live game's message) already says it.
                         if (_announcedDeadEnd is null && _healthyStreamCount == 0)
-                            _status = WaitingForAnswerStatus;
+                            _status = WaitingStatus();
                     }
 
                     PublishProgress();
                     await pending.WaitAsync(enumerationCts.Token).ConfigureAwait(false);
-                    _awaitingAnswer = false;
+                    lock (playbackLock)
+                        _awaitingAnswer = false;
                     if (await ViewerLeftAsync())
                         return;
 

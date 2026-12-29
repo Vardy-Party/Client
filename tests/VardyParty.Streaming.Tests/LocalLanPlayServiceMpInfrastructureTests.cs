@@ -236,6 +236,105 @@ public class LocalLanPlayServiceV2InfrastructureTests
     }
 
     [Fact]
+    public async Task V2Post_AsksForProgressLines()
+    {
+        // Arrange
+        string? asked = null;
+        var service = CreateService(
+            (request, _) =>
+            {
+                asked = request.Headers.TryGetValues("X-Vardy-V2-Progress", out var values)
+                    ? string.Join(",", values)
+                    : null;
+                return Task.FromResult(Ndjson(HttpStatusCode.OK, """{"type":"done"}"""));
+            },
+            out _);
+
+        // Act
+        await ResolveMp(service);
+
+        // Assert
+        Assert.Equal("1", asked);
+    }
+
+    [Fact]
+    public async Task ProgressLines_AreReportedToWatchers_AsQueuedThenResolving()
+    {
+        // Arrange
+        var body = new Pipe();
+        var service = CreateService((_, _) => Task.FromResult(StreamedNdjson(body.Reader)), out var counts);
+        var seen = new System.Collections.Concurrent.ConcurrentQueue<V2PendingPhase>();
+        using var watch = service.WatchV2Phase(() => seen.Enqueue(service.CurrentV2Phase()));
+        var ask = ResolveMp(service);
+        await AsyncWait.UntilAsync(() => counts.Mp == 1);
+
+        // Act
+        await WriteLineAsync(body.Writer, """{"type":"progress","phase":"queued","elapsedSeconds":10}""");
+        await AsyncWait.UntilAsync(() => seen.Count == 1);
+        await WriteLineAsync(body.Writer, """{"type":"progress","phase":"resolving","elapsedSeconds":20}""");
+        await AsyncWait.UntilAsync(() => seen.Count == 2);
+        await WriteLineAsync(body.Writer, """{"type":"done"}""");
+        await body.Writer.CompleteAsync();
+        await Record.ExceptionAsync(() => ask);
+
+        // Assert
+        Assert.Equal([V2PendingPhase.Queued, V2PendingPhase.Resolving], seen);
+        Assert.Equal(V2PendingPhase.Unknown, service.CurrentV2Phase());
+    }
+
+    [Fact]
+    public async Task V2TimeLimit_SentAsTheHttpStatus_IsSlow()
+    {
+        // Arrange
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.GatewayTimeout,
+                """{"type":"error","statusCode":504,"error":"v2 time limit reached while waiting for another request to finish","reason":"time-limit","correlationId":"abc"}""")),
+            out _);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
+
+        // Assert
+        Assert.Equal(LocalServiceUnavailableReason.CallTimeout, ex.Reason);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"error","statusCode":504,"error":"v2 time limit reached before the page was finished","reason":"time-limit"}""",
+        LocalServiceUnavailableReason.CallTimeout)]
+    [InlineData("""{"type":"error","statusCode":500,"error":"mp play execution failed"}""",
+        LocalServiceUnavailableReason.ServiceError)]
+    public async Task V2FailureAfterProgressLines_IsHandledAsWithItsStatus(
+        string errorLine, LocalServiceUnavailableReason expected)
+    {
+        // Arrange
+        var service = CreateService(
+            (_, _) => Task.FromResult(Ndjson(HttpStatusCode.OK,
+                """{"type":"progress","phase":"queued","elapsedSeconds":10}""",
+                """{"type":"progress","phase":"resolving","elapsedSeconds":20}""",
+                errorLine)),
+            out _);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
+
+        // Assert
+        Assert.Equal(expected, ex.Reason);
+    }
+
+    [Fact]
+    public async Task V2Gateway504_WithoutTheTimeLimitReason_IsStillAServiceError()
+    {
+        // Arrange
+        var service = CreateService((_, _) => Task.FromResult(Json(HttpStatusCode.GatewayTimeout, "{}")), out _);
+
+        // Act
+        var ex = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => ResolveMp(service));
+
+        // Assert
+        Assert.Equal(LocalServiceUnavailableReason.ServiceError, ex.Reason);
+    }
+
+    [Fact]
     public async Task PendingV2Answer_IsThereWhileTheRequestIsOpen_AndEndsWithItsTimeout()
     {
         // Arrange
