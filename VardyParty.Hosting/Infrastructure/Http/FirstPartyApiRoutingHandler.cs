@@ -21,8 +21,9 @@ namespace VardyParty.Hosting;
 /// </list>
 /// <c>requiresToken: false</c> (BBC fixtures only, Client#232): there is no token to wait for, so every
 /// request goes through the VPN while the route is verified up and direct otherwise, never fail-closed.
-/// Stream, candidate, playback, probe and LocalService traffic does not use this policy and stays
-/// fail-closed. Owner decision, 10 Dec 2026; see docs/VPN_PLAN.md.
+/// Stream, candidate, playback and probe traffic does not use this policy and stays
+/// fail-closed. Owner decision, 10 Dec 2026; see docs/VPN_PLAN.md. The Client's link to LocalService
+/// is on the LAN and never takes the VPN transport (Client#454).
 /// </summary>
 public sealed class FirstPartyApiRoutingHandler : HttpMessageHandler
 {

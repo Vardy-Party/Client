@@ -19,6 +19,8 @@ namespace VardyParty.Platforms.Android
         static void OnForegroundChanged(bool foreground)
         {
             VardyParty.AppServiceProvider.TryGet<VardyParty.Presentation.PresenceSession>()?.SetForeground(foreground);
+            // Games and the LAN local-service are checked on return, without waiting for the VPN (Client#454).
+            VardyParty.AppServiceProvider.TryGet<VardyParty.Hosting.AppForegroundRefresh>()?.SetForeground(foreground);
 
             var vpn = VardyParty.AppServiceProvider.TryGet<VardyParty.Ports.IVpnCoordinator>();
             if (vpn is null)

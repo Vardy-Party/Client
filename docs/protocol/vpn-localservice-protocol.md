@@ -229,6 +229,8 @@ the foreground.
 - **CLI-LIFE-01 MUST**, as a focus-keyed Client, on leaving the foreground, stop playback, end its tunnel, and release its claim with its token. VPN preference stays on. While not in the foreground it MUST NOT start the tunnel or claim the Exit.
 - **CLI-LIFE-02 MUST**, as a focus-keyed Client, restart the tunnel on return to the foreground, and re-claim its own claim at once if the release in CLI-LIFE-01 never reached the Server.
 
+On return a Client checks the Server at once, without waiting for its tunnel. It does not show failures recorded while it was away, and while the tunnel is still coming up it does not yet report the Server as unreachable because one check got no answer.
+
 ### VPN off
 
 - **CLI-OFF-01 MUST** send `X-Vardy-Vpn: 0` on `/play` and `/mp` while VPN preference is off, and MUST NOT send it while preference is on or not yet loaded. Absence means the Client wants VPN, which fails safe.
@@ -237,6 +239,8 @@ the foreground.
 ### Fail-closed
 
 - **CLI-FC-01 MUST** install the fail-closed dialer while VPN is wanted and no route is proven. It MUST NOT fall back to the Client's own network, including for name resolution, and including during any route change (adopting, re-adopting, or leaving an Exit): while VPN is wanted there is never an interval with no dialer installed.
+
+CLI-FC-01 is about traffic that leaves for the internet. The Client's own connection to the Server on the local network is not Exit traffic: it connects directly and never waits for the Exit, including while the route is being brought up or restored. What the Server then fetches for that Client is covered by SRV-FC-01 and SRV-FC-02.
 
 ### Status
 

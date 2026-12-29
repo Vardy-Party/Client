@@ -17,6 +17,12 @@ public interface IEnrichedGameService
     /// </summary>
     IReadOnlyList<Game> GetFinishedTodayGames() => [];
 
+    /// <summary>
+    /// The app is back in the foreground: fetch now rather than at the next timer, even if a fetch from
+    /// before is still waiting for an answer. Does nothing until polling has started.
+    /// </summary>
+    void RefreshOnReturn() { }
+
     // Stream of error messages (null when no error)
     IObservable<string?> ErrorStream { get; }
 

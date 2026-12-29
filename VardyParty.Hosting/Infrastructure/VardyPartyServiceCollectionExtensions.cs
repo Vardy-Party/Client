@@ -59,6 +59,7 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<ISessionIdProvider, SessionIdProvider>();
         services.AddSingleton<SelectionState>();
         services.AddSingleton<ILocalLanServiceAvailabilityMonitor, LocalLanServiceAvailabilityMonitor>();
+        services.AddSingleton<AppForegroundRefresh>();
         services.AddSingleton<IStreamResolver, StreamResolver>();
         // What the device was doing when a stream stalled. A host that builds a media engine
         // hands this to DelegatingMediaEngine as its observer. Off with

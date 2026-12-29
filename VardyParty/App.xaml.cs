@@ -112,6 +112,11 @@ namespace VardyParty
             window.Activated += (_, _) => presence.SetForeground(true);
             window.Resumed += (_, _) => presence.SetForeground(true);
             window.Stopped += (_, _) => presence.SetForeground(false);
+
+            // Back from minimised: fetch the games and check the LAN local-service at once (Client#454).
+            var onReturn = _services.GetRequiredService<VardyParty.Hosting.AppForegroundRefresh>();
+            window.Resumed += (_, _) => onReturn.SetForeground(true);
+            window.Stopped += (_, _) => onReturn.SetForeground(false);
 #endif
         }
     }

@@ -12,4 +12,10 @@ public interface ILocalLanServiceAvailabilityMonitor
     IObservable<bool> FoundStream { get; }
 
     void Start();
+
+    /// <summary>
+    /// The app left the foreground or came back. In the background nothing is checked or reported. On return
+    /// a warning left from before is cleared and the local-service is checked at once (Client#454).
+    /// </summary>
+    void SetForeground(bool foreground);
 }
