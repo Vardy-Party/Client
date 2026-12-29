@@ -317,6 +317,12 @@ public class StreamResolutionOrchestrator(
             _ = CancelEnumerationWhenViewerLeaves(playbackTask, enumerationCts);
         }
 
+        // Set by the first stream to join the pool: a wait for a late answer ends there.
+        var streamFound = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Held to the end of the session, not of the wait: leaving cancels an open request,
+        // while a stream found meanwhile leaves it running.
+        using var lateWants = new Wants();
+
         void JoinPool(EnrichedStream readyStream)
         {
             EnrichedStream? startOn = null;
@@ -350,6 +356,7 @@ public class StreamResolutionOrchestrator(
             }
 
             _healthyStreamCount = streamSwitchingService.GetHealthyStreams().Count;
+            streamFound.TrySetResult();
             // Rule 11 backup push: from first play until a second row is in the pool, the
             // resolver lets Medium rows fill every free slot (no Medium cap) ahead of finding.
             raceThrottle?.SetBackupWanted(hasPlayedFirstStream && _healthyStreamCount < 2);
@@ -475,10 +482,13 @@ public class StreamResolutionOrchestrator(
                 };
 
                 var unanswered = enrichedStream is { Status: StreamResolutionStatus.Deferred, RequestUnanswered: true };
-                if (enrichedStream is { Status: StreamResolutionStatus.Deferred, ServiceSlow: true })
-                    slowRows.Add(enrichedStream.Stream);
-                else
-                    slowRows.Remove(enrichedStream.Stream);
+                lock (deferred)
+                {
+                    if (enrichedStream is { Status: StreamResolutionStatus.Deferred, ServiceSlow: true })
+                        slowRows.Add(enrichedStream.Stream);
+                    else
+                        slowRows.Remove(enrichedStream.Stream);
+                }
 
                 // A refusal says nothing about the stream, so it is never "tested"; nor is a request
                 // nobody answered. That row counts once a later ask answers it. A row this pass found
@@ -530,7 +540,11 @@ public class StreamResolutionOrchestrator(
                                 cdnDeferred.Add(enrichedStream.Stream);
                         }
                         else
-                            deferred.Add(enrichedStream.Stream);
+                        {
+                            lock (deferred)
+                                deferred.Add(enrichedStream.Stream);
+                        }
+
                         break;
                 }
 
@@ -560,10 +574,13 @@ public class StreamResolutionOrchestrator(
             // (never failed, never dropped) and are asked again on the next re-queue pass.
             void DeferUnwalked(IEnumerable<StreamModel> all, HashSet<StreamModel> walked)
             {
-                foreach (var row in all)
+                lock (deferred)
                 {
-                    if (!walked.Contains(row) && !deferred.Contains(row))
-                        deferred.Add(row);
+                    foreach (var row in all)
+                    {
+                        if (!walked.Contains(row) && !deferred.Contains(row))
+                            deferred.Add(row);
+                    }
                 }
             }
 
@@ -571,10 +588,14 @@ public class StreamResolutionOrchestrator(
             async Task<bool> AskAgainAsync(List<StreamModel> rows, bool late)
             {
                 // Only the last asks' answers say how the search ended (Client#303): a refusal while the exit
-                // was still connecting says nothing once later asks get through.
-                vpnRefusedSeen = false;
-                vpnRefusalText = null;
-                serviceNotReadySeen = false;
+                // was still connecting says nothing once later asks get through. The late answer asks only
+                // the slow rows, so another row's refusal still stands.
+                if (!late)
+                {
+                    vpnRefusedSeen = false;
+                    vpnRefusalText = null;
+                    serviceNotReadySeen = false;
+                }
 
                 var asked = new HashSet<StreamModel>(rows, ReferenceEqualityComparer.Instance);
                 var walked = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
@@ -624,7 +645,10 @@ public class StreamResolutionOrchestrator(
                 {
                     Task? pending = null;
                     var page = string.Empty;
-                    foreach (var row in deferred.Where(slowRows.Contains))
+                    List<StreamModel> waiting;
+                    lock (deferred)
+                        waiting = deferred.Where(slowRows.Contains).ToList();
+                    foreach (var row in waiting)
                     {
                         if (waitedPages.Contains(row.Url))
                             continue;
@@ -639,8 +663,7 @@ public class StreamResolutionOrchestrator(
                     if (pending is null)
                         return;
 
-                    // Wanted while we wait: leaving the match cancels the request.
-                    using var want = pendingProbe.WantV2Page(page, enumerationCts.Token);
+                    lateWants.Add(pendingProbe.WantV2Page(page, enumerationCts.Token));
                     lock (playbackLock)
                     {
                         if (hasPlayedFirstStream)
@@ -652,13 +675,18 @@ public class StreamResolutionOrchestrator(
                     }
 
                     PublishProgress();
-                    await pending.WaitAsync(enumerationCts.Token).ConfigureAwait(false);
+                    await Task.WhenAny(pending, streamFound.Task).WaitAsync(enumerationCts.Token).ConfigureAwait(false);
                     _awaitingAnswer = false;
-                    if (await ViewerLeftAsync())
+                    if (streamFound.Task.IsCompleted || await ViewerLeftAsync())
                         return;
 
-                    var lateRows = deferred.Where(slowRows.Contains).ToList();
-                    deferred.RemoveAll(slowRows.Contains);
+                    List<StreamModel> lateRows;
+                    lock (deferred)
+                    {
+                        lateRows = deferred.Where(slowRows.Contains).ToList();
+                        deferred.RemoveAll(slowRows.Contains);
+                    }
+
                     if (await AskAgainAsync(lateRows, late: true))
                         return;
                 }
@@ -827,12 +855,15 @@ public class StreamResolutionOrchestrator(
             // the 2/5/10 min ladder applies (also once a backup exists).
             // A row that comes back Healthy joins the pool through Accept (appended, stable
             // numbering). Playback that is already running carries on meanwhile.
-            // Twice at most: a late answer can add CDN-unreachable rows after the first rechecks ended.
-            for (var round = 0; round < 2; round++)
+            // A late answer can add CDN-unreachable rows after rechecks ended, so go round until it is
+            // done and none are left.
+            for (var rechecked = false; ; rechecked = true)
             {
                 if (cdnDeferred.Count == 0)
                     await lateAnswers.ConfigureAwait(false);
-                if (cdnDeferred.Count == 0)
+                // Once rechecks are no longer wanted, a further round would only leave the rows again.
+                if (cdnDeferred.Count == 0
+                    || (rechecked && !CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow())))
                     break;
 
                 var viewerLeft = await CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
@@ -1144,6 +1175,16 @@ public class StreamResolutionOrchestrator(
         logger.LogInformation("[StreamResolution] Completed. Total={Total}, Tested={Tested}, Healthy={Healthy}",
             streamCount, _streamsTested, _healthyStreamCount);
         return outcome;
+    }
+
+    /// <summary>Pages wanted until the session ends (<see cref="IV2HarvestProbe.WantV2Page"/>).</summary>
+    private sealed class Wants : List<IDisposable>, IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var want in this)
+                want?.Dispose();
+        }
     }
 
     private string SearchingStatus() =>
