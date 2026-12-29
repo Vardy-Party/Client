@@ -1018,6 +1018,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         }
 
         _watch.Cancel();
+        _state.DisarmReattachDeadline();
         _exit.PeersChanged -= OnExitPeersChanged;
         _tunnel.ExitedUnexpectedly -= OnTunnelExitedUnexpectedly;
         _tunnel.StageReached -= OnTunnelStageReached;
@@ -1383,9 +1384,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             return true;
         }
 
-        if (_state.HeldThroughMove)
+        if (_state.HeldThroughMove || _state.TunnelStoppedUntilAttached)
         {
             // Client#424: no grace runs while a server move holds VPN on; see VpnState.HeldThroughMove.
+            // Client#439: nor while the tunnel is stopped, which can verify nothing; the block is held.
             _autoUnverifiedSinceUtc = null;
             return true;
         }
@@ -1908,7 +1910,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         // Checked and installed under one lock: an exit either blocks here or replaces the route just installed.
         lock (_routeLock)
         {
-            if (_tunnel.HasExited)
+            if (_tunnel.HasExited || _state.TunnelStoppedUntilAttached)
             {
                 dialer = FailClosedDialer.Instance;
             }
@@ -2300,6 +2302,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
         PublishStateIfMoved();
 
+        // Client#439: from here the claim can stop being ready, so another device's wait may have begun.
+        if (IsRestartWanted && _state.AttachedToLocalService)
+        {
+            _carrierLifecycle.ArmReattachDeadline();
+        }
+
         // Said at once: the restart may wait for a poll that holds the gate.
         if (IsRestartWanted)
         {
@@ -2382,16 +2390,22 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             return;
                         }
 
-                        // Client#439: overdue, so the dead tunnel is not started again before an attach succeeds.
-                        if (_state.ReattachPending && _carrierLifecycle.IsReattachOverdue)
+                        // Client#439: overdue, so the tunnel is not started again before local-service has the claim.
+                        if (_state.TunnelStoppedUntilAttached)
                         {
-                            await _carrierLifecycle.StopTunnelUntilAttachedAsync().ConfigureAwait(false);
                             return;
                         }
 
                         SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
                         SetTunnelStage(VpnPhase.BringingTunnelUp);
                         await _tunnel.StartAsync(_state.Conf!, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
+                        // Overdue while the program was starting.
+                        if (_state.TunnelStoppedUntilAttached)
+                        {
+                            await _tunnel.StopAsync().ConfigureAwait(false);
+                            return;
+                        }
+
                         var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
                         _state.ActiveLocalTunnelPort = port;
                         StartTunnelStageMonitor();

@@ -25,6 +25,8 @@ internal enum VpnRole
 internal sealed class VpnState
 {
     private volatile bool _localServiceUnreachable;
+    private volatile bool _tunnelStoppedUntilAttached;
+    private CancellationTokenSource? _reattachDeadline;
     private volatile int _activeLocalTunnelPort;
     private int _reportedExitStageKey = -1;
 
@@ -67,7 +69,7 @@ internal sealed class VpnState
         Role = VpnRole.None;
         AttachedToLocalService = false;
         ReattachPending = false;
-        ReattachSinceUtc = null;
+        DisarmReattachDeadline();
         TunnelStoppedUntilAttached = false;
         LocalServiceUnreachable = false;
         LocalServiceMisses = 0;
@@ -126,16 +128,26 @@ internal sealed class VpnState
     public bool ReattachPending { get; set; }
 
     /// <summary>
-    /// Client#439: when the first attach since the last successful one began. The claim can have been not ready
-    /// from this moment, so another device's wait before taking it over is counted from here at the earliest.
+    /// Client#439: armed when the attached exit's tunnel exits, until it has attached again. Cancels when this
+    /// device's tunnel must no longer be running; it runs on the monotonic clock and needs no poll.
     /// </summary>
-    public DateTimeOffset? ReattachSinceUtc { get; set; }
+    public CancellationTokenSource? ReattachDeadline => Volatile.Read(ref _reattachDeadline);
+
+    /// <summary>False when a deadline is running already; the tunnel's exit arms it without the gate.</summary>
+    public bool TryArmReattachDeadline(CancellationTokenSource deadline) =>
+        Interlocked.CompareExchange(ref _reattachDeadline, deadline, null) is null;
+
+    public void DisarmReattachDeadline() => Interlocked.Exchange(ref _reattachDeadline, null)?.Dispose();
 
     /// <summary>
     /// Client#439: this device is still the exit on paper but has stopped its own tunnel, because it could not
     /// attach again before another device may take the claim. Traffic stays blocked until an attach succeeds.
     /// </summary>
-    public bool TunnelStoppedUntilAttached { get; set; }
+    public bool TunnelStoppedUntilAttached
+    {
+        get => _tunnelStoppedUntilAttached;
+        set => _tunnelStoppedUntilAttached = value;
+    }
 
     /// <summary>The last poll or probe could not reach local-service. Says nothing about this device's own tunnel.</summary>
     public bool LocalServiceUnreachable
