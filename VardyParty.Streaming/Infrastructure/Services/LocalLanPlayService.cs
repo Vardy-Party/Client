@@ -610,8 +610,8 @@ public class LocalLanPlayService(
     /// <inheritdoc />
     public V2PendingPhase CurrentV2Phase()
     {
-        lock (_mpHarvestGate)
-            return _mpHarvest is { IsCompleted: false, IsRetired: false } harvest ? harvest.Phase : V2PendingPhase.Unknown;
+        // No gate: it is read while publishing progress, which the harvest's own notifications reach.
+        return _mpHarvest is { IsRetired: false } harvest ? harvest.Phase : V2PendingPhase.Unknown;
     }
 
     /// <inheritdoc />

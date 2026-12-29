@@ -278,7 +278,7 @@ public class LocalLanPlayServiceV2InfrastructureTests
         await Record.ExceptionAsync(() => ask);
 
         // Assert
-        Assert.Equal([V2PendingPhase.Queued, V2PendingPhase.Resolving], seen);
+        Assert.Equal([V2PendingPhase.Queued, V2PendingPhase.Resolving, V2PendingPhase.Unknown], seen);
         Assert.Equal(V2PendingPhase.Unknown, service.CurrentV2Phase());
     }
 

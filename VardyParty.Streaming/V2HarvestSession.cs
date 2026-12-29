@@ -133,18 +133,21 @@ public sealed class V2HarvestSession
 
     public string? Error => _error;
 
-    /// <summary>What LocalService's last progress line said.</summary>
-    public V2PendingPhase Phase => _phase;
+    /// <summary>
+    /// What LocalService's last progress line said. <see cref="V2PendingPhase.Unknown"/> once it has
+    /// answered (chips listed, a chip, or the request has ended).
+    /// </summary>
+    public V2PendingPhase Phase => _listed.Task.IsCompleted ? V2PendingPhase.Unknown : _phase;
 
     /// <summary>
-    /// Calls <paramref name="changed"/> each time <see cref="Phase"/> changes, and now if it is
-    /// already known, until the returned handle is disposed.
+    /// Calls <paramref name="changed"/> each time <see cref="Phase"/> changes (the answer included),
+    /// and now if it is already known, until the returned handle is disposed.
     /// </summary>
     public IDisposable WatchPhase(Action changed)
     {
         lock (_gate)
             _phaseChanged += changed;
-        if (_phase != V2PendingPhase.Unknown)
+        if (Phase != V2PendingPhase.Unknown)
             changed();
         return new PhaseWatch(this, changed);
     }
@@ -156,6 +159,20 @@ public sealed class V2HarvestSession
             lock (harvest._gate)
                 harvest._phaseChanged -= changed;
         }
+    }
+
+    /// <summary>LocalService has answered: the last progress line no longer describes the request.</summary>
+    private void Answered()
+    {
+        Action? changed;
+        lock (_gate)
+        {
+            if (!_listed.TrySetResult() || _phase == V2PendingPhase.Unknown)
+                return;
+            changed = _phaseChanged;
+        }
+
+        changed?.Invoke();
     }
 
     /// <summary>
@@ -397,7 +414,7 @@ public sealed class V2HarvestSession
                 }
 
                 if (ev.Streams is { Count: > 0 })
-                    _listed.TrySetResult();
+                    Answered();
                 Signal();
                 break;
 
@@ -436,7 +453,7 @@ public sealed class V2HarvestSession
                 }
 
                 if (!string.IsNullOrWhiteSpace(label) || !string.IsNullOrWhiteSpace(response.Url))
-                    _listed.TrySetResult();
+                    Answered();
                 Signal();
                 break;
 
@@ -709,7 +726,7 @@ public sealed class V2HarvestSession
         foreach (var timer in timers)
             timer.Dispose();
         _completed.TrySetResult();
-        _listed.TrySetResult();
+        Answered();
         Signal();
     }
 

@@ -54,6 +54,26 @@ public sealed class V2HarvestSessionTests
         Assert.False(harvest.Listed.IsCompleted);
     }
 
+    [Theory]
+    [InlineData("""{"type":"done"}""")]
+    [InlineData("""{"type":"error","statusCode":404,"error":"M3U8 not captured from MP page."}""")]
+    [InlineData("""{"type":"error","statusCode":500,"error":"mp play execution failed"}""")]
+    [InlineData("""{"type":"chips","streams":["Chip A"]}""")]
+    public void AnAnswer_EndsThePhase_AndTellsWatchers(string answer)
+    {
+        // Arrange
+        var harvest = new V2HarvestSession();
+        var seen = new System.Collections.Generic.List<V2PendingPhase>();
+        using var watch = harvest.WatchPhase(() => seen.Add(harvest.Phase));
+        harvest.Apply(new V2PlayEvent { Type = "progress", Phase = "resolving" });
+
+        // Act
+        harvest.Apply(V2Ndjson.ParseLine(answer)!);
+
+        // Assert
+        Assert.Equal([V2PendingPhase.Resolving, V2PendingPhase.Unknown], seen);
+    }
+
     [Fact]
     public async Task ProgressLines_DoNotRestartTheStallClock()
     {
@@ -69,7 +89,8 @@ public sealed class V2HarvestSessionTests
         time.Advance(TimeSpan.FromSeconds(1));
 
         // Assert
-        var fault = await Assert.ThrowsAsync<LocalServiceUnavailableException>(() => waiting);
+        var fault = await Assert.ThrowsAsync<LocalServiceUnavailableException>(
+            () => waiting.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(LocalServiceUnavailableReason.CallTimeout, fault.Reason);
     }
 

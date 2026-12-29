@@ -1,8 +1,5 @@
 namespace VardyParty.Streaming;
 
-/// <summary>
-/// One NDJSON line from a streaming <c>POST /mp</c>.
-/// </summary>
 /// <summary>What LocalService last said an open <c>/v2</c> request is doing.</summary>
 public enum V2PendingPhase
 {
@@ -15,6 +12,9 @@ public enum V2PendingPhase
     Resolving
 }
 
+/// <summary>
+/// One NDJSON line from a streaming <c>POST /mp</c>.
+/// </summary>
 public sealed class V2PlayEvent
 {
     public const string TypeCaptchaCleared = "captcha-cleared";
