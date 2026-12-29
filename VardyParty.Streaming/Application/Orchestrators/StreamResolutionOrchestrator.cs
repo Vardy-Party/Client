@@ -418,7 +418,8 @@ public class StreamResolutionOrchestrator(
         var confirmedEmpty = new List<StreamModel>();
         // Rows whose request was never answered (not yet "tested"), and rows whose service was only slow.
         var unansweredRows = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
-        // Each slow row with the answer that was still open when it was asked, if one was.
+        // Each slow row with the answer still open when its verdict was taken, if one was. An answer
+        // that lands between the resolver's verdict and that moment is not noted here.
         var slowRows = new Dictionary<StreamModel, Task?>(ReferenceEqualityComparer.Instance);
         // LocalService refused a row because this Client wants VPN and the service has no live exit.
         var vpnRefusedSeen = false;
@@ -897,8 +898,11 @@ public class StreamResolutionOrchestrator(
                     OnSweepRoundAsync);
             lateAnswers = WaitForLateAnswersAsync();
 
-            // Pool rows the player gave up on that are still unreachable.
+            // Pool rows the player gave up on that are still unreachable, those being rechecked right
+            // now, and the pool row each one stands for. All three are guarded by poolPending.
             var poolPending = new List<StreamModel>();
+            var poolInFlight = new List<StreamModel>();
+            var poolRows = new Dictionary<StreamModel, EnrichedStream>(ReferenceEqualityComparer.Instance);
 
             // The two rechecks run side by side, so neither holds back the other's rows.
             var cdnRows = RecheckCdnRowsAsync();
@@ -932,12 +936,13 @@ public class StreamResolutionOrchestrator(
                 while (true)
                 {
                     var next = Volatile.Read(ref changed).Task;
+                    var noMoreAnswers = lateAnswers.IsCompleted;
                     int waiting;
                     lock (cdnDeferred)
                         waiting = cdnDeferred.Count;
                     if (waiting == 0)
                     {
-                        if (lateAnswers.IsCompleted)
+                        if (noMoreAnswers)
                             return false;
                         await Task.WhenAny(lateAnswers, next).ConfigureAwait(false);
                         continue;
@@ -977,79 +982,105 @@ public class StreamResolutionOrchestrator(
             // A row that comes back healthy starts playback again on its own pool
             // row (same channel number); one now proven dead is reported and dropped;
             // one still unreachable waits for the next round.
-            // Watches until nothing left running can start a playback. True when the viewer has left.
+            // Watches until nothing left running can start a playback, queueing each give-up for the one
+            // recheck that runs beside it. True when the viewer has left.
             async Task<bool> RecheckAfterGiveUpsAsync(Task cdnRecheck)
             {
                 var canStartPlayback = Task.WhenAll(priorityAsk, liveScan, lateAnswers, cdnRecheck);
                 Task<PlaybackResult?>? seen = null;
-                while (CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()))
+                Task<bool>? recheck = null;
+                while (true)
                 {
                     var next = Volatile.Read(ref changed).Task;
+                    // Read before playbackTask and the queue: whatever these started is then visible.
+                    var nothingElseCanStart = canStartPlayback.IsCompleted;
+                    if (recheck is { IsCompleted: true })
+                    {
+                        if (await recheck.ConfigureAwait(false))
+                            return true;
+                        recheck = null;
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
                     var playing = playbackTask;
-                    if (playing is { IsCompleted: false })
+                    var running = playing is { IsCompleted: false };
+                    var gaveUp = false;
+                    if (!running && playing is not null && !ReferenceEquals(playing, seen))
                     {
-                        await Task.WhenAny(playing).ConfigureAwait(false);
-                        continue;
+                        seen = playing;
+                        gaveUp = await QueueGiveUpAsync(playing).ConfigureAwait(false);
                     }
 
-                    if (playing is null || ReferenceEquals(playing, seen))
-                    {
-                        if (canStartPlayback.IsCompleted)
-                            break;
-                        await Task.WhenAny(canStartPlayback, next).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    seen = playing;
-                    var ended = await playing.ConfigureAwait(false);
-                    if (ended is not { Success: false, ViewerLeft: false, IsCdnUnreachable: true }
-                        || cancellationToken.IsCancellationRequested)
-                    {
-                        continue;
-                    }
-
-                    var poolRows = new Dictionary<StreamModel, EnrichedStream>(ReferenceEqualityComparer.Instance);
-                    lock (playbackLock)
-                    {
-                        foreach (var row in streamSwitchingService.GetHealthyStreams())
-                        {
-                            if (row.Stream != null)
-                                poolRows.TryAdd(row.Stream, row);
-                        }
-                    }
-
-                    if (poolRows.Count == 0)
-                        continue;
-
+                    int queued;
                     lock (poolPending)
+                        queued = poolPending.Count;
+                    // A new give-up is always handed to the recheck, which says so when the game is no
+                    // longer live. Rows left from before are only taken up again while it is.
+                    if (recheck is null && queued > 0
+                        && (gaveUp || CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow())))
                     {
-                        poolPending.Clear();
-                        poolPending.AddRange(poolRows.Keys);
-                    }
-
-                    logger.LogInformation(
-                        "[StreamResolution] Player gave up on {Count} pool row(s) as CDN unreachable; rechecking in the background (not reported, not dropped)",
-                        poolRows.Count);
-                    _status = CdnReachabilityPolicy.RecheckingMessage;
-                    PublishProgress();
-
-                    if (await CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
+                        recheck = CdnUnreachableRecheckLoop.RunWhileSessionLiveAsync(
                             poolPending,
                             (rows, token) => ResolveExclusive(rows, 2, probeGate, token),
-                            row => AcceptPoolRecheck(row, poolRows, poolPending),
+                            AcceptPoolRecheck,
                             () => playbackTask,
                             ViewerLeftAsync,
                             () => CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()),
                             CdnRecheckDelayAsync,
                             OnCdnRecheckWaiting,
                             logger,
-                            enumerationCts.Token).ConfigureAwait(false))
-                        return true;
+                            enumerationCts.Token,
+                            inFlight: poolInFlight);
+                    }
 
-                    cancellationToken.ThrowIfCancellationRequested();
+                    if (recheck is null && !running && nothingElseCanStart)
+                        return false;
+
+                    var wake = new List<Task> { running ? playing! : next };
+                    if (recheck is not null)
+                        wake.Add(recheck);
+                    if (!nothingElseCanStart)
+                        wake.Add(canStartPlayback);
+                    await Task.WhenAny(wake).ConfigureAwait(false);
+                }
+            }
+
+            // Adds the pool rows to the recheck when that playback gave up as CDN unreachable.
+            async Task<bool> QueueGiveUpAsync(Task<PlaybackResult?> playing)
+            {
+                var ended = await playing.ConfigureAwait(false);
+                if (ended is not { Success: false, ViewerLeft: false, IsCdnUnreachable: true }
+                    || cancellationToken.IsCancellationRequested)
+                    return false;
+
+                List<EnrichedStream> pooled;
+                lock (playbackLock)
+                    pooled = streamSwitchingService.GetHealthyStreams().ToList();
+
+                var added = 0;
+                lock (poolPending)
+                {
+                    foreach (var row in pooled)
+                    {
+                        if (row.Stream is not { } stream)
+                            continue;
+                        poolRows[stream] = row;
+                        if (poolPending.Contains(stream) || poolInFlight.Contains(stream))
+                            continue;
+                        poolPending.Add(stream);
+                        added++;
+                    }
                 }
 
-                return false;
+                if (pooled.Count == 0)
+                    return false;
+
+                logger.LogInformation(
+                    "[StreamResolution] Player gave up on {Count} pool row(s) as CDN unreachable ({Added} newly queued); rechecking in the background (not reported, not dropped)",
+                    pooled.Count, added);
+                _status = CdnReachabilityPolicy.RecheckingMessage;
+                PublishProgress();
+                return true;
             }
 
             void OnCdnRecheckWaiting(int count, TimeSpan wait)
@@ -1062,13 +1093,17 @@ public class StreamResolutionOrchestrator(
             }
 
             // A recheck of a row the player gave up on as CDN unreachable.
-            void AcceptPoolRecheck(
-                EnrichedStream rechecked,
-                Dictionary<StreamModel, EnrichedStream> poolRows,
-                List<StreamModel> pending)
+            void AcceptPoolRecheck(EnrichedStream rechecked)
             {
-                if (rechecked.Stream == null || !poolRows.TryGetValue(rechecked.Stream, out var poolRow))
+                if (rechecked.Stream == null)
                     return;
+
+                EnrichedStream? poolRow;
+                lock (poolPending)
+                {
+                    if (!poolRows.TryGetValue(rechecked.Stream, out poolRow))
+                        return;
+                }
 
                 switch (rechecked.Status)
                 {
@@ -1105,8 +1140,11 @@ public class StreamResolutionOrchestrator(
                         PublishProgress();
                         break;
                     case StreamResolutionStatus.Deferred:
-                        lock (pending)
-                            pending.Add(rechecked.Stream);
+                        lock (poolPending)
+                        {
+                            if (!poolPending.Contains(rechecked.Stream))
+                                poolPending.Add(rechecked.Stream);
+                        }
                         break;
                 }
             }
@@ -1331,15 +1369,19 @@ public class StreamResolutionOrchestrator(
 
     public void Reset()
     {
-        _totalStreams = 0;
-        _streamsTested = 0;
-        _healthyStreamCount = 0;
-        _sameStreamPages = 0;
-        _isResolving = false;
-        _status = string.Empty;
-        _awaitingAnswer = false;
-        _nextCheckInSeconds = null;
-        _progressSubject.OnNext(new StreamResolutionProgress());
+        // Under the publish lock, so a line still being published cannot land after the empty one.
+        lock (_publishLock)
+        {
+            _totalStreams = 0;
+            _streamsTested = 0;
+            _healthyStreamCount = 0;
+            _sameStreamPages = 0;
+            _isResolving = false;
+            _status = string.Empty;
+            _awaitingAnswer = false;
+            _nextCheckInSeconds = null;
+            _progressSubject.OnNext(new StreamResolutionProgress());
+        }
     }
 
     public Task ReportCurrentStreamAsBadAsync(string? reason = null, CancellationToken cancellationToken = default)
