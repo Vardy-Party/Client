@@ -835,7 +835,7 @@ internal sealed class VpnCarrierLifecycle
         }
 
         _state.ReattachPending = false;
-        // A tunnel that exited again during this attach keeps the deadline it armed.
+        // A tunnel that exited again during this attach keeps the deadline.
         if (!_route.TunnelHasExited)
         {
             _state.DisarmReattachDeadline();
@@ -861,7 +861,7 @@ internal sealed class VpnCarrierLifecycle
     /// <summary>This device is the exit and has yet to attach again after its tunnel exited.</summary>
     private bool IsReattaching =>
         _state is { IsOwner: true, AttachedToLocalService: true }
-        && (_state.ReattachPending || _state.ReattachDeadline is not null || _state.TunnelStoppedUntilAttached);
+        && (_state.ReattachPending || _state.HasReattachDeadline || _state.TunnelStoppedUntilAttached);
 
     /// <summary>
     /// Starts the one deadline after which this device's tunnel is stopped, unless it has attached again. Safe to
@@ -869,7 +869,7 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal void ArmReattachDeadline()
     {
-        if (_state.ReattachDeadline is not null || _state.TunnelStoppedUntilAttached)
+        if (_state.HasReattachDeadline || _state.TunnelStoppedUntilAttached)
         {
             return;
         }
@@ -881,24 +881,32 @@ internal sealed class VpnCarrierLifecycle
             return;
         }
 
-        deadline.Token.Register(OnReattachOverdue);
+        deadline.Token.Register(() => OnReattachOverdue(deadline));
     }
 
     /// <summary>
     /// Runs on the timer, without the gate, so nothing that holds it (a poll, an attach, a carrier closing) can
     /// keep the tunnel running: block and stop first, then tidy up under the gate.
     /// </summary>
-    private void OnReattachOverdue()
+    private void OnReattachOverdue(CancellationTokenSource deadline)
     {
-        if (!_state.UseVpn || !_state.IsOwner)
+        // One step with disarm: an attach, or Use VPN going off, that disarmed first leaves tunnel and route alone,
+        // and one that disarms afterwards sees the stop and undoes or keeps it in its own order.
+        var stopTunnel = false;
+        _state.TryFireReattachDeadline(deadline, () =>
         {
-            return;
+            if (_state.UseVpn && _state.IsOwner)
+            {
+                _state.TunnelStoppedUntilAttached = true;
+                _route.UseRoute(FailClosedDialer.Instance);
+                stopTunnel = true;
+            }
+        });
+        if (stopTunnel)
+        {
+            _logger.LogWarning("VPN exit could not be attached again in time; this device's tunnel is stopped and traffic is blocked");
+            _ = StopOverdueTunnelAsync();
         }
-
-        _state.TunnelStoppedUntilAttached = true;
-        _route.UseRoute(FailClosedDialer.Instance);
-        _logger.LogWarning("VPN exit could not be attached again in time; this device's tunnel is stopped and traffic is blocked");
-        _ = StopOverdueTunnelAsync();
     }
 
     private async Task StopOverdueTunnelAsync()
@@ -942,17 +950,15 @@ internal sealed class VpnCarrierLifecycle
         bool storeAgain = false)
     {
         var stopped = _state.TunnelStoppedUntilAttached;
-        if (!stopped)
-        {
-            ArmReattachDeadline();
-        }
+        ArmReattachDeadline();
 
         // Each attempt is bounded, so none holds the gate for good; while the tunnel runs, the deadline bounds it too.
         using var budget = new CancellationTokenSource(ReattachStopAfter, _time);
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
             budget.Token,
-            _state.ReattachDeadline?.Token ?? CancellationToken.None);
+            _state.ReattachDeadlineToken);
+        var deadlinePassed = _state.ReattachDeadlineToken;
         var tunnelFailed = false;
 
         async Task StartStoppedTunnelAsync(CancellationToken token)
@@ -1007,9 +1013,7 @@ internal sealed class VpnCarrierLifecycle
 
             _status.NoteProfileRefusal(ex);
             // A tunnel this attempt started is stopped again: it may not run without the claim.
-            if (stopped
-                || _state.TunnelStoppedUntilAttached
-                || _state.ReattachDeadline is { IsCancellationRequested: true })
+            if (stopped || _state.TunnelStoppedUntilAttached || deadlinePassed.IsCancellationRequested)
             {
                 await StopTunnelUntilAttachedAsync(tunnelFailed ? TunnelWouldNotStartStatus : StoppedUntilAttachedStatus)
                     .ConfigureAwait(false);
@@ -1031,6 +1035,8 @@ internal sealed class VpnCarrierLifecycle
     internal async Task StopTunnelUntilAttachedAsync(string status = StoppedUntilAttachedStatus)
     {
         _state.TunnelStoppedUntilAttached = true;
+        // Nothing left to stop later, and the next exit must be able to arm a fresh one.
+        _state.DisarmReattachDeadline();
         _route.UseRoute(FailClosedDialer.Instance);
         await _exits.StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
         _status.SetEnabledState(true, status);

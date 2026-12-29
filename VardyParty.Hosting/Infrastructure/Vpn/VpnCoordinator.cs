@@ -1451,6 +1451,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         // server disable and the WebSocket carrier stop below.
         _state.LastError = null;
         SetEnabledFlag(false, "turned off on this device");
+        // Client#439: before the route is cleared, so a deadline firing now cannot block it again afterwards.
+        _state.DisarmReattachDeadline();
         ClearRoute();
         SetStatus("VPN is off.");
 

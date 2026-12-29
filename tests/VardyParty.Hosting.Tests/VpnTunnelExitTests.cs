@@ -540,8 +540,9 @@ public sealed class VpnTunnelExitTests
         public TunnelRunning(Rig rig, Action? onStart = null)
         {
             rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns(() =>
+                .Returns((string _, int _, CancellationToken cancellationToken) =>
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     onStart?.Invoke();
                     Starts++;
                     _running = true;
@@ -577,7 +578,7 @@ public sealed class VpnTunnelExitTests
 
     private static void RestoreCarrier(Rig rig) =>
         rig.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
+            .Returns((VpnCarrierRequest _, CancellationToken cancellationToken) => Rig.Unless(cancellationToken));
 
     private static async Task PollAsync(Rig rig, int times)
     {
@@ -1064,6 +1065,143 @@ public sealed class VpnTunnelExitTests
         Assert.IsType<IOException>(whileStopped);
         Assert.False(reachedTheSquatter);
         Assert.NotEqual(stoppedPort, program.Port);
+        Assert.NotNull(afterwards);
+    }
+
+    [Fact]
+    public void ADeadlineThatWasDisarmed_DoesNotStopAnything()
+    {
+        // Arrange
+        var state = new VpnState();
+        using var deadline = new CancellationTokenSource();
+        var stops = 0;
+        state.TryArmReattachDeadline(deadline);
+        state.DisarmReattachDeadline();
+
+        // Act
+        var fired = state.TryFireReattachDeadline(deadline, () => stops++);
+
+        // Assert
+        Assert.False(fired);
+        Assert.Equal(0, stops);
+    }
+
+    [Fact]
+    public async Task ADisarmFromInsideTheStop_WaitsForIt_AndAFreshDeadlineCanBeArmed()
+    {
+        // Arrange
+        var state = new VpnState();
+        var deadline = new CancellationTokenSource();
+        state.TryArmReattachDeadline(deadline);
+        var order = new List<string>();
+        Task? disarm = null;
+
+        // Act
+        state.TryFireReattachDeadline(deadline, () =>
+        {
+            disarm = Task.Run(() =>
+            {
+                state.DisarmReattachDeadline();
+                lock (order)
+                {
+                    order.Add("disarmed");
+                }
+            });
+            // The disarm cannot finish while the stop runs, however long it is given.
+            disarm.Wait(TimeSpan.FromMilliseconds(200));
+            lock (order)
+            {
+                order.Add("stopped");
+            }
+        });
+        await disarm!.WaitAsync(Cap);
+        using var next = new CancellationTokenSource();
+        var armedAgain = state.TryArmReattachDeadline(next);
+
+        // Assert
+        Assert.Equal(["stopped", "disarmed"], order);
+        Assert.True(armedAgain);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NoStopFollowsOnceTheExitHasAttachedAgainOrVpnIsOff(bool turnedOff)
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        var tunnel = new TunnelRunning(rig);
+        await RestartOnceAsync(rig, restart);
+        if (turnedOff)
+        {
+            await rig.Sut.SetEnabledAsync(false);
+        }
+
+        var runningBefore = tunnel.Value;
+
+        // Act
+        rig.Time.Advance(VpnCarrierLifecycle.ReattachStopAfter * 2);
+
+        // Assert
+        Assert.Equal(runningBefore, tunnel.Value);
+        Assert.NotSame(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task EndToEnd_AStopThenARecoveryThenASecondExit_StopsAndRecoversAgain()
+    {
+        // Arrange
+        using var program = new LoopbackProgram();
+        using var rig = new Rig(_fixture, ownRoute: port => new WireProxyDialer(port));
+        rig.Tunnel.SetupGet(t => t.HttpPort).Returns(() => program.Port);
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, int _, CancellationToken cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                program.Start();
+                return Task.CompletedTask;
+            });
+        rig.Tunnel.Setup(t => t.StopAsync()).Returns(() =>
+        {
+            program.Dispose();
+            return Task.CompletedTask;
+        });
+        IVpnDialer? lanExit = null;
+        rig.Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((IVpnDialer dialer, string _, CancellationToken cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                lanExit = dialer;
+                return Task.FromResult(new VpnExitBinding("192.0.2.20", 48732, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+            });
+        var restart = HoldRestarts(rig);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        FailCarrier(rig);
+        await RestartOnceAsync(rig, restart);
+        await PollAsync(rig, 4);
+        RestoreCarrier(rig);
+        await PollAsync(rig, 1);
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        using var dialCap = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // Act
+        FailCarrier(rig);
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        await WaitForAsync(() => !rig.Sut.IsTunnelRestartRunning);
+        await PollAsync(rig, 4);
+        var whileStoppedAgain = await Record.ExceptionAsync(() => lanExit!.DialAsync("example.test", 443, dialCap.Token));
+        var blockedAgain = rig.Transport.CurrentDialer;
+        RestoreCarrier(rig);
+        await PollAsync(rig, 1);
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        await using var afterwards = await lanExit!.DialAsync("example.test", 443, dialCap.Token);
+
+        // Assert
+        Assert.IsType<IOException>(whileStoppedAgain);
+        Assert.Same(FailClosedDialer.Instance, blockedAgain);
+        Assert.True(rig.Service.Current!.ExitReady);
         Assert.NotNull(afterwards);
     }
 

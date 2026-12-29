@@ -26,6 +26,7 @@ internal sealed class VpnState
 {
     private volatile bool _localServiceUnreachable;
     private volatile bool _tunnelStoppedUntilAttached;
+    private readonly object _deadlineLock = new();
     private CancellationTokenSource? _reattachDeadline;
     private volatile int _activeLocalTunnelPort;
     private int _reportedExitStageKey = -1;
@@ -131,13 +132,74 @@ internal sealed class VpnState
     /// Client#439: armed when the attached exit's tunnel exits, until it has attached again. Cancels when this
     /// device's tunnel must no longer be running; it runs on the monotonic clock and needs no poll.
     /// </summary>
-    public CancellationTokenSource? ReattachDeadline => Volatile.Read(ref _reattachDeadline);
+    // The deadline is armed by the tunnel's exit and fires on the timer, both without the gate, so it has a lock of
+    // its own. A deadline is armed only while it may still stop the tunnel: firing and disarming both end it.
+    public bool HasReattachDeadline
+    {
+        get
+        {
+            lock (_deadlineLock)
+            {
+                return _reattachDeadline is not null;
+            }
+        }
+    }
 
-    /// <summary>False when a deadline is running already; the tunnel's exit arms it without the gate.</summary>
-    public bool TryArmReattachDeadline(CancellationTokenSource deadline) =>
-        Interlocked.CompareExchange(ref _reattachDeadline, deadline, null) is null;
+    /// <summary>Cancels when the armed deadline passes; never cancels when none is armed.</summary>
+    public CancellationToken ReattachDeadlineToken
+    {
+        get
+        {
+            lock (_deadlineLock)
+            {
+                return _reattachDeadline?.Token ?? CancellationToken.None;
+            }
+        }
+    }
 
-    public void DisarmReattachDeadline() => Interlocked.Exchange(ref _reattachDeadline, null)?.Dispose();
+    /// <summary>False when a deadline is armed already, which is then not moved.</summary>
+    public bool TryArmReattachDeadline(CancellationTokenSource deadline)
+    {
+        lock (_deadlineLock)
+        {
+            if (_reattachDeadline is not null)
+            {
+                return false;
+            }
+
+            _reattachDeadline = deadline;
+            return true;
+        }
+    }
+
+    /// <summary>Once this returns, the deadline's <see cref="TryFireReattachDeadline"/> has finished or never runs.</summary>
+    public void DisarmReattachDeadline()
+    {
+        lock (_deadlineLock)
+        {
+            _reattachDeadline?.Dispose();
+            _reattachDeadline = null;
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="stop"/> only if <paramref name="deadline"/> is still the armed one, and ends it, as one
+    /// step with any arm or disarm.
+    /// </summary>
+    public bool TryFireReattachDeadline(CancellationTokenSource deadline, Action stop)
+    {
+        lock (_deadlineLock)
+        {
+            if (!ReferenceEquals(_reattachDeadline, deadline))
+            {
+                return false;
+            }
+
+            _reattachDeadline = null;
+            stop();
+            return true;
+        }
+    }
 
     /// <summary>
     /// Client#439: this device is still the exit on paper but has stopped its own tunnel, because it could not

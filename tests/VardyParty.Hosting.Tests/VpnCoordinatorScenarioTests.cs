@@ -172,6 +172,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         public async Task<VpnSnapshot?> GetAsync(CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             SweepGoneOwner();
             Gets++;
             if (GetHold is { } hold)
@@ -200,6 +201,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Down)
             {
                 throw new InvalidOperationException("local-service was not found.");
@@ -220,6 +222,7 @@ public sealed class VpnCoordinatorScenarioTests
             string? exitCertSha256 = null,
             string? tunnelToken = null)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Down)
             {
                 throw new InvalidOperationException("local-service was not found.");
@@ -261,6 +264,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Task<bool> MarkReadyAsync(bool ready, string tunnelToken, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // local-service: only an enabled claim, and only for its own token.
             if (Current is not { Enabled: true } current || current.TunnelToken != tunnelToken)
             {
@@ -368,15 +372,19 @@ public sealed class VpnCoordinatorScenarioTests
             Exit = fixture.GetMock<IVpnExitHost>();
             Exit.Setup(e => e.SelectHost(BaseUrl)).Returns("192.0.2.20");
             Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), BaseUrl, It.IsAny<CancellationToken>()))
-                .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, Pin));
+                .Returns((IVpnDialer _, string _, CancellationToken cancellationToken) =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return Task.FromResult(new VpnExitBinding("192.0.2.20", 48732, Pin));
+                });
             Carrier = fixture.GetMock<IVpnCarrierHost>();
             Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
-                .Returns(Task.CompletedTask);
+                .Returns((VpnCarrierRequest _, CancellationToken cancellationToken) => Unless(cancellationToken));
             Carrier.SetupGet(c => c.IsConnected).Returns(true);
             Tunnel = fixture.GetMock<IVpnTunnelProgram>();
             Tunnel.SetupGet(t => t.HttpPort).Returns(25345);
             Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-                .Returns(Task.CompletedTask);
+                .Returns((string _, int _, CancellationToken cancellationToken) => Unless(cancellationToken));
             Tunnel.Setup(t => t.ReadStatsAsync(It.IsAny<CancellationToken>()))
                 .ReturnsAsync((WireGuardTunnelStats?)null);
             Transport = new VpnClientTransport();
@@ -397,6 +405,13 @@ public sealed class VpnCoordinatorScenarioTests
                 CloseReleaseBudget = closeBudget ?? TimeSpan.FromSeconds(2),
             };
             Log = new StateLog(Sut);
+        }
+
+        /// <summary>A collaborator that honours its token, as the real ones do: cancelled means it did nothing.</summary>
+        public static Task Unless(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
         }
 
         public FakeLocalService Service { get; }
