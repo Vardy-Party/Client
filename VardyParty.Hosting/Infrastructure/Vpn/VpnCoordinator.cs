@@ -1018,6 +1018,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         }
 
         _watch.Cancel();
+        _state.DisarmReattachDeadline();
         _exit.PeersChanged -= OnExitPeersChanged;
         _tunnel.ExitedUnexpectedly -= OnTunnelExitedUnexpectedly;
         _tunnel.StageReached -= OnTunnelStageReached;
@@ -1383,9 +1384,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             return true;
         }
 
-        if (_state.HeldThroughMove)
+        if (_state.HeldThroughMove || _state.TunnelStoppedUntilAttached)
         {
             // Client#424: no grace runs while a server move holds VPN on; see VpnState.HeldThroughMove.
+            // Client#439: nor while the tunnel is stopped, which can verify nothing; the block is held.
             _autoUnverifiedSinceUtc = null;
             return true;
         }
@@ -1449,6 +1451,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         // server disable and the WebSocket carrier stop below.
         _state.LastError = null;
         SetEnabledFlag(false, "turned off on this device");
+        // Client#439: before the route is cleared, so a deadline firing now cannot block it again afterwards.
+        _state.DisarmReattachDeadline();
         ClearRoute();
         SetStatus("VPN is off.");
 
@@ -1837,19 +1841,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     private readonly Func<int, IVpnDialer> _ownRouteDialerFactory;
 
     internal IVpnDialer CreateOwnTunnelDialer(int port) =>
-        new OwnTunnelExitDialer(port, _ownRouteDialerFactory, _tunnel);
+        new OwnTunnelExitDialer(port, _ownRouteDialerFactory, _tunnel, () => _state.TunnelStoppedUntilAttached);
 
     /// <summary>
-    /// What the LAN exit dials through. It refuses while the tunnel program is gone, and follows a restart to
-    /// another port, so nobody's traffic is sent to a loopback port another program could take (Client#436).
+    /// What the LAN exit dials through. It refuses while the tunnel program is gone or deliberately stopped
+    /// (Client#439), and follows a restart to another port, so nobody's traffic is sent to a loopback port
+    /// another program could take (Client#436).
     /// </summary>
-    internal sealed class OwnTunnelExitDialer(int builtPort, Func<int, IVpnDialer> factory, TrackedVpnTunnel tunnel) : IVpnDialer
+    internal sealed class OwnTunnelExitDialer(int builtPort, Func<int, IVpnDialer> factory, TrackedVpnTunnel tunnel, Func<bool> stopped) : IVpnDialer
     {
         public IVpnDialer Inner { get; } = factory(builtPort);
 
         public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken)
         {
-            if (tunnel.HasExited)
+            if (tunnel.HasExited || stopped())
             {
                 return FailClosedDialer.Instance.DialAsync(host, port, cancellationToken);
             }
@@ -1907,7 +1912,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         // Checked and installed under one lock: an exit either blocks here or replaces the route just installed.
         lock (_routeLock)
         {
-            if (_tunnel.HasExited)
+            if (_tunnel.HasExited || _state.TunnelStoppedUntilAttached)
             {
                 dialer = FailClosedDialer.Instance;
             }
@@ -2126,6 +2131,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     {
         if (_failClosedInstalled
             && !_tunnel.HasExited
+            && !_state.TunnelStoppedUntilAttached
             && Volatile.Read(ref _restartInProgress) == 0
             && _state.ActiveLocalTunnelPort > 0)
         {
@@ -2298,6 +2304,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
         PublishStateIfMoved();
 
+        // Client#439: from here the claim can stop being ready, so another device's wait may have begun.
+        if (IsRestartWanted && _state.AttachedToLocalService)
+        {
+            _carrierLifecycle.ArmReattachDeadline();
+        }
+
         // Said at once: the restart may wait for a poll that holds the gate.
         if (IsRestartWanted)
         {
@@ -2380,9 +2392,22 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             return;
                         }
 
+                        // Client#439: overdue, so the tunnel is not started again before local-service has the claim.
+                        if (_state.TunnelStoppedUntilAttached)
+                        {
+                            return;
+                        }
+
                         SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
                         SetTunnelStage(VpnPhase.BringingTunnelUp);
                         await _tunnel.StartAsync(_state.Conf!, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
+                        // Overdue while the program was starting.
+                        if (_state.TunnelStoppedUntilAttached)
+                        {
+                            await _tunnel.StopAsync().ConfigureAwait(false);
+                            return;
+                        }
+
                         var port = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : WireProxyHttpPort;
                         _state.ActiveLocalTunnelPort = port;
                         StartTunnelStageMonitor();
@@ -2398,6 +2423,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             ? await _carrierLifecycle.ReattachExitAsync(port, _watch.Token).ConfigureAwait(false)
                             : null;
                         keyInUse = failure is VpnExitInUseException;
+                        if (_state.TunnelStoppedUntilAttached)
+                        {
+                            return;
+                        }
 
                         _ = UseOwnTunnelRoute(port);
                         _restartBackoff.MarkStarted(DateTimeOffset.UtcNow);
