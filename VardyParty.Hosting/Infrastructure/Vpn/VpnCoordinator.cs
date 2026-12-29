@@ -282,18 +282,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     internal const int WireProxyHttpPort = 25345;
     private readonly CancellationTokenSource _watch = new();
 
-    /// <summary>Status line while local-service cannot be reached; short enough for a chip (18 characters at most).</summary>
-    internal const string NoLocalServiceStatus = "No local service";
-
     public string? ProfileRefusalText =>
         _state.ProfileRefusal is { } reason ? VardyParty.Kernel.VpnRefusalText.ProfileRefused(reason) : null;
 
     private void NoteProfileRefusal(Exception ex)
     {
-        if (ex is VpnProfileRefusedException)
-        {
-            _state.ProfileRefusal = ex.Message;
-        }
+        // Any other failure replaces an earlier refusal, so that it does not hide this one.
+        _state.ProfileRefusal = ex is VpnProfileRefusedException ? ex.Message : null;
     }
 
     private string OwnTunnelOnlyStatus() =>
@@ -1280,7 +1275,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
             // Say why, name the failed hop, and wait out the retry pause. Use VPN stays on; traffic stays
-            // blocked. (BecomeExit already tears down on the claim race and keeps its own tunnel on an
+            // blocked. (BecomeExit already tears down on the claim race, and stops its tunnel and blocks on an
             // attach failure; what can still throw here fails before any route is installed.)
             _state.NextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
             _logger.LogWarning(
@@ -1605,8 +1600,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                     {
                         await _directory.DisableOwnClaimAsync(_state.TunnelToken, cancellationToken).ConfigureAwait(false);
                     }
-                    else
+                    else if (!_state.TunnelStoppedUntilAttached)
                     {
+                        // Client#444: a device that never got its claim has none to release; this would be another's.
                         await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
                     }
                 }
@@ -2238,7 +2234,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     private bool DiagnosticHoldActive(string status) =>
         Volatile.Read(ref _diagnosticHold) is { } hold
         && _time.GetUtcNow().UtcTicks < hold.UntilTicks
-        && string.Equals(status, hold.Text, StringComparison.Ordinal);
+        && string.Equals(status, hold.Text, StringComparison.Ordinal)
+        // A line that says the tunnel is stopped is not held once it has started again.
+        && (_state.TunnelStoppedUntilAttached
+            || !status.StartsWith(VpnCarrierLifecycle.StoppedUntilAttachedStatus, StringComparison.Ordinal));
 
     private static bool IsRunningDiagnosticsStatus(string status) =>
         status.StartsWith("Running VPN diagnostics", StringComparison.Ordinal);
@@ -2537,11 +2536,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     private const string ReconnectingStatus = "VPN is reconnecting.";
 
-    /// <summary>No line says VPN is on, or only that local-service is missing, while the tunnel is gone.</summary>
+    /// <summary>No line says VPN is on while the tunnel is gone.</summary>
     private string StatusForTunnel(string status) =>
-        _tunnel.HasExited
-        && (status.StartsWith("VPN is on", StringComparison.Ordinal)
-            || string.Equals(status, NoLocalServiceStatus, StringComparison.Ordinal))
+        _tunnel.HasExited && status.StartsWith("VPN is on", StringComparison.Ordinal)
             ? ReconnectingStatus
             : status;
 
@@ -2737,6 +2734,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _ = RunSelfTestDiagnosticsAsync(quiet);
     }
 
+    /// <summary>Client#444: a diagnostics line never covers that this device's tunnel is stopped.</summary>
+    private string KeepStopped(string line) =>
+        _state.TunnelStoppedUntilAttached ? VpnCarrierLifecycle.StoppedUntilAttachedStatus + " " + line : line;
+
     private async Task RunSelfTestDiagnosticsAsync(bool quiet)
     {
         // Loud: a menu request that this run has not already served, or a
@@ -2792,7 +2793,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 _logger.LogWarning("VPN self-test returned no report");
                 if (Loud())
                 {
-                    SetDiagnosticResult(VpnSelfTestStatus.Incomplete);
+                    SetDiagnosticResult(KeepStopped(VpnSelfTestStatus.Incomplete));
                 }
 
                 return;
@@ -2814,9 +2815,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 var service = VpnSelfTestStatus.Format(report);
                 // Local conf is this device's supply fault — block until fixed.
                 Interlocked.Exchange(ref _connectFaultSticky, 1);
-                SetDiagnosticResult(
+                SetDiagnosticResult(KeepStopped(
                     "VPN self-test failed at conf.local: " + localConfError
-                    + (report.Ok ? "" : " | service: " + service));
+                    + (report.Ok ? "" : " | service: " + service)));
                 return;
             }
 
@@ -2863,8 +2864,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 _logger.LogInformation(
                     "VPN self-test failure at {Hop} is local-service's exit path, not this device's tunnel",
                     report.FailedHop);
-                text = "VPN is on (this device). local-service reports: " + text;
+                text = (_state.TunnelStoppedUntilAttached ? "" : "VPN is on (this device). ")
+                    + "local-service reports: " + text;
             }
+
+            text = KeepStopped(text);
 
             // Hold the diagnostic line against the 5s directory poll. Only
             // latch Reconnecting when this device's own path failed — not when
@@ -2893,7 +2897,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         }
         catch (OperationCanceledException) when (budget.IsCancellationRequested && !_watch.IsCancellationRequested)
         {
-            var text = SelfTestTimeoutStatus();
+            var text = KeepStopped(SelfTestTimeoutStatus());
             _logger.LogWarning(
                 "VPN self-test did not finish within {BudgetSeconds:0}s: {Status}",
                 SelfTestBudget.TotalSeconds,
@@ -2916,7 +2920,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             _logger.LogWarning(ex, "VPN self-test could not run");
             if (Loud() || IsRunningDiagnosticsStatus(Status))
             {
-                SetDiagnosticResult("VPN diagnostics failed: " + ex.Message);
+                SetDiagnosticResult(KeepStopped("VPN diagnostics failed: " + ex.Message));
             }
         }
         finally

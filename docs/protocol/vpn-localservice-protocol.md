@@ -49,6 +49,7 @@ literally. Placeholders follow RFC 2606
 | `ExitCertSha256Length` | 64 hexadecimal characters | SRV-MSG-02 |
 | `OwnerGoneGrace` | 30 seconds (monotonic clock) | SRV-GR-01 |
 | `StaleClaimGrace` | 30 seconds | CLI-KEY-03 |
+| `OwnerStopAfter` | 20 seconds (monotonic clock) | CLI-IND-01 |
 | `StageMinimumDwell` | 700 milliseconds | CLI-ST-01 |
 | `ConnectFailureThreshold` | 3 | CLI-ST-04 |
 | `ConnectFailureWindow` | 20 seconds | CLI-ST-04 |
@@ -221,11 +222,11 @@ the foreground.
 - **CLI-KEY-01 MUST** send `ownerKeepsKey: true` while it is a focused key holder. When two focused Clients both want VPN, the first holder keeps the key and the second stands down to watch it.
 - **CLI-KEY-02 MUST** stand down for a live Exit run by another Client and route through it. It MUST NOT take over a live Exit.
 - **CLI-KEY-03 MUST** take over only a claim that is not live after `StaleClaimGrace`, or its own earlier claim (process restart). Until then it MUST wait fail-closed.
-- **CLI-KEY-04 MUST**, as a displaced focused key holder, keep its tunnel and take the claim back on the next poll.
+- **CLI-KEY-04 MUST**, as a displaced focused key holder, take the claim back on the next poll with its tunnel running, and MUST stop its tunnel and fail closed if that fails.
 
 ### Independence and lifecycle
 
-- **CLI-IND-01 MUST** keep its own tunnel independent of the Server. A release, a missing or unreachable Server, a failed re-attach, a not-live claim, or a carrier restart MUST NOT stop the tunnel or change VPN preference.
+- **CLI-IND-01 MUST**, as Exit Owner, run its tunnel only while the Server holds its claim ready. It MUST block its traffic and stop the tunnel at once when another Client can take the Exit at once: an attach fails at turn-on or when a Server is first found, the Server has released the claim, or the claim is another Client's (a focused key holder first tries to take back a released or displaced claim, CLI-KEY-04). Where the claim may not be ready (its tunnel exited, attaching again after that restart fails, its carrier dropped, the claim reads as not ready, or the Server does not answer) it MUST stop the tunnel after `OwnerStopAfter` unless the claim is confirmed again. A refused read while the carrier is up MUST NOT confirm a claim or, on its own, count against it. VPN preference stays on; the Client retries at each poll and MUST NOT start the tunnel again until the Server has accepted its claim. An error the Server answers with (401 and 403 included) at turn-on, or to a Client running its tunnel alone, is a failed attach; a failure before a request is sent (no token) is not an answer. A Client to which no Server answers (none found, or its certificate refused) runs its tunnel alone, and so again does one that never held a claim once nothing answers two polls in a row.
 - **CLI-LIFE-01 MUST**, as a focus-keyed Client, on leaving the foreground, stop playback, end its tunnel, and release its claim with its token. VPN preference stays on. While not in the foreground it MUST NOT start the tunnel or claim the Exit.
 - **CLI-LIFE-02 MUST**, as a focus-keyed Client, restart the tunnel on return to the foreground, and re-claim its own claim at once if the release in CLI-LIFE-01 never reached the Server.
 
@@ -274,7 +275,7 @@ the foreground.
 | Two focused Clients race to enable | The first enable the Server accepts wins (SRV-KEY-01); the second receives 409 and the Client becomes a Watcher (CLI-KEY-01). A later takeover of the live holder is refused (SRV-KEY-03). |
 | A Client initiates a takeover of a claim it has judged not live, and the Owner becomes live before the Server accepts it | The Server refuses the takeover of a live focused key holder (SRV-KEY-03). |
 | The Owner and its carrier are both gone | A seen Owner is released after `OwnerGoneGrace` (SRV-GR-01). An unseen Owner is held until takeover (SRV-GR-02, SRV-KEY-04). Clients with VPN preference off are served directly throughout (SRV-OFF-01). |
-| The Server is unreachable and the Client is up | The Client keeps its tunnel and VPN preference (CLI-IND-01). It re-attaches when the Server is reachable. |
+| The Server is unreachable and the Client is up | An attached Exit Owner stops its tunnel and fails closed once `OwnerStopAfter` has passed, and keeps VPN preference (CLI-IND-01). It re-attaches when the Server is reachable. A Client that has not found a Server keeps its own tunnel. |
 | The Server restarts with a persisted claim | The claim is held with no timer (SRV-GR-02). The Owner re-attaches with its token, or re-claims its own claim (CLI-KEY-03). |
 | The Identity Provider token expires during play | Exit dials resolve the token per dial (CLI-SEC-03). An already-authorised carrier remains open. |
 | The carrier reconnects during play | The carrier restarts without changing VPN preference (CLI-ST-05). Status shows Reconnecting until the carrier is up (CLI-ST-02). The Server answers 503 to VPN play requests meanwhile (SRV-FC-01). |

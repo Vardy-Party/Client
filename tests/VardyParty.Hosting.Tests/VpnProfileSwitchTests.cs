@@ -472,7 +472,7 @@ public sealed partial class VpnProfileSwitchTests
         Assert.False(rig.Service.Enabled);
         Assert.Equal(1, rig.Service.Releases);
         Assert.True(rig.Sut.Enabled);
-        Assert.StartsWith("VPN is on (this device).", rig.Sut.Status, StringComparison.Ordinal);
+        Assert.StartsWith("VPN is on. This device could not join local-service", rig.Sut.Status, StringComparison.Ordinal);
     }
 
     [Fact]

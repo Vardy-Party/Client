@@ -267,7 +267,7 @@ public sealed class WireProxyHostReadinessTests : IDisposable
     {
         _fixture.GetMock<IVpnDirectory>()
             .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         _fixture.GetMock<IHttpClientFactory>()
             .Setup(f => f.CreateClient(VpnHttpDirectory.HttpName))
             .Returns(() => new HttpClient());

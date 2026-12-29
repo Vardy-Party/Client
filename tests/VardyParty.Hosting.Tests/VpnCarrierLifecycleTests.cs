@@ -36,7 +36,7 @@ public sealed class VpnCarrierLifecycleTests
     private static VpnSnapshot EmptySnapshot() => new(false, false, false, null, null, null, null, null);
 
     [Fact]
-    public async Task TryProbeLocalServiceAsync_WhenTheDirectoryAnswersAndHasABaseUrl_ReturnsTrue()
+    public async Task ProbeLocalServiceAsync_WhenTheDirectoryAnswersAndHasABaseUrl_ReturnsTrue()
     {
         // Arrange
         var (coordinator, sut) = NewSut();
@@ -46,14 +46,14 @@ public sealed class VpnCarrierLifecycleTests
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(EmptySnapshot());
 
         // Act
-        var found = await sut.TryProbeLocalServiceAsync(CancellationToken.None);
+        var (found, _) = await sut.ProbeLocalServiceAsync(CancellationToken.None);
 
         // Assert
         Assert.True(found);
     }
 
     [Fact]
-    public async Task TryProbeLocalServiceAsync_WhenThereIsNoBaseUrl_ReturnsFalse()
+    public async Task ProbeLocalServiceAsync_WhenThereIsNoBaseUrl_ReturnsFalse()
     {
         // Arrange
         var (coordinator, sut) = NewSut();
@@ -63,7 +63,7 @@ public sealed class VpnCarrierLifecycleTests
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(EmptySnapshot());
 
         // Act
-        var found = await sut.TryProbeLocalServiceAsync(CancellationToken.None);
+        var (found, _) = await sut.ProbeLocalServiceAsync(CancellationToken.None);
 
         // Assert
         Assert.False(found);
@@ -73,7 +73,7 @@ public sealed class VpnCarrierLifecycleTests
     [InlineData(typeof(InvalidOperationException))]
     [InlineData(typeof(HttpRequestException))]
     [InlineData(typeof(IOException))]
-    public async Task TryProbeLocalServiceAsync_WhenTheDirectoryFails_ReturnsFalse(Type failure)
+    public async Task ProbeLocalServiceAsync_WhenTheDirectoryFails_ReturnsFalse(Type failure)
     {
         // Arrange
         var (coordinator, sut) = NewSut();
@@ -83,7 +83,7 @@ public sealed class VpnCarrierLifecycleTests
             .ThrowsAsync((Exception)Activator.CreateInstance(failure)!);
 
         // Act
-        var found = await sut.TryProbeLocalServiceAsync(CancellationToken.None);
+        var (found, _) = await sut.ProbeLocalServiceAsync(CancellationToken.None);
 
         // Assert
         Assert.False(found);
@@ -168,7 +168,7 @@ public sealed class VpnCarrierLifecycleTests
     }
 
     [Fact]
-    public async Task TryProbeLocalServiceAsync_WhenCancelled_Propagates()
+    public async Task ProbeLocalServiceAsync_WhenCancelled_Propagates()
     {
         // Arrange
         var (coordinator, sut) = NewSut();
@@ -178,7 +178,7 @@ public sealed class VpnCarrierLifecycleTests
             .ThrowsAsync(new OperationCanceledException());
 
         // Act
-        var ex = await Record.ExceptionAsync(() => sut.TryProbeLocalServiceAsync(CancellationToken.None));
+        var ex = await Record.ExceptionAsync(() => sut.ProbeLocalServiceAsync(CancellationToken.None));
 
         // Assert
         Assert.IsAssignableFrom<OperationCanceledException>(ex);

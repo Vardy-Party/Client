@@ -112,7 +112,7 @@ public sealed class WireProxyHostAndroidLaunchTests : IDisposable
                 : Task.CompletedTask);
         _fixture.GetMock<IVpnDirectory>()
             .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var transport = new VpnClientTransport();
         using var coordinator = new VpnCoordinator(
             _fixture.GetMock<IVpnDirectory>().Object,
@@ -147,7 +147,7 @@ public sealed class WireProxyHostAndroidLaunchTests : IDisposable
         using var host = new WireProxyHost(NotAProgram(), workRoot: work);
         _fixture.GetMock<IVpnDirectory>()
             .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         using var coordinator = new VpnCoordinator(
             _fixture.GetMock<IVpnDirectory>().Object,
             _fixture.GetMock<IVpnExitHost>().Object,

@@ -159,7 +159,7 @@ public sealed class VpnExitSearchRetryTests
         // Arrange — Use VPN is on, nothing supplies an exit yet; the search was refused
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         var dialer = _fixture.GetMock<IVpnDialer>();
