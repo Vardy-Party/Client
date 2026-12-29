@@ -676,8 +676,6 @@ internal sealed class VpnCarrierLifecycle
         }
     }
 
-    private int _unansweredSinceStop;
-
     /// <summary>Polls in a row that found no local-service while a saved On waited to start.</summary>
     private int _savedOnMisses;
 
@@ -1058,14 +1056,14 @@ internal sealed class VpnCarrierLifecycle
         }
 
         VpnSnapshot? snapshot;
+        using var budget = new CancellationTokenSource(ReattachStopAfter / 4, _time);
         try
         {
-            using var budget = new CancellationTokenSource(ReattachStopAfter / 4, _time);
             using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
             snapshot = await _directory.GetAsync(read.Token).ConfigureAwait(false);
             _state.LastSnapshot = snapshot;
             _state.LocalServiceUnreachable = false;
-            _unansweredSinceStop = 0;
+            _state.UnansweredSinceStop = 0;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1073,10 +1071,13 @@ internal sealed class VpnCarrierLifecycle
             _logger.LogDebug(ex, "VPN exit claim could not be read while attaching again");
             // Client#453: a device that never had a claim runs alone again once nothing answers, twice in a row as a
             // saved On does (Client#294).
-            _unansweredSinceStop = IsNoServiceAnswer(ex) ? _unansweredSinceStop + 1 : 0;
-            if (_unansweredSinceStop >= 2 && _state is { TunnelStoppedUntilAttached: true, ExitHost: null })
+            // A read this poll's budget cut short (a hanging connect, slow discovery) got no answer either.
+            var unanswered = IsNoServiceAnswer(ex) || budget.IsCancellationRequested;
+            _state.UnansweredSinceStop = unanswered ? _state.UnansweredSinceStop + 1 : 0;
+            if (_state.UnansweredSinceStop >= 2
+                && _state is { TunnelStoppedUntilAttached: true, ExitHost: null }
+                && await NothingAnswersAsync(cancellationToken).ConfigureAwait(false))
             {
-                _unansweredSinceStop = 0;
                 await _exits.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
             }
 
@@ -1084,6 +1085,20 @@ internal sealed class VpnCarrierLifecycle
         }
 
         await ActOnClaimAsync(snapshot, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>A read with no budget of the poll's own, so that a local-service that is only slow is not missed.</summary>
+    private async Task<bool> NothingAnswersAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
+            return false;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            return IsNoServiceAnswer(ex);
+        }
     }
 
     private async Task<bool> IsStillOwnClaimAsync(CancellationToken cancellationToken)

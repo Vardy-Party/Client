@@ -91,6 +91,9 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Exception? GetFailure { get; set; }
 
+        /// <summary>Reads take this long on the given clock, and end early only when cancelled.</summary>
+        public (TimeSpan Time, TimeProvider Clock)? SlowGet { get; set; }
+
         /// <summary>Directory reads after this many succeed no more (a hiccup after the first probe).</summary>
         public int? FailGetsAfter { get; set; }
 
@@ -186,6 +189,11 @@ public sealed class VpnCoordinatorScenarioTests
             cancellationToken.ThrowIfCancellationRequested();
             SweepGoneOwner();
             Gets++;
+            if (SlowGet is { } slow)
+            {
+                await Task.Delay(slow.Time, slow.Clock, cancellationToken).ConfigureAwait(false);
+            }
+
             if (GetHold is { } hold)
             {
                 GetHeld.TrySetResult();

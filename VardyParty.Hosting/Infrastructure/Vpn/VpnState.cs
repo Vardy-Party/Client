@@ -73,6 +73,7 @@ internal sealed class VpnState
         DisarmReattachDeadline();
         TunnelStoppedUntilAttached = false;
         LocalServiceUnreachable = false;
+        UnansweredSinceStop = 0;
         LastAttachFailure = null;
         ActiveLocalTunnelPort = 0;
         ExitHost = null;
@@ -215,6 +216,9 @@ internal sealed class VpnState
         get => _localServiceUnreachable;
         set => _localServiceUnreachable = value;
     }
+
+    /// <summary>Polls in a row with no answer while a never-joined exit is stopped (Client#453).</summary>
+    public int UnansweredSinceStop { get; set; }
 
     /// <summary>The last attach refusal that was logged, so a repeated refusal is logged once, not on every retry.</summary>
     public string? LastAttachFailure { get; set; }

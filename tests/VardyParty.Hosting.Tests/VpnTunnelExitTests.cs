@@ -1762,6 +1762,41 @@ public sealed class VpnTunnelExitTests
         Assert.Equal("VPN is on (this device).", rig.Sut.Status);
     }
 
+    /// <summary>A poll whose reads take time: the fake clock runs until it ends.</summary>
+    private static async Task SlowPollAsync(Rig rig)
+    {
+        rig.Time.Advance(PollStep);
+        var poll = rig.Sut.RefreshAsync();
+        for (var second = 0; second < 60 && !poll.IsCompleted; second++)
+        {
+            rig.Time.Advance(TimeSpan.FromSeconds(1));
+            await Task.WhenAny(poll, Task.Delay(20));
+        }
+
+        await poll.WaitAsync(Cap);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReadThatOutlastsItsBudget_CountsAsNoAnswer_OnlyWhenNothingThenAnswers(bool serviceIsThere)
+    {
+        // Arrange — stopped by an answered error; after that each read is slower than the poll's budget for it.
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.GetFailure = AnsweredError(0);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        rig.Service.GetFailure = serviceIsThere ? null : NothingAnswered();
+        rig.Service.SlowGet = (TimeSpan.FromSeconds(7), rig.Time);
+
+        // Act
+        await SlowPollAsync(rig);
+        await SlowPollAsync(rig);
+
+        // Assert
+        Assert.Equal(!serviceIsThere, tunnel.Value);
+    }
+
     [Fact]
     public async Task AClaimThatChangesHandsBeforeTheTakeoverRetry_IsNotTakenOver()
     {
