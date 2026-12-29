@@ -149,7 +149,10 @@ public class StreamResolveOverlayProgressTests
         // Arrange
         var progress = new StreamResolutionProgress
         {
-            IsResolving = true, Status = "Searching for streams...", TotalStreams = 2, StreamsTested = 2
+            IsResolving = true,
+            Status = "Searching for streams...",
+            TotalStreams = 2,
+            StreamsTested = 2
         };
 
         // Act
