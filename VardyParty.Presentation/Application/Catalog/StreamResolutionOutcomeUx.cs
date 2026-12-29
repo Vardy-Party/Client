@@ -43,6 +43,10 @@ public static class StreamResolutionOutcomeUx
     public const string LocalServiceUnavailableMessage =
         "Local service unavailable. Ensure VardyParty Local Service is running on your LAN.";
 
+    /// <summary>Banner when LocalService is up but had not answered when the search ended.</summary>
+    public const string LocalServiceSlowMessage =
+        "The local service has not answered yet. It may still be looking; try again in a moment.";
+
     /// <summary>Answer to a pick made while the local service is known to be unavailable.</summary>
     public const string PickRefusedMessage =
         "Can't search for streams while the local service is unavailable.";
@@ -124,6 +128,11 @@ public static class StreamResolutionOutcomeUx
                 string.IsNullOrWhiteSpace(outcome.LocalServiceRefusal)
                     ? LocalServiceUnavailableMessage
                     : PickRefused(outcome.LocalServiceRefusal));
+        }
+
+        if (outcome.LocalServiceSlow)
+        {
+            return new StreamResolutionOutcomePlan(ClearSelection: true, LocalServiceSlowMessage);
         }
 
         if (outcome.NoWorkingStreams)

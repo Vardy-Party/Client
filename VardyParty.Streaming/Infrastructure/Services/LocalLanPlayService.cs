@@ -595,6 +595,19 @@ public class LocalLanPlayService(
     }
 
     /// <inheritdoc />
+    public Task? PendingV2Answer(string pageUrl)
+    {
+        lock (_mpHarvestGate)
+        {
+            RetireHarvestIfRouteChangedLocked();
+            return _mpHarvest is { IsCompleted: false, Listed.IsCompleted: false } harvest
+                   && CanReuseHarvest(harvest, _mpHarvestPage, pageUrl)
+                ? harvest.Listed
+                : null;
+        }
+    }
+
+    /// <inheritdoc />
     public bool CanStartMp(string pageUrl, string? chip)
     {
         lock (_mpHarvestGate)

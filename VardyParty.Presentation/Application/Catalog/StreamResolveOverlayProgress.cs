@@ -1,4 +1,17 @@
+using VardyParty.Kernel;
+
 namespace VardyParty.Presentation;
+
+/// <summary>What the finding-streams overlay shows for one progress update; every host paints this.</summary>
+/// <param name="Title">The heading, empty once the search has ended.</param>
+/// <param name="StatusLine">Its own line under the game name; empty when there is nothing to add.</param>
+/// <param name="Spinning">Checking now: the moving indicator, in place of the stopped or filling bar.</param>
+public sealed record StreamResolveOverlayView(
+    string Title,
+    string StatusLine,
+    bool Spinning,
+    double Fraction,
+    string CountLabel);
 
 /// <summary>
 /// Finding-streams overlay: how full the bar is, and when it must spin
@@ -7,6 +20,63 @@ namespace VardyParty.Presentation;
 /// </summary>
 public static class StreamResolveOverlayProgress
 {
+    /// <summary>A stopped bar: visible (Android TV draws nothing at 0) and plainly not finished.</summary>
+    public const double WaitingFraction = 0.05;
+
+    public static StreamResolveOverlayView View(StreamResolutionProgress progress)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+
+        var ended = !progress.StillChecking && IsExhaustedStatus(progress.Status);
+        var waiting = progress.StillChecking && progress.NextCheckInSeconds is not null;
+        // Still going with nothing tested (an empty bar draws nothing on Android TV), or with every
+        // known stream tested (a full bar would look finished).
+        var emptyOrFull = progress is { IsResolving: true, HealthyStreams: 0 }
+            && (progress.StreamsTested == 0
+                || (progress.TotalStreams > 0 && progress.StreamsTested >= progress.TotalStreams));
+        var spinning = !ended && !waiting
+            && (progress.StillChecking || emptyOrFull || IsIndeterminate(progress.TotalStreams, ended));
+
+        var title = ended ? string.Empty : progress.Status == "Playing..." ? "Now Playing" : "Finding streams...";
+        var count = FormatCountLabel(
+            progress.StreamsTested,
+            progress.HealthyStreams,
+            progress.TotalStreams,
+            indeterminate: progress.TotalStreams <= 0 && !ended,
+            progress.SameStreamPages);
+
+        return new StreamResolveOverlayView(
+            title,
+            StatusLine(progress),
+            spinning,
+            waiting ? WaitingFraction : Fraction(progress.StreamsTested, progress.TotalStreams),
+            count);
+    }
+
+    private static string StatusLine(StreamResolutionProgress progress)
+    {
+        // Still checking, so "try again in a minute" would tell the viewer to do the opposite.
+        if (progress.StillChecking && progress.Status == StreamResolutionProgress.ServiceStartingStatus)
+        {
+            const string starting = "Local service is starting: its browser is still installing";
+            return progress.NextCheckInSeconds is { } wait
+                ? $"{starting} (checking again in {wait}s)"
+                : starting;
+        }
+
+        if (progress is { StillChecking: true, NextCheckInSeconds: { } seconds })
+        {
+            if (progress.Status == StreamResolutionProgress.NothingYetStatus)
+                return $"Nothing yet, checking again in {seconds}s";
+
+            // The CDN recheck states its own next check.
+            if (!progress.Status.Contains("next check in", StringComparison.OrdinalIgnoreCase))
+                return $"{progress.Status} (checking again in {seconds}s)";
+        }
+
+        return DetailLine(progress.Status) ?? string.Empty;
+    }
+
     public static double Fraction(int streamsTested, int totalStreams)
     {
         if (totalStreams <= 0)
@@ -28,13 +98,14 @@ public static class StreamResolveOverlayProgress
     /// </summary>
     public static bool IsExhaustedStatus(string? status)
     {
-        if (string.IsNullOrEmpty(status))
+        if (string.IsNullOrEmpty(status) || status == StreamResolutionProgress.NothingYetStatus)
             return false;
 
         return status.Contains("No working streams", StringComparison.OrdinalIgnoreCase)
             || status.Contains("No streams found", StringComparison.OrdinalIgnoreCase)
             || status.Contains("No healthy streams", StringComparison.OrdinalIgnoreCase)
-            || status.Contains("Local service unavailable", StringComparison.OrdinalIgnoreCase);
+            || status.Contains("Local service unavailable", StringComparison.OrdinalIgnoreCase)
+            || status.Contains(PlaybackCloseReasons.LocalServiceSlow, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -53,8 +124,8 @@ public static class StreamResolveOverlayProgress
     }
 
     /// <summary>
-    /// Line that replaces the matchup under the title. Generic searching copy
-    /// is already the title, so null keeps the matchup on screen.
+    /// The status worth its own line under the matchup. Generic searching copy
+    /// is already the title, so null adds nothing.
     /// </summary>
     public static string? DetailLine(string? status) =>
         ShouldShowStatusSubtitle(status) ? status!.Trim() : null;

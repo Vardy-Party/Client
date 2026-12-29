@@ -23,4 +23,7 @@ public class InfrastructureUnavailableException : Exception
     /// scraping switched off. The row is still not a dead stream.
     /// </summary>
     public virtual bool IsRetryable => true;
+
+    /// <summary>Our own wait ran out on a service that may still be answering: slow, not unavailable.</summary>
+    public virtual bool IsServiceSlow => false;
 }

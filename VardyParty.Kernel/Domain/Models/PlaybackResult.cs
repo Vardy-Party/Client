@@ -32,6 +32,29 @@ public static class PlaybackCloseReasons
     /// </summary>
     public const string LocalServiceUnavailable = "Local service unavailable";
 
+    /// <summary>The wording for an infrastructure failure: slow is not unavailable.</summary>
+    public static string For(InfrastructureUnavailableException failure) =>
+        failure.IsServiceSlow ? LocalServiceSlow : LocalServiceUnavailable;
+
+    /// <summary>The overlay line when Next could not get the next stream's URL.</summary>
+    public static string SwitchFailed(InfrastructureUnavailableException failure) =>
+        $"Switch failed - {For(failure).ToLowerInvariant()}";
+
+    /// <summary><paramref name="reason"/> with infrastructure wording in front, unless it already has one.</summary>
+    public static string Infrastructure(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+            return LocalServiceUnavailable;
+
+        return reason.StartsWith(LocalServiceUnavailable, StringComparison.OrdinalIgnoreCase)
+               || reason.StartsWith(LocalServiceSlow, StringComparison.OrdinalIgnoreCase)
+            ? reason
+            : $"{LocalServiceUnavailable}: {reason}";
+    }
+
+    /// <summary>The local service is up but did not answer in time: slow, not unavailable.</summary>
+    public const string LocalServiceSlow = "Local service has not answered yet";
+
     /// <summary>
     /// The session ended because the stream's CDN could not be reached (connect
     /// refused or timed out, reset, TLS) after the same-stream retries. Not a
@@ -83,7 +106,13 @@ public class PlaybackResult
     [JsonIgnore]
     public bool IsLocalServiceUnavailable =>
         (Message ?? string.Empty).Contains(PlaybackCloseReasons.LocalServiceUnavailable, StringComparison.OrdinalIgnoreCase)
+        || IsLocalServiceSlow
         || IsCdnUnreachable;
+
+    /// <summary>The fresh resolve timed out on a service that is up (<see cref="PlaybackCloseReasons.LocalServiceSlow"/>).</summary>
+    [JsonIgnore]
+    public bool IsLocalServiceSlow =>
+        (Message ?? string.Empty).Contains(PlaybackCloseReasons.LocalServiceSlow, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The player gave up because the CDN could not be reached (see

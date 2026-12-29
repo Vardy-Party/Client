@@ -20,6 +20,11 @@ public class StreamResolutionOutcome
     public bool LocalServiceUnavailable { get; set; }
 
     /// <summary>
+    /// The local service is up but has not answered yet. Not "unavailable", and no verdict on any stream.
+    /// </summary>
+    public bool LocalServiceSlow { get; set; }
+
+    /// <summary>
     /// Why <see cref="LocalServiceUnavailable"/>, when the service is there but its certificate (or plain HTTP)
     /// was refused; null when nothing was refused.
     /// </summary>

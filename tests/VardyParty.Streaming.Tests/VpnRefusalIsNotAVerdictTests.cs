@@ -255,7 +255,7 @@ public class VpnRefusalIsNotAVerdictTests
     }
 
     [Fact]
-    public async Task Search_RefusedWhileTheExitWasConnecting_ThenTimedOut_SaysTheServiceIsUnavailable()
+    public async Task Search_RefusedWhileTheExitWasConnecting_ThenTimedOut_SaysTheServiceHasNotAnswered()
     {
         // Arrange: the real resolver and orchestrator; only the local service is scripted.
         var lan = _fixture.GetMock<ILocalLanPlayService>();
@@ -291,7 +291,9 @@ public class VpnRefusalIsNotAVerdictTests
         // Assert
         Assert.True(asks > 1);
         Assert.False(outcome.VpnRefused);
-        Assert.True(outcome.LocalServiceUnavailable);
+        // The service answers its health check, so a timed-out ask is slow, not unavailable (Client#432).
+        Assert.True(outcome.LocalServiceSlow);
+        Assert.False(outcome.LocalServiceUnavailable);
     }
 
     // ---------- helpers ----------
