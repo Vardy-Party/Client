@@ -1837,19 +1837,20 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     private readonly Func<int, IVpnDialer> _ownRouteDialerFactory;
 
     internal IVpnDialer CreateOwnTunnelDialer(int port) =>
-        new OwnTunnelExitDialer(port, _ownRouteDialerFactory, _tunnel);
+        new OwnTunnelExitDialer(port, _ownRouteDialerFactory, _tunnel, () => _state.TunnelStoppedUntilAttached);
 
     /// <summary>
-    /// What the LAN exit dials through. It refuses while the tunnel program is gone, and follows a restart to
-    /// another port, so nobody's traffic is sent to a loopback port another program could take (Client#436).
+    /// What the LAN exit dials through. It refuses while the tunnel program is gone or deliberately stopped
+    /// (Client#439), and follows a restart to another port, so nobody's traffic is sent to a loopback port
+    /// another program could take (Client#436).
     /// </summary>
-    internal sealed class OwnTunnelExitDialer(int builtPort, Func<int, IVpnDialer> factory, TrackedVpnTunnel tunnel) : IVpnDialer
+    internal sealed class OwnTunnelExitDialer(int builtPort, Func<int, IVpnDialer> factory, TrackedVpnTunnel tunnel, Func<bool> stopped) : IVpnDialer
     {
         public IVpnDialer Inner { get; } = factory(builtPort);
 
         public Task<Stream> DialAsync(string host, int port, CancellationToken cancellationToken)
         {
-            if (tunnel.HasExited)
+            if (tunnel.HasExited || stopped())
             {
                 return FailClosedDialer.Instance.DialAsync(host, port, cancellationToken);
             }
@@ -2126,6 +2127,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     {
         if (_failClosedInstalled
             && !_tunnel.HasExited
+            && !_state.TunnelStoppedUntilAttached
             && Volatile.Read(ref _restartInProgress) == 0
             && _state.ActiveLocalTunnelPort > 0)
         {
@@ -2380,6 +2382,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             return;
                         }
 
+                        // Client#439: overdue, so the dead tunnel is not started again before an attach succeeds.
+                        if (_state.ReattachPending && _carrierLifecycle.IsReattachOverdue)
+                        {
+                            await _carrierLifecycle.StopTunnelUntilAttachedAsync().ConfigureAwait(false);
+                            return;
+                        }
+
                         SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
                         SetTunnelStage(VpnPhase.BringingTunnelUp);
                         await _tunnel.StartAsync(_state.Conf!, WireProxyHttpPort, _watch.Token).ConfigureAwait(false);
@@ -2398,6 +2407,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                             ? await _carrierLifecycle.ReattachExitAsync(port, _watch.Token).ConfigureAwait(false)
                             : null;
                         keyInUse = failure is VpnExitInUseException;
+                        if (_state.TunnelStoppedUntilAttached)
+                        {
+                            return;
+                        }
 
                         _ = UseOwnTunnelRoute(port);
                         _restartBackoff.MarkStarted(DateTimeOffset.UtcNow);

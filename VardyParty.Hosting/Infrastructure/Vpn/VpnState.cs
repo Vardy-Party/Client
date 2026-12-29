@@ -67,6 +67,8 @@ internal sealed class VpnState
         Role = VpnRole.None;
         AttachedToLocalService = false;
         ReattachPending = false;
+        ReattachSinceUtc = null;
+        TunnelStoppedUntilAttached = false;
         LocalServiceUnreachable = false;
         LocalServiceMisses = 0;
         LastAttachFailure = null;
@@ -122,6 +124,18 @@ internal sealed class VpnState
     /// tries again.
     /// </summary>
     public bool ReattachPending { get; set; }
+
+    /// <summary>
+    /// Client#439: when the first attach since the last successful one began. The claim can have been not ready
+    /// from this moment, so another device's wait before taking it over is counted from here at the earliest.
+    /// </summary>
+    public DateTimeOffset? ReattachSinceUtc { get; set; }
+
+    /// <summary>
+    /// Client#439: this device is still the exit on paper but has stopped its own tunnel, because it could not
+    /// attach again before another device may take the claim. Traffic stays blocked until an attach succeeds.
+    /// </summary>
+    public bool TunnelStoppedUntilAttached { get; set; }
 
     /// <summary>The last poll or probe could not reach local-service. Says nothing about this device's own tunnel.</summary>
     public bool LocalServiceUnreachable

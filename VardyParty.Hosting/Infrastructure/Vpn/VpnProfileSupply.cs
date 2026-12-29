@@ -219,6 +219,7 @@ internal sealed class VpnProfileSupply
                 && !(_state.UseVpn
                     && _state.IsOwner
                     && !_state.ExitRoleSuspended
+                    && !_state.TunnelStoppedUntilAttached
                     && !string.IsNullOrWhiteSpace(_state.Conf)
                     && SameProfile(_state.Conf, onlyReplacing)
                     && stillWanted!()))

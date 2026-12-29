@@ -528,6 +528,369 @@ public sealed class VpnTunnelExitTests
         rig.Carrier.Verify(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    // ---- Client#439: an exit that cannot attach again stops its tunnel before the claim can be taken ----
+
+    private static readonly TimeSpan PollStep = TimeSpan.FromSeconds(5);
+
+    /// <summary>Whether this device's tunnel program is running, as its host was last told.</summary>
+    private sealed class TunnelRunning
+    {
+        private volatile bool _running = true;
+
+        public TunnelRunning(Rig rig, Action? onStart = null)
+        {
+            rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    onStart?.Invoke();
+                    Starts++;
+                    _running = true;
+                    return Task.CompletedTask;
+                });
+            rig.Tunnel.Setup(t => t.StopAsync()).Returns(() =>
+            {
+                _running = false;
+                return Task.CompletedTask;
+            });
+        }
+
+        public bool Value => _running;
+
+        public int Starts { get; private set; }
+    }
+
+    /// <summary>local-service: a claim whose owner's carrier is closed is not a live exit.</summary>
+    private static void FollowCarrier(Rig rig) =>
+        rig.Carrier.Setup(c => c.StopAsync()).Returns(() =>
+        {
+            if (rig.Service.Current is { } claim && claim.ListenHost == "192.0.2.20")
+            {
+                rig.Service.Current = claim with { ExitReady = false };
+            }
+
+            return Task.CompletedTask;
+        });
+
+    private void FailCarrier(Rig rig) =>
+        rig.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException(_fixture.Create<string>()));
+
+    private static void RestoreCarrier(Rig rig) =>
+        rig.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
+    private static async Task PollAsync(Rig rig, int times)
+    {
+        for (var i = 0; i < times; i++)
+        {
+            rig.Time.Advance(PollStep);
+            await rig.Sut.RefreshAsync();
+        }
+    }
+
+    /// <summary>An attached exit whose tunnel restarted and could not attach again for long enough to be stopped.</summary>
+    private async Task<(Rig Rig, TunnelRunning Tunnel)> StoppedExitAsync()
+    {
+        var (rig, restart) = await AttachedExitAsync();
+        var tunnel = new TunnelRunning(rig);
+        FollowCarrier(rig);
+        FailCarrier(rig);
+        await RestartOnceAsync(rig, restart);
+        await PollAsync(rig, 4);
+        return (rig, tunnel);
+    }
+
+    [Fact]
+    public void TheTunnelIsStoppedBeforeAnotherDeviceMayTakeTheClaim()
+    {
+        // Arrange
+        var onePoll = PollStep;
+
+        // Act
+        var latestStop = VpnCarrierLifecycle.ReattachStopAfter + onePoll;
+
+        // Assert
+        Assert.True(latestStop < VpnCoordinator.StaleClaimGrace);
+    }
+
+    [Fact]
+    public async Task AReattachThatKeepsFailing_LeavesTheTunnelRunningUntilTheStopIsDue_ThenStopsIt()
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        var tunnel = new TunnelRunning(rig);
+        FollowCarrier(rig);
+        FailCarrier(rig);
+        await RestartOnceAsync(rig, restart);
+
+        // Act
+        await PollAsync(rig, 3);
+        var runningBeforeDue = tunnel.Value;
+        await PollAsync(rig, 3);
+
+        // Assert
+        Assert.True(runningBeforeDue);
+        Assert.False(tunnel.Value);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+        Assert.StartsWith("VPN is on. This device could not rejoin local-service", rig.Sut.Status);
+        Assert.Equal(1, tunnel.Starts);
+        Assert.Equal(0, rig.Service.Disables);
+    }
+
+    [Fact]
+    public async Task AReattachThatSucceedsLate_AttachesBeforeTheTunnelIsStartedAgain()
+    {
+        // Arrange
+        var (rig, _) = await StoppedExitAsync();
+        using var owned = rig;
+        bool? readyAtStart = null;
+        var tunnel = new TunnelRunning(rig, () => readyAtStart = rig.Service.Current!.ExitReady);
+        RestoreCarrier(rig);
+
+        // Act
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.True(readyAtStart);
+        Assert.Equal(1, tunnel.Starts);
+        Assert.NotSame(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ATunnelThatWillNotStartAfterTheLateAttach_LeavesTheClaimNotReadyAndTrafficBlocked()
+    {
+        // Arrange
+        var (rig, _) = await StoppedExitAsync();
+        using var owned = rig;
+        RestoreCarrier(rig);
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException(_fixture.Create<string>()));
+
+        // Act
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.False(rig.Service.Current!.ExitReady);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+        Assert.StartsWith("VPN is on. This device could not rejoin local-service", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ALocalServiceThatStopsAnswering_StopsTheTunnel_AndItsReturnStartsItAgain()
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        var tunnel = new TunnelRunning(rig);
+        rig.Carrier.SetupGet(c => c.IsConnected).Returns(false);
+        rig.Service.Down = true;
+        await RestartOnceAsync(rig, restart);
+
+        // Act
+        await PollAsync(rig, 6);
+        var runningWhileDown = tunnel.Value;
+        rig.Service.Down = false;
+        rig.Carrier.SetupGet(c => c.IsConnected).Returns(true);
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.False(runningWhileDown);
+        Assert.True(tunnel.Value);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task AnAttachThatHangs_IsGivenUpWhenTheStopIsDue()
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        var tunnel = new TunnelRunning(rig);
+        var hanging = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns((VpnCarrierRequest _, CancellationToken cancellationToken) =>
+            {
+                hanging.TrySetResult();
+                return Task.Delay(Timeout.Infinite, cancellationToken);
+            });
+        rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
+        restart.SetResult();
+        await hanging.Task.WaitAsync(Cap);
+
+        // Act
+        rig.Time.Advance(VpnCarrierLifecycle.ReattachStopAfter);
+        await WaitForAsync(() => !rig.Sut.IsTunnelRestartRunning);
+
+        // Assert
+        Assert.False(tunnel.Value);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task TurningVpnOffWhileTheTunnelIsStopped_ReleasesTheClaimAndStartsNothing()
+    {
+        // Arrange
+        var (rig, tunnel) = await StoppedExitAsync();
+        using var owned = rig;
+        var latest = rig.Service.Current!.TunnelToken;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+        await PollAsync(rig, 2);
+
+        // Assert
+        Assert.Equal(latest, rig.Service.ReleasedToken);
+        Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
+        Assert.False(tunnel.Value);
+    }
+
+    [Fact]
+    public async Task ClosingTheAppWhileTheTunnelIsStopped_ReleasesTheClaim()
+    {
+        // Arrange
+        var (rig, _) = await StoppedExitAsync();
+        var latest = rig.Service.Current!.TunnelToken;
+
+        // Act
+        rig.Dispose();
+
+        // Assert
+        Assert.Equal(latest, rig.Service.ReleasedToken);
+    }
+
+    [Fact]
+    public async Task ASuspendedAppWhoseTunnelIsStopped_ReleasesTheClaim_AndStartsAfreshInFront()
+    {
+        // Arrange
+        var (rig, tunnel) = await StoppedExitAsync();
+        using var owned = rig;
+        var latest = rig.Service.Current!.TunnelToken;
+
+        // Act
+        await rig.Sut.SetForegroundAsync(false);
+        var runningBehind = tunnel.Value;
+        RestoreCarrier(rig);
+        await rig.Sut.SetForegroundAsync(true);
+
+        // Assert
+        Assert.Equal(latest, rig.Service.ReleasedToken);
+        Assert.False(runningBehind);
+        Assert.True(tunnel.Value);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task AnotherDevicesClaimThatIsNotReadyYet_StopsThisTunnelAtOnce()
+    {
+        // Arrange
+        var (rig, restart) = await AttachedExitAsync();
+        using var owned = rig;
+        var tunnel = new TunnelRunning(rig);
+        FailCarrier(rig);
+        await RestartOnceAsync(rig, restart);
+        rig.Service.Current = AnotherDevicesExit() with { ExitReady = false };
+
+        // Act
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.False(tunnel.Value);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    /// <summary>Two devices on one local-service: the second may take the claim only once the first's tunnel is stopped.</summary>
+    [Fact]
+    public async Task AWatcherThatTakesTheClaimOver_NeverStartsWhileTheFirstDevicesTunnelIsRunning()
+    {
+        // Arrange
+        var (first, restart) = await AttachedExitAsync();
+        using var ownedFirst = first;
+        var firstTunnel = new TunnelRunning(first);
+        FollowCarrier(first);
+        var other = AutoMoqFixture.Create(); // its own mocks: its own tunnel, carrier and LAN exit
+        using var second = new Rig(other, service: first.Service, time: first.Time, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(other).Factory);
+        second.Exit.Setup(e => e.SelectHost(It.IsAny<string>())).Returns("192.0.2.21");
+        second.Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.21", 48733, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        second.Carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        second.Sut.RemoteDialerFactory = (_, _, _) => AutoMoqFixture.Create().GetMock<IVpnDialer>().Object;
+        first.Sut.RemoteDialerFactory = second.Sut.RemoteDialerFactory;
+        first.Service.ServedProfile = VpnCoordinatorScenarioTests.Conf();
+        await second.Sut.SetEnabledAsync(true);
+        bool? firstRunningAtTakeover = null;
+        var secondTunnel = new TunnelRunning(second, () => firstRunningAtTakeover ??= firstTunnel.Value);
+        FailCarrier(first);
+        await RestartOnceAsync(first, restart);
+
+        // Act
+        for (var i = 0; i < 10; i++)
+        {
+            first.Time.Advance(PollStep);
+            await second.Sut.RefreshAsync();
+            await first.Sut.RefreshAsync();
+        }
+
+        // Assert
+        Assert.Equal(1, secondTunnel.Starts);
+        Assert.False(firstRunningAtTakeover);
+        Assert.False(firstTunnel.Value);
+        Assert.True(first.Sut.UsesRemoteExit);
+    }
+
+    [Fact]
+    public async Task EndToEnd_WhileStoppedTheLanExitReachesNothing_AndAfterTheLateAttachItDialsTheNewProgram()
+    {
+        // Arrange
+        using var program = new LoopbackProgram();
+        using var rig = new Rig(_fixture, ownRoute: port => new WireProxyDialer(port));
+        rig.Tunnel.SetupGet(t => t.HttpPort).Returns(() => program.Port);
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                program.Start();
+                return Task.CompletedTask;
+            });
+        rig.Tunnel.Setup(t => t.StopAsync()).Returns(() =>
+        {
+            program.Dispose();
+            return Task.CompletedTask;
+        });
+        IVpnDialer? lanExit = null;
+        rig.Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback<IVpnDialer, string, CancellationToken>((dialer, _, _) => lanExit = dialer)
+            .ReturnsAsync(new VpnExitBinding("192.0.2.20", 48732, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        var restart = HoldRestarts(rig);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        FailCarrier(rig);
+        await RestartOnceAsync(rig, restart);
+        await PollAsync(rig, 4);
+        var stoppedPort = program.Port;
+        // Another program takes the port the stopped tunnel had.
+        var squatter = new TcpListener(IPAddress.Loopback, stoppedPort);
+        squatter.Start();
+        using var dialCap = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        // Act
+        var whileStopped = await Record.ExceptionAsync(() => lanExit!.DialAsync("example.test", 443, dialCap.Token));
+        var reachedTheSquatter = squatter.Pending();
+        RestoreCarrier(rig);
+        await PollAsync(rig, 1);
+        await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
+        await using var afterwards = await lanExit!.DialAsync("example.test", 443, dialCap.Token);
+        squatter.Stop();
+
+        // Assert
+        Assert.IsType<IOException>(whileStopped);
+        Assert.False(reachedTheSquatter);
+        Assert.NotEqual(stoppedPort, program.Port);
+        Assert.NotNull(afterwards);
+    }
+
     // ---- end to end: the real WireProxyDialer over a loopback stand-in for the tunnel program ----------
 
     [Fact]
