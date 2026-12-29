@@ -308,10 +308,11 @@ public sealed partial class VpnProfileSwitchTests
         rig.Service.RefuseReady = true;
 
         // Act
-        await rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
+        var tried = await rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
 
         // Assert
-        // Client#444: the tunnel stops, so the new server cannot be proven; the proven one stays.
+        // Client#444: the tunnel stops, so the new server is not tried and the proven one stays.
+        Assert.False(tried);
         var kept = VpnServerFixtures.Conf();
         Assert.DoesNotContain(null, routes);
         Assert.True(rig.Sut.Enabled);

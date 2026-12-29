@@ -1515,6 +1515,132 @@ public sealed class VpnTunnelExitTests
         Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnEnableThatAppliesButIsNeverAnswered_IsTakenBack(bool keepsKey)
+    {
+        // Arrange — local-service holds a claim with a token this device never heard.
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory, keepsKey: keepsKey);
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.Current = new VpnSnapshot(false, true, false, "Blue Heron", "192.0.2.10:51820", null, null, null);
+        rig.Service.EnableAnswerLost = new HttpRequestException(_fixture.Create<string>());
+
+        // Act
+        await PollAsync(rig, 3);
+
+        // Assert
+        Assert.True(rig.Service.Current!.ExitReady);
+        Assert.True(tunnel.Value);
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Theory]
+    [Trait("Protocol", "CLI-IND-01")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARefusedRead_DoesNotEndAStopThatWasAlreadyDue(bool claimReadNotReady)
+    {
+        // Arrange — an earlier poll could not confirm the claim.
+        var (rig, tunnel) = await RunningExitAsync();
+        using var owned = rig;
+        if (claimReadNotReady)
+        {
+            LoseCarrier(rig);
+        }
+        else
+        {
+            rig.Service.GetFailure = VpnLocalServiceReachability.MarkUnreachable(new HttpRequestException(_fixture.Create<string>()));
+        }
+
+        await PollAsync(rig, 2);
+        rig.Carrier.SetupGet(c => c.IsConnected).Returns(true);
+        rig.Service.GetFailure = new InvalidOperationException(_fixture.Create<string>());
+
+        // Act
+        await PollAsync(rig, 4);
+
+        // Assert
+        Assert.False(tunnel.Value);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    [Trait("Protocol", "CLI-KEY-04")]
+    public async Task AFocusedKeyHolderThatCannotTakeAnotherDevicesClaimBack_StopsAtOnce()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory, keepsKey: true);
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.Current = AnotherDevicesExit();
+        rig.Service.EnableFailure = new InvalidOperationException(_fixture.Create<string>());
+
+        // Act
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.False(tunnel.Value);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task AFailedTurnOn_KeepsSayingItsTunnelIsStopped_WhateverTheSelfTestWouldReport()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture);
+        FailCarrier(rig);
+        rig.Service.SelfTestAnswer = new VpnSelfTestReport(
+            false, true, "proxy.open", _fixture.Create<string>(), null, null, null, null, Array.Empty<VpnSelfTestHop>());
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+
+        // Assert
+        Assert.StartsWith("VPN is on. This device could not join local-service", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task ASelfTestLineAboutAStoppedTunnel_IsDroppedOnceTheExitJoins()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
+        FailCarrier(rig);
+        rig.Service.SelfTestAnswer = new VpnSelfTestReport(
+            false, true, "proxy.open", _fixture.Create<string>(), null, null, null, null, Array.Empty<VpnSelfTestHop>());
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        RestoreCarrier(rig);
+
+        // Act
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.StartsWith("VPN is on. This device is the exit", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task AnOldProfileRefusal_DoesNotHideALaterTunnelThatWillNotStart()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        rig.Service.StoreFailure = new VpnProfileRefusedException(_fixture.Create<string>());
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        rig.Service.StoreFailure = null;
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException(_fixture.Create<string>()));
+
+        // Act
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.StartsWith("VPN is on. This device's VPN tunnel would not start", rig.Sut.Status);
+        Assert.Null(rig.Sut.ProfileRefusalText);
+    }
+
     /// <summary>
     /// The household rule: a second device gets the claim only once the first one's tunnel is stopped.
     /// </summary>

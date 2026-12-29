@@ -70,6 +70,11 @@ public sealed class VpnCoordinatorScenarioTests
         /// <summary>Runs inside EnableAsync before it fails or succeeds (another device acting at that moment).</summary>
         public Action? OnEnable { get; set; }
 
+        /// <summary>The next enable applies, and then its answer is lost.</summary>
+        public Exception? EnableAnswerLost { get; set; }
+
+        public Exception? StoreFailure { get; set; }
+
         public Exception? DisableFailure { get; set; }
 
         /// <summary>Runs when a release arrives (another device acting at that moment).</summary>
@@ -210,6 +215,11 @@ public sealed class VpnCoordinatorScenarioTests
                 throw new InvalidOperationException("local-service was not found.");
             }
 
+            if (StoreFailure is { } storeFailure)
+            {
+                throw storeFailure;
+            }
+
             Stores++;
             NewClaim();
             Current = (Current is { } stored ? Released(stored) : Blank()) with { HasProfile = true, ExitDevice = "Blue Heron", ServerLabel = "192.0.2.10:51820" };
@@ -262,6 +272,12 @@ public sealed class VpnCoordinatorScenarioTests
             Current = new VpnSnapshot(
                 true, true, false, "Blue Heron", "192.0.2.10:51820", listenHost, listenPort,
                 token, OwnerKeepsKey: ownerKeepsKey, ExitCertSha256: exitCertSha256);
+            if (EnableAnswerLost is { } lost)
+            {
+                EnableAnswerLost = null;
+                throw lost;
+            }
+
             return Task.FromResult(Current);
         }
 

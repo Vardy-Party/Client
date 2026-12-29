@@ -383,15 +383,17 @@ public sealed class VpnCoordinatorTests
         ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(Snapshot(enabled: false, token: null));
         await ctx.Sut.RefreshAsync();
-        ctx.Tunnel.Invocations.Clear();
+        ctx.Directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin));
+        ctx.Directory.Invocations.Clear();
 
-        // Act — the next poll tick.
+        // Act — the next poll tick sees the claim that the join made.
         time.Advance(TimeSpan.FromSeconds(5));
         await ctx.Sut.RefreshAsync();
 
-        // Assert — stored and enabled once as a normal (non-takeover) claim, at the poll that saw it released.
-        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), true), Times.Never);
-        ctx.Directory.Verify(d => d.EnableAsync("192.0.2.20", 48732, It.IsAny<CancellationToken>(), true, It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        // Assert
+        ctx.Directory.Verify(d => d.StoreAsync(It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<bool>()), Times.Never);
+        ctx.Directory.Verify(d => d.EnableAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()), Times.Never);
         Assert.True(ctx.Sut.Enabled);
     }
 
@@ -949,8 +951,8 @@ public sealed class VpnCoordinatorTests
     {
         // Arrange — this device is the attached exit; local-service now shows
         // an enabled claim that is not this device's and is not a live exit
-        // (not ready, or no listen address / token yet). Nothing can be
-        // displacing this device's traffic, so its own tunnel stays.
+        // (not ready, or no listen address / token yet). The claim is not
+        // this device's to hold, so its tunnel stops.
         var ctx = await SupplyExitAsync();
         ctx.Exit.Invocations.Clear();
         ctx.Tunnel.Invocations.Clear();

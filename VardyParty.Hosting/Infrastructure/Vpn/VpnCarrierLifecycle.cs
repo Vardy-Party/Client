@@ -137,8 +137,8 @@ internal sealed class VpnCarrierLifecycle
                 // One Mullvad key, one session. A device that keeps the key
                 // while focused (Android in front on its own tunnel) takes the
                 // claim back from any other device, so no other device is the
-                // exit while it is in front; its tunnel is never stopped for
-                // local-service state. Any other device on its own tunnel
+                // exit while it is in front; its tunnel stops only when it
+                // cannot hold a ready claim. Any other device on its own tunnel
                 // stands down for a live exit and routes through it (as an
                 // attached owner does), and re-claims only its own claim.
                 VpnSnapshot? current;
@@ -624,6 +624,8 @@ internal sealed class VpnCarrierLifecycle
     private async Task<VpnSnapshot?> ReadClaimAsync(CancellationToken cancellationToken)
     {
         var attachedExit = _state is { IsOwner: true, AttachedToLocalService: true, UseVpn: true };
+        // A deadline an earlier poll started is ended only by a confirmed claim.
+        var armedByThisRead = attachedExit && !_state.HasReattachDeadline;
         if (attachedExit)
         {
             ArmReattachDeadline();
@@ -637,7 +639,10 @@ internal sealed class VpnCarrierLifecycle
         {
             if (!IsNoServiceAnswer(ex) && _carrier.IsConnected)
             {
-                ClaimConfirmed();
+                if (armedByThisRead)
+                {
+                    ClaimConfirmed();
+                }
             }
             else if (VpnLocalServiceReachability.IsUnreachable(ex) && !_carrier.IsConnected)
             {
@@ -819,7 +824,7 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal static readonly TimeSpan ReattachStopAfter = VpnCoordinator.StaleClaimGrace - TimeSpan.FromSeconds(10);
 
-    private const string StoppedUntilAttachedStatus =
+    internal const string StoppedUntilAttachedStatus =
         "VPN is on. This device could not join local-service, so its tunnel is stopped and traffic is blocked (retrying).";
 
     private const string TunnelWouldNotStartStatus =
@@ -1066,13 +1071,16 @@ internal sealed class VpnCarrierLifecycle
 
         var stopped = _state.TunnelStoppedUntilAttached;
         // With no token for it, this device's own claim (a release that did not get through) has to be taken back.
-        var takeBack = _state.TunnelToken is null && _exits.IsOwnClaim(snapshot);
-        if (!takeBack
+        var ownClaim = _exits.IsOwnClaim(snapshot);
+        var takeBack = _state.TunnelToken is null && ownClaim;
+        var fromAnother = false;
+        if (!ownClaim
             && snapshot is { Enabled: true, ListenHost: { Length: > 0 } host }
             && !string.Equals(host, _state.ExitHost, StringComparison.Ordinal))
         {
             // The documented focused rule: a key holder in front keeps its tunnel and takes its claim back.
             takeBack = !stopped && _exits.KeepsKeyWhileFocused && !_exits.IsOtherKeyHolder(snapshot);
+            fromAnother = takeBack;
             if (!takeBack)
             {
                 if (VpnCoordinator.HasLiveExit(snapshot))
@@ -1106,11 +1114,18 @@ internal sealed class VpnCarrierLifecycle
                 takeBack,
                 storeAgain: snapshot is { Enabled: false })
             .ConfigureAwait(false);
+        // This device's own claim refused the token held: the enable that rotated it applied and its answer was lost.
+        if (failure is VpnExitInUseException && ownClaim && !takeBack)
+        {
+            failure = await ReattachExitAsync(_state.ActiveLocalTunnelPort, cancellationToken, takeover: true)
+                .ConfigureAwait(false);
+        }
+
         if (failure is null)
         {
             _status.SetEnabledState(true, VpnCoordinator.ExitStatus(snapshot?.ExitDevice));
         }
-        else if (released && !_state.TunnelStoppedUntilAttached)
+        else if ((released || fromAnother) && !_state.TunnelStoppedUntilAttached)
         {
             await StopTunnelUntilAttachedAsync().ConfigureAwait(false);
         }

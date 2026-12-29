@@ -138,6 +138,24 @@ internal sealed class VpnProfileSupply
             return false;
         }
 
+        // Client#444: the attach failed and the tunnel is stopped, so the new server was not tried.
+        await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_state.TunnelStoppedUntilAttached
+                && !string.IsNullOrWhiteSpace(_state.Conf)
+                && SameProfile(_state.Conf, moved))
+            {
+                _state.Conf = running;
+                _state.ProvenConf = null;
+                return false;
+            }
+        }
+        finally
+        {
+            _state.Gate.Release();
+        }
+
         bool StillOnMoved() =>
             _state.UseVpn
             && _state.IsOwner
