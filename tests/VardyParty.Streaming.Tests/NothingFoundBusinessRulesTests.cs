@@ -255,15 +255,25 @@ public class NothingFoundBusinessRulesTests
             .Create();
         Catalog(_page, other);
         var pending = PendingAnswer(out var want);
-        Answers(rows => rows.Select(r => r.Url == _page.Url
-            ? Slow(r)
-            : Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)));
-        var sweeps = 0;
+        // The sweep and the priority ask take one slot; the passes and rechecks take two.
+        var announced = false;
+        var sweepAsks = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int slots, CancellationToken _, Action<int>? _) =>
+            {
+                if (slots == LivePageRefreshPolicy.SlotsPerSweep && announced)
+                    Interlocked.Increment(ref sweepAsks);
+                return Each(rows.Select(r => r.Url == _page.Url
+                    ? Slow(r)
+                    : Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)).ToList());
+            });
         var rechecks = 0;
-        var sut = Sut((_, ct) =>
+        var sut = Sut(async (_, ct) =>
         {
-            Interlocked.Increment(ref sweeps);
-            return Task.Delay(Timeout.Infinite, ct);
+            announced = _statuses.Contains(StreamResolutionOrchestrator.NothingYetStatus);
+            await Task.Delay(announced && sweepAsks == 0 ? TimeSpan.FromMilliseconds(1) : Timeout.InfiniteTimeSpan, ct);
         });
         sut.CdnRecheckDelayAsync = (_, ct) =>
         {
@@ -275,13 +285,13 @@ public class NothingFoundBusinessRulesTests
         // Act
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
         var allRunning = await AsyncWait.UntilAsync(() =>
-            sweeps > 0 && rechecks > 0 && _statuses.Contains(StreamResolutionOrchestrator.NothingYetStatus));
+            sweepAsks > 0 && rechecks > 0 && _statuses.Contains(StreamResolutionOrchestrator.NothingYetStatus));
         var stillWaiting = !pending.Task.IsCompleted && !run.IsCompleted;
         cancel.Cancel();
         await Record.ExceptionAsync(() => run);
 
         // Assert
-        Assert.True(allRunning, $"{sweeps} {rechecks} {string.Join(" | ", _statuses)}");
+        Assert.True(allRunning, $"{sweepAsks} {rechecks} {string.Join(" | ", _statuses)}");
         Assert.True(stillWaiting);
         want.Verify(w => w.Dispose(), Times.Once);
     }
@@ -508,7 +518,7 @@ public class NothingFoundBusinessRulesTests
     }
 
     [Fact]
-    public async Task AStreamFoundWhileAnAnswerIsAwaited_EndsTheWait_SoThePoolRecheckRuns()
+    public async Task AStreamFoundWhileAnAnswerIsAwaited_KeepsWaiting_AndThePoolRecheckStillRuns()
     {
         // Arrange: the answer never comes; the sweep finds a stream and the player cannot reach its CDN.
         var pending = PendingAnswer(out var want);
@@ -667,6 +677,365 @@ public class NothingFoundBusinessRulesTests
         Assert.False(outcome.LocalServiceUnavailable);
     }
 
+    [Fact]
+    public async Task AnAnswerThatLandsAfterTheLastAsk_IsStillRead()
+    {
+        // Arrange: the answer lands once the last re-queue ask has had its "slow" verdict.
+        var pending = PendingAnswer(out _);
+        var asks = 0;
+        var lastAsk = 1 + StreamResolutionOrchestrator.DeferredRequeueDelays.Length;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns(() =>
+            {
+                var ask = Interlocked.Increment(ref asks);
+                return ask > lastAsk
+                    ? Yield(Row(StreamResolutionStatus.Failed, StreamDeferReason.None))
+                    : ThenRun(Slow(_page), ask == lastAsk ? pending.SetResult : () => { });
+            });
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+
+        // Act
+        var outcome = await sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.True(outcome.NoWorkingStreams);
+        Assert.False(outcome.LocalServiceSlow);
+    }
+
+    [Fact]
+    public async Task AnAnswerThatLandsDuringAReQueuePass_IsRead()
+    {
+        // Arrange: during the last pass the answer lands while the pass is still testing another row.
+        var other = OtherPage("v2");
+        Catalog(_page, other);
+        var pending = PendingAnswer(out _);
+        var passes = 0;
+        var lastPass = 1 + StreamResolutionOrchestrator.DeferredRequeueDelays.Length;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken _, Action<int>? _) =>
+            {
+                var pass = Interlocked.Increment(ref passes);
+                return pass > lastPass
+                    ? Each(rows.Select(r => Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r)).ToList())
+                    : SlowThenDeferred(pass == lastPass ? pending.SetResult : () => { });
+            });
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+
+        // Act
+        var outcome = await sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.True(outcome.NoWorkingStreams);
+        Assert.False(outcome.LocalServiceSlow);
+
+        async IAsyncEnumerable<EnrichedStream> SlowThenDeferred(Action between)
+        {
+            await Task.Yield();
+            yield return Slow(_page);
+            between();
+            yield return Slow(other);
+        }
+    }
+
+    [Fact]
+    public async Task APlayerEndingOnAnUnavailableService_DoesNotSitBehindTheOpenAnswer()
+    {
+        // Arrange: one page's request is still open; another row plays and then loses the local service.
+        var other = OtherPage("v1");
+        Catalog(_page, other);
+        var pending = PendingAnswer(out var want);
+        var viewer = Player();
+        Answers(rows => rows.Select(r => r.Url == _page.Url
+            ? Slow(r)
+            : Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r)));
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => want.Invocations.Count == 0 && _play.Invocations.Any(i => i.Method.Name == "WantV2Page"));
+
+        // Act
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.LocalServiceUnavailable, true));
+        var ended = await AsyncWait.UntilAsync(() => run.IsCompleted);
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(ended, string.Join(" | ", _statuses));
+        Assert.True((await run).LocalServiceUnavailable);
+        Assert.False(pending.Task.IsCompleted);
+        want.Verify(w => w.Dispose(), Times.Once);
+    }
+
+    [Fact]
+    public async Task AnAnswerIsStillAwaited_WhenAnotherStreamPlaysAfterTheServiceWasLost()
+    {
+        // Arrange: the first stream ends on the service, then the next row plays.
+        var other = OtherPage("v1");
+        var spare = OtherPage("v1", "https://pages.example.test/spare");
+        Catalog(_page, other, spare);
+        var pending = PendingAnswer(out _);
+        var first = Player();
+        var next = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answered = false;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken _, Action<int>? _) =>
+                answered
+                    ? Each(rows.Select(r => Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r)).ToList())
+                    : rows.Count > 1 ? FirstPass() : Each(rows.Select(Slow).ToList()));
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => _play.Invocations.Any(i => i.Method.Name == "PlayVideoAsync")
+            || _statuses.Count > 0);
+        first.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.LocalServiceUnavailable, true));
+        var second = Player();
+        next.SetResult();
+        var waiting = await AsyncWait.UntilAsync(() => _play.Invocations.Any(i => i.Method.Name == "WantV2Page"));
+
+        // Act
+        answered = true;
+        pending.SetResult();
+        var asked = await AsyncWait.UntilAsync(() => _fixture.GetMock<IStreamResolver>().Invocations.Count
+            > 1 + StreamResolutionOrchestrator.DeferredRequeueDelays.Length);
+        second.SetResult(PlaybackResult.Completed("User closed"));
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(waiting);
+        Assert.True(asked, string.Join(" | ", _statuses));
+
+        async IAsyncEnumerable<EnrichedStream> FirstPass()
+        {
+            await Task.Yield();
+            yield return Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, other);
+            yield return Slow(_page);
+            await next.Task;
+            yield return Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, spare);
+        }
+    }
+
+    [Fact]
+    public async Task ACdnRowFromALateAnswer_IsRecheckedWhileThePoolRecheckRuns()
+    {
+        // Arrange: the player gives up on the only stream, then the late answer brings a stream and a CDN row.
+        var other = OtherPage("v1");
+        var chip = OtherPage("v1", "https://pages.example.test/chip");
+        Catalog(_page, other);
+        var pending = PendingAnswer(out _);
+        var viewer = Player();
+        var answered = false;
+        Answers(rows => rows.SelectMany(r => r.Url != _page.Url
+            ? [Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r)]
+            : answered
+                ? new[]
+                {
+                    Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r),
+                    Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, chip),
+                }
+                : [Slow(r)]));
+        var rechecks = 0;
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (_, ct) =>
+        {
+            Interlocked.Increment(ref rechecks);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => _play.Invocations.Any(i => i.Method.Name == "WantV2Page"));
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        await AsyncWait.UntilAsync(() => rechecks == 1);
+        var next = Player();
+
+        // Act
+        answered = true;
+        pending.SetResult();
+        var both = await AsyncWait.UntilAsync(() => rechecks == 2);
+        cancel.Cancel();
+        next.TrySetResult(PlaybackResult.Completed("User closed"));
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(both, $"{rechecks} {string.Join(" | ", _statuses)}");
+    }
+
+    [Fact]
+    public async Task ACdnRowFromOneSlowPage_IsRecheckedWhileAnotherPageIsStillAwaited()
+    {
+        // Arrange: two pages are slow; only the first answers.
+        var other = OtherPage("v2");
+        Catalog(_page, other);
+        var first = PendingAnswer(out _);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _play.Setup(p => p.PendingV2Answer(other.Url)).Returns(() => second.Task);
+        var answered = false;
+        Answers(rows => rows.Select(r => r.Url == _page.Url && answered
+            ? Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)
+            : Slow(r)));
+        var rechecks = 0;
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (_, ct) =>
+        {
+            Interlocked.Increment(ref rechecks);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => _statuses.Contains(StreamResolutionOrchestrator.NothingYetStatus));
+
+        // Act
+        answered = true;
+        first.SetResult();
+        var rechecked = await AsyncWait.UntilAsync(() => rechecks > 0);
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(rechecked, string.Join(" | ", _statuses));
+        Assert.False(second.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task AStreamTheSweepFindsAfterTheRechecks_GetsAPoolRecheckWhenItsCdnGoes()
+    {
+        // Arrange: nothing plays and nothing is awaited when the sweep finds a stream.
+        var viewer = Player();
+        var found = false;
+        Answers(rows => rows.Select(r => Row(
+            found ? StreamResolutionStatus.Healthy : StreamResolutionStatus.Failed, StreamDeferReason.None, r)));
+        var sweep = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sut = Sut(async (_, ct) =>
+        {
+            await sweep.Task.WaitAsync(ct);
+            await Task.Delay(1, ct);
+        });
+        var rechecks = 0;
+        sut.CdnRecheckDelayAsync = (_, ct) =>
+        {
+            Interlocked.Increment(ref rechecks);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => _statuses.Contains(StreamResolutionOrchestrator.NothingYetStatus));
+        found = true;
+        sweep.SetResult();
+
+        // Act
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        var rechecked = await AsyncWait.UntilAsync(() => rechecks > 0);
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(rechecked, string.Join(" | ", _statuses));
+    }
+
+    [Fact]
+    public async Task ChipsListedLate_WhenNoTotalWasKnownYet_GiveATotal()
+    {
+        // Arrange: a page with unknown chips publishes no total until it lists them.
+        var pending = PendingAnswer(out _);
+        var answered = false;
+        var chips = new[] { _fixture.Create<StreamModel>(), _fixture.Create<StreamModel>() };
+        Answers((rows, total) =>
+        {
+            if (!answered)
+                return rows.Select(Slow);
+            total?.Invoke(rows.Count + chips.Length);
+            return rows.Concat(chips).Select(r => Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r));
+        });
+        var progress = new List<StreamResolutionProgress>();
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+        sut.ProgressUpdated.Subscribe(new Updates(progress));
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        await AsyncWait.UntilAsync(() =>
+            _statuses.Contains(StreamResolutionOrchestrator.WaitingForAnswerStatus));
+
+        // Act
+        answered = true;
+        pending.SetResult();
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.Equal(3, progress[^1].TotalStreams);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AProgressLinePublishedLate_NeverReplacesANewerOne(bool searchEnds)
+    {
+        // Arrange: a progress line's publish is held after it has started reading the state.
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var holdThread = 0;
+        var phase = V2PendingPhase.Unknown;
+        var changed = WatchedPhase(() =>
+        {
+            if (Environment.CurrentManagedThreadId != Volatile.Read(ref holdThread))
+                return phase;
+            Volatile.Write(ref holdThread, 0);
+            held.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+            return V2PendingPhase.Queued;
+        });
+        var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Answers(() => After(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+        var progress = new List<StreamResolutionProgress>();
+        sut.ProgressUpdated.Subscribe(new Updates(progress));
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => changed() is not null);
+        var older = Task.Run(() =>
+        {
+            Volatile.Write(ref holdThread, Environment.CurrentManagedThreadId);
+            changed()!.Invoke();
+        });
+        held.Wait(TimeSpan.FromSeconds(10));
+
+        // Act: something newer is published while the older line is held. A cancelled search
+        // leaves the status text as it was, so only the publish order says it ended.
+        phase = V2PendingPhase.Resolving;
+        Task newer;
+        if (searchEnds)
+        {
+            cancel.Cancel();
+            newer = Record.ExceptionAsync(() => run);
+        }
+        else
+        {
+            newer = Task.Run(() => changed()!.Invoke());
+        }
+
+        await Task.WhenAny(newer, Task.Delay(500));
+        release.Set();
+        await Task.WhenAll(older, newer).WaitAsync(TimeSpan.FromSeconds(30));
+        var last = progress[^1];
+        probing.TrySetResult();
+        await Record.ExceptionAsync(() => run).WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        if (searchEnds)
+            Assert.False(last.IsResolving);
+        else
+            Assert.Equal(StreamResolutionOrchestrator.ResolvingAnswerStatus, last.Status);
+    }
+
     /// <summary>The probe reports <paramref name="phase"/>; returns the callback the search registered.</summary>
     private Func<Action?> WatchedPhase(Func<V2PendingPhase> phase)
     {
@@ -707,6 +1076,36 @@ public class NothingFoundBusinessRulesTests
         probe.Setup(p => p.WantV2Page(_page.Url, It.IsAny<CancellationToken>())).Returns(held.Object);
         want = held;
         return pending;
+    }
+
+    private StreamModel OtherPage(string strategy, string url = "https://pages.example.test/other") =>
+        _fixture.Build<StreamModel>()
+            .With(s => s.Url, url)
+            .With(s => s.Channel, "Channel South")
+            .With(s => s.ResolutionStrategy, strategy)
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.StreamStatus, string.Empty)
+            .Create();
+
+    /// <summary>The next player the search opens; it ends when the test sets a result.</summary>
+    private TaskCompletionSource<PlaybackResult> Player()
+    {
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(viewer.Task);
+        return viewer;
+    }
+
+    // Runs after the search has taken the row.
+    private static async IAsyncEnumerable<EnrichedStream> ThenRun(EnrichedStream row, Action taken)
+    {
+        await Task.Yield();
+        yield return row;
+        taken();
     }
 
     private EnrichedStream Slow(StreamModel row)

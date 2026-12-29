@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO.Pipelines;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -8,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -159,6 +161,113 @@ public class SlowAnswerEndToEndTests
         Assert.False(overlay.Saw("unavailable"));
     }
 
+    [Fact]
+    public async Task AnAnswerThatLandsAfterTheLastAsk_IsStillReadAsNoStreams()
+    {
+        // Arrange: the service answers once the last ask has given up, just before the Client
+        // starts waiting for it (the sweep's first log line is written there).
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ILocalLanPlayService? client = null;
+        _fixture.Inject<ILogger<StreamResolutionOrchestrator>>(new OnLog("Local-service sweep started", () =>
+        {
+            var probe = (IV2HarvestProbe)client!;
+            answer.TrySetResult();
+            SpinWait.SpinUntil(
+                () => probe.PendingV2Answer("https://pages.example.test/match") is null, TimeSpan.FromSeconds(30));
+        }));
+        var (game, sut, time) = Search(answer.Task, out _);
+        client = _fixture.Create<ILocalLanPlayService>();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+
+        // Act: each ask runs out the Client's own wait.
+        while (!run.IsCompleted && !cancel.IsCancellationRequested)
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
+
+        var outcome = await run;
+
+        // Assert
+        Assert.True(outcome.NoWorkingStreams);
+        Assert.False(outcome.LocalServiceSlow);
+    }
+
+    [Fact]
+    public async Task APlayerThatLosesTheService_EndsTheSearch_AndCancelsTheOpenRequest()
+    {
+        // Arrange: one page's request is never answered; another row plays.
+        var abandoned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var opened = false;
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Callback(() => opened = true)
+            .Returns(viewer.Task);
+        var healthy = _fixture.Build<StreamHealth>().With(h => h.Status, StreamHealthStatus.Healthy).Create();
+        var checker = _fixture.GetMock<IStreamHealthChecker>();
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<StreamHealthProbe?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        var other = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://pages.example.test/other")
+            .With(s => s.Channel, "Channel South")
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.PlayerStreams, [])
+            .With(s => s.StreamStatus, string.Empty)
+            .Create();
+        var asksOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.Inject<ILogger<StreamResolutionOrchestrator>>(
+            new OnLog("Local-service sweep stopped", () => asksOver.TrySetResult()));
+        var (game, sut, time) = Search(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.StartsWith("/play/", StringComparison.Ordinal))
+                return Body("""{"url":"https://cdn.example.test/a.m3u8"}""", "application/json");
+            token.Register(() => abandoned.TrySetResult());
+            await Task.Delay(Timeout.Infinite, token);
+            return Body("{}", "application/json");
+        }, other);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        // Every ask runs out the Client's own wait; then the clock stops with the request still open.
+        while (!asksOver.Task.IsCompleted && !run.IsCompleted && !cancel.IsCancellationRequested)
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
+
+        // Act
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.LocalServiceUnavailable, true));
+        var outcome = await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.True(opened);
+        Assert.True(outcome.LocalServiceUnavailable);
+        await abandoned.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private sealed class OnLog(string line, Action reached) : ILogger<StreamResolutionOrchestrator>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (formatter(state, exception).Contains(line, StringComparison.Ordinal))
+                reached();
+        }
+    }
+
     private static async Task UntilAsync(Func<bool> condition)
     {
         for (var i = 0; i < 500 && !condition(); i++)
@@ -177,7 +286,8 @@ public class SlowAnswerEndToEndTests
         abandoned = abandonedRequest.Task;
         return Search(async (_, token) =>
         {
-            using var dropped = token.Register(() => abandonedRequest.TrySetResult());
+            // Never disposed: the wait below can unwind first and would take the callback with it.
+            token.Register(() => abandonedRequest.TrySetResult());
             await answer.WaitAsync(token);
             return Body(
                 """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""" + "\n",
@@ -186,7 +296,8 @@ public class SlowAnswerEndToEndTests
     }
 
     private (Game Game, StreamResolutionOrchestrator Sut, FakeTimeProvider Time) Search(
-        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> post)
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> post,
+        StreamModel? another = null)
     {
         var game = _fixture.Build<Game>()
             .With(g => g.Start, new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc))
@@ -203,10 +314,10 @@ public class SlowAnswerEndToEndTests
             .Create();
         _fixture.GetMock<IStreamSelectionCoordinator>()
             .Setup(c => c.GetOrderedCandidates())
-            .Returns(new List<StreamSelectionCandidate>
-            {
-                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, page).Create()
-            });
+            .Returns(new[] { page, another }
+                .OfType<StreamModel>()
+                .Select(row => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, row).Create())
+                .ToList());
         var time = new FakeTimeProvider(new DateTimeOffset(game.Start.AddDays(1)));
         var service = new LocalLanPlayService(
             new HttpClient(new Handler(async (request, token) =>
