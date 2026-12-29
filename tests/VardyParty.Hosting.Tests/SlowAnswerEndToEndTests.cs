@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -92,10 +94,100 @@ public class SlowAnswerEndToEndTests
         await abandoned.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
+    [Fact]
+    public async Task ProgressLinesThenTheTimeLimit_SayQueuedThenResolving_AndSlow_NeverUnavailable()
+    {
+        // Arrange: the first request streams progress lines; any later one is refused at the limit at once.
+        var body = new Pipe();
+        var posts = 0;
+        var askedForProgress = false;
+        var (game, sut, _) = Search((request, _) =>
+        {
+            if (request.Method != HttpMethod.Post)
+                return Task.FromResult(Body("{}", "application/json"));
+            askedForProgress = request.Headers.Contains("X-Vardy-V2-Progress");
+            return Task.FromResult(Interlocked.Increment(ref posts) == 1
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(body.Reader.AsStream())
+                    {
+                        Headers = { ContentType = new MediaTypeHeaderValue(V2Ndjson.ContentType) }
+                    }
+                }
+                : Body(TimeLimitLine, V2Ndjson.ContentType, HttpStatusCode.GatewayTimeout));
+        });
+        var overlay = new Overlay();
+        sut.ProgressUpdated.Subscribe(overlay);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        await WriteAsync(body, """{"type":"progress","phase":"queued","elapsedSeconds":10}""");
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await UntilAsync(() => overlay.Saw("finish another search"));
+        await WriteAsync(body, """{"type":"progress","phase":"resolving","elapsedSeconds":20}""");
+        await UntilAsync(() => overlay.Saw("still looking at this page"));
+
+        // Act
+        await WriteAsync(body, TimeLimitLine);
+        await body.Writer.CompleteAsync();
+        var outcome = await run;
+
+        // Assert
+        Assert.True(askedForProgress);
+        Assert.True(overlay.Saw("finish another search"));
+        Assert.True(overlay.Saw("still looking at this page"));
+        Assert.True(outcome.LocalServiceSlow);
+        Assert.False(outcome.LocalServiceUnavailable);
+        Assert.False(outcome.NoWorkingStreams);
+        Assert.False(overlay.Saw("unavailable"));
+    }
+
+    [Fact]
+    public async Task TheTimeLimitSentAsTheHttpStatus_IsSaidAsSlow_NeverAsUnavailable()
+    {
+        // Arrange
+        var (game, sut, _) = Search((_, _) =>
+            Task.FromResult(Body(TimeLimitLine, V2Ndjson.ContentType, HttpStatusCode.GatewayTimeout)));
+        var overlay = new Overlay();
+        sut.ProgressUpdated.Subscribe(overlay);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+
+        // Assert
+        Assert.True(outcome.LocalServiceSlow);
+        Assert.False(outcome.LocalServiceUnavailable);
+        Assert.False(overlay.Saw("unavailable"));
+    }
+
+    private static async Task UntilAsync(Func<bool> condition)
+    {
+        for (var i = 0; i < 500 && !condition(); i++)
+            await Task.Delay(20);
+    }
+
+    private const string TimeLimitLine =
+        """{"type":"error","statusCode":504,"error":"v2 time limit reached before the page was finished","reason":"time-limit"}""";
+
+    private static async Task WriteAsync(Pipe body, string line) =>
+        await body.Writer.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"));
+
     private (Game Game, StreamResolutionOrchestrator Sut, FakeTimeProvider Time) Search(Task answer, out Task abandoned)
     {
         var abandonedRequest = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         abandoned = abandonedRequest.Task;
+        return Search(async (_, token) =>
+        {
+            using var dropped = token.Register(() => abandonedRequest.TrySetResult());
+            await answer.WaitAsync(token);
+            return Body(
+                """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""" + "\n",
+                V2Ndjson.ContentType);
+        });
+    }
+
+    private (Game Game, StreamResolutionOrchestrator Sut, FakeTimeProvider Time) Search(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> post)
+    {
         var game = _fixture.Build<Game>()
             .With(g => g.Start, new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc))
             .With(g => g.IsFinished, false)
@@ -122,11 +214,7 @@ public class SlowAnswerEndToEndTests
                 if (request.RequestUri!.AbsolutePath.EndsWith("/health", StringComparison.Ordinal))
                     return Body("""{"capabilities":["play.stream","mp.chrome"],"version":"9.9.9"}""", "application/json");
 
-                using var dropped = token.Register(() => abandonedRequest.TrySetResult());
-                await answer.WaitAsync(token);
-                return Body(
-                    """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""" + "\n",
-                    V2Ndjson.ContentType);
+                return await post(request, token);
             })),
             Options.Create(new GamesApiSettings
             {
@@ -154,8 +242,8 @@ public class SlowAnswerEndToEndTests
         return (game, sut, time);
     }
 
-    private static HttpResponseMessage Body(string body, string contentType) =>
-        new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, contentType) };
+    private static HttpResponseMessage Body(string body, string contentType, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status) { Content = new StringContent(body, Encoding.UTF8, contentType) };
 
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> answer) : HttpMessageHandler
     {
@@ -174,9 +262,16 @@ public class SlowAnswerEndToEndTests
 
         public bool Waiting => _view is not null;
 
+        public bool Saw(string text)
+        {
+            lock (Statuses)
+                return Statuses.Exists(s => s.Contains(text, StringComparison.OrdinalIgnoreCase));
+        }
+
         public void OnNext(StreamResolutionProgress value)
         {
-            Statuses.Add(value.Status);
+            lock (Statuses)
+                Statuses.Add(value.Status);
             if (value.StillChecking)
                 _view = StreamResolveOverlayProgress.View(value);
         }

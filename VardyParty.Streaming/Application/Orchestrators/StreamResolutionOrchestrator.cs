@@ -134,6 +134,12 @@ public class StreamResolutionOrchestrator(
     /// <summary>Said while the first ask for a page is still open after the other rows are done.</summary>
     internal const string WaitingForAnswerStatus = "Still waiting for the local service to answer";
 
+    /// <summary>Shown instead of the searching or waiting line while LocalService says the request is behind another one.</summary>
+    internal const string QueuedAnswerStatus = "Waiting for the local service to finish another search";
+
+    /// <summary>The same, while LocalService says it is working on the page.</summary>
+    internal const string ResolvingAnswerStatus = "The local service is still looking at this page";
+
     /// <summary>The search ended with asks the service (which is up) had not answered.</summary>
     internal const string SlowAnswerStatus = PlaybackCloseReasons.LocalServiceSlow;
 
@@ -289,6 +295,25 @@ public class StreamResolutionOrchestrator(
         // with the flag check so a row is never added between "pool empty" and
         // "flag set" without starting playback.
         var playbackLock = new object();
+
+        // LocalService's progress lines change only what PublishProgress shows (ShownStatus).
+        void OnPhaseChanged()
+        {
+            if (!_isResolving)
+                return;
+
+            // Runs on the request's reader: publish again if the status moved on meanwhile, so an
+            // older line never lands last.
+            string status;
+            do
+            {
+                status = _status;
+                PublishProgress();
+            }
+            while (status != _status);
+        }
+
+        using var phaseWatch = (localLanPlayService as IV2HarvestProbe)?.WatchV2Phase(OnPhaseChanged);
         var awaitingPlayableRow = false;
 
         // First-play delay diagnostics: wall clock from 1st/2nd healthy → race → Exo open.
@@ -3247,12 +3272,31 @@ public class StreamResolutionOrchestrator(
     private bool StillChecking =>
         _isResolving && _healthyStreamCount == 0 && (_awaitingAnswer || _announcedDeadEnd is not null);
 
+    /// <summary>
+    /// The one place progress lines affect: while nothing plays, the searching and waiting lines say
+    /// whether the open request is queued or being resolved. Every other status is shown as written.
+    /// </summary>
+    private string ShownStatus()
+    {
+        var status = _status;
+        if (!_isResolving || _healthyStreamCount > 0
+            || (status != WaitingForAnswerStatus && status != SearchingStatus()))
+            return status;
+
+        return (localLanPlayService as IV2HarvestProbe)?.CurrentV2Phase() switch
+        {
+            V2PendingPhase.Queued => QueuedAnswerStatus,
+            V2PendingPhase.Resolving => ResolvingAnswerStatus,
+            _ => status,
+        };
+    }
+
     private void PublishProgress()
     {
         _progressSubject.OnNext(new StreamResolutionProgress
         {
             IsResolving = _isResolving,
-            Status = _status,
+            Status = ShownStatus(),
             TotalStreams = _totalStreams,
             StreamsTested = _streamsTested,
             HealthyStreams = _healthyStreamCount,

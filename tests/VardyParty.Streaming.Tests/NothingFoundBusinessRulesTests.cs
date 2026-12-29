@@ -313,6 +313,100 @@ public class NothingFoundBusinessRulesTests
     }
 
     [Fact]
+    public async Task WhileAnAnswerIsAwaited_TheViewerIsToldWhetherTheRequestIsQueuedOrBeingResolved()
+    {
+        // Arrange: the request starts behind another one.
+        var pending = PendingAnswer(out _);
+        var phase = V2PendingPhase.Queued;
+        Action? changed = null;
+        _play.Setup(p => p.CurrentV2Phase()).Returns(() => phase);
+        _play.Setup(p => p.WatchV2Phase(It.IsAny<Action>()))
+            .Returns((Action onChange) =>
+            {
+                changed = onChange;
+                return _fixture.GetMock<IDisposable>().Object;
+            });
+        var answered = false;
+        Answers(rows => rows.Select(r => answered ? Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r) : Slow(r)));
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        var queued = await AsyncWait.UntilAsync(() =>
+            _statuses.Contains(StreamResolutionOrchestrator.QueuedAnswerStatus));
+
+        // Act: its turn comes.
+        phase = V2PendingPhase.Resolving;
+        changed?.Invoke();
+        var resolving = _statuses.Contains(StreamResolutionOrchestrator.ResolvingAnswerStatus);
+        answered = true;
+        pending.SetResult();
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.True(queued, string.Join(" | ", _statuses));
+        Assert.True(resolving, string.Join(" | ", _statuses));
+    }
+
+    [Fact]
+    public async Task ARequestThatEndsWhileRowsAreStillTested_IsNoLongerSaidToBeQueued()
+    {
+        // Arrange: the first pass is still testing while the request is queued.
+        var phase = V2PendingPhase.Unknown;
+        var changed = WatchedPhase(() => phase);
+        var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Answers(() => After(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => changed() is not null);
+        phase = V2PendingPhase.Queued;
+        changed()!.Invoke();
+        var whileQueued = _statuses[^1];
+
+        // Act: the request ends with a miss.
+        phase = V2PendingPhase.Unknown;
+        changed()!.Invoke();
+        var afterwards = _statuses[^1];
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.Equal(StreamResolutionOrchestrator.QueuedAnswerStatus, whileQueued);
+        Assert.Equal("Searching for streams...", afterwards);
+    }
+
+    [Theory]
+    [InlineData(StreamResolutionStatus.Healthy, StreamDeferReason.None)]
+    [InlineData(StreamResolutionStatus.Deferred, StreamDeferReason.ServiceNotReady)]
+    public async Task ProgressLines_LeaveAFoundStreamAndOtherMessagesAlone(
+        StreamResolutionStatus status, StreamDeferReason reason)
+    {
+        // Arrange: one row has its verdict and testing carries on.
+        var phase = V2PendingPhase.Unknown;
+        var changed = WatchedPhase(() => phase);
+        var more = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var verdict = Row(status, reason);
+        var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Answers(() => ThenWait(verdict, handled, more.Task));
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await handled.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        var before = _statuses[^1];
+
+        // Act
+        phase = V2PendingPhase.Resolving;
+        changed()!.Invoke();
+        var after = _statuses[^1];
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.Equal(before, after);
+        Assert.DoesNotContain(StreamResolutionOrchestrator.ResolvingAnswerStatus, _statuses);
+    }
+
+    [Fact]
     public async Task ChipsListedByALateAnswer_AreInTheTotalAndCountedAsTested()
     {
         // Arrange
@@ -571,6 +665,29 @@ public class NothingFoundBusinessRulesTests
         // Assert
         Assert.True(outcome.VpnRefused);
         Assert.False(outcome.LocalServiceUnavailable);
+    }
+
+    /// <summary>The probe reports <paramref name="phase"/>; returns the callback the search registered.</summary>
+    private Func<Action?> WatchedPhase(Func<V2PendingPhase> phase)
+    {
+        Action? changed = null;
+        _play.Setup(p => p.CurrentV2Phase()).Returns(phase);
+        _play.Setup(p => p.WatchV2Phase(It.IsAny<Action>()))
+            .Returns((Action onChange) =>
+            {
+                changed = onChange;
+                return _fixture.GetMock<IDisposable>().Object;
+            });
+        return () => changed;
+    }
+
+    // Completes handled once the search has taken the row and asked for the next one.
+    private static async IAsyncEnumerable<EnrichedStream> ThenWait(
+        EnrichedStream row, TaskCompletionSource handled, Task more, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        yield return row;
+        handled.TrySetResult();
+        await more.WaitAsync(ct);
     }
 
     private void Catalog(params StreamModel[] rows) =>

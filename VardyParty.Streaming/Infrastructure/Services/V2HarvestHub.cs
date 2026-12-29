@@ -22,6 +22,11 @@ public sealed class V2HarvestHub
     internal readonly Dictionary<string, int> Wants = new(StringComparer.OrdinalIgnoreCase);
     internal readonly SemaphoreSlim PostGate = new(1, 1);
 
+    /// <summary>Raised when the running harvest's <see cref="V2HarvestSession.Phase"/> changes.</summary>
+    internal event Action? PhaseChanged;
+
+    internal void NotifyPhaseChanged() => PhaseChanged?.Invoke();
+
     /// <summary>
     /// The LocalService this app talks to (endpoint cache, instance, loss epoch), shared for the same
     /// reason as the harvest: a harvest's service identity is compared against it, so it must be one

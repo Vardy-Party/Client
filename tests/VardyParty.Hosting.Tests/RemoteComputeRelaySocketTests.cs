@@ -13,6 +13,7 @@ using VardyParty.Auth;
 using VardyParty.Hosting;
 using VardyParty.Kernel;
 using VardyParty.Ports;
+using VardyParty.Streaming;
 using Xunit;
 
 namespace VardyParty.Hosting.Tests;
@@ -187,6 +188,30 @@ public class RemoteComputeRelaySocketTests
         Assert.Equal(["/v2"], asked);
     }
 
+    [Fact]
+    public async Task ATimeLimitFromThePairedHost_IsSlowForACallerWaitingOnIt_AndGivesNoPlaylist()
+    {
+        // Arrange: two callers wait on one open request.
+        var socket = new ScriptedGuestSocket();
+        var sut = CreateClient((authorization, relay, cancellationToken) => Task.FromResult<WebSocket>(socket));
+        var first = sut.ResolveAsync(useMp: true, Page, "Chip A", CancellationToken.None);
+        for (var i = 0; i < 500 && socket.RpcId is null; i++)
+            await Task.Delay(10);
+        var joined = sut.ResolveAsync(useMp: true, Page, "Chip A", CancellationToken.None);
+
+        // Act
+        socket.PushPart(
+            """{"type":"error","statusCode":504,"error":"v2 time limit reached before the page was finished","reason":"time-limit"}""");
+        var result = await first.WaitAsync(TimeSpan.FromSeconds(5));
+        var fault = await Assert.ThrowsAsync<LocalServiceUnavailableException>(
+            () => joined.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Assert
+        Assert.Null(result);
+        Assert.Equal(LocalServiceUnavailableReason.CallTimeout, fault.Reason);
+        Assert.False(sut.CanReuseHarvest(Page));
+    }
+
     /// <summary>A paired host that answers a chip on the route it serves and refuses the rest.</summary>
     private static Action<ScriptedGuestSocket, string> Host(
         List<string> asked, string serves, int refusalStatus = 400,
@@ -291,6 +316,9 @@ public class RemoteComputeRelaySocketTests
         public string? RpcId { get; private set; }
 
         public void PushText(string json) => _inbound.Writer.TryWrite(Encoding.UTF8.GetBytes(json));
+
+        public void PushPart(string line) =>
+            PushText(JsonSerializer.Serialize(new { t = "rpc-part", id = RpcId, body = line }));
 
         public void PushDone()
         {

@@ -10,6 +10,9 @@ public static class V2Ndjson
     public const string ContentType = "application/x-ndjson";
     public const string RequestHeaderName = "X-Vardy-Mp-Stream";
 
+    /// <summary>Sent as <c>1</c> to ask LocalService for progress lines. Older services ignore it.</summary>
+    public const string ProgressHeaderName = "X-Vardy-V2-Progress";
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true

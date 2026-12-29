@@ -608,6 +608,25 @@ public class LocalLanPlayService(
     }
 
     /// <inheritdoc />
+    public V2PendingPhase CurrentV2Phase()
+    {
+        // No gate: it is read while publishing progress, which the harvest's own notifications reach.
+        return _mpHarvest is { IsRetired: false } harvest ? harvest.Phase : V2PendingPhase.Unknown;
+    }
+
+    /// <inheritdoc />
+    public IDisposable WatchV2Phase(Action changed)
+    {
+        _mp.PhaseChanged += changed;
+        return new PhaseWatch(_mp, changed);
+    }
+
+    private sealed class PhaseWatch(V2HarvestHub hub, Action changed) : IDisposable
+    {
+        public void Dispose() => hub.PhaseChanged -= changed;
+    }
+
+    /// <inheritdoc />
     public bool CanStartMp(string pageUrl, string? chip)
     {
         lock (_mpHarvestGate)
@@ -1160,6 +1179,8 @@ public class LocalLanPlayService(
                     ServiceIdentity = CurrentServiceIdentity,
                 };
                 harvestCts = new CancellationTokenSource();
+                // The handle is not kept: the watch lasts as long as the harvest.
+                _ = harvest.WatchPhase(_mp.NotifyPhaseChanged);
                 _mpHarvest = harvest;
                 _mpHarvestPage = streamUrl;
                 _mpHarvestCts = harvestCts;
@@ -1272,7 +1293,13 @@ public class LocalLanPlayService(
     /// <summary><c>[probe-timing]</c>: when the page listed its chips and when each chip line arrived.</summary>
     private void LogHarvestLine(string streamUrl, V2PlayEvent ev)
     {
-        if (ev.Type == "chips" && ev.Streams is { Count: > 0 } chips)
+        if (ev.IsTimeLimit)
+        {
+            logger.LogInformation(
+                "[LocalLanPlay] {Page} hit LocalService's time limit: {Error}. Slow, not dead",
+                ProbeTimingLog.Host(streamUrl), ev.Error);
+        }
+        else if (ev.Type == "chips" && ev.Streams is { Count: > 0 } chips)
         {
             Timing.Log(logger, "mp-chips", ("page", ProbeTimingLog.Host(streamUrl)), ("count", chips.Count), ("chips", string.Join(",", chips)));
         }
@@ -1456,6 +1483,7 @@ public class LocalLanPlayService(
             ApplyDohHeaders(request);
             ApplyScrapeHealthHeaders(request);
             request.Headers.TryAddWithoutValidation(V2Ndjson.RequestHeaderName, "1");
+            request.Headers.TryAddWithoutValidation(V2Ndjson.ProgressHeaderName, "1");
             request.Headers.Accept.ParseAdd(V2Ndjson.ContentType);
             logger.LogInformation(
                 "[LocalLanPlay] Resolving MP stream via POST {Url}{StreamSuffix} (stream)",
@@ -1490,7 +1518,15 @@ public class LocalLanPlayService(
             if ((int)response.StatusCode >= 500)
             {
                 var body = await ReadErrorBodyAsync(response, cts.Token).ConfigureAwait(false);
-                if (IsV2ScrapeDisabled(body))
+                if (response.StatusCode == HttpStatusCode.GatewayTimeout
+                    && V2Ndjson.ParseLine(body) is { IsTimeLimit: true } timeLimit)
+                {
+                    logger.LogInformation(
+                        "[LocalLanPlay] POST {Path} hit LocalService's time limit for {StreamUrl}: {Error}. Slow, not dead",
+                        path, streamUrl, timeLimit.Error);
+                    harvest.Apply(timeLimit);
+                }
+                else if (IsV2ScrapeDisabled(body))
                 {
                     RememberV2Disabled(baseUrl);
                     logger.LogInformation(

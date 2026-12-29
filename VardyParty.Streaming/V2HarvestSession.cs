@@ -60,6 +60,8 @@ public sealed class V2HarvestSession
     private M3U8Response? _seed;
     private string? _error;
     private string? _reason;
+    private V2PendingPhase _phase;
+    private Action? _phaseChanged;
     private LocalServiceUnavailableException? _fault;
     private DateTimeOffset _lastProgressAt;
     private DateTimeOffset? _completedAt;
@@ -130,6 +132,73 @@ public sealed class V2HarvestSession
     }
 
     public string? Error => _error;
+
+    /// <summary>
+    /// What LocalService's last progress line said. <see cref="V2PendingPhase.Unknown"/> once it has
+    /// answered (chips listed, a chip, or the request has ended).
+    /// </summary>
+    public V2PendingPhase Phase => _listed.Task.IsCompleted ? V2PendingPhase.Unknown : _phase;
+
+    /// <summary>
+    /// Calls <paramref name="changed"/> each time <see cref="Phase"/> changes (the answer included),
+    /// and now if it is already known, until the returned handle is disposed.
+    /// </summary>
+    public IDisposable WatchPhase(Action changed)
+    {
+        lock (_gate)
+            _phaseChanged += changed;
+        if (Phase != V2PendingPhase.Unknown)
+            changed();
+        return new PhaseWatch(this, changed);
+    }
+
+    private sealed class PhaseWatch(V2HarvestSession harvest, Action changed) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (harvest._gate)
+                harvest._phaseChanged -= changed;
+        }
+    }
+
+    /// <summary>LocalService has answered: the last progress line no longer describes the request.</summary>
+    private void Answered()
+    {
+        Action? changed;
+        lock (_gate)
+        {
+            if (!_listed.TrySetResult() || _phase == V2PendingPhase.Unknown)
+                return;
+            changed = _phaseChanged;
+        }
+
+        changed?.Invoke();
+    }
+
+    /// <summary>
+    /// A progress line only says the request is alive: it restarts neither the seed clock nor the
+    /// stall clock (rule 7).
+    /// </summary>
+    private void NotePhase(string? phase)
+    {
+        var next = phase switch
+        {
+            V2PlayEvent.PhaseQueued => V2PendingPhase.Queued,
+            V2PlayEvent.PhaseResolving => V2PendingPhase.Resolving,
+            _ => _phase
+        };
+
+        Action? changed;
+        lock (_gate)
+        {
+            if (next == _phase)
+                return;
+            _phase = next;
+            changed = _phaseChanged;
+        }
+
+        changed?.Invoke();
+    }
 
     /// <summary>Machine-readable fail-fast reason from the last error event, when set.</summary>
     public string? Reason => _reason;
@@ -326,6 +395,10 @@ public sealed class V2HarvestSession
                 Signal();
                 break;
 
+            case V2PlayEvent.TypeProgress:
+                NotePhase(ev.Phase);
+                break;
+
             case "chips":
                 lock (_gate)
                 {
@@ -341,7 +414,7 @@ public sealed class V2HarvestSession
                 }
 
                 if (ev.Streams is { Count: > 0 })
-                    _listed.TrySetResult();
+                    Answered();
                 Signal();
                 break;
 
@@ -380,7 +453,7 @@ public sealed class V2HarvestSession
                 }
 
                 if (!string.IsNullOrWhiteSpace(label) || !string.IsNullOrWhiteSpace(response.Url))
-                    _listed.TrySetResult();
+                    Answered();
                 Signal();
                 break;
 
@@ -393,6 +466,13 @@ public sealed class V2HarvestSession
                     // treat 503 as "LocalService down" (which defers and retries);
                     // the seed answers with a miss so V1/FB can continue.
                     Complete(failed: true);
+                }
+                else if (ev.IsTimeLimit)
+                {
+                    // LocalService gave up at its own limit: the same as our wait running out.
+                    Fail(new LocalServiceUnavailableException(
+                        LocalServiceUnavailableReason.CallTimeout,
+                        $"POST {EndpointPath} ran out of LocalService's time limit: {ev.Error}"));
                 }
                 else if (ev.StatusCode == 503 && LocalServicePlayFailure.TryMatchVpnRefusalError(ev.Error, ev.Reason, null, out var vpnRefusalInfo, out _))
                 {
@@ -646,7 +726,7 @@ public sealed class V2HarvestSession
         foreach (var timer in timers)
             timer.Dispose();
         _completed.TrySetResult();
-        _listed.TrySetResult();
+        Answered();
         Signal();
     }
 
