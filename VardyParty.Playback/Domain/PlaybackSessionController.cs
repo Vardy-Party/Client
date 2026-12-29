@@ -362,10 +362,7 @@ public sealed class PlaybackSessionController
         {
             // Retrying a switch target and the service is unreachable: nothing was
             // learned about either stream. Keep watching last good, report nothing.
-            var why = string.IsNullOrWhiteSpace(reason)
-                ? PlaybackCloseReasons.LocalServiceUnavailable
-                : $"{PlaybackCloseReasons.LocalServiceUnavailable}: {reason}";
-            return RevertSwitchKeepingTarget(why, clearTargetUrl: false);
+            return RevertSwitchKeepingTarget(PlaybackCloseReasons.Infrastructure(reason), clearTargetUrl: false);
         }
 
         return CloseForInfrastructure(reason);
@@ -376,11 +373,7 @@ public sealed class PlaybackSessionController
         ResetSameStreamRecovery(clearBudget: true);
         _isPreparing = false;
         _state = PlaybackSessionState.Failed;
-        var message = string.IsNullOrWhiteSpace(reason)
-            ? PlaybackCloseReasons.LocalServiceUnavailable
-            : reason.StartsWith(PlaybackCloseReasons.LocalServiceUnavailable, StringComparison.OrdinalIgnoreCase)
-                ? reason
-                : $"{PlaybackCloseReasons.LocalServiceUnavailable}: {reason}";
+        var message = PlaybackCloseReasons.Infrastructure(reason);
         return
         [
             new PlaybackEffect(PlaybackEffectKind.Stop, Reason: message),

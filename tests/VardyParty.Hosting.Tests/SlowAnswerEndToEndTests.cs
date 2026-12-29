@@ -37,61 +37,8 @@ public class SlowAnswerEndToEndTests
     public async Task ASlowNoStreamsAnswer_IsWaitedFor_AndSaidAsNoStreams_NeverAsUnavailable()
     {
         // Arrange: the game is past the live window, so the search ends with the pages' answers.
-        var game = _fixture.Build<Game>()
-            .With(g => g.Start, new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc))
-            .With(g => g.IsFinished, false)
-            .Create();
-        var page = _fixture.Build<StreamModel>()
-            .With(s => s.Url, "https://pages.example.test/match")
-            .With(s => s.Channel, "Channel North")
-            .With(s => s.Source, "mp")
-            .With(s => s.ResolutionStrategy, "v2")
-            .With(s => s.PlayerStream, string.Empty)
-            .With(s => s.PlayerStreams, [])
-            .With(s => s.StreamStatus, string.Empty)
-            .Create();
-        _fixture.GetMock<IStreamSelectionCoordinator>()
-            .Setup(c => c.GetOrderedCandidates())
-            .Returns(new List<StreamSelectionCandidate>
-            {
-                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, page).Create()
-            });
         var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var time = new FakeTimeProvider(new DateTimeOffset(game.Start.AddDays(1)));
-        var service = new LocalLanPlayService(
-            new HttpClient(new Handler(async request =>
-            {
-                if (request.RequestUri!.AbsolutePath.EndsWith("/health", StringComparison.Ordinal))
-                    return Body("""{"capabilities":["play.stream","mp.chrome"],"version":"9.9.9"}""", "application/json");
-
-                await answer.Task;
-                return Body(
-                    """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""" + "\n",
-                    V2Ndjson.ContentType);
-            })),
-            Options.Create(new GamesApiSettings
-            {
-                CallTimeoutSeconds = 5,
-                MaxRetries = 0,
-                RefreshSchedule = 60,
-                M3U8CallTimeoutSeconds = 5
-            }),
-            Array.Empty<IPlaybackTransportPlugin>(),
-            NullLogger<LocalLanPlayService>.Instance);
-        service.DiscoverOverrideForTests = _ => Task.FromResult<string?>(null);
-        service.DelayAsync = (_, _) => Task.CompletedTask;
-        service.EndpointsForTests.Remember(Endpoint, DateTimeOffset.UtcNow);
-        service.Time = time;
-        _fixture.Inject<ILocalLanPlayService>(service);
-        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService());
-        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
-        var resolver = _fixture.Create<StreamResolver>();
-        resolver.DelayAsync = (_, _) => Task.CompletedTask;
-        _fixture.Inject<IStreamResolver>(resolver);
-        var sut = _fixture.Create<StreamResolutionOrchestrator>();
-        sut.UtcNow = () => game.Start.AddDays(1);
-        sut.DelayAsync = (_, _) => Task.CompletedTask;
-        sut.LiveRefreshDelayAsync = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        var (game, sut, time) = Search(answer.Task, out _);
         var overlay = new Overlay();
         sut.ProgressUpdated.Subscribe(overlay);
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
@@ -120,13 +67,100 @@ public class SlowAnswerEndToEndTests
         Assert.DoesNotContain(overlay.Statuses, s => s.Contains("unavailable", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task LeavingWhileTheAnswerIsAwaited_CancelsTheOpenRequest()
+    {
+        // Arrange
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (game, sut, time) = Search(answer.Task, out var abandoned);
+        var overlay = new Overlay();
+        sut.ProgressUpdated.Subscribe(overlay);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        while (!overlay.Waiting && !run.IsCompleted && !cancel.IsCancellationRequested)
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
+
+        // Act
+        await cancel.CancelAsync();
+        var thrown = await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(thrown);
+        await abandoned.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private (Game Game, StreamResolutionOrchestrator Sut, FakeTimeProvider Time) Search(Task answer, out Task abandoned)
+    {
+        var abandonedRequest = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        abandoned = abandonedRequest.Task;
+        var game = _fixture.Build<Game>()
+            .With(g => g.Start, new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc))
+            .With(g => g.IsFinished, false)
+            .Create();
+        var page = _fixture.Build<StreamModel>()
+            .With(s => s.Url, "https://pages.example.test/match")
+            .With(s => s.Channel, "Channel North")
+            .With(s => s.Source, "mp")
+            .With(s => s.ResolutionStrategy, "v2")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.PlayerStreams, [])
+            .With(s => s.StreamStatus, string.Empty)
+            .Create();
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(new List<StreamSelectionCandidate>
+            {
+                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, page).Create()
+            });
+        var time = new FakeTimeProvider(new DateTimeOffset(game.Start.AddDays(1)));
+        var service = new LocalLanPlayService(
+            new HttpClient(new Handler(async (request, token) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/health", StringComparison.Ordinal))
+                    return Body("""{"capabilities":["play.stream","mp.chrome"],"version":"9.9.9"}""", "application/json");
+
+                using var dropped = token.Register(() => abandonedRequest.TrySetResult());
+                await answer.WaitAsync(token);
+                return Body(
+                    """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""" + "\n",
+                    V2Ndjson.ContentType);
+            })),
+            Options.Create(new GamesApiSettings
+            {
+                CallTimeoutSeconds = 5,
+                MaxRetries = 0,
+                RefreshSchedule = 60,
+                M3U8CallTimeoutSeconds = 5
+            }),
+            Array.Empty<IPlaybackTransportPlugin>(),
+            NullLogger<LocalLanPlayService>.Instance);
+        service.DiscoverOverrideForTests = _ => Task.FromResult<string?>(null);
+        service.DelayAsync = (_, _) => Task.CompletedTask;
+        service.EndpointsForTests.Remember(Endpoint, DateTimeOffset.UtcNow);
+        service.Time = time;
+        _fixture.Inject<ILocalLanPlayService>(service);
+        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService());
+        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
+        var resolver = _fixture.Create<StreamResolver>();
+        resolver.DelayAsync = (_, _) => Task.CompletedTask;
+        _fixture.Inject<IStreamResolver>(resolver);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddDays(1);
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        return (game, sut, time);
+    }
+
     private static HttpResponseMessage Body(string body, string contentType) =>
         new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, contentType) };
 
-    private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> answer) : HttpMessageHandler
+    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> answer) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            answer(request).WaitAsync(cancellationToken);
+            answer(request, cancellationToken);
     }
 
     private sealed class Overlay : IObserver<StreamResolutionProgress>

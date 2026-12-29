@@ -236,6 +236,34 @@ public class LocalLanPlayServiceV2InfrastructureTests
     }
 
     [Fact]
+    public async Task PendingV2Answer_IsThereWhileTheRequestIsOpen_AndEndsWithItsTimeout()
+    {
+        // Arrange
+        var service = CreateService(
+            async (_, ct) =>
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return Json(HttpStatusCode.OK, "{}");
+            },
+            out var counts);
+        service.V2HarvestTimeout = TimeSpan.FromSeconds(2);
+        var beforeAsking = service.PendingV2Answer(Page);
+        var ask = ResolveMp(service);
+        await AsyncWait.UntilAsync(() => counts.Mp == 1 && service.PendingV2Answer(Page) is not null);
+
+        // Act
+        var pending = service.PendingV2Answer(Page);
+        var otherPage = service.PendingV2Answer("https://streams.example.test/other");
+        await pending!.WaitAsync(TimeSpan.FromSeconds(30));
+        await Record.ExceptionAsync(() => ask);
+
+        // Assert
+        Assert.Null(beforeAsking);
+        Assert.Null(otherPage);
+        Assert.Null(service.PendingV2Answer(Page));
+    }
+
+    [Fact]
     public async Task V2Success_StillResolves()
     {
         var service = CreateService(

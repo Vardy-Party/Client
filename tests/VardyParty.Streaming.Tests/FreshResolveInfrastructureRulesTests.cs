@@ -155,7 +155,7 @@ public class FreshResolveInfrastructureRulesTests
     public async Task FirstStart_LocalServiceNeverAnswers_DefersStart_KeepsRow_ReportsNothing()
     {
         PoolRow(cachedUrl: null);
-        FreshResolve(Blip);
+        FreshResolve(Refused);
 
         var outcome = await CreateSut().StartAsync(_fixture.Create<Game>(), _player.Object);
 
@@ -169,6 +169,42 @@ public class FreshResolveInfrastructureRulesTests
         PlayedWith(FreshUrl, Times.Never());
         AssertNothingReportedFailed();
     }
+
+    [Fact]
+    public async Task FirstStart_FreshResolveTimesOutOnAServiceThatIsUp_IsCalledSlow()
+    {
+        // Arrange
+        PoolRow(cachedUrl: null);
+        FreshResolve(Blip);
+
+        // Act
+        var outcome = await CreateSut().StartAsync(_fixture.Create<Game>(), _player.Object);
+
+        // Assert
+        Assert.True(outcome.LocalServiceSlow);
+        Assert.False(outcome.LocalServiceUnavailable);
+        Assert.Single(_switching.GetHealthyStreams());
+        AssertNothingReportedFailed();
+    }
+
+    [Theory]
+    [InlineData(LocalServiceUnavailableReason.CallTimeout, "Switch failed - local service has not answered yet")]
+    [InlineData(LocalServiceUnavailableReason.ConnectionFailed, "Switch failed - local service unavailable")]
+    public void NextThatGetsNoAnswer_SaysWhetherTheServiceIsSlowOrUnavailable(
+        LocalServiceUnavailableReason reason, string expected)
+    {
+        // Arrange
+        var failure = new LocalServiceUnavailableException(reason, "GET /play");
+
+        // Act
+        var status = PlaybackCloseReasons.SwitchFailed(failure);
+
+        // Assert
+        Assert.Equal(expected, status);
+    }
+
+    private static M3U8Response? Refused() =>
+        throw new LocalServiceUnavailableException(LocalServiceUnavailableReason.ConnectionFailed, "refused");
 
     [Fact]
     public async Task FirstStart_V2Disabled_DefersAtOnceWithoutRetries()

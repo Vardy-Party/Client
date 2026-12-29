@@ -5,13 +5,11 @@ namespace VardyParty.Presentation;
 /// <summary>What the finding-streams overlay shows for one progress update; every host paints this.</summary>
 /// <param name="Title">The heading, empty once the search has ended.</param>
 /// <param name="StatusLine">Its own line under the game name; empty when there is nothing to add.</param>
-/// <param name="Spinning">Checking now: the moving indicator.</param>
-/// <param name="ShowBar">The stopped or filling bar (never together with <paramref name="Spinning"/>).</param>
+/// <param name="Spinning">Checking now: the moving indicator, in place of the stopped or filling bar.</param>
 public sealed record StreamResolveOverlayView(
     string Title,
     string StatusLine,
     bool Spinning,
-    bool ShowBar,
     double Fraction,
     string CountLabel);
 
@@ -31,14 +29,13 @@ public static class StreamResolveOverlayProgress
 
         var ended = !progress.StillChecking && IsExhaustedStatus(progress.Status);
         var waiting = progress.StillChecking && progress.NextCheckInSeconds is not null;
-        // Every known stream has had its turn but the search has not ended: a full bar would
-        // look finished.
-        var allTestedStillGoing = progress.IsResolving
-            && progress.TotalStreams > 0
-            && progress.StreamsTested >= progress.TotalStreams
-            && progress.HealthyStreams == 0;
+        // Still going with nothing tested (an empty bar draws nothing on Android TV), or with every
+        // known stream tested (a full bar would look finished).
+        var emptyOrFull = progress is { IsResolving: true, HealthyStreams: 0 }
+            && (progress.StreamsTested == 0
+                || (progress.TotalStreams > 0 && progress.StreamsTested >= progress.TotalStreams));
         var spinning = !ended && !waiting
-            && (progress.StillChecking || allTestedStillGoing || IsIndeterminate(progress.TotalStreams, ended));
+            && (progress.StillChecking || emptyOrFull || IsIndeterminate(progress.TotalStreams, ended));
 
         var title = ended ? string.Empty : progress.Status == "Playing..." ? "Now Playing" : "Finding streams...";
         var count = FormatCountLabel(
@@ -52,13 +49,21 @@ public static class StreamResolveOverlayProgress
             title,
             StatusLine(progress),
             spinning,
-            ShowBar: !spinning,
             waiting ? WaitingFraction : Fraction(progress.StreamsTested, progress.TotalStreams),
             count);
     }
 
     private static string StatusLine(StreamResolutionProgress progress)
     {
+        // Still checking, so "try again in a minute" would tell the viewer to do the opposite.
+        if (progress.StillChecking && progress.Status == StreamResolutionProgress.ServiceStartingStatus)
+        {
+            const string starting = "Local service is starting: its browser is still installing";
+            return progress.NextCheckInSeconds is { } wait
+                ? $"{starting} (checking again in {wait}s)"
+                : starting;
+        }
+
         if (progress is { StillChecking: true, NextCheckInSeconds: { } seconds })
         {
             if (progress.Status == StreamResolutionProgress.NothingYetStatus)

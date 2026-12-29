@@ -123,7 +123,6 @@ public class StreamResolveOverlayProgressTests
         Assert.Equal("Finding streams...", view.Title);
         Assert.Equal("Nothing yet, checking again in 40s", view.StatusLine);
         Assert.False(view.Spinning);
-        Assert.True(view.ShowBar);
         Assert.Equal(StreamResolveOverlayProgress.WaitingFraction, view.Fraction);
     }
 
@@ -140,7 +139,6 @@ public class StreamResolveOverlayProgressTests
         Assert.Equal("Finding streams...", view.Title);
         Assert.Equal(StreamResolutionProgress.NothingYetStatus, view.StatusLine);
         Assert.True(view.Spinning);
-        Assert.False(view.ShowBar);
     }
 
     [Fact]
@@ -160,7 +158,46 @@ public class StreamResolveOverlayProgressTests
 
         // Assert
         Assert.True(view.Spinning);
-        Assert.False(view.ShowBar);
+    }
+
+    [Fact]
+    public void View_WithAKnownTotalAndNothingTestedYet_Spins()
+    {
+        // Arrange
+        var progress = new StreamResolutionProgress
+        {
+            IsResolving = true,
+            Status = "Searching for streams...",
+            TotalStreams = 1
+        };
+
+        // Act
+        var view = StreamResolveOverlayProgress.View(progress);
+
+        // Assert
+        Assert.True(view.Spinning);
+    }
+
+    [Theory]
+    [InlineData(null, "Local service is starting: its browser is still installing")]
+    [InlineData(40, "Local service is starting: its browser is still installing (checking again in 40s)")]
+    public void View_WhileCheckingAStartingService_DoesNotSayToTryAgain(int? nextCheck, string expected)
+    {
+        // Arrange
+        var progress = new StreamResolutionProgress
+        {
+            IsResolving = true,
+            StillChecking = true,
+            Status = StreamResolutionProgress.ServiceStartingStatus,
+            TotalStreams = 1,
+            NextCheckInSeconds = nextCheck
+        };
+
+        // Act
+        var view = StreamResolveOverlayProgress.View(progress);
+
+        // Assert
+        Assert.Equal(expected, view.StatusLine);
     }
 
     [Theory]
