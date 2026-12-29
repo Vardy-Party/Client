@@ -176,6 +176,28 @@ public class CdnUnreachablePoolRecheckTests
         Assert.DoesNotContain(Snapshot(h), r => r.Status is "failed" or "unknown");
     }
 
+    [Fact]
+    public async Task PlayerGivesUpAfterTheGameLeftTheLiveWindow_RowsAreCounted_NotRechecked()
+    {
+        // Arrange: the game is live when playback starts and no longer live when the CDN goes.
+        var kickOff = new DateTime(2026, 10, 31, 19, 0, 0, DateTimeKind.Utc);
+        var stream = CreateStream();
+        var launcher = _fixture.GetMock<IPlaybackLauncher>();
+        var h = Build(stream, _ => Healthy(stream), new Queue<PlaybackResult>([GaveUpCdnUnreachable()]),
+            clock: () => launcher.Invocations.Count == 0
+                ? kickOff.AddMinutes(50)
+                : kickOff + CdnReachabilityPolicy.MaxLiveWindow + TimeSpan.FromMinutes(1));
+
+        // Act
+        var outcome = await h.Sut.StartAsync(LiveGame(kickOff), h.Launcher.Object);
+
+        // Assert
+        Assert.Equal(1, outcome.CdnUnreachableStreamCount);
+        Assert.Empty(h.RecheckDelays);
+        VerifyPlays(h, 1);
+        Assert.DoesNotContain(Snapshot(h), r => r.Status is "failed" or "unknown");
+    }
+
     [Theory]
     [InlineData("No video (audio only)")]
     [InlineData("Playback error")]
