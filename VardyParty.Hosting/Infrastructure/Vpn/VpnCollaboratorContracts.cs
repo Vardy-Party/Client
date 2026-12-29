@@ -18,6 +18,9 @@ internal interface IVpnStatusSink
     void RaiseProfileRequested();
     void NoteProfileRefusal(Exception ex);
     string OwnTunnelOnlyStatus();
+
+    /// <summary>Why local-service refused the profile, as the viewer reads it; null when it has not.</summary>
+    string? ProfileRefusalText { get; }
     string WaitingForExitStatus();
 }
 

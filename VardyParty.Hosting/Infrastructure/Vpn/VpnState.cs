@@ -73,7 +73,6 @@ internal sealed class VpnState
         DisarmReattachDeadline();
         TunnelStoppedUntilAttached = false;
         LocalServiceUnreachable = false;
-        LocalServiceMisses = 0;
         LastAttachFailure = null;
         ActiveLocalTunnelPort = 0;
         ExitHost = null;
@@ -123,14 +122,13 @@ internal sealed class VpnState
     public bool AttachedToLocalService { get; set; }
 
     /// <summary>
-    /// Client#436: attaching the exit again after a tunnel restart failed; the claim is still held and the poll
-    /// tries again.
+    /// Client#436, Client#444: this device's exit is not attached as it should be; the poll tries again.
     /// </summary>
     public bool ReattachPending { get; set; }
 
     /// <summary>
-    /// Client#439: armed when the attached exit's tunnel exits, until it has attached again. Cancels when this
-    /// device's tunnel must no longer be running; it runs on the monotonic clock and needs no poll.
+    /// Client#439, Client#444: armed while the attached exit's claim may not be ready, until it is confirmed again.
+    /// Cancels when this device's tunnel must no longer be running; it runs on the monotonic clock and needs no poll.
     /// </summary>
     // The deadline is armed by the tunnel's exit and fires on the timer, both without the gate, so it has a lock of
     // its own. A deadline is armed only while it may still stop the tunnel: firing and disarming both end it.
@@ -202,8 +200,8 @@ internal sealed class VpnState
     }
 
     /// <summary>
-    /// Client#439: this device is still the exit on paper but has stopped its own tunnel, because it could not
-    /// attach again before another device may take the claim. Traffic stays blocked until an attach succeeds.
+    /// Client#439, Client#444: this device is still the exit on paper but has stopped its own tunnel, because it does
+    /// not hold a ready claim and another device may take the exit. Traffic stays blocked until an attach succeeds.
     /// </summary>
     public bool TunnelStoppedUntilAttached
     {
@@ -217,9 +215,6 @@ internal sealed class VpnState
         get => _localServiceUnreachable;
         set => _localServiceUnreachable = value;
     }
-
-    /// <summary>Consecutive polls in which nothing answered while this device was attached; detaching needs two.</summary>
-    public int LocalServiceMisses { get; set; }
 
     /// <summary>The last attach refusal that was logged, so a repeated refusal is logged once, not on every retry.</summary>
     public string? LastAttachFailure { get; set; }

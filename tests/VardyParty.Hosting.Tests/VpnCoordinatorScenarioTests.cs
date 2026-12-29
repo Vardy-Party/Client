@@ -72,6 +72,9 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Exception? DisableFailure { get; set; }
 
+        /// <summary>Runs when a release arrives (another device acting at that moment).</summary>
+        public Action? OnRelease { get; set; }
+
         /// <summary>A release that never answers (LocalService reachable but stuck); it ends only when cancelled.</summary>
         public bool DisableHangs { get; set; }
 
@@ -289,6 +292,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         private Task ReleaseAsync(string? tunnelToken, bool takeover, CancellationToken cancellationToken)
         {
+            OnRelease?.Invoke();
             Disables++;
             DisabledOnPoolThread = Thread.CurrentThread.IsThreadPoolThread;
             if (DisableHangs)
@@ -1352,14 +1356,13 @@ public sealed class VpnCoordinatorScenarioTests
     // ---- local-service restarts, exits lost and recovered ----------------------------------
 
     [Fact]
-    public async Task LocalServiceRestart_WhileTheOwnerIsOn_KeepsTheTunnelThenReattachesWhenItIsBack()
+    public async Task LocalServiceRestart_WhileTheOwnerIsOn_BlocksWhenItCannotHoldTheClaim_ThenJoinsAgain()
     {
         // Arrange
         using var rig = new Rig(_fixture);
         await rig.Sut.SupplyProfileAsync(Conf());
         rig.Sut.MarkRouteVerified();
         var enablesBefore = rig.Service.Enables;
-        rig.Tunnel.Invocations.Clear();
 
         // Act — LocalService goes away, a poll sees nothing, then it returns with no memory of the claim.
         rig.Service.Down = true;
@@ -1374,13 +1377,12 @@ public sealed class VpnCoordinatorScenarioTests
             await rig.Sut.RefreshAsync();
         }
 
-        // Assert — within two polls of it returning, the owner has re-claimed the exit on its own tunnel.
+        // Assert — within two polls of it returning, the owner has re-claimed the exit.
         Assert.True(whileDownEnabled);
         Assert.IsType<TestOwnRoute.RefusingDialer>(whileDownDialer);
         Assert.True(rig.Sut.Enabled);
         Assert.True(rig.Service.Enables > enablesBefore);
         Assert.Equal("VPN is on. This device is the exit: Blue Heron.", rig.Sut.Status);
-        rig.Tunnel.Verify(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
     }
 
@@ -1472,7 +1474,7 @@ public sealed class VpnCoordinatorScenarioTests
     // ---- failures during attach --------------------------------------------------------------
 
     [Fact]
-    public async Task AttachFailure_TheOwnTunnelStaysOnAndTheAttachIsRetriedAfterTheBackoff()
+    public async Task AttachFailure_TrafficIsBlockedAndTheAttachIsRetriedAtTheNextPoll()
     {
         // Arrange
         using var rig = new Rig(_fixture);
@@ -1481,18 +1483,15 @@ public sealed class VpnCoordinatorScenarioTests
         // Act
         await rig.Sut.SupplyProfileAsync(Conf());
         var enabledAfterFailure = rig.Sut.Enabled;
-        var enablesAfterFailure = rig.Service.Enables;
+        var routeAfterFailure = rig.Transport.CurrentDialer;
         rig.Service.EnableFailure = null;
-        await rig.Sut.RefreshAsync(); // inside the backoff: no retry yet
-        var enablesInsideBackoff = rig.Service.Enables;
-        rig.Time.Advance(VpnCoordinator.DeferredAttachRetry + TimeSpan.FromSeconds(1));
+        rig.Time.Advance(TimeSpan.FromSeconds(5));
         await rig.Sut.RefreshAsync();
 
         // Assert
         Assert.True(enabledAfterFailure);
-        Assert.Equal(1, enablesAfterFailure);
-        Assert.Equal(enablesAfterFailure, enablesInsideBackoff);
-        Assert.True(rig.Service.Enables > enablesInsideBackoff);
+        Assert.IsType<FailClosedDialer>(routeAfterFailure);
+        Assert.Equal(2, rig.Service.Enables);
         Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
     }
 
@@ -1673,7 +1672,7 @@ public sealed class VpnCoordinatorScenarioTests
     }
 
     [Fact]
-    public async Task Supply_WhenLocalServiceRefusesTheEnable_KeepsTheOwnTunnelOnAndRetriesLater()
+    public async Task Supply_WhenLocalServiceRefusesTheEnable_StopsTheTunnelAndRetries()
     {
         // Arrange
         using var rig = new Rig(_fixture);
@@ -1682,15 +1681,15 @@ public sealed class VpnCoordinatorScenarioTests
         // Act
         await rig.Sut.SupplyProfileAsync(Conf());
 
-        // Assert — the LAN exit attach failed, but this device's own tunnel is up and routes its traffic.
+        // Assert — the LAN exit attach failed, so the tunnel is stopped and traffic is blocked.
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
         Assert.Equal(1, rig.Service.Disables); // the half-made claim is released
     }
 
     [Fact]
-    public async Task Supply_WhenLocalServiceGivesNoTunnelToken_KeepsTheOwnTunnelOnAndRetriesLater()
+    public async Task Supply_WhenLocalServiceGivesNoTunnelToken_StopsTheTunnelAndRetries()
     {
         // Arrange
         using var rig = new Rig(_fixture);
@@ -1699,15 +1698,15 @@ public sealed class VpnCoordinatorScenarioTests
         // Act
         await rig.Sut.SupplyProfileAsync(Conf());
 
-        // Assert — the LAN exit attach failed, but this device's own tunnel is up and routes its traffic.
+        // Assert — the LAN exit attach failed, so the tunnel is stopped and traffic is blocked.
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
         Assert.Equal(1, rig.Service.Disables); // the half-made claim is released
     }
 
     [Fact]
-    public async Task Supply_WhenNotSignedInToLocalService_KeepsTheOwnTunnelOnAndRetriesLater()
+    public async Task Supply_WhenNotSignedInToLocalService_StopsTheTunnelAndRetries()
     {
         // Arrange
         using var rig = new Rig(_fixture);
@@ -1716,9 +1715,9 @@ public sealed class VpnCoordinatorScenarioTests
         // Act
         await rig.Sut.SupplyProfileAsync(Conf());
 
-        // Assert — the LAN exit attach failed, but this device's own tunnel is up and routes its traffic.
+        // Assert — the LAN exit attach failed, so the tunnel is stopped and traffic is blocked.
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
         Assert.Equal(1, rig.Service.Disables); // the half-made claim is released
     }
@@ -1835,7 +1834,7 @@ public sealed class VpnCoordinatorScenarioTests
     }
 
     [Fact]
-    public async Task Refresh_WhenTheOwnersClaimIsReleasedAndReclaimingIsRefused_KeepsTheOwnTunnelOn()
+    public async Task Refresh_WhenTheOwnersClaimIsReleasedAndReclaimingIsRefused_StopsTheTunnel()
     {
         // Arrange
         using var rig = new Rig(_fixture);
@@ -1848,12 +1847,12 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
         Assert.Equal(0, rig.Service.Disables);
     }
 
     [Fact]
-    public async Task Refresh_WhenTheOwnersClaimIsReleasedAndReclaimingFails_KeepsTheOwnTunnelOnAndRetries()
+    public async Task Refresh_WhenTheOwnersClaimIsReleasedAndReclaimingFails_StopsTheTunnelAndRetries()
     {
         // Arrange
         using var rig = new Rig(_fixture);
@@ -1866,7 +1865,7 @@ public sealed class VpnCoordinatorScenarioTests
 
         // Assert
         Assert.True(rig.Sut.Enabled);
-        Assert.IsType<TestOwnRoute.RefusingDialer>(rig.Transport.CurrentDialer);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
         Assert.Contains("retrying", rig.Sut.Status);
     }
 

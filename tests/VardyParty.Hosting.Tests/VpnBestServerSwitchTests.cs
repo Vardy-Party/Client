@@ -311,10 +311,11 @@ public sealed partial class VpnProfileSwitchTests
         await rig.Sut.SwitchServerAsync(VpnServerFixtures.Conf(), Moved, () => true);
 
         // Assert
-        var kept = carries ? Moved : VpnServerFixtures.Conf();
+        // Client#444: the tunnel stops, so the new server cannot be proven; the proven one stays.
+        var kept = VpnServerFixtures.Conf();
         Assert.DoesNotContain(null, routes);
         Assert.True(rig.Sut.Enabled);
-        Assert.Equal(kept, rig.TunnelStarts[^1]);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
         Assert.Equal(kept, await rig.Profiles.LoadAsync(CancellationToken.None));
     }
 

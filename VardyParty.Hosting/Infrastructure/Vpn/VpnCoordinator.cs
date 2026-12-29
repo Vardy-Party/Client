@@ -282,9 +282,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     internal const int WireProxyHttpPort = 25345;
     private readonly CancellationTokenSource _watch = new();
 
-    /// <summary>Status line while local-service cannot be reached; short enough for a chip (18 characters at most).</summary>
-    internal const string NoLocalServiceStatus = "No local service";
-
     public string? ProfileRefusalText =>
         _state.ProfileRefusal is { } reason ? VardyParty.Kernel.VpnRefusalText.ProfileRefused(reason) : null;
 
@@ -1605,8 +1602,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                     {
                         await _directory.DisableOwnClaimAsync(_state.TunnelToken, cancellationToken).ConfigureAwait(false);
                     }
-                    else
+                    else if (!_state.TunnelStoppedUntilAttached)
                     {
+                        // Client#444: a device that never got its claim has none to release; this would be another's.
                         await _directory.DisableAsync(cancellationToken).ConfigureAwait(false);
                     }
                 }
@@ -2537,11 +2535,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     private const string ReconnectingStatus = "VPN is reconnecting.";
 
-    /// <summary>No line says VPN is on, or only that local-service is missing, while the tunnel is gone.</summary>
+    /// <summary>No line says VPN is on while the tunnel is gone.</summary>
     private string StatusForTunnel(string status) =>
-        _tunnel.HasExited
-        && (status.StartsWith("VPN is on", StringComparison.Ordinal)
-            || string.Equals(status, NoLocalServiceStatus, StringComparison.Ordinal))
+        _tunnel.HasExited && status.StartsWith("VPN is on", StringComparison.Ordinal)
             ? ReconnectingStatus
             : status;
 

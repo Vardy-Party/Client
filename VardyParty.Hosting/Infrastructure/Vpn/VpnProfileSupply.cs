@@ -434,11 +434,8 @@ internal sealed class VpnProfileSupply
             }
             catch (Exception ex) when (VpnCoordinator.IsLocalServiceAttachFailure(ex))
             {
-                // This device's own tunnel is up and already routes its
-                // traffic; only the LAN exit attach failed. Playback does not
-                // need local-service, so stay on and let the poll re-attach.
-                await _lifecycle.StayOnOwnTunnelAfterAttachFailureAsync(ex).ConfigureAwait(false);
-                _route.ReleaseRouteBlock();
+                // Client#444: stay on, blocked, and let the poll attach.
+                await _lifecycle.StopAfterAttachFailureAsync(ex).ConfigureAwait(false);
                 return true;
             }
 
@@ -585,6 +582,13 @@ internal sealed class VpnProfileSupply
 
         var notApplied = (automatic ? "The VPN server was not changed: " : "The new WireGuard profile was not applied: ")
             + failure.Message.TrimEnd('.') + ".";
+        if (_state.TunnelStoppedUntilAttached)
+        {
+            // Client#444: the previous profile is not attached yet; the poll starts it once it is.
+            _status.SetDiagnosticResult(notApplied + " Traffic stays blocked until local-service accepts this device.");
+            return;
+        }
+
         if (_status.Enabled && _state.IsOwner)
         {
             _route.ReleaseRouteBlock();
