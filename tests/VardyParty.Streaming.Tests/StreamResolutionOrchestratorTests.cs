@@ -2412,6 +2412,24 @@ public class StreamResolutionOrchestratorTests
     }
 
     [Theory]
+    [InlineData(PlaybackCloseReasons.LocalServiceUnavailable, true)]
+    [InlineData(PlaybackCloseReasons.LocalServiceSlow, true)]
+    [InlineData(PlaybackCloseReasons.CdnUnreachable, false)]
+    [InlineData("Playback error: never established", false)]
+    [InlineData(PlaybackCloseReasons.UserClosed, false)]
+    public void LostTheLocalService_IsOnlyAPlaybackEndWithNoVerdictFromTheService(string message, bool expected)
+    {
+        // Arrange
+        var result = PlaybackResult.Completed(message, _fixture.Create<bool>());
+
+        // Act
+        var lost = StreamResolutionOrchestrator.LostTheLocalService(result);
+
+        // Assert
+        Assert.Equal(expected, lost);
+    }
+
+    [Theory]
     [InlineData(StreamDeferReason.LocalServiceRefused, false, true)]
     [InlineData(StreamDeferReason.VpnRefused, false, true)]
     [InlineData(StreamDeferReason.LocalServiceRefused, true, true)]
