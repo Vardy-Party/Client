@@ -129,6 +129,21 @@ public static class VpnLocalServiceReachability
     }
 
     public static bool IsUnreachable(Exception exception) => exception.Data.Contains(Key);
+
+    private const string AnsweredKey = "vpn.local-service-answered";
+
+    /// <summary>
+    /// Marks an error that local-service's response caused. Anything raised before a request is sent (no token, a
+    /// token refresh that fails) carries no mark: nothing was asked.
+    /// </summary>
+    public static TException MarkAnswered<TException>(TException exception)
+        where TException : Exception
+    {
+        exception.Data[AnsweredKey] = true;
+        return exception;
+    }
+
+    public static bool IsAnswered(Exception exception) => exception.Data.Contains(AnsweredKey);
 }
 
 public interface IVpnDirectory
@@ -543,7 +558,7 @@ public sealed class VpnHttpDirectory(
                         continue;
                     }
 
-                    throw new VpnAuthException("local-service rejected this device's sign-in (401).");
+                    throw VpnLocalServiceReachability.MarkAnswered(new VpnAuthException("local-service rejected this device's sign-in (401)."));
                 }
 
                 if (!response.IsSuccessStatusCode)
@@ -551,17 +566,17 @@ public sealed class VpnHttpDirectory(
                     if (response.StatusCode == System.Net.HttpStatusCode.Conflict
                         && TryReadExitInUse(text, out var exitDevice))
                     {
-                        throw new VpnExitInUseException(exitDevice);
+                        throw VpnLocalServiceReachability.MarkAnswered(new VpnExitInUseException(exitDevice));
                     }
 
                     if (response.StatusCode == System.Net.HttpStatusCode.Forbidden
                         && method == HttpMethod.Put
                         && path == "/vpn/profile")
                     {
-                        throw new VpnProfileRefusedException(ErrorMessage(text, response.StatusCode));
+                        throw VpnLocalServiceReachability.MarkAnswered(new VpnProfileRefusedException(ErrorMessage(text, response.StatusCode)));
                     }
 
-                    throw new InvalidOperationException(ErrorMessage(text, response.StatusCode));
+                    throw VpnLocalServiceReachability.MarkAnswered(new InvalidOperationException(ErrorMessage(text, response.StatusCode)));
                 }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -596,7 +611,7 @@ public sealed class VpnHttpDirectory(
         catch (JsonException)
         {
             // A captive portal or proxy answered with something that is not JSON.
-            throw new InvalidOperationException("local-service returned an invalid VPN response.");
+            throw VpnLocalServiceReachability.MarkAnswered(new InvalidOperationException("local-service returned an invalid VPN response."));
         }
     }
 
