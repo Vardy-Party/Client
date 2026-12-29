@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
+using Microsoft.Extensions.Logging;
 using Moq;
 using VardyParty.Kernel;
 using VardyParty.Playback;
@@ -823,7 +824,14 @@ public class NothingFoundBusinessRulesTests
             yield return Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, other);
             yield return Slow(_page);
             await next.Task;
-            yield return Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, spare);
+            // The row only starts a player once the first one has parked, which nothing reports:
+            // offer it until it does.
+            var row = Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, spare);
+            for (var offer = 0; offer < 500 && Opened() < 2; offer++)
+            {
+                yield return row;
+                await Task.Delay(10);
+            }
         }
     }
 
@@ -1096,6 +1104,77 @@ public class NothingFoundBusinessRulesTests
         // Assert
         Assert.True(playedAgain, string.Join(" | ", _statuses));
         Assert.True(both, string.Join(" | ", rechecked));
+    }
+
+    [Fact]
+    public async Task ARowThatCameBackAndGaveUpAgain_IsRecheckedAgain_WhileItsRoundIsStillRunning()
+    {
+        // Arrange: both pool rows go; the first comes back while the second is still resolving.
+        var other = OtherPage("v1");
+        Catalog(_page, other);
+        var viewer = Player();
+        var secondVerdict = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rounds = new System.Collections.Concurrent.ConcurrentQueue<List<string>>();
+        var passed = false;
+        // Taken before the search is built, so it is the logger the search writes to.
+        var log = _fixture.GetMock<ILogger<StreamResolutionOrchestrator>>();
+        _fixture.Inject<ILogger<StreamResolutionOrchestrator>>(log.Object);
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken _, Action<int>? _) =>
+            {
+                if (!passed)
+                {
+                    passed = true;
+                    return Each(rows.Select(Healthy).ToList());
+                }
+
+                rounds.Enqueue(rows.Select(r => r.Url).ToList());
+                return rounds.Count == 1
+                    ? Round(rows)
+                    : Each(rows.Select(r => Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)).ToList());
+            });
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (_, ct) => Task.Delay(20, ct);
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => Opened() == 1);
+        var next = Player();
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        var restarted = await AsyncWait.UntilAsync(() => Opened() == 2);
+
+        // Act: it goes again before the second row has a verdict.
+        next.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        var queued = await AsyncWait.UntilAsync(() => GiveUps() == 2);
+        secondVerdict.SetResult();
+        var again = await AsyncWait.UntilAsync(() =>
+            rounds.Skip(1).Any(round => round.Contains(rounds.First()[0])));
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(restarted, string.Join(" | ", _statuses));
+        Assert.True(queued, string.Join(" | ", _statuses));
+        Assert.True(again, string.Join(" / ", rounds.Select(round => string.Join(" ", round))));
+
+        EnrichedStream Healthy(StreamModel row)
+        {
+            var healthy = Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, row);
+            healthy.ResolvedM3U8Url = $"https://cdn.example.test/{(row.Url == _page.Url ? "a" : "b")}.m3u8";
+            return healthy;
+        }
+
+        async IAsyncEnumerable<EnrichedStream> Round(List<StreamModel> rows)
+        {
+            await Task.Yield();
+            yield return Healthy(rows[0]);
+            await secondVerdict.Task;
+            yield return Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, rows[1]);
+        }
+
+        int GiveUps() => log.Invocations
+            .Count(i => i.Arguments.Count > 2 && i.Arguments[2].ToString()!.Contains("Player gave up on"));
     }
 
     [Fact]

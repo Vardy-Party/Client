@@ -1103,6 +1103,8 @@ public class StreamResolutionOrchestrator(
                 {
                     if (!poolRows.TryGetValue(rechecked.Stream, out poolRow))
                         return;
+                    // Its verdict is in: if it gives up again, it can be queued while the round runs on.
+                    poolInFlight.Remove(rechecked.Stream);
                 }
 
                 switch (rechecked.Status)
