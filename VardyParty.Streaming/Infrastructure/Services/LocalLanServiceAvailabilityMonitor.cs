@@ -81,8 +81,8 @@ public sealed class LocalLanServiceAvailabilityMonitor(
             if (foreground)
             {
                 _resumedAt = _time.GetUtcNow();
-                // Failures counted while the app was away must not invalidate the endpoint on return.
-                localLanPlayService.ReportServiceResponded();
+                // Connection failures this monitor's client counted before the return start again from none.
+                localLanPlayService.ForgetConnectionFailures();
                 _warningSubject.OnNext(null);
             }
 
@@ -192,6 +192,8 @@ public sealed class LocalLanServiceAvailabilityMonitor(
 
     private async Task<CheckResult> VerifyAndPublishAsync(CancellationToken cancellationToken)
     {
+        // Read before the check as well: the VPN may connect while a check that started too early is running.
+        var settlingAtStart = IsVpnSettling();
         try
         {
             var available = await localLanPlayService.IsAvailableAsync(cancellationToken);
@@ -213,21 +215,21 @@ public sealed class LocalLanServiceAvailabilityMonitor(
             };
 
             // A refusal is a real answer. No answer while the VPN is still coming up is not reported yet.
-            if (refused is null && IsVpnSettling())
+            if (refused is null && (settlingAtStart || IsVpnSettling()))
                 return CheckResult.VpnSettling;
 
             var warning = refused
                           ?? "Local service unavailable. Ensure VardyParty Local Service is running on your LAN.";
             return Publish(cancellationToken, capable, warning) ? CheckResult.Unavailable : CheckResult.Discarded;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             return CheckResult.Discarded;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "[LocalLanMonitor] Availability verification failed");
-            if (IsVpnSettling())
+            if (settlingAtStart || IsVpnSettling())
                 return CheckResult.VpnSettling;
 
             return Publish(cancellationToken, false, "Unable to verify local service availability right now.")

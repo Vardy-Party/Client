@@ -264,6 +264,8 @@ public class LocalLanPlayService(
 
     public void ReportServiceResponded() => RecordServiceResponded();
 
+    public void ForgetConnectionFailures() => Interlocked.Exchange(ref _consecutiveConnectionFailures, 0);
+
     public Task<string?> RediscoverAsync(CancellationToken cancellationToken = default)
     {
         // Drop the learned endpoint (and its last-good fallback) so a stale address is never reused.

@@ -204,7 +204,10 @@ public class EnrichedGameService(
             catch (ApiSystemDownException ex)
             {
                 logger.LogError(ex, "[Enriched] API system is down");
-                _errorSubject.OnNext("The system is down right now. Try again later");
+                lock (_publishLock)
+                {
+                    _errorSubject.OnNext("The system is down right now. Try again later");
+                }
             }
             catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
             {

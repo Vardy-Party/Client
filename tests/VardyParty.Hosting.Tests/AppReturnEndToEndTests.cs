@@ -31,6 +31,7 @@ public sealed class AppReturnEndToEndTests
     private readonly ConcurrentQueue<string?> _warnings = new();
     private readonly ConcurrentQueue<string?> _errors = new();
     private int _fetches;
+    private int _checks;
     private volatile bool _serviceAnswers;
 
     [Fact]
@@ -51,7 +52,7 @@ public sealed class AppReturnEndToEndTests
             {
                 using var response = await policy.GetAsync("https://api.example.test/new");
                 response.EnsureSuccessStatusCode();
-                return new Dictionary<string, List<Game>> { ["Northern League"] = [] };
+                return new Dictionary<string, List<Game>> { ["League Alpha"] = [] };
             });
         var bbc = _fixture.GetMock<IBbcFixturesService>();
         bbc.Setup(b => b.GetRollingWindowFixturesAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
@@ -70,7 +71,11 @@ public sealed class AppReturnEndToEndTests
             NullLogger<EnrichedGameService>.Instance);
         var lan = _fixture.GetMock<ILocalLanPlayService>();
         lan.Setup(s => s.IsAvailableAsync(It.IsAny<CancellationToken>()))
-            .Returns(() => Task.FromResult(_serviceAnswers));
+            .Returns(() =>
+            {
+                Interlocked.Increment(ref _checks);
+                return Task.FromResult(_serviceAnswers);
+            });
         lan.SetupGet(s => s.LastHealthStatus).Returns((HttpStatusCode?)null);
         lan.SetupGet(s => s.UsesRemoteCompute).Returns(false);
         using var monitor = new LocalLanServiceAvailabilityMonitor(
@@ -90,11 +95,13 @@ public sealed class AppReturnEndToEndTests
         // Act
         sut.SetForeground(false);
         _serviceAnswers = false;
+        var checksBefore = Volatile.Read(ref _checks);
         sut.SetForeground(true);
         await Until(() => Volatile.Read(ref _fetches) == 2);
+        await Until(() => Volatile.Read(ref _checks) > checksBefore);
         await Task.Delay(100);
 
-        // Assert
+        // Assert (the local-service was checked above, with no time passing)
         Assert.All(_warnings, Assert.Null);
         Assert.All(_errors, Assert.Null);
     }
@@ -117,7 +124,7 @@ public sealed class AppReturnEndToEndTests
             sut.SetForeground(state);
         }
 
-        // Assert
+        // Assert (the local-service was checked above, with no time passing)
         games.Verify(g => g.RefreshOnReturn(), Times.Exactly(refreshes));
         foreach (var state in foreground)
         {

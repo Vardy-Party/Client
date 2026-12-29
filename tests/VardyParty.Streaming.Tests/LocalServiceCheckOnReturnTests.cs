@@ -25,6 +25,8 @@ public sealed class LocalServiceCheckOnReturnTests
     private readonly ConcurrentQueue<string?> _warnings = new();
     private int _checks;
     private volatile bool _available;
+    private Func<Task<bool>>? _check;
+    private Mock<IVpnCoordinator> _vpn = null!;
 
     [Fact]
     public async Task ReturningToTheApp_ClearsTheWarningFromBefore_AndChecksAtOnce()
@@ -114,25 +116,118 @@ public sealed class LocalServiceCheckOnReturnTests
         Assert.Equal(Unavailable, _warnings.LastOrDefault());
     }
 
-    private LocalLanServiceAvailabilityMonitor Monitor(bool vpnWanted, VpnConnectionState state)
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, false, "requires authentication")]
+    [InlineData(HttpStatusCode.Forbidden, false, "access denied")]
+    [InlineData(null, true, "Certificate refused")]
+    public async Task ARefusalWhileTheVpnIsStillComingUp_IsReportedAtOnce(HttpStatusCode? status, bool refused, string said)
+    {
+        // Arrange
+        var trust = _fixture.GetMock<ILocalServiceTrust>();
+        trust.SetupGet(t => t.LastRefusal).Returns(refused ? "Certificate refused" : null);
+        trust.SetupGet(t => t.IsPinned).Returns(false);
+        using var sut = Monitor(vpnWanted: true, VpnConnectionState.Reconnecting, status, trust.Object);
+
+        // Act
+        sut.Start();
+
+        // Assert (no time passes)
+        await Until(() => _warnings.LastOrDefault()?.Contains(said, StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task AFailedVpn_IsNotWaitedFor()
+    {
+        // Arrange
+        using var sut = Monitor(vpnWanted: true, VpnConnectionState.Reconnecting, phase: VpnPhase.Failed);
+
+        // Act
+        sut.Start();
+
+        // Assert
+        await Until(() => _warnings.LastOrDefault() == Unavailable);
+    }
+
+    [Fact]
+    public async Task ACheckStillRunningWhenTheAppIsBackgrounded_PublishesNothing()
+    {
+        // Arrange
+        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sut = Monitor(vpnWanted: false, VpnConnectionState.Off);
+        _check = () => answer.Task;
+        sut.Start();
+        await Until(() => Volatile.Read(ref _checks) == 1);
+
+        // Act
+        sut.SetForeground(false);
+        answer.SetResult(false);
+        await Task.Delay(100);
+
+        // Assert
+        Assert.All(_warnings, Assert.Null);
+    }
+
+    [Fact]
+    public async Task ACheckThatStartedBeforeTheVpnConnected_AndFailsAfter_IsNotReported()
+    {
+        // Arrange
+        using var sut = Monitor(vpnWanted: true, VpnConnectionState.Reconnecting);
+        _check = () =>
+        {
+            _vpn.SetupGet(v => v.ConnectionState).Returns(VpnConnectionState.Connected);
+            return Task.FromResult(false);
+        };
+
+        // Act
+        sut.Start();
+        await Until(() => Volatile.Read(ref _checks) == 1);
+        await Task.Delay(100);
+
+        // Assert
+        Assert.All(_warnings, Assert.Null);
+    }
+
+    [Fact]
+    public async Task ACancelThatIsNotTheMonitorsOwn_IsAFailedCheckWithItsDelay()
+    {
+        // Arrange
+        using var sut = Monitor(vpnWanted: false, VpnConnectionState.Off);
+        _check = () => Task.FromException<bool>(new OperationCanceledException("another caller's cancel"));
+
+        // Act
+        sut.Start();
+        await Until(() => Volatile.Read(ref _checks) >= 1);
+        await Task.Delay(100);
+
+        // Assert (no time passes, so there is no second check)
+        Assert.Equal(1, Volatile.Read(ref _checks));
+        Assert.Equal("Unable to verify local service availability right now.", _warnings.LastOrDefault());
+    }
+
+    private LocalLanServiceAvailabilityMonitor Monitor(
+        bool vpnWanted,
+        VpnConnectionState state,
+        HttpStatusCode? status = null,
+        ILocalServiceTrust? trust = null,
+        VpnPhase phase = VpnPhase.VerifyingTraffic)
     {
         var lan = _fixture.GetMock<ILocalLanPlayService>();
         lan.Setup(s => s.IsAvailableAsync(It.IsAny<CancellationToken>()))
             .Returns(() =>
             {
                 Interlocked.Increment(ref _checks);
-                return Task.FromResult(_available);
+                return _check?.Invoke() ?? Task.FromResult(_available);
             });
-        lan.SetupGet(s => s.LastHealthStatus).Returns((HttpStatusCode?)null);
+        lan.SetupGet(s => s.LastHealthStatus).Returns(status);
         lan.SetupGet(s => s.UsesRemoteCompute).Returns(false);
-        var vpn = _fixture.GetMock<IVpnCoordinator>();
+        var vpn = _vpn = _fixture.GetMock<IVpnCoordinator>();
         vpn.SetupGet(v => v.WantsVpn).Returns(vpnWanted);
         vpn.SetupGet(v => v.ConnectionState).Returns(state);
-        vpn.SetupGet(v => v.PhaseStatus).Returns(new VpnPhaseStatus(VpnPhase.VerifyingTraffic));
+        vpn.SetupGet(v => v.PhaseStatus).Returns(new VpnPhaseStatus(phase));
         var monitor = new LocalLanServiceAvailabilityMonitor(
             lan.Object,
             NullLogger<LocalLanServiceAvailabilityMonitor>.Instance,
-            trust: null,
+            trust,
             vpn.Object,
             _time);
         monitor.WarningStream.Subscribe(warning => _warnings.Enqueue(warning));

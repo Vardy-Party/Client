@@ -34,10 +34,10 @@ public sealed class GamesRefreshOnReturnTests
         // Act
         sut.RefreshOnReturn();
         await Until(() => _calls.Count == 2);
-        _calls.Last().SetResult(Board("Northern League"));
+        _calls.Last().SetResult(Board("League Alpha"));
 
         // Assert
-        await Until(() => _board?.ContainsKey("Northern League") == true);
+        await Until(() => _board?.ContainsKey("League Alpha") == true);
     }
 
     [Fact]
@@ -49,15 +49,15 @@ public sealed class GamesRefreshOnReturnTests
         await Until(() => _calls.Count == 1);
         sut.RefreshOnReturn();
         await Until(() => _calls.Count == 2);
-        _calls.Last().SetResult(Board("Northern League"));
-        await Until(() => _board?.ContainsKey("Northern League") == true);
+        _calls.Last().SetResult(Board("League Alpha"));
+        await Until(() => _board?.ContainsKey("League Alpha") == true);
 
         // Act
-        _calls.First().SetResult(Board("Southern League"));
+        _calls.First().SetResult(Board("League Beta"));
         await Task.Delay(100);
 
         // Assert
-        Assert.Equal(["Northern League"], _board!.Keys);
+        Assert.Equal(["League Alpha"], _board!.Keys);
     }
 
     [Fact]
@@ -107,6 +107,44 @@ public sealed class GamesRefreshOnReturnTests
 
         // Assert
         Assert.Empty(_calls);
+    }
+
+    [Fact]
+    public async Task TheSystemDownMessage_IsNotOverlappedByAnEarlierFetchsAnswer()
+    {
+        // Arrange
+        using var sut = Service();
+        sut.StartBackgroundPolling();
+        await Until(() => _calls.Count == 1);
+        sut.RefreshOnReturn();
+        await Until(() => _calls.Count == 2);
+        var earlier = _calls.First();
+        var overlapped = false;
+        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publishing = false;
+        sut.ErrorStream.Subscribe(error =>
+        {
+            if (error is null)
+            {
+                overlapped |= Volatile.Read(ref publishing);
+                return;
+            }
+
+            Volatile.Write(ref publishing, true);
+            // The earlier fetch answers while this message is still being published.
+            earlier.SetResult(Board("League Beta"));
+            Thread.Sleep(300);
+            Volatile.Write(ref publishing, false);
+            shown.TrySetResult();
+        });
+
+        // Act
+        _calls.Last().SetException(new ApiSystemDownException("down"));
+        await shown.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Until(() => _board?.ContainsKey("League Beta") == true);
+
+        // Assert
+        Assert.False(overlapped);
     }
 
     private EnrichedGameService Service()
