@@ -249,7 +249,7 @@ public sealed class VpnProfileSupplyTests
             .ThrowsAsync(new System.IO.IOException(message));
         _fixture.GetMock<IVpnDirectory>()
             .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
 
         // Act
         await sut.SupplyProfileAsync(_fixture.Create<string>());
@@ -269,7 +269,7 @@ public sealed class VpnProfileSupplyTests
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
         _fixture.GetMock<IVpnDirectory>()
             .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
 
         // Act
         var cancelled = await Record.ExceptionAsync(() => sut.SupplyProfileAsync(_fixture.Create<string>(), cts.Token));

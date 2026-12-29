@@ -277,7 +277,7 @@ internal sealed class VpnProfileSupply
             // the profile (enabled) or holds a live exit, never start a second
             // Mullvad WireGuard process — adopt or wait fail-closed (unless the
             // claim is stale past grace and this device can supply).
-            var hasLocalService = await _lifecycle.TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
+            var (hasLocalService, probeRefused) = await _lifecycle.ProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
             VpnSnapshot? existing = null;
             Exception? readFailure = null;
             var takeoverStale = false;
@@ -426,6 +426,13 @@ internal sealed class VpnProfileSupply
 
             // Route this device's own internet traffic through the local Mullvad tunnel immediately.
             _ = _route.UseOwnTunnelRoute(boundPort);
+
+            if (probeRefused is not null)
+            {
+                // Client#453: an answered error is a failed attach.
+                await _lifecycle.StopAfterAttachFailureAsync(probeRefused).ConfigureAwait(false);
+                return true;
+            }
 
             if (!hasLocalService)
             {

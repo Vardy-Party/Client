@@ -94,6 +94,9 @@ public sealed class VpnCoordinatorScenarioTests
         /// <summary>Directory reads after this many succeed no more (a hiccup after the first probe).</summary>
         public int? FailGetsAfter { get; set; }
 
+        /// <summary>What those reads throw instead of "nothing answered".</summary>
+        public Exception? LaterGetFailure { get; set; }
+
         public bool TokenlessEnable { get; set; }
 
         public string? AccessToken { get; set; } = "access-token";
@@ -191,7 +194,7 @@ public sealed class VpnCoordinatorScenarioTests
 
             if (Down)
             {
-                throw new InvalidOperationException("local-service was not found.");
+                throw VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found."));
             }
 
             if (GetFailure is { } getFailure)
@@ -201,7 +204,7 @@ public sealed class VpnCoordinatorScenarioTests
 
             if (FailGetsAfter is { } after && Gets > after)
             {
-                throw new InvalidOperationException("local-service did not answer.");
+                throw LaterGetFailure ?? VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service did not answer."));
             }
 
             return Current;
@@ -212,7 +215,7 @@ public sealed class VpnCoordinatorScenarioTests
             cancellationToken.ThrowIfCancellationRequested();
             if (Down)
             {
-                throw new InvalidOperationException("local-service was not found.");
+                throw VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found."));
             }
 
             if (StoreFailure is { } storeFailure)
@@ -238,7 +241,7 @@ public sealed class VpnCoordinatorScenarioTests
             cancellationToken.ThrowIfCancellationRequested();
             if (Down)
             {
-                throw new InvalidOperationException("local-service was not found.");
+                throw VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found."));
             }
 
             Enables++;

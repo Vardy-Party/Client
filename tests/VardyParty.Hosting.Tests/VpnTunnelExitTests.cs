@@ -1641,6 +1641,135 @@ public sealed class VpnTunnelExitTests
         Assert.Null(rig.Sut.ProfileRefusalText);
     }
 
+    // ---- Client#453: an answered error is a failed attach; nothing answered is not --------------
+
+    private Exception AnsweredError(int kind) => kind switch
+    {
+        0 => new InvalidOperationException("Not signed in."),
+        1 => new VpnAuthException(_fixture.Create<string>()),
+        _ => new HttpRequestException(_fixture.Create<string>()),
+    };
+
+    private Exception NothingAnswered() =>
+        VpnLocalServiceReachability.MarkUnreachable(new HttpRequestException(_fixture.Create<string>()));
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task TurnOn_AgainstALocalServiceThatAnswersWithAnError_StopsTheTunnel(int kind)
+    {
+        // Arrange
+        using var rig = new Rig(_fixture);
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.GetFailure = AnsweredError(kind);
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+
+        // Assert
+        Assert.False(tunnel.Value);
+        Assert.True(rig.Sut.Enabled);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+        Assert.StartsWith("VPN is on. This device could not join local-service", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task TurnOn_WhenNothingAnswers_RunsTheTunnelAlone()
+    {
+        // Arrange
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.GetFailure = NothingAnswered();
+
+        // Act
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        await PollAsync(rig, 6);
+
+        // Assert
+        Assert.True(tunnel.Value);
+        Assert.Equal("VPN is on (this device).", rig.Sut.Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStandaloneDeviceThatGetsAnAnsweredError_StopsTheTunnel_AndJoinsOnceAccepted(bool atTheSecondRead)
+    {
+        // Arrange — running alone because nothing answered.
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        rig.Carrier.Setup(c => c.Serves(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string?>())).Returns(true);
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.GetFailure = NothingAnswered();
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        rig.Service.GetFailure = null;
+        if (atTheSecondRead)
+        {
+            rig.Service.FailGetsAfter = rig.Service.Gets + 1;
+            rig.Service.LaterGetFailure = AnsweredError(2);
+        }
+        else
+        {
+            rig.Service.GetFailure = AnsweredError(0);
+        }
+
+        // Act
+        await PollAsync(rig, 1);
+        var runningAfterTheError = tunnel.Value;
+        rig.Service.GetFailure = null;
+        rig.Service.FailGetsAfter = null;
+        await PollAsync(rig, 1);
+
+        // Assert
+        Assert.False(runningAfterTheError);
+        Assert.True(tunnel.Value);
+        Assert.True(rig.Service.Current!.ExitReady);
+    }
+
+    [Fact]
+    public async Task ReturningToTheFront_ToAnAnsweredError_DoesNotLeaveTheTunnelRunning()
+    {
+        // Arrange
+        var (rig, tunnel) = await RunningExitAsync();
+        using var owned = rig;
+        await rig.Sut.SetForegroundAsync(false);
+        rig.Service.GetFailure = AnsweredError(0);
+
+        // Act
+        await rig.Sut.SetForegroundAsync(true);
+
+        // Assert
+        Assert.False(tunnel.Value);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
+    }
+
+    /// <summary>The household rule: the device local-service does not answer properly gives way to one it accepts.</summary>
+    [Fact]
+    public async Task ASecondDevice_NeverStartsWhileAFirstThatGotAnAnsweredErrorIsRunning()
+    {
+        // Arrange
+        using var first = new Rig(_fixture);
+        var firstTunnel = new TunnelRunning(first);
+        var other = AutoMoqFixture.Create();
+        using var second = new Rig(other, service: first.Service, time: first.Time, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(other).Factory);
+        second.Exit.Setup(e => e.SelectHost(It.IsAny<string>())).Returns("192.0.2.21");
+        second.Exit.Setup(e => e.StartAsync(It.IsAny<IVpnDialer>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnExitBinding("192.0.2.21", 48733, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        bool? firstRunningAtTakeover = null;
+        var secondTunnel = new TunnelRunning(second, () => firstRunningAtTakeover ??= firstTunnel.Value);
+        first.Service.GetFailure = AnsweredError(1);
+        await first.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        first.Service.GetFailure = null;
+
+        // Act
+        await second.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+
+        // Assert
+        Assert.Equal(1, secondTunnel.Starts);
+        Assert.False(firstRunningAtTakeover);
+        Assert.False(firstTunnel.Value);
+    }
+
     /// <summary>
     /// The household rule: a second device gets the claim only once the first one's tunnel is stopped.
     /// </summary>

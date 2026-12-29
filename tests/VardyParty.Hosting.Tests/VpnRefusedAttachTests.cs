@@ -83,6 +83,51 @@ public sealed class VpnRefusedAttachTests
         Assert.True(await AnswersAsync(exit.Ports[1]));
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    public async Task ALocalServiceThatAnswersAnErrorAtTurnOn_StopsTheTunnel_ThroughTheRealDirectory(HttpStatusCode error)
+    {
+        // Arrange
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.Setup(l => l.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>())).ReturnsAsync(ServiceUrl);
+        var factory = _fixture.GetMock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName))
+            .Returns(() => new HttpClient(new FixtureService(_ => Task.FromResult(new HttpResponseMessage(error)))));
+        var tokens = _fixture.GetMock<IAuthTokenProvider>();
+        tokens.Setup(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>())).ReturnsAsync("access-token");
+        var directory = new VpnHttpDirectory(factory.Object, lan.Object, tokens.Object, _fixture.Create<LocalServiceConnection>());
+        var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+        tunnel.SetupGet(t => t.HttpPort).Returns(25345);
+        tunnel.Setup(t => t.ReadStatsAsync(It.IsAny<CancellationToken>())).ReturnsAsync((WireGuardTunnelStats?)null);
+        var running = false;
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(() => { running = true; return Task.CompletedTask; });
+        tunnel.Setup(t => t.StopAsync()).Returns(() => { running = false; return Task.CompletedTask; });
+        var transport = new VpnClientTransport();
+        var key = Convert.ToBase64String(new byte[32]);
+        var conf = $"[Interface]\nPrivateKey = {key}\nAddress = 10.64.0.2/32\n\n"
+            + $"[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.10:51820\n";
+        using var sut = new VpnCoordinator(
+            directory,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            tunnel.Object,
+            transport,
+            new FixedVpnSupplyGate(true),
+            NullLogger<VpnCoordinator>.Instance,
+            time: new FakeTimeProvider(),
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.False(running);
+        Assert.True(sut.Enabled);
+        Assert.Same(FailClosedDialer.Instance, transport.CurrentDialer);
+    }
+
     private static Task<HttpResponseMessage> Answer(HttpRequestMessage request, bool refusing)
     {
         var path = request.RequestUri!.AbsolutePath;

@@ -2035,7 +2035,7 @@ public sealed class VpnCoordinatorTests
         // Arrange
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var transport = new VpnClientTransport();
         using var sut = new VpnCoordinator(
             directory.Object,
@@ -2896,7 +2896,7 @@ public sealed class VpnCoordinatorTests
         var conf = "[Interface]\nPrivateKey = " + secret + "\n";
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
         var transport = new VpnClientTransport();
@@ -2971,7 +2971,7 @@ public sealed class VpnCoordinatorTests
         var conf = "[Interface]\nPrivateKey = " + secret + "\n";
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
         using var sut = new VpnCoordinator(
@@ -3262,7 +3262,7 @@ public sealed class VpnCoordinatorTests
         var conf = "[Interface]\nPrivateKey = " + secret + "\n";
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
         var starts = 0;
@@ -3303,7 +3303,7 @@ public sealed class VpnCoordinatorTests
         var profileStore = new InMemoryVpnProfileStore();
         await profileStore.SaveAsync(conf); var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
         var transport = new VpnClientTransport();
@@ -3338,7 +3338,7 @@ public sealed class VpnCoordinatorTests
         var profileStore = new InMemoryVpnProfileStore();
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         directory.Setup(d => d.FetchProfileAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(conf);
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
@@ -4988,7 +4988,7 @@ public sealed class VpnCoordinatorTests
         var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
@@ -5592,7 +5592,7 @@ public sealed class VpnCoordinatorTests
         var conf = "[Interface]\nPrivateKey = " + Convert.ToBase64String(new byte[32]) + "\n";
         var directory = _fixture.GetMock<IVpnDirectory>();
         directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("local-service was not found."));
+            .ThrowsAsync(VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found.")));
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
         var starts = 0;
@@ -6587,7 +6587,7 @@ public sealed class VpnCoordinatorTests
         {
             if (state.GetThrows)
             {
-                throw new InvalidOperationException("local-service was not found.");
+                throw VpnLocalServiceReachability.MarkUnreachable(new InvalidOperationException("local-service was not found."));
             }
 
             return Task.FromResult(state.Current);

@@ -128,9 +128,15 @@ internal sealed class VpnCarrierLifecycle
                 }
 
                 // Each 5s poll probes; a miss is silent, so this poll cadence is the backoff and cannot flood the log.
-                // The probe records whether nothing answered (no local service) or the service answered and refused.
-                if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
+                // Nothing answering is no local service. An answered error is a failed attach (Client#453).
+                var (found, refused) = await ProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
+                if (!found)
                 {
+                    if (refused is not null)
+                    {
+                        await StopAfterAttachFailureAsync(refused).ConfigureAwait(false);
+                    }
+
                     return;
                 }
 
@@ -149,7 +155,15 @@ internal sealed class VpnCarrierLifecycle
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
                 {
-                    _state.NextDeferredAttachUtc = _time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
+                    if (IsNoServiceAnswer(ex))
+                    {
+                        _state.NextDeferredAttachUtc = _time.GetUtcNow() + VpnCoordinator.DeferredAttachRetry;
+                    }
+                    else
+                    {
+                        await StopAfterAttachFailureAsync(ex).ConfigureAwait(false);
+                    }
+
                     return;
                 }
 
@@ -682,20 +696,24 @@ internal sealed class VpnCarrierLifecycle
         && !_state.ExitRoleSuspended
         && _time.GetUtcNow() >= _state.NextAutoStartUtc;
 
-    internal async Task<bool> TryProbeLocalServiceAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Whether a local-service is there to attach to. <c>Refused</c> is the error it answered with (Client#453); it is
+    /// null when nothing answered, which includes a refused certificate, to which nothing is sent.
+    /// </summary>
+    internal async Task<(bool Found, Exception? Refused)> ProbeLocalServiceAsync(CancellationToken cancellationToken)
     {
         try
         {
             await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
             var found = !string.IsNullOrWhiteSpace(_directory.ServiceBaseUrl);
             _state.LocalServiceUnreachable = !found;
-            return found;
+            return (found, null);
         }
         catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or IOException)
         {
             // Only "nothing answered" is no local service; a refusal means it is there.
             _state.LocalServiceUnreachable = VpnLocalServiceReachability.IsUnreachable(ex);
-            return false;
+            return (false, IsNoServiceAnswer(ex) ? null : ex);
         }
     }
 
@@ -1337,7 +1355,14 @@ internal sealed class VpnCarrierLifecycle
         // Fire and forget on purpose: the probe never faults, and awaiting it here would hold the gate for seconds.
         _ = _route.UseOwnTunnelRoute(boundPort);
 
-        if (!await TryProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false))
+        var (found, refused) = await ProbeLocalServiceAsync(cancellationToken).ConfigureAwait(false);
+        if (refused is not null)
+        {
+            await StopAfterAttachFailureAsync(refused).ConfigureAwait(false);
+            return;
+        }
+
+        if (!found)
         {
             _exits.ClearStaleClaimClock();
             _state.BecomeOwner();
