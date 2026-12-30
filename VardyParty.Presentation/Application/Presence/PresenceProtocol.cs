@@ -12,6 +12,9 @@ public sealed record PresenceRosterMessage(IReadOnlyDictionary<string, IReadOnly
 /// <summary>A viewer joined or left the match this device is watching.</summary>
 public sealed record PresenceChangeMessage(bool Joined, string Match, string? Nickname) : PresenceServerMessage;
 
+/// <summary>Something saved in the API (API#139): the newest version of each kind, unknown kinds included.</summary>
+public sealed record PresenceChangedMessage(IReadOnlyDictionary<string, long> Versions) : PresenceServerMessage;
+
 public static class PresenceProtocol
 {
     public const string Ping = "ping";
@@ -37,6 +40,7 @@ public static class PresenceProtocol
                 "roster" => ParseRoster(root),
                 "join" => ParseChange(root, joined: true),
                 "leave" => ParseChange(root, joined: false),
+                "changed" => ParseChanged(root),
                 _ => null,
             };
         }
@@ -73,6 +77,25 @@ public static class PresenceProtocol
         Text(root, "match") is { Length: > 0 } match
             ? new PresenceChangeMessage(joined, match, Text(root, "nickname"))
             : null;
+
+    private static PresenceChangedMessage? ParseChanged(JsonElement root)
+    {
+        if (!root.TryGetProperty("versions", out var versions) || versions.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var changed = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var kind in versions.EnumerateObject())
+        {
+            if (kind.Value.ValueKind == JsonValueKind.Number && kind.Value.TryGetInt64(out var version))
+            {
+                changed[kind.Name] = version;
+            }
+        }
+
+        return new PresenceChangedMessage(changed);
+    }
 
     private static string? Text(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object
