@@ -493,7 +493,8 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Equal(0, rig.Service.Releases);
     }
 
-    private Rig NewRig(TimeProvider? time = null)
+    private Rig NewRig(
+        TimeProvider? time = null, IVpnStartServer? startServer = null, IVpnUsePreferencesStore? preferences = null)
     {
         var service = new FakeLocalService();
         var lan = _fixture.GetMock<ILocalLanPlayService>();
@@ -525,8 +526,10 @@ public sealed partial class VpnProfileSwitchTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profiles,
+            usePreferences: preferences,
             time: time,
-            ownRouteDialerFactory: _ => new RunningServerDialer(() => rig!));
+            ownRouteDialerFactory: _ => new RunningServerDialer(() => rig!),
+            startServer: startServer);
         rig = new Rig(sut, service, transport, profiles);
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns((string conf, int _, CancellationToken _) =>
@@ -601,6 +604,9 @@ public sealed partial class VpnProfileSwitchTests
 
         public Action? OnReadyRefused { get; set; }
 
+        /// <summary>Another device takes the exit before this one's <c>/vpn/enable</c> arrives.</summary>
+        public string? TakenBy { get; set; }
+
         private bool OwnsClaim(HttpRequestMessage request) =>
             request.Headers.TryGetValues(VpnProtocol.TunnelTokenHeader, out var sent) && sent.Contains(Token);
 
@@ -656,6 +662,8 @@ public sealed partial class VpnProfileSwitchTests
                     Stores++;
                     (Enabled, ExitReady, Token) = (false, false, null);
                     break;
+                case "POST /vpn/enable" when TakenBy is not null:
+                    return Reply(HttpStatusCode.Conflict, new { error = "exit profile is in use", exitDevice = TakenBy });
                 case "POST /vpn/enable":
                     _listenHost = json!.RootElement.GetProperty("listenHost").GetString();
                     _listenPort = json.RootElement.GetProperty("listenPort").GetInt32();

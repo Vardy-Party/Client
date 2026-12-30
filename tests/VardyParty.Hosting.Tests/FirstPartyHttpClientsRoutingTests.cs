@@ -48,6 +48,8 @@ public class FirstPartyHttpClientsRoutingTests
     public static TheoryData<string> TokenlessMetadataClients => new()
     {
         typeof(IBbcFixturesService).Name,
+        // Client#457: the provider's public relay list, needed before the first tunnel is up.
+        VpnExitDescriber.HttpName,
     };
 
     public static TheoryData<string> FailClosedStreamClients => new()

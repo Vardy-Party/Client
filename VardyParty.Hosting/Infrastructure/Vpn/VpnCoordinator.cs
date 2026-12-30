@@ -267,6 +267,11 @@ public sealed class FailClosedDialer : IVpnDialer
 /// </summary>
 public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteControl, IVpnExitControl, IVpnServerSwitch, IDisposable
 {
+    private readonly IVpnStartServer? _startServer;
+
+    /// <summary>Test hook: the start chooser the container handed over.</summary>
+    internal IVpnStartServer? StartServer => _startServer;
+
     private readonly IVpnDirectory _directory;
     private readonly IVpnExitHost _exit;
     private readonly IVpnCarrierHost _carrier;
@@ -421,8 +426,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         IVpnUsePreferencesStore? usePreferences = null,
         TimeProvider? time = null,
         ILocalServiceTrust? localServiceTrust = null,
-        Func<int, IVpnDialer>? ownRouteDialerFactory = null)
+        Func<int, IVpnDialer>? ownRouteDialerFactory = null,
+        IVpnStartServer? startServer = null)
     {
+        _startServer = startServer;
         _ownRouteDialerFactory = ownRouteDialerFactory ?? (port => new WireProxyDialer(port));
         _localServiceTrust = localServiceTrust;
         _directory = directory;
@@ -939,6 +946,54 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     public Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
         _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken);
 
+    Task<VpnStartServerPick?> IVpnExitControl.PickStartServerAsync(string conf, CancellationToken cancellationToken) =>
+        _startServer is null || _state.TunnelHasStarted
+            ? Task.FromResult<VpnStartServerPick?>(null)
+            : _startServer.PickAsync(conf, cancellationToken);
+
+    void IVpnExitControl.SettleStartServer(string saved, VpnStartServerPick pick)
+    {
+        if (!_state.IsOwner || _state.Conf is not { } running || !VpnProfileSupply.SameProfile(running, pick.Conf))
+        {
+            // The start failed, or another device has the exit: the saved profile is what there is.
+            _state.Conf = saved;
+            _state.ProvenConf = null;
+            _state.SettlingStartServer = false;
+            pick.NotJudged();
+            pick.Hold.Dispose();
+            return;
+        }
+
+        _ = Task.Run(() => SettleStartServerAsync(saved, pick));
+    }
+
+    private async Task SettleStartServerAsync(string saved, VpnStartServerPick pick)
+    {
+        try
+        {
+            if (!await _profileSupply.SettleMovedServerAsync(saved, pick.Conf, _watch.Token).ConfigureAwait(false))
+            {
+                pick.NotJudged();
+            }
+
+            // A move back holds the unsaved default on; after a start, nothing has been proven to hold it for.
+            _state.HeldThroughMove = false;
+        }
+        catch (Exception ex) when (_watch.IsCancellationRequested && ex is OperationCanceledException or ObjectDisposedException)
+        {
+            // The app is closing: the saved profile is still the proven one.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Settling the recommended VPN server failed");
+        }
+        finally
+        {
+            _state.SettlingStartServer = false;
+            pick.Hold.Dispose();
+        }
+    }
+
     /// <summary>How long a new server has to carry traffic before the previous one is put back.</summary>
     internal TimeSpan ServerProofBudget { get; set; } = StageMonitorBudget;
 
@@ -1410,7 +1465,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             return true;
         }
 
-        if (_state.HeldThroughMove || _state.TunnelStoppedUntilAttached)
+        if (_state.HeldThroughMove || _state.SettlingStartServer || _state.TunnelStoppedUntilAttached)
         {
             // Client#424: no grace runs while a server move holds VPN on; see VpnState.HeldThroughMove.
             // Client#439: nor while the tunnel is stopped, which can verify nothing; the block is held.
@@ -2887,7 +2942,25 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 : WireGuardConfDiagnostics.DescribeDeviceName(localConf)
                   ?? (string.IsNullOrWhiteSpace(_state.LastSnapshot?.ExitDevice) ? null : _state.LastSnapshot!.ExitDevice);
             var endpoint = inUse is not null ? inUse.Endpoint : WireGuardConfDiagnostics.DescribeEndpoint(localConf);
-            var text = VpnSelfTestStatus.Format(report, profileName, endpoint);
+            // Client#457: the line names the server and place where the provider's list knows them.
+            string? server = null;
+            try
+            {
+                if (_startServer is not null)
+                {
+                    server = await _startServer.DescribeAsync(
+                            inUse is null ? WireGuardConfDiagnostics.DescribePeerPublicKey(localConf) : null,
+                            WireGuardConfDiagnostics.HostOfEndpoint(endpoint),
+                            linked.Token)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (!_watch.IsCancellationRequested)
+            {
+                // Only the name is missing: the finished report is shown with the endpoint.
+            }
+
+            var text = VpnSelfTestStatus.Format(report, profileName, server ?? endpoint);
 
             if (tunnelPathFailed && !latch)
             {

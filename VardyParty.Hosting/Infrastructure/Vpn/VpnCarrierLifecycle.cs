@@ -1387,15 +1387,45 @@ internal sealed class VpnCarrierLifecycle
             return;
         }
 
-        await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
-        _state.ResetExit();
-        _route.ClearRemoteTransport();
+        // Client#457: the first tunnel connects once, to the recommended server, else to the saved one.
+        // Asked before anything is torn down, so that the wait does not lengthen a gap between routes.
+        var saved = _state.Conf;
+        var pick = await _exits.PickStartServerAsync(saved, cancellationToken).ConfigureAwait(false);
 
+        // The pick holds Finds: everything from here on has to reach the settle below.
+        try
+        {
+            await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+            _state.ResetExit();
+            _route.ClearRemoteTransport();
+
+            if (pick is not null)
+            {
+                // Saved only once it has carried traffic; see VpnState.ProvenConf.
+                _state.ProvenConf = saved;
+                _state.Conf = pick.Conf;
+                _state.SettlingStartServer = true;
+            }
+
+            await StartOwnExitAsync(takeover, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (pick is not null)
+            {
+                _exits.SettleStartServer(saved, pick);
+            }
+        }
+    }
+
+    private async Task StartOwnExitAsync(bool takeover, CancellationToken cancellationToken)
+    {
         _status.SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
         _status.SetTunnelStage(VpnPhase.BringingTunnelUp);
         try
         {
-            await _tunnel.StartAsync(_state.Conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+            await _tunnel.StartAsync(_state.Conf!, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+            _state.TunnelHasStarted = true;
         }
         catch
         {
@@ -1439,7 +1469,7 @@ internal sealed class VpnCarrierLifecycle
         try
         {
             attached = await AttachExitToLocalServiceAsync(
-                    _state.Conf,
+                    _state.Conf!,
                     boundPort,
                     cancellationToken,
                     takeover)

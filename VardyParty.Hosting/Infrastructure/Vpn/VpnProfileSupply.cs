@@ -138,6 +138,16 @@ internal sealed class VpnProfileSupply
             return false;
         }
 
+        return await SettleMovedServerAsync(running, moved, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The second half of a move, once the tunnel has been started on <paramref name="moved"/> with
+    /// <paramref name="running"/> as the proven profile: save it when it carries traffic, else put
+    /// <paramref name="running"/> back. False when the new server was not judged.
+    /// </summary>
+    internal async Task<bool> SettleMovedServerAsync(string running, string moved, CancellationToken cancellationToken)
+    {
         // Client#444: the attach failed and the tunnel is stopped, so the new server was not tried.
         await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -420,6 +430,7 @@ internal sealed class VpnProfileSupply
             _status.SetTunnelStage(VpnPhase.LoadingConfig, reset: true);
             _status.SetTunnelStage(VpnPhase.BringingTunnelUp);
             await _tunnel.StartAsync(conf, VpnCoordinator.WireProxyHttpPort, cancellationToken).ConfigureAwait(false);
+            _state.TunnelHasStarted = true;
             if (_state.LastError == WireProxyHost.CouldNotBeStarted)
             {
                 _state.LastError = null;
