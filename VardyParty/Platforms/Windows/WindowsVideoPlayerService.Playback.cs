@@ -696,26 +696,7 @@ namespace VardyParty.Platforms.Windows
             {
                 try
                 {
-                    EnrichedStream? row = null;
-                    var channel = 0;
-                    var healthy = switchingService?.GetHealthyStreams();
-                    if (healthy is not null)
-                    {
-                        for (var i = 0; i < healthy.Count; i++)
-                        {
-                            if (string.Equals(healthy[i].ResolvedM3U8Url, url, StringComparison.OrdinalIgnoreCase))
-                            {
-                                row = healthy[i];
-                                channel = i + 1;
-                                break;
-                            }
-                        }
-                    }
-
-                    row ??= switchingService?.GetCurrentStream();
-                    var label = PlaylistReloadRowName.ForRow(row) ?? "(unknown)";
-                    var chip = string.Equals(label, row?.Stream?.Channel, StringComparison.Ordinal) ? string.Empty : label;
-                    return new AttachLogContext(switchId, label, chip, channel);
+                    return AttachLogMessages.ContextFor(switchId, switchingService, url);
                 }
                 catch
                 {

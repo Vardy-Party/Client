@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using VardyParty.Kernel;
+using VardyParty.Ports;
 
 namespace VardyParty.Playback;
 
@@ -56,6 +57,35 @@ public static class AttachLogMessages
     public static string Attach(AttachLogContext c, Uri uri, bool failed = false)
         => $"Playback attach{(failed ? " failed" : string.Empty)}: channel={c.Channel} row={Clean(c.Row)} chip={Clean(c.Chip)} "
            + $"source={Source(uri)} feed={Feed(uri)} switch=#{c.SwitchId}";
+
+    /// <summary>
+    /// Whose attach <paramref name="url"/> is, the same way on every player: the current row if it
+    /// holds that address, else the pool row that does, else the current row.
+    /// </summary>
+    public static AttachLogContext ContextFor(long switchId, IStreamSwitchingService? switching, string url)
+    {
+        var row = PlaybackRowRequestContext.FindRow(switching, url) ?? switching?.GetCurrentStream();
+        var channel = 0;
+        var pool = switching?.GetHealthyStreams() ?? [];
+        for (var i = 0; i < pool.Count && channel == 0; i++)
+        {
+            if (ReferenceEquals(pool[i], row))
+                channel = i + 1;
+        }
+
+        var label = PlaylistReloadRowName.ForRow(row) ?? "(unknown)";
+        var chip = string.Equals(label, row?.Stream?.Channel, StringComparison.Ordinal) ? string.Empty : label;
+        return new AttachLogContext(switchId, label, chip, channel);
+    }
+
+    /// <summary><see cref="Attach"/> for a player that is handed only the playlist address (Android).</summary>
+    public static string RowAttach(long switchId, IStreamSwitchingService? switching, string url)
+    {
+        var context = ContextFor(switchId, switching, url);
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            ? Attach(context, uri)
+            : $"Playback attach: {Who(context)} source=(unparseable)";
+    }
 
     public static string CreateStart(AttachLogContext c, Uri uri)
         => $"AdaptiveSource create start: {Who(c)} source={Source(uri)} feed={Feed(uri)}";

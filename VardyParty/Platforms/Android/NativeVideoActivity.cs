@@ -868,7 +868,7 @@ namespace VardyParty.Platforms.Android
 
             if (!string.IsNullOrEmpty(_m3u8Url))
             {
-                _logger?.LogInformation("[NativeVideoActivity] Starting initial playback: {Url}", _m3u8Url);
+                _logger?.LogInformation("[NativeVideoActivity] Starting initial playback: {Url}", AttachLogMessages.SourceOrUnknown(_m3u8Url));
                 AttachViaSession(_m3u8Url, usedCachedUrl: true);
                 RefreshPlaybackStatus();
             }
@@ -1008,8 +1008,8 @@ namespace VardyParty.Platforms.Android
                 ApplySoakHeadersFromStream(current);
                 _logger?.LogInformation(
                     "[NativeVideoActivity] Switching player to current stream URL {Url} Referer={Referer}",
-                    url,
-                    _refererUrl ?? "(none)");
+                    AttachLogMessages.SourceOrUnknown(url),
+                    LogRedaction.RedactUrls(_refererUrl ?? "(none)"));
                 AttachViaSession(url, usedCachedUrl: true);
             }
             catch (Exception ex)
@@ -1140,8 +1140,8 @@ namespace VardyParty.Platforms.Android
                     ApplySoakHeadersFromStream(current);
                     _logger?.LogInformation(
                         "[NativeVideoActivity] Switching player to fresh one-shot URL {Url} Referer={Referer}",
-                        url,
-                        _refererUrl ?? "(none)");
+                        AttachLogMessages.SourceOrUnknown(url),
+                        LogRedaction.RedactUrls(_refererUrl ?? "(none)"));
                     // Scrub ends on READY / video confirm / player error / 15s timeout.
                     AttachViaSession(url, usedCachedUrl: false);
                 });

@@ -120,6 +120,12 @@ public interface IStreamSwitchingService
     // skipped by Next/Previous/auto-advance for a short TTL. Rows keep their numbers;
     // marks never remove anything. Defaults keep other implementations unchanged.
 
+    /// <summary>
+    /// The current entry holds a newer, untried answer for its page and chip: removing it puts that
+    /// answer on the same channel.
+    /// </summary>
+    bool HasUntriedNewerAnswerForCurrent() => false;
+
     /// <summary>Marks <paramref name="row"/> as tried-and-failed this cycle; when <paramref name="feedUrl"/> is set its feed (m3u8 identity) is marked failed too.</summary>
     void MarkTriedInCycle(EnrichedStream? row, string? feedUrl, string reason) { }
 

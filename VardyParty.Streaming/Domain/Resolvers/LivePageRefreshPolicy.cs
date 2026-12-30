@@ -140,28 +140,8 @@ public static class LivePageRefreshPolicy
         return keys;
     }
 
-    /// <summary>
-    /// Same catalog page, and the same chip when either side names one.
-    /// A nameless row matches only another nameless row on that page.
-    /// </summary>
-    public static bool SameStream(StreamModel pool, StreamModel probed)
-    {
-        if (string.IsNullOrWhiteSpace(pool.Url) || string.IsNullOrWhiteSpace(probed.Url))
-            return false;
-
-        if (!string.Equals(
-                StreamHealthIdentity.NormalizeStreamUrl(pool.Url),
-                StreamHealthIdentity.NormalizeStreamUrl(probed.Url),
-                StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        var probedName = StreamHealthIdentity.GetStreamName(probed);
-        var poolName = StreamHealthIdentity.GetStreamName(pool);
-        if (string.IsNullOrEmpty(probedName))
-            return string.IsNullOrEmpty(poolName);
-
-        return string.Equals(poolName, probedName, StringComparison.OrdinalIgnoreCase);
-    }
+    /// <summary>Same catalog page and chip (<see cref="CatalogRowIdentity"/>).</summary>
+    public static bool SameStream(StreamModel pool, StreamModel probed) => CatalogRowIdentity.Same(pool, probed);
 
     /// <summary>
     /// Pool rows a completed page probe changes for switching. Deferred is not a
@@ -299,6 +279,28 @@ public static class LivePageRefreshPolicy
         return verdict.DeferredNames.Contains(name)
                && !verdict.HealthyNames.Contains(name)
                && !verdict.FailedNames.Contains(name);
+    }
+
+    /// <summary>
+    /// A v2/MP page is asked without its catalog name (<see cref="CopyForLocalAsk"/>). An answer
+    /// that names no chip is that catalog row again, so it takes the name back and the pool sees
+    /// the same page and chip.
+    /// </summary>
+    public static void RestoreCatalogName(StreamModel? answered, IEnumerable<StreamModel> catalogRows)
+    {
+        if (answered is not { RequiresV2StreamSelection: true }
+            || !string.IsNullOrWhiteSpace(answered.PlayerStream)
+            || !string.IsNullOrWhiteSpace(answered.Channel))
+        {
+            return;
+        }
+
+        var row = catalogRows.FirstOrDefault(r => string.Equals(r.Url, answered.Url, StringComparison.Ordinal));
+        if (row is null)
+            return;
+
+        answered.Channel = row.Channel;
+        answered.PlayerStream = row.PlayerStream;
     }
 
     private static StreamModel CopyForLocalAsk(StreamModel row)
