@@ -78,15 +78,17 @@ public sealed class GamesRefreshOnReturnTests
         Assert.DoesNotContain(GamesServiceBanner.Unreachable, _errors);
     }
 
-    [Fact]
-    public async Task RefreshOnReturn_ClearsAnUnreachableBannerFromTheBackground()
+    [Theory]
+    [InlineData(typeof(ApiUnreachableException), GamesServiceBanner.Unreachable)]
+    [InlineData(typeof(ApiBadAnswerException), GamesServiceBanner.BadAnswer)]
+    public async Task RefreshOnReturn_ClearsAFetchBannerFromTheBackground(Type failure, string banner)
     {
         // Arrange
         using var sut = Service();
         sut.StartBackgroundPolling();
         await Until(() => _calls.Count == 1);
-        _calls.First().SetException(new ApiUnreachableException("nothing answered", new TimeoutException()));
-        await Until(() => _errors.LastOrDefault() == GamesServiceBanner.Unreachable);
+        _calls.First().SetException((Exception)Activator.CreateInstance(failure)!);
+        await Until(() => _errors.LastOrDefault() == banner);
 
         // Act
         sut.RefreshOnReturn();

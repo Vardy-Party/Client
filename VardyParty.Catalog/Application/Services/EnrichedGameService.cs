@@ -135,10 +135,11 @@ public class EnrichedGameService(
         // Off the caller's (UI) thread: a head calls this from its foreground callback.
         _ = Task.Run(async () =>
         {
-            // "Unreachable" recorded while the app was away is not news on return; the fetch below says it again if so.
+            // A fetch failure recorded while the app was away is not news on return; the fetch below says it again if so.
             lock (_publishLock)
             {
-                if (_errorSubject.Value == GamesServiceBanner.Unreachable) _errorSubject.OnNext(null);
+                if (_errorSubject.Value is GamesServiceBanner.Unreachable or GamesServiceBanner.BadAnswer)
+                    _errorSubject.OnNext(null);
             }
 
             _ = FetchBbcFixtures();
@@ -221,6 +222,14 @@ public class EnrichedGameService(
                 lock (_publishLock)
                 {
                     _errorSubject.OnNext("The system is down right now. Try again later");
+                }
+            }
+            catch (ApiBadAnswerException ex)
+            {
+                logger.LogWarning(ex, "[Enriched] No usable games answer; leaving the current board in place");
+                lock (_publishLock)
+                {
+                    _errorSubject.OnNext(GamesServiceBanner.BadAnswer);
                 }
             }
             catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
