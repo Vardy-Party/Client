@@ -259,6 +259,18 @@ public class StreamSwitchingService(
         }
     }
 
+    /// <inheritdoc />
+    public EnrichedStream? RowOnScreen
+    {
+        get
+        {
+            lock (_healthyStreams)
+            {
+                return _healthyStreams.Find(row => ReferenceEquals(row, _playingRow));
+            }
+        }
+    }
+
     public void ConfirmPlaying(EnrichedStream? row)
     {
         if (row is null)
@@ -648,7 +660,9 @@ public class StreamSwitchingService(
         alternates.RemoveAll(a => CatalogRowIdentity.Same(a.Stream, incoming.Stream));
 
         var existing = _healthyStreams[existingIndex];
-        var outranks = existingIndex != _currentStreamIndex && RankOf(incoming) > RankOf(existing);
+        var outranks = existingIndex != _currentStreamIndex
+                       && !ReferenceEquals(existing, _playingRow)
+                       && RankOf(incoming) > RankOf(existing);
         if (!outranks)
         {
             alternates.Add(incoming);
@@ -824,6 +838,30 @@ public class StreamSwitchingService(
             // No platform-specific actions here - consumers can subscribe to CurrentStreamIndexChanged
             // and HealthyStreamsUpdated to update UI or platform overlays as needed.
             return true;
+        }
+    }
+
+    /// <inheritdoc />
+    public bool ReturnIndexTo(EnrichedStream row)
+    {
+        try
+        {
+            lock (_healthyStreams)
+            {
+                var index = _healthyStreams.FindIndex(held => ReferenceEquals(held, row));
+                if (index < 0)
+                    return false;
+
+                _currentStreamIndex = index;
+                Publish(_currentStreamSubject, row);
+                PublishEntryReplaced();
+                return true;
+            }
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
         }
     }
 
