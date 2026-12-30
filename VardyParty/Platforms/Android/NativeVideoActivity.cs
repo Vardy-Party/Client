@@ -980,13 +980,16 @@ namespace VardyParty.Platforms.Android
                 if (string.IsNullOrWhiteSpace(url))
                 {
                     // Index already advanced in the overlay; without a URL the
-                    // ExoPlayer keeps the previous stream (often V2) — revert so
-                    // the badge matches what is actually playing.
+                    // ExoPlayer keeps the previous stream (often V2), so take the
+                    // shared failed-switch path.
                     _logger?.LogWarning(
-                        "[NativeVideoActivity] Current stream has no ResolvedM3U8Url — reverting index (was showing {Channel})",
+                        "[NativeVideoActivity] Current stream has no ResolvedM3U8Url - not switched (was showing {Channel})",
                         current.Stream?.Channel ?? "(null)");
                     EndStreamSwitchOverlayScrub();
-                    RevertIndexToPlaying();
+                    if (_pool is { } pool)
+                        pool.SkipFailedSwitchTarget(current, _m3u8Url, ShowSwitchStatusToast, RunWithIndexSwitchSuppressed);
+                    else
+                        RevertIndexToPlaying();
                     return;
                 }
 
@@ -1074,7 +1077,7 @@ namespace VardyParty.Platforms.Android
                     || generation != Volatile.Read(ref _switchAttachGeneration))
                     return;
 
-                if (string.IsNullOrWhiteSpace(url) && playing != null)
+                if (string.IsNullOrWhiteSpace(url))
                 {
                     // Not a switch: say so, then move on to the next untried row (the user
                     // asked to leave this one); stay on the playing row only when nothing
@@ -1082,7 +1085,7 @@ namespace VardyParty.Platforms.Android
                     _logger?.LogWarning(
                         "[NativeVideoActivity] Fresh resolve returned no URL for {Channel} - not switched (playing {Playing})",
                         current.Stream?.Channel ?? "(null)",
-                        playing.Stream?.Channel ?? "(null)");
+                        playing?.Stream?.Channel ?? "(null)");
                     EndIfOwned();
                     RunOnUiThread(() =>
                     {
@@ -1097,16 +1100,6 @@ namespace VardyParty.Platforms.Android
                         ShowSwitchStatusToast(PlaybackUrlReusePolicy.SwitchFailedText(current.Stream?.Channel));
                         RevertIndexToPlaying();
                     });
-                    return;
-                }
-
-                if (string.IsNullOrWhiteSpace(url))
-                {
-                    _logger?.LogWarning(
-                        "[NativeVideoActivity] Fresh /play returned no URL for {Channel} — reverting index",
-                        current.Stream?.Channel ?? "(null)");
-                    EndIfOwned();
-                    RunOnUiThread(RevertIndexToPlaying);
                     return;
                 }
 

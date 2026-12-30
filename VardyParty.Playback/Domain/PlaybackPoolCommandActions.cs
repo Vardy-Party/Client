@@ -145,9 +145,11 @@ public sealed class PlaybackPoolCommandActions(
 
         showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchFailedText(channel));
         if (playing is null)
+        {
             ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
-        if (playing is null && string.IsNullOrWhiteSpace(playingUrl) && !string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
-            AttachAndConsume(target, target.ResolvedM3U8Url, true, true);
+            if (string.IsNullOrWhiteSpace(playingUrl) && !string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
+                AttachAndConsume(target, target.ResolvedM3U8Url, true, true);
+        }
     }
 
     public void ClearCurrentResolvedUrl()

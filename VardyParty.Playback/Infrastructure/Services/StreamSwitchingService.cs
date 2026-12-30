@@ -660,7 +660,9 @@ public class StreamSwitchingService(
         alternates.RemoveAll(a => CatalogRowIdentity.Same(a.Stream, incoming.Stream));
 
         var existing = _healthyStreams[existingIndex];
-        var outranks = existingIndex != _currentStreamIndex && RankOf(incoming) > RankOf(existing);
+        var outranks = existingIndex != _currentStreamIndex
+                       && !ReferenceEquals(existing, _playingRow)
+                       && RankOf(incoming) > RankOf(existing);
         if (!outranks)
         {
             alternates.Add(incoming);
