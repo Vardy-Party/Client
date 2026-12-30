@@ -436,8 +436,8 @@ without waiting for the VPN, for at most 5 seconds, and the tunnel connects once
 to the recommended server, else to the saved one. A profile picked by hand is
 not replaced, and nothing is asked. The saved profile changes only once the new
 route has carried traffic; if it carries none within 45 seconds, the saved server
-is started again and that recommendation is not tried for an hour. Finds wait
-meanwhile. An answer that comes too late is acted on by the rules below. A tunnel
+is started again and that recommendation is not tried for an hour, while the app
+runs: this is not remembered across a restart. Finds wait meanwhile. An answer that comes too late is acted on by the rules below. A tunnel
 started because the viewer switches VPN on or picks a profile is not affected.
 
 After that it asks every 5 minutes, and at once when the presence socket announces a saved

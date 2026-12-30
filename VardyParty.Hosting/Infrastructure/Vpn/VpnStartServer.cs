@@ -106,8 +106,18 @@ public sealed class VpnStartServer(
             var (answer, relays) = await ReadAsync(cancellationToken).ConfigureAwait(false);
             var server = answer.Server;
             if (preferences.LoadServerPickedByHand()
-                || string.IsNullOrWhiteSpace(server)
-                || answer.Version < versions.Reported(ChangeVersions.VpnBestServer)
+                || answer.Version < versions.Reported(ChangeVersions.VpnBestServer))
+            {
+                return null;
+            }
+
+            // As VpnServerFollower does: an answer older than this one is not to move away from it.
+            if (answer.Version > 0)
+            {
+                versions.Report(new Dictionary<string, long> { [ChangeVersions.VpnBestServer] = answer.Version });
+            }
+
+            if (string.IsNullOrWhiteSpace(server)
                 || relays is null
                 || WireGuardPeerSwap.Move(conf, relays, server) is not { } moved
                 || tries.TriedRecently(server, _time.GetUtcNow())
@@ -170,7 +180,9 @@ public sealed class VpnStartServer(
     private async Task<(BestVpnServerAnswer, IReadOnlyList<MullvadRelay>?)> ReadAsync(CancellationToken cancellationToken)
     {
         var abandoned = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var answer = api.GetAsync(abandoned.Token);
+        // Never cancelled, only no longer waited for: the sign-in handler links a token refresh to the
+        // request's token, and cancelling a refresh in flight can lose the new refresh token.
+        var answer = api.GetAsync(CancellationToken.None);
         var relays = relayList().GetRelaysAsync(abandoned.Token);
         var both = Task.WhenAll(answer, relays);
         // The source is released once both have ended, also when nothing waited for them.

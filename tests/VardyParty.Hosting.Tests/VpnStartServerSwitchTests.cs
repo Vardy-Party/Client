@@ -157,15 +157,161 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Contains("Good Possum (" + ThereName + ")", app.Rig.Sut.Status, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task AfterAStartOnAServer_AnOlderAnswer_DoesNotMoveIt()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true, answerVersions: [7, 6]);
+        await app.Rig.Sut.RefreshAsync();
+        await Until(() => app.Rig.Sut.ConnectionState == VpnConnectionState.Connected && _activity.IsIdle);
+        using var follower = app.Follower();
+
+        // Act
+        await follower.CheckAsync();
+
+        // Assert
+        Assert.Equal([Moved], app.Rig.TunnelStarts);
+        Assert.Equal(Moved, await app.Rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AtStart_WhenTheTunnelCannotBeClearedFirst_AFindIsNotLeftWaiting()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        _fixture.GetMock<IVpnCarrierHost>()
+            .Setup(c => c.StopAsync())
+            .Returns(() => _activity.IsIdle
+                ? Task.CompletedTask
+                : Task.FromException(new InvalidOperationException("the carrier did not stop")));
+
+        // Act
+        await Record.ExceptionAsync(() => app.Rig.Sut.RefreshAsync());
+        await Until(() => _activity.IsIdle);
+
+        // Assert
+        Assert.Empty(app.Rig.TunnelStarts);
+        Assert.Equal(VpnServerFixtures.Conf(), await app.Rig.Profiles.LoadAsync(CancellationToken.None));
+        Assert.False(app.Tries.TriedRecently(ThereName, app.ChooserTime.GetUtcNow()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AtStart_WhenTheExitCannotBeAttached_TheSavedProfileIsKept_AndTheServerIsNotTried(bool takenByAnother)
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        app.Rig.Service.RefuseReady = !takenByAnother;
+        app.Rig.Service.TakenBy = takenByAnother ? "Red Kite" : null;
+
+        // Act
+        await Record.ExceptionAsync(() => app.Rig.Sut.RefreshAsync());
+        await Until(() => _activity.IsIdle);
+
+        // Assert
+        Assert.Equal([Moved], app.Rig.TunnelStarts);
+        Assert.Equal(VpnServerFixtures.Conf(), await app.Rig.Profiles.LoadAsync(CancellationToken.None));
+        Assert.False(app.Tries.TriedRecently(ThereName, app.ChooserTime.GetUtcNow()));
+    }
+
+    [Fact]
+    public async Task AtStart_WithNoLocalService_ThisDeviceConnectsOnce_ToTheRecommendedServer()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        app.Rig.Service.Unreachable = true;
+
+        // Act
+        // Two polls in a row, so a service that is only restarting is not raced for the key.
+        await Record.ExceptionAsync(() => app.Rig.Sut.RefreshAsync());
+        await app.Rig.Sut.RefreshAsync();
+        await Until(() => _activity.IsIdle);
+
+        // Assert
+        Assert.Equal([Moved], app.Rig.TunnelStarts);
+        Assert.Equal(Moved, await app.Rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AtStart_BackgroundedBeforeTheNewRouteIsProven_KeepsTheSavedProfile()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        app.Rig.Carries = conf => conf != Moved;
+        app.Rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        await app.Rig.Sut.RefreshAsync();
+
+        // Act
+        await app.Rig.Sut.SetForegroundAsync(false);
+        await Until(() => _activity.IsIdle);
+
+        // Assert
+        Assert.Equal(VpnServerFixtures.Conf(), await app.Rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AtStart_AFindStartedBeforeTheNewRouteIsProven_WaitsForIt()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        var carries = false;
+        app.Rig.Carries = _ => Volatile.Read(ref carries);
+        app.Rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        await app.Rig.Sut.RefreshAsync();
+
+        // Act
+        var find = _activity.BeginViewingAsync();
+        var waited = !find.IsCompleted;
+        Volatile.Write(ref carries, true);
+        using var viewing = await find.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.True(waited);
+        Assert.Equal(Moved, await app.Rig.Profiles.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ADiagnosticsBudgetThatEndsWhileTheServerIsNamed_KeepsTheReport()
+    {
+        // Arrange
+        NobodyElseUsesTheExit();
+        var time = new FakeTimeProvider();
+        var naming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var chooser = _fixture.GetMock<IVpnStartServer>();
+        chooser.Setup(c => c.DescribeAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns((string? _, string? _, CancellationToken token) =>
+            {
+                naming.TrySetResult();
+                return new TaskCompletionSource<string?>().Task.WaitAsync(token);
+            });
+        var rig = NewRig(time, chooser.Object);
+        rig.Carries = _ => true;
+        await rig.Sut.SupplyProfileAsync(VpnServerFixtures.Conf());
+        await rig.Sut.RunDiagnosticsAsync();
+        await naming.Task.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Act
+        time.Advance(VpnCoordinator.SelfTestBudget);
+        await Until(() => rig.Sut.Status.StartsWith(VpnSelfTestStatus.ForPrefix, StringComparison.Ordinal)
+            || rig.Sut.Status == VpnSelfTestStatus.Incomplete);
+
+        // Assert
+        Assert.StartsWith(VpnSelfTestStatus.ForPrefix, rig.Sut.Status, StringComparison.Ordinal);
+    }
+
     private sealed record Start(
         Rig Rig,
         InMemoryVpnUsePreferencesStore Preferences,
         FakeTimeProvider ChooserTime,
-        Func<VpnServerFollower> Follower);
+        Func<VpnServerFollower> Follower,
+        VpnServerMemory Tries);
 
     /// <summary>A fresh process: a saved profile, one the service holds, nothing running.</summary>
-    private async Task<Start> NewStart(bool? savedChoice, bool apiAnswers = true, TimeProvider? time = null)
+    private async Task<Start> NewStart(
+        bool? savedChoice, bool apiAnswers = true, TimeProvider? time = null, long[]? answerVersions = null)
     {
+        var asked = 0;
         NobodyElseUsesTheExit();
         var preferences = new InMemoryVpnUsePreferencesStore();
         if (savedChoice is { } on)
@@ -177,15 +323,18 @@ public sealed partial class VpnProfileSwitchTests
         factory.Setup(f => f.CreateClient(VpnExitDescriber.HttpName))
             .Returns(() => new HttpClient(new Fixed(HttpStatusCode.OK, RelayListJson)));
         factory.Setup(f => f.CreateClient(BestVpnServerApi.HttpName))
-            .Returns(() => new HttpClient(apiAnswers
-                ? new Fixed(HttpStatusCode.OK, $$"""{ "server": "{{ThereName}}" }""")
-                : new Silent())
+            .Returns(() => new HttpClient(answerVersions is not null
+                ? new Versioned(() => answerVersions[Math.Min(asked++, answerVersions.Length - 1)])
+                : apiAnswers
+                    ? new Fixed(HttpStatusCode.OK, $$"""{ "server": "{{ThereName}}" }""")
+                    : new Silent())
             {
                 BaseAddress = new Uri("https://api.example.test/"),
             });
         var api = new BestVpnServerApi(factory.Object, NullLogger<BestVpnServerApi>.Instance);
         var chooserTime = new FakeTimeProvider();
         var tries = new VpnServerMemory();
+        var versions = new ChangeVersions();
         VpnExitDescriber? relays = null;
         var chooser = new VpnStartServer(
             api,
@@ -193,7 +342,7 @@ public sealed partial class VpnProfileSwitchTests
             preferences,
             _activity,
             tries,
-            new ChangeVersions(),
+            versions,
             NullLogger<VpnStartServer>.Instance,
             time: chooserTime);
         var rig = NewRig(time, chooser, preferences);
@@ -204,10 +353,26 @@ public sealed partial class VpnProfileSwitchTests
         relays = new VpnExitDescriber(factory.Object, rig.Sut, rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
         return new Start(rig, preferences, chooserTime, () => new VpnServerFollower(
             api, relays, rig.Sut, rig.Profiles, preferences, _activity,
-            NullLogger<VpnServerFollower>.Instance, time: chooserTime, tries: tries));
+            NullLogger<VpnServerFollower>.Instance, time: chooserTime, versions: versions, tries: tries), tries);
     }
 
-    /// <summary>A server that never answers; ends only when the request is abandoned.</summary>
+    /// <summary>The API's answer: first the recommended server, later (an older cache) the saved one.</summary>
+    private sealed class Versioned(Func<long> next) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var version = next();
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""{ "server": "{{(version == 7 ? ThereName : HereName)}}" }"""),
+            };
+            response.Headers.Add(ChangeVersions.HeaderName, ChangeVersions.VpnBestServer + "=" + version);
+            return Task.FromResult(response);
+        }
+    }
+
+    /// <summary>A server that never answers.</summary>
     private sealed class Silent : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(

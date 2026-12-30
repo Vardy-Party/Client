@@ -153,6 +153,46 @@ public sealed class VpnStartServerTests
         Assert.Null(pick);
     }
 
+    [Theory]
+    [InlineData(ThereName)]
+    [InlineData(HereName)]
+    public async Task TheVersionOfAnAnswerUsed_IsRecorded(string recommended)
+    {
+        // Arrange
+        var sut = Sut(recommended, version: 7);
+
+        // Act
+        var pick = await sut.PickAsync(Conf(), CancellationToken.None);
+        pick?.Hold.Dispose();
+
+        // Assert
+        Assert.Equal(7, _versions.Reported(ChangeVersions.VpnBestServer));
+    }
+
+    [Fact]
+    public async Task AnAnswerNotWaitedFor_IsNotCancelled_SinceThatCouldCancelASignInRefresh()
+    {
+        // Arrange
+        var sut = Sut(ThereName);
+        var asked = CancellationToken.None;
+        _fixture.GetMock<IBestVpnServerApi>()
+            .Setup(a => a.GetAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken token) =>
+            {
+                asked = token;
+                return new TaskCompletionSource<BestVpnServerAnswer>().Task.WaitAsync(token);
+            });
+        var picking = sut.PickAsync(Conf(), CancellationToken.None);
+
+        // Act
+        _time.Advance(VpnStartServer.AnswerBudget);
+        var pick = await picking.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Null(pick);
+        Assert.False(asked.IsCancellationRequested);
+    }
+
     private VpnStartServer Sut(string? recommended, long version = 0)
     {
         _fixture.GetMock<IBestVpnServerApi>()

@@ -1392,20 +1392,21 @@ internal sealed class VpnCarrierLifecycle
         var saved = _state.Conf;
         var pick = await _exits.PickStartServerAsync(saved, cancellationToken).ConfigureAwait(false);
 
-        await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
-        _state.ResetExit();
-        _route.ClearRemoteTransport();
-
-        if (pick is not null)
-        {
-            // Saved only once it has carried traffic; see VpnState.ProvenConf.
-            _state.ProvenConf = saved;
-            _state.Conf = pick.Conf;
-            _state.SettlingStartServer = true;
-        }
-
+        // The pick holds Finds: everything from here on has to reach the settle below.
         try
         {
+            await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
+            _state.ResetExit();
+            _route.ClearRemoteTransport();
+
+            if (pick is not null)
+            {
+                // Saved only once it has carried traffic; see VpnState.ProvenConf.
+                _state.ProvenConf = saved;
+                _state.Conf = pick.Conf;
+                _state.SettlingStartServer = true;
+            }
+
             await StartOwnExitAsync(takeover, cancellationToken).ConfigureAwait(false);
         }
         finally

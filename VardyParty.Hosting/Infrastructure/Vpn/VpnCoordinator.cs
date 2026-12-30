@@ -2943,13 +2943,23 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                   ?? (string.IsNullOrWhiteSpace(_state.LastSnapshot?.ExitDevice) ? null : _state.LastSnapshot!.ExitDevice);
             var endpoint = inUse is not null ? inUse.Endpoint : WireGuardConfDiagnostics.DescribeEndpoint(localConf);
             // Client#457: the line names the server and place where the provider's list knows them.
-            var server = _startServer is null
-                ? null
-                : await _startServer.DescribeAsync(
-                        inUse is null ? WireGuardConfDiagnostics.DescribePeerPublicKey(localConf) : null,
-                        WireGuardConfDiagnostics.HostOfEndpoint(endpoint),
-                        linked.Token)
-                    .ConfigureAwait(false);
+            string? server = null;
+            try
+            {
+                if (_startServer is not null)
+                {
+                    server = await _startServer.DescribeAsync(
+                            inUse is null ? WireGuardConfDiagnostics.DescribePeerPublicKey(localConf) : null,
+                            WireGuardConfDiagnostics.HostOfEndpoint(endpoint),
+                            linked.Token)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (!_watch.IsCancellationRequested)
+            {
+                // Only the name is missing: the finished report is shown with the endpoint.
+            }
+
             var text = VpnSelfTestStatus.Format(report, profileName, server ?? endpoint);
 
             if (tunnelPathFailed && !latch)
