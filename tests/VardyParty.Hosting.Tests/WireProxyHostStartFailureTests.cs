@@ -132,7 +132,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(HangingProgram("ERROR: bind refused for 203.0.113.7:51820"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => StartOnAnUnansweredPortAsync(sut));
+        await Assert.ThrowsAsync<TunnelNotReadyException>(() => StartOnAnUnansweredPortAsync(sut));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);
@@ -252,8 +252,10 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         // Assert
         Assert.False(sut.Enabled);
         Assert.Contains("did not become ready", error?.Message ?? sut.Status, StringComparison.Ordinal);
-        AssertWaitedOnAnUnansweredPort(
-            Assert.Single(logger.Warnings, w => w.Contains("waiting on the network", StringComparison.Ordinal)));
+        // Client#457: started once more at once, and each try logs what it said.
+        var tries = logger.Warnings.Where(w => w.Contains("waiting on the network", StringComparison.Ordinal)).ToList();
+        Assert.Equal(2, tries.Count);
+        Assert.All(tries, AssertWaitedOnAnUnansweredPort);
     }
 
     private async Task StartOnAnUnansweredPortAsync(WireProxyHost sut) =>

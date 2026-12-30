@@ -263,6 +263,12 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
 
         if (changed)
         {
+            // Client#457: a server move is logged too, not only a fresh relay list.
+            if (Current is { RelayHostname: not null } exit)
+            {
+                _logger.LogInformation("VPN exit: {Device} via {Exit}", exit.DeviceName ?? "(no device name)", exit.ExitLabel);
+            }
+
             Updated?.Invoke();
         }
     }

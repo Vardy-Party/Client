@@ -1363,6 +1363,7 @@ public sealed class HomeViewModelTests : IDisposable
         vpn.SetupGet(v => v.WantsVpn).Returns(enabled);
         vpn.SetupGet(v => v.Status).Returns("");
         vpn.SetupGet(v => v.UsesRemoteExit).Returns(false);
+        vpn.SetupGet(v => v.StartFailed).Returns(false);
         return vpn;
     }
 

@@ -1,23 +1,29 @@
 using VardyParty.Ports;
 
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace VardyParty.Hosting;
 
 /// <summary>
 /// Client#436: remembers that the tunnel program exited until a later start succeeds or the tunnel is stopped
 /// on purpose. The exit event alone can arrive while a start still holds the VPN gate, when there is nothing to
 /// restart yet, so the coordinator and its collaborators drive the program through this.
+/// Client#457: a program that is slow to become ready is started once more, at once.
 /// </summary>
 internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
 {
     private readonly IVpnTunnelProgram _inner;
+    private readonly ILogger _logger;
     private readonly object _gate = new();
     private int _exits;
     private int _replaced;
     private bool _stopped;
 
-    public TrackedVpnTunnel(IVpnTunnelProgram inner)
+    public TrackedVpnTunnel(IVpnTunnelProgram inner, ILogger? logger = null)
     {
         _inner = inner;
+        _logger = logger ?? NullLogger.Instance;
         _inner.ExitedUnexpectedly += OnExited;
     }
 
@@ -47,8 +53,28 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
             before = _exits;
         }
 
-        await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TunnelNotReadyException) when (!cancellationToken.IsCancellationRequested && !IsStopped)
+        {
+            _logger.LogInformation("The WireGuard tunnel program was not ready in time; starting it once more");
+            await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+        }
+
         Volatile.Write(ref _replaced, before);
+    }
+
+    private bool IsStopped
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _stopped;
+            }
+        }
     }
 
     public Task StopAsync()

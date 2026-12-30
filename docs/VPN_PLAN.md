@@ -352,13 +352,14 @@ The overlay shows an exit location only while VPN is on. `GeoLocationProbe` asks
 
 ## VPN indicator on the home screen
 
-The home header shows a small chip left of the clock + menu on every head (Android and Android TV, Windows, Linux all host the same `HomeView`). It is drawn from `IVpnCoordinator.ConnectionState` through the pure mapping `VpnIndicator.From` in `VardyParty.Presentation`, never from the **Use VPN** switch's persisted preference. The chip is **drawn only while Use VPN is on** (the coordinator is committed — `_vpn.Enabled`, the same value the switch reads): while the switch is off — or the probe found no exit and the switch snapped back — the header shows no chip at all, and the status row carries the reason (`VPN exit is not available.` etc).
+The home header shows a small chip left of the clock + menu on every head (Android and Android TV, Windows, Linux all host the same `HomeView`). It is drawn from `IVpnCoordinator.ConnectionState` through the pure mapping `VpnIndicator.From` in `VardyParty.Presentation`, never from the **Use VPN** switch's persisted preference. The chip is **drawn only while Use VPN is on**, with one exception below (the coordinator is committed — `_vpn.Enabled`, the same value the switch reads): while the switch is off — or the probe found no exit and the switch snapped back — the header shows no chip at all, and the status row carries the reason (`VPN exit is not available.` etc).
 
 | `ConnectionState` | Chip | Meaning |
 | --- | --- | --- |
 | `Connected` | green, `✓ VPN connected` | A real tunnel or exit is the installed route and the blocking dialer is not. This is the coordinator's existing success path (tunnel up and, for a watcher, the exit dialer installed). |
 | `Reconnecting` | amber, `⚠ VPN not connected · reconnecting` | Traffic is blocked while the tunnel or exit comes back (exit not ready, waiting for a token, tunnel restart, exit check failed). |
 | `Off` | *no chip* | VPN is off, or this device never adopted an exit (`VPN exit is not available.`), so traffic goes direct. The header is chip-free; the muted `○ VPN off` look is no longer rendered by the header. |
+| `Off` with `StartFailed` | amber, `⚠ VPN off · it could not start, trying again` | The VPN that turns itself on could not start and will be tried again (Client#457). It goes once a retry works or nothing would be retried: no profile, no local-service, another device's claim, or a choice by the viewer. |
 
 On the device that holds the exit, the connected chip also says when other devices are using it: `✓ VPN connected · shared with 1 other device` (or `N other devices`). The count is `IVpnCoordinator.ExitClientCount`, fed by `VpnExitProxy` through `ExitPeerTracker`: a caller counts while it holds a relayed connection and for 30 s after its last one. It counts **addresses, not devices**: two devices behind one address read as one. This device's own addresses (loopback and every address on its own interfaces) are never counted, because its own carrier and a LocalService on the same machine dial the proxy that way, so a single-device setup shows plain ✓ VPN connected. The count is zero on a device that is not the exit, and the extra wording is only added to the connected look. Each time the exit proxy restarts it gets a fresh tracker, so a connection closing late on the old proxy cannot change the new count.
 
@@ -463,6 +464,16 @@ default does not go back to direct until a tunnel has verified traffic again,
 and a failed restart is retried with traffic blocked. A profile picked by hand
 that is refused while a new server is unproven changes nothing: the move goes on.
 `measuredAt` is not used: a recommendation has no expiry.
+
+A move that is held back is said in the menu, with the reason: something is
+playing or a search runs, other devices or a local-service use the exit, or the
+server did not work a moment ago (Client#457). While one is held the client looks
+again every 30 seconds. After a move the new server is named in the menu and
+video info and logged.
+
+A tunnel program that is not ready in time is started once more at once. If the
+VPN that turns itself on (no saved choice) still cannot start, the device stays
+off it, the home chip and status say so, and it is tried again (Client#457).
 
 Known limits:
 

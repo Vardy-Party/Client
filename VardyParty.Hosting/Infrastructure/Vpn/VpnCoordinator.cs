@@ -361,6 +361,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     private readonly TimeSpan _pollInterval;
     private readonly TimeProvider _time;
     private readonly TunnelRestartBackoff _restartBackoff = new();
+    internal const string DefaultStartFailedStatus = "VPN is off: it could not start. Trying again shortly.";
+    private volatile bool _defaultStartFailed;
 
     /// <summary>How long a device on its own tunnel waits before retrying a failed local-service attach.</summary>
     public static readonly TimeSpan DeferredAttachRetry = TimeSpan.FromMinutes(1);
@@ -426,7 +428,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _directory = directory;
         _exit = exit;
         _carrier = carrier;
-        _tunnel = new TrackedVpnTunnel(tunnel);
+        _tunnel = new TrackedVpnTunnel(tunnel, logger);
         _supply = supply ?? new FixedVpnSupplyGate(true);
         ArgumentNullException.ThrowIfNull(route);
         _clientRoute = route;
@@ -913,6 +915,27 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             : null;
 
     /// <inheritdoc />
+    public bool StartFailed => _defaultStartFailed && !WantsVpn && _state.UseVpnChoice is null;
+
+    void IVpnStatusSink.RaiseChanged() => _publisher.Raise();
+
+    void IVpnStatusSink.ForgetStartFailure()
+    {
+        if (!_defaultStartFailed)
+        {
+            return;
+        }
+
+        _defaultStartFailed = false;
+        if (Status == DefaultStartFailedStatus)
+        {
+            SetStatus("VPN is off.");
+        }
+
+        _publisher.Raise();
+    }
+
+    /// <inheritdoc />
     public Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
         _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken);
 
@@ -1226,6 +1249,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     /// </summary>
     private async Task TryAutoStartExitAsync(CancellationToken cancellationToken)
     {
+        // Each try speaks for itself: an earlier failure says nothing about this one.
+        _defaultStartFailed = false;
         _state.UseVpn = true;
         _directory.SetUseVpn(true);
         Exception? failure = null;
@@ -1248,6 +1273,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _state.NextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
         _logger.LogWarning(failure, "VPN default could not start this device's exit; staying direct and retrying later (no saved choice)");
         await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
+        if (failure is not null and not VpnExitInUseException)
+        {
+            // Client#457: off without being asked is said, not only logged.
+            _defaultStartFailed = true;
+            SetStatus(DefaultStartFailedStatus);
+        }
     }
 
     /// <summary>
@@ -1534,6 +1565,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         Enabled = enabled;
         if (enabled)
         {
+            _defaultStartFailed = false;
             Volatile.Write(ref _tunnelStarting, 0);
             _wantedButNoExitSinceUtc = default;
         }

@@ -60,6 +60,16 @@ internal sealed class VpnCarrierLifecycle
         _exits = exits;
     }
 
+    /// <summary>Whether the unsaved default may start this device's own exit, pause aside.</summary>
+    private bool MayStartDefault(VpnSnapshot? snapshot) =>
+        _state.UseVpnChoice is null
+        && !_state.HeldThroughMove
+        && snapshot is { HasProfile: true }
+        && _supply.CanSupply
+        && !_state.IsOwner
+        && !_state.ExitRoleSuspended
+        && !(snapshot.Enabled && !_exits.IsOwnClaim(snapshot));
+
     internal Task RefreshAsync(CancellationToken cancellationToken = default) =>
         RefreshCoreAsync(userRequestedOn: false, cancellationToken);
 
@@ -239,6 +249,11 @@ internal sealed class VpnCarrierLifecycle
             {
                 snapshot = await ReadClaimAsync(cancellationToken).ConfigureAwait(false);
             }
+            catch (Exception ex) when (_status.StartFailed && ex is not OperationCanceledException)
+            {
+                _status.ForgetStartFailure();
+                throw;
+            }
             catch (Exception ex) when (MayStartSavedOnWithoutService(ex))
             {
                 // Client#294: Use VPN is saved on, this device has its own profile, and nothing answered (or the
@@ -257,6 +272,12 @@ internal sealed class VpnCarrierLifecycle
             _savedOnMisses = 0;
             _state.LocalServiceUnreachable = false;
             _state.LastSnapshot = snapshot;
+
+            // Client#457: the default is only tried again while these hold.
+            if (_status.StartFailed && !MayStartDefault(snapshot))
+            {
+                _status.ForgetStartFailure();
+            }
 
             if (_state.UseVpnChoice is null && snapshot is not null)
             {
@@ -283,12 +304,7 @@ internal sealed class VpnCarrierLifecycle
                     return;
                 }
                 else if (!autoOn
-                    && !_state.HeldThroughMove
-                    && snapshot.HasProfile
-                    && _supply.CanSupply
-                    && !_state.IsOwner
-                    && !_state.ExitRoleSuspended
-                    && !(snapshot.Enabled && !_exits.IsOwnClaim(snapshot))
+                    && MayStartDefault(snapshot)
                     && _time.GetUtcNow() >= _state.NextAutoStartUtc)
                 {
                     // Nothing is live and this device can supply it: try to start it, exactly as
@@ -314,7 +330,9 @@ internal sealed class VpnCarrierLifecycle
                 // to use, instead of the bare "VPN is off.".
                 _state.LastError = null;
                 _exits.ClearWantedButNoExit();
-                _status.SetEnabledState(false, VpnCoordinator.OffStatus(snapshot));
+                _status.SetEnabledState(false, _status.StartFailed
+                    ? VpnCoordinator.DefaultStartFailedStatus
+                    : VpnCoordinator.OffStatus(snapshot));
                 return;
             }
 

@@ -115,6 +115,7 @@ public static class WireProxyConfig
 /// explicit platform override (e.g. Android <c>nativeLibraryDir/libwireproxy.so</c>),
 /// <c>VARDY_WIREPROXY</c>, beside the app (<c>AppContext.BaseDirectory</c>), or PATH.
 /// </summary>
+/// <remarks>A program still running but not ready in time throws <see cref="TunnelNotReadyException"/>.</remarks>
 public sealed class WireProxyHost : IVpnTunnelProgram
 {
     private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
@@ -975,7 +976,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
             if (DateTimeOffset.UtcNow >= deadline)
             {
-                throw new InvalidOperationException("The WireGuard tunnel program did not become ready.");
+                throw new TunnelNotReadyException();
             }
 
             await SendReadyProbeAsync(port, probe.Method, cancellationToken).ConfigureAwait(false);

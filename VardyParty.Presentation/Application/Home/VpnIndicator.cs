@@ -64,6 +64,10 @@ public sealed record VpnIndicator(
     public static VpnIndicator NotConnected { get; } =
         new(VpnIndicatorKind.NotConnected, "⚠", "VPN waiting", "VPN not connected · reconnecting");
 
+    /// <summary>Off because the VPN that turns itself on could not start (Client#457): a warning, on screen.</summary>
+    public static VpnIndicator StartFailed { get; } =
+        new(VpnIndicatorKind.NotConnected, "⚠", "VPN off", "VPN off · it could not start, trying again");
+
     /// <summary>Drawn while <see cref="VpnConnectionState.Off"/>.</summary>
     public static VpnIndicator Off { get; } =
         new(VpnIndicatorKind.Off, "○", "VPN off", "VPN off");

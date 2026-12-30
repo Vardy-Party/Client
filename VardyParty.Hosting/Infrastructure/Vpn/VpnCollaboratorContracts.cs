@@ -7,6 +7,15 @@ internal interface IVpnStatusSink
 {
     bool Enabled { get; }
     void SetStatus(string status);
+
+    /// <summary>Raises the coordinator's <c>Changed</c> for a fact no other member moves.</summary>
+    void RaiseChanged();
+
+    /// <inheritdoc cref="VardyParty.Ports.IVpnCoordinator.StartFailed"/>
+    bool StartFailed { get; }
+
+    /// <summary>Nothing will try the failed default start again: stop saying it (Client#457).</summary>
+    void ForgetStartFailure();
     void SetEnabledState(bool enabled, string status);
     void SetEnabledFlag(bool enabled, string reason);
     void SetUseVpn(bool enabled);
