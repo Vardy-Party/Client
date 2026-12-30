@@ -362,13 +362,50 @@ namespace VardyParty.Streaming.Tests
             Assert.Equal(2, handler.RequestCount);
         }
 
-        [Fact]
-        public async Task GetAllGamesAsync_MalformedBody_IsNotUnreachable_AndStaysAnEmptyBoard()
+        [Theory]
+        [InlineData(System.Net.HttpStatusCode.OK, "not json at all")]
+        [InlineData(System.Net.HttpStatusCode.OK, "{\"error\":\"busy\"}")]
+        [InlineData(System.Net.HttpStatusCode.OK, "")]
+        [InlineData(System.Net.HttpStatusCode.OK, "null")]
+        [InlineData(System.Net.HttpStatusCode.NoContent, "")]
+        [InlineData(System.Net.HttpStatusCode.TooManyRequests, "{}")]
+        [InlineData(System.Net.HttpStatusCode.RequestTimeout, "{}")]
+        [InlineData(System.Net.HttpStatusCode.NotImplemented, "{}")]
+        public async Task GetAllGamesAsync_NoUsableCatalogue_ThrowsBadAnswerInsteadOfAnEmptyBoard(
+            System.Net.HttpStatusCode statusCode, string body)
         {
-            // Arrange: the service answered; only the body is bad. That is not
-            // a connectivity problem and keeps its existing behaviour.
-            var handler = new FakeHttpMessageHandler("not json at all");
+            // Arrange
+            var handler = new FakeHttpMessageHandler(body, statusCode);
             var api = CreateGamesApi(handler, maxRetries: 0);
+
+            // Act
+            var thrown = await Assert.ThrowsAsync<ApiBadAnswerException>(
+                () => api.GetAllGamesAsync(forceRefresh: true));
+
+            // Assert
+            Assert.False(NetworkFailure.IsUnreachable(thrown));
+            Assert.Equal(1, handler.RequestCount);
+        }
+
+        [Fact]
+        public async Task GetAllGamesAsync_TooManyRequests_RetriesBeforeGivingUp()
+        {
+            // Arrange
+            var handler = new FakeHttpMessageHandler("{}", System.Net.HttpStatusCode.TooManyRequests);
+            var api = CreateGamesApi(handler, maxRetries: 1);
+
+            // Act
+            await Assert.ThrowsAsync<ApiBadAnswerException>(() => api.GetAllGamesAsync(forceRefresh: true));
+
+            // Assert
+            Assert.Equal(2, handler.RequestCount);
+        }
+
+        [Fact]
+        public async Task GetAllGamesAsync_ValidEmptyCatalogue_DeliversAnEmptyBoard()
+        {
+            // Arrange
+            var api = CreateGamesApi(new FakeHttpMessageHandler("{}"), maxRetries: 0);
 
             // Act
             var all = await api.GetAllGamesAsync(forceRefresh: true);

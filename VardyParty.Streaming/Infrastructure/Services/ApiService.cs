@@ -135,140 +135,114 @@ public class ApiService(
 
     public async Task<Dictionary<string, List<Game>>> GetAllGamesAsync(bool forceRefresh = false)
     {
-        try
-        {
-            var url = $"{_baseUrl}/new";
-            logger.LogInformation("[Api] GetAllGamesAsync fetching from {Url}", url);
-            var attempt = 0;
-            var delay = TimeSpan.FromSeconds(1);
-            Exception? lastException = null;
+        var url = $"{_baseUrl}/new";
+        logger.LogInformation("[Api] GetAllGamesAsync fetching from {Url}", url);
+        var attempt = 0;
+        var delay = TimeSpan.FromSeconds(1);
 
-            while (true)
+        while (true)
+        {
+            attempt++;
+            try
             {
-                attempt++;
-                try
-                {
-                    using var cts = new CancellationTokenSource(_callTimeout);
-                    var response = await httpClient.GetAsync(url, cts.Token);
+                using var cts = new CancellationTokenSource(_callTimeout);
+                var response = await httpClient.GetAsync(url, cts.Token);
 
-                    if (response.StatusCode == HttpStatusCode.NotFound)
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    // The API answers 404 when its catalog is empty (e.g. late
+                    // night, all matches finished) — a semantic "no games",
+                    // not a failure. Deliver an empty board, never retry.
+                    logger.LogInformation("[Api] Games catalog is empty (404) — returning an empty board");
+                    return new GamesCatalogAnswer { Versions = ChangeVersions.Read(response) };
+                }
+
+                if (response.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    // 401 is a dead session, not an empty catalog. An empty
+                    // dictionary is what a genuine 404 night looks like, and
+                    // the homepage renders that as "no games".
+                    logger.LogWarning("[Api] Received 401 Unauthorized for {Url} - user not authenticated or token expired, aborting without retry", url);
+                    throw new ApiUnauthorizedException(
+                        $"Games catalog returned 401 Unauthorized for {url}");
+                }
+
+                if (response.StatusCode == HttpStatusCode.Forbidden)
+                {
+                    // 403 is a missing role, not an empty catalog. An empty
+                    // dictionary is what a genuine 404 night looks like.
+                    logger.LogWarning("[Api] Received 403 Forbidden for {Url} - user lacks stream-viewer role or permissions, aborting without retry", url);
+                    throw new ApiForbiddenException(
+                        $"Games catalog returned 403 Forbidden for {url}");
+                }
+
+                response.EnsureSuccessStatusCode();
+                var json = response.Content != null
+                    ? await response.Content.ReadAsStringAsync(cts.Token)
+                    : string.Empty;
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    throw new ApiBadAnswerException($"Games catalog returned an empty body for {url}");
+                }
+
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, List<Game>>>(json,
+                    new JsonSerializerOptions
                     {
-                        // The API answers 404 when its catalog is empty (e.g. late
-                        // night, all matches finished) — a semantic "no games",
-                        // not a failure. Deliver an empty board, never retry.
-                        logger.LogInformation("[Api] Games catalog is empty (404) — returning an empty board");
-                        return new GamesCatalogAnswer { Versions = ChangeVersions.Read(response) };
-                    }
+                        PropertyNameCaseInsensitive = true
+                    })
+                    ?? throw new ApiBadAnswerException($"Games catalog returned null for {url}");
 
-                    if (response.StatusCode == HttpStatusCode.Unauthorized)
-                    {
-                        // 401 is a dead session, not an empty catalog. An empty
-                        // dictionary is what a genuine 404 night looks like, and
-                        // the homepage renders that as "no games".
-                        logger.LogWarning("[Api] Received 401 Unauthorized for {Url} - user not authenticated or token expired, aborting without retry", url);
-                        throw new ApiUnauthorizedException(
-                            $"Games catalog returned 401 Unauthorized for {url}");
-                    }
+                NormalizeGames(parsed);
 
-                    if (response.StatusCode == HttpStatusCode.Forbidden)
-                    {
-                        // 403 is a missing role, not an empty catalog. An empty
-                        // dictionary is what a genuine 404 night looks like.
-                        logger.LogWarning("[Api] Received 403 Forbidden for {Url} - user lacks stream-viewer role or permissions, aborting without retry", url);
-                        throw new ApiForbiddenException(
-                            $"Games catalog returned 403 Forbidden for {url}");
-                    }
-
-                    response.EnsureSuccessStatusCode();
-                    var json = response.Content != null
-                        ? await response.Content.ReadAsStringAsync(cts.Token)
-                        : string.Empty;
-                    if (string.IsNullOrWhiteSpace(json))
-                    {
-                        logger.LogWarning("[Api] GetAllGamesAsync received empty response body from {Url}", url);
-                        return new Dictionary<string, List<Game>>();
-                    }
-
-                    var parsed = JsonSerializer.Deserialize<Dictionary<string, List<Game>>>(json,
-                        new JsonSerializerOptions
-                        {
-                            PropertyNameCaseInsensitive = true
-                        }) ?? new Dictionary<string, List<Game>>();
-
-                    NormalizeGames(parsed);
-
-                    var total = parsed.Values.Sum(list => list?.Count ?? 0);
-                    logger.LogInformation("[Api] Fetched {Count} games", total);
-                    // Only an answer the app can use carries its versions (Client#455).
-                    return new GamesCatalogAnswer(parsed) { Versions = ChangeVersions.Read(response) };
-                }
-                catch (ApiUnauthorizedException)
-                {
-                    throw;
-                }
-                catch (ApiForbiddenException)
-                {
-                    throw;
-                }
-                catch (HttpRequestException ex) when (attempt <= _maxRetries &&
-                                                      IsSystemDownStatus(ex.StatusCode))
-                {
-                    logger.LogWarning(ex, "[Api] Attempt {Attempt} failed with HTTP {StatusCode}, retrying...", attempt, (int)ex.StatusCode!.Value);
-                    lastException = ex;
-                    await Task.Delay(delay);
-                    delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
-                }
-                catch (HttpRequestException ex) when (IsSystemDownStatus(ex.StatusCode))
-                {
-                    var code = (int)ex.StatusCode!.Value;
-                    logger.LogError(ex, "[Api] Failed to fetch games after {Attempt} attempts - HTTP {StatusCode}", attempt, code);
-                    throw new ApiSystemDownException($"Games API returned HTTP {code} after all retries", ex);
-                }
-                catch (Exception ex) when (attempt <= _maxRetries)
-                {
-                    logger.LogWarning(ex, "[Api] Attempt {Attempt} failed, retrying...", attempt);
-                    lastException = ex;
-                    await Task.Delay(delay);
-                    delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
-                }
-                catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
-                {
-                    // Not an empty night: nothing answered. An empty board here
-                    // is what the homepage renders as "no games" while the
-                    // service is simply unreachable (for example a blocked
-                    // VPN route). Surface it so the caller keeps its board
-                    // and shows a banner.
-                    logger.LogError(ex, "[Api] Games API unreachable after {Attempt} attempts", attempt);
-                    throw new ApiUnreachableException("Games API could not be reached after all retries", ex);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(ex, "[Api] Failed to fetch games");
-                    return new Dictionary<string, List<Game>>();
-                }
+                var total = parsed.Values.Sum(list => list?.Count ?? 0);
+                logger.LogInformation("[Api] Fetched {Count} games", total);
+                // Only an answer the app can use carries its versions (Client#455).
+                return new GamesCatalogAnswer(parsed) { Versions = ChangeVersions.Read(response) };
             }
-        }
-        catch (ApiSystemDownException)
-        {
-            // Re-throw to allow caller to handle
-            throw;
-        }
-        catch (ApiUnreachableException)
-        {
-            throw;
-        }
-        catch (ApiUnauthorizedException)
-        {
-            throw;
-        }
-        catch (ApiForbiddenException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "[Api] GetAllGamesAsync error");
-            return new Dictionary<string, List<Game>>();
+            catch (ApiUnauthorizedException)
+            {
+                throw;
+            }
+            catch (ApiForbiddenException)
+            {
+                throw;
+            }
+            catch (HttpRequestException ex) when (attempt <= _maxRetries &&
+                                                  IsSystemDownStatus(ex.StatusCode))
+            {
+                logger.LogWarning(ex, "[Api] Attempt {Attempt} failed with HTTP {StatusCode}, retrying...", attempt, (int)ex.StatusCode!.Value);
+                await Task.Delay(delay);
+                delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
+            }
+            catch (HttpRequestException ex) when (IsSystemDownStatus(ex.StatusCode))
+            {
+                var code = (int)ex.StatusCode!.Value;
+                logger.LogError(ex, "[Api] Failed to fetch games after {Attempt} attempts - HTTP {StatusCode}", attempt, code);
+                throw new ApiSystemDownException($"Games API returned HTTP {code} after all retries", ex);
+            }
+            catch (Exception ex) when (attempt <= _maxRetries)
+            {
+                logger.LogWarning(ex, "[Api] Attempt {Attempt} failed, retrying...", attempt);
+                await Task.Delay(delay);
+                delay = TimeSpan.FromSeconds(delay.TotalSeconds * 2);
+            }
+            catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
+            {
+                // Not an empty night: nothing answered. An empty board here
+                // is what the homepage renders as "no games" while the
+                // service is simply unreachable (for example a blocked
+                // VPN route). Surface it so the caller keeps its board
+                // and shows a banner.
+                logger.LogError(ex, "[Api] Games API unreachable after {Attempt} attempts", attempt);
+                throw new ApiUnreachableException("Games API could not be reached after all retries", ex);
+            }
+            catch (Exception ex)
+            {
+                // A status such as 429, or a body that cannot be read. Only a 404 or a catalogue
+                // that reads as empty may empty the board (Client#465).
+                logger.LogError(ex, "[Api] Failed to fetch games after {Attempt} attempts", attempt);
+                throw new ApiBadAnswerException("Games API gave no usable catalogue", ex);
+            }
         }
     }
 

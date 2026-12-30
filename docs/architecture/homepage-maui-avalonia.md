@@ -415,7 +415,10 @@ throws `ApiUnauthorizedException` and leaves the last board in place.
 `EnrichedGameService` publishes `CatalogUnauthorized` under the same lock
 as other reactive updates, and it coalesces overlapping API polls the same
 way it coalesces BBC fetches. A 403 throws `ApiForbiddenException` and is
-shown on the error banner; a 404 is still an empty board.
+shown on the error banner. A 429 or another unlisted HTTP status, or an empty,
+`null` or unreadable body, throws `ApiBadAnswerException`: the board stays and
+the banner shows `GamesServiceBanner.BadAnswer`. Only a 404 or an empty
+catalogue (`{}`) empties the board.
 
 `CatalogSessionRecovery` decides what the homepage does next. `HomeHostPage`
 and `LinuxHomePage` only paint that decision. A token check that throws is

@@ -22,18 +22,11 @@ public sealed class ApiServiceChangeVersionTests
 
     [Theory]
     [InlineData(HttpStatusCode.OK, "{}", 20L)]
-    [InlineData(HttpStatusCode.OK, "", 0L)] // nothing was served
-    [InlineData(HttpStatusCode.OK, "not json", 0L)]
     [InlineData(HttpStatusCode.NotFound, "", 20L)] // an empty catalog
     public async Task GetAllGames_CarriesTheChangeVersion_OfAnAnswerItCouldUse(HttpStatusCode status, string body, long version)
     {
         // Arrange
-        var sut = new ApiService(
-            new HttpClient(new Handler(status, body)),
-            NullLogger<ApiService>.Instance,
-            _fixture.GetMock<ILocalLanPlayService>().Object,
-            Options.Create(new GamesApiSettings { RefreshSchedule = 3600, CallTimeoutSeconds = 5, M3U8CallTimeoutSeconds = 5, MaxRetries = 0 }),
-            Options.Create(_fixture.Build<APISettings>().With(s => s.HeadlessBaseUrl, "https://api.example.test").Create()));
+        var sut = Service(status, body);
 
         // Act
         var games = await sut.GetAllGamesAsync(forceRefresh: true);
@@ -41,6 +34,28 @@ public sealed class ApiServiceChangeVersionTests
         // Assert
         Assert.Equal(version, (games as GamesCatalogAnswer)?.Versions.GetValueOrDefault(ChangeVersions.TeamAliases) ?? 0);
     }
+
+    [Theory]
+    [InlineData("")] // nothing was served
+    [InlineData("not json")]
+    public async Task GetAllGames_CarriesNoChangeVersion_WhenThereIsNoAnswerItCouldUse(string body)
+    {
+        // Arrange
+        var sut = Service(HttpStatusCode.OK, body);
+
+        // Act
+        var fetch = () => sut.GetAllGamesAsync(forceRefresh: true);
+
+        // Assert (no answer, so no versions to report)
+        await Assert.ThrowsAsync<ApiBadAnswerException>(fetch);
+    }
+
+    private ApiService Service(HttpStatusCode status, string body) => new(
+        new HttpClient(new Handler(status, body)),
+        NullLogger<ApiService>.Instance,
+        _fixture.GetMock<ILocalLanPlayService>().Object,
+        Options.Create(new GamesApiSettings { RefreshSchedule = 3600, CallTimeoutSeconds = 5, M3U8CallTimeoutSeconds = 5, MaxRetries = 0 }),
+        Options.Create(_fixture.Build<APISettings>().With(s => s.HeadlessBaseUrl, "https://api.example.test").Create()));
 
     private sealed class Handler(HttpStatusCode status, string body) : HttpMessageHandler
     {
