@@ -41,6 +41,18 @@ internal sealed class FakePresenceServer : IAsyncDisposable
 
     public Dictionary<string, string> Nicknames { get; } = new();
 
+    /// <summary>Sends to every open socket, as the hub does on a save.</summary>
+    public void Broadcast(string text)
+    {
+        lock (_gate)
+        {
+            foreach (var connection in _connections)
+            {
+                Send(connection, text);
+            }
+        }
+    }
+
     /// <summary>Drops every connection without a close frame, as a lost network would.</summary>
     public void DropAll()
     {

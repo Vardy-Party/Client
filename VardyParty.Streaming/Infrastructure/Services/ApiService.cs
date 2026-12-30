@@ -157,7 +157,7 @@ public class ApiService(
                         // night, all matches finished) — a semantic "no games",
                         // not a failure. Deliver an empty board, never retry.
                         logger.LogInformation("[Api] Games catalog is empty (404) — returning an empty board");
-                        return new Dictionary<string, List<Game>>();
+                        return new GamesCatalogAnswer { Versions = ChangeVersions.Read(response) };
                     }
 
                     if (response.StatusCode == HttpStatusCode.Unauthorized)
@@ -199,7 +199,8 @@ public class ApiService(
 
                     var total = parsed.Values.Sum(list => list?.Count ?? 0);
                     logger.LogInformation("[Api] Fetched {Count} games", total);
-                    return parsed;
+                    // Only an answer the app can use carries its versions (Client#455).
+                    return new GamesCatalogAnswer(parsed) { Versions = ChangeVersions.Read(response) };
                 }
                 catch (ApiUnauthorizedException)
                 {
