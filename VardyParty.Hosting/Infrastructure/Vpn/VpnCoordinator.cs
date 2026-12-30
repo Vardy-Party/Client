@@ -918,7 +918,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     void IVpnStatusSink.RaiseChanged() => _publisher.Raise();
 
     /// <inheritdoc />
-    public Task<bool> SwitchServerAsync(string running,string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
+    public Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
         _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken);
 
     /// <summary>How long a new server has to carry traffic before the previous one is put back.</summary>
