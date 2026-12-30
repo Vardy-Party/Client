@@ -8,6 +8,10 @@ namespace VardyParty.Catalog;
 /// </summary>
 public interface IGamesCatalogApi
 {
+    /// <summary>
+    /// An empty result means the catalogue is empty. A failed fetch throws; for example
+    /// <see cref="ApiBadAnswerException"/> when the answer cannot be used (Client#465).
+    /// </summary>
     Task<Dictionary<string, List<Game>>> GetAllGamesAsync(bool forceRefresh = false);
 }
 

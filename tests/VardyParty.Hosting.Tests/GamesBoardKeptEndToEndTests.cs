@@ -44,7 +44,7 @@ public sealed class GamesBoardKeptEndToEndTests
 
         // Assert
         Assert.Equal(["League Alpha"], _board!.Keys);
-        Assert.False(string.IsNullOrEmpty(_errors.Last()));
+        Assert.Equal(GamesServiceBanner.BadAnswer, _errors.Last());
     }
 
     [Theory]

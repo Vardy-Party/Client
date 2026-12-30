@@ -51,6 +51,7 @@ public sealed class GamesBoardKeptOnBadAnswerTests
             .ReturnsAsync(Board("League Beta"));
         using var sut = await PollingService(api);
         await sut.FetchNowAsync();
+        Assert.Contains(GamesServiceBanner.BadAnswer, _errors);
 
         // Act
         await sut.FetchNowAsync();
