@@ -109,7 +109,10 @@ public sealed class PlaybackPoolCommandActions(
 
         showStatus?.Invoke(PlaybackPolicy.NoOtherWorkingStreamText);
         if (playing is null)
+        {
+            ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
             applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
+        }
     }
 
     /// <summary>
@@ -118,7 +121,7 @@ public sealed class PlaybackPoolCommandActions(
     /// so do not silently stay: tell them, mark the target tried this cycle (docs "No
     /// loops"; nothing is reported or removed), put the index back on the playing row
     /// without re-attaching it, then advance to the next untried row. Only when no other
-    /// row is left does the player stay where it is.
+    /// row is left does the player stay where it is, with the index on the row on screen.
     /// </summary>
     public void SkipFailedSwitchTarget(
         EnrichedStream target,
@@ -141,6 +144,8 @@ public sealed class PlaybackPoolCommandActions(
         }
 
         showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchFailedText(channel));
+        if (playing is null)
+            ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
         if (playing is null && string.IsNullOrWhiteSpace(playingUrl) && !string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
             AttachAndConsume(target, target.ResolvedM3U8Url, true, true);
     }
@@ -399,6 +404,17 @@ public sealed class PlaybackPoolCommandActions(
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// The playing row's address can move (cleared after a failure, or answered again) so that no row
+    /// holds what the player was given. With nothing to move on to, the index must still not rest on
+    /// the failed target: a newer answer would take that number and be shown without being attached.
+    /// </summary>
+    private void ReturnToRowOnScreen(string? playingUrl, Action<Action> runWithIndexSwitchSuppressed)
+    {
+        if (!string.IsNullOrWhiteSpace(playingUrl) && switching.RowOnScreen is { } onScreen)
+            RevertIndexTo(onScreen, runWithIndexSwitchSuppressed);
     }
 
     public async Task RetryFreshResolveAsync()

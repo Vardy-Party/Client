@@ -259,6 +259,18 @@ public class StreamSwitchingService(
         }
     }
 
+    /// <inheritdoc />
+    public EnrichedStream? RowOnScreen
+    {
+        get
+        {
+            lock (_healthyStreams)
+            {
+                return _healthyStreams.Find(row => ReferenceEquals(row, _playingRow));
+            }
+        }
+    }
+
     public void ConfirmPlaying(EnrichedStream? row)
     {
         if (row is null)

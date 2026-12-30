@@ -146,6 +146,9 @@ public interface IStreamSwitchingService
     /// </summary>
     void ConfirmPlaying(EnrichedStream? row) { }
 
+    /// <summary>The pool row the player last showed video on; null when there is none or it has left the pool.</summary>
+    EnrichedStream? RowOnScreen => null;
+
     /// <summary>Rows the player confirmed video on (<see cref="ConfirmPlaying"/>); null when not tracked.</summary>
     IObservable<EnrichedStream?>? PlayingConfirmed => null;
 
