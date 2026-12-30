@@ -57,5 +57,10 @@ public class App : Application
         window.Resumed += (_, _) => notifications.IsAppForegrounded = true;
         window.Stopped += (_, _) => notifications.IsAppForegrounded = false;
         window.Destroying += (_, _) => notifications.IsAppForegrounded = false;
+
+        // Back from minimised: fetch the games and check the LAN local-service at once (Client#454).
+        var onReturn = _services.GetRequiredService<VardyParty.Hosting.AppForegroundRefresh>();
+        window.Resumed += (_, _) => onReturn.SetForeground(true);
+        window.Stopped += (_, _) => onReturn.SetForeground(false);
     }
 }

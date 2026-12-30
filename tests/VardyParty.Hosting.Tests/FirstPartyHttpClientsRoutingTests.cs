@@ -118,6 +118,30 @@ public class FirstPartyHttpClientsRoutingTests
         Assert.DoesNotContain(chain, handler => handler is FirstPartyApiRoutingHandler);
     }
 
+    /// <summary>The LAN local-service link never takes the VPN dialer, fail-closed or not (Client#454).</summary>
+    [Theory]
+    [InlineData(LocalLanPlayHttpClient.Name)]
+    [InlineData("VpnHttpDirectory")]
+    [InlineData("LocalServiceVpnProxyAuthenticator")]
+    public void LanLocalServiceClient_NeverUsesTheVpnDialer(string client)
+    {
+        // Arrange
+        var factory = CreateHandlerFactory(out _);
+        var name = client switch
+        {
+            "VpnHttpDirectory" => VpnHttpDirectory.HttpName,
+            "LocalServiceVpnProxyAuthenticator" => LocalServiceVpnProxyAuthenticator.HttpName,
+            _ => client
+        };
+
+        // Act
+        var chain = Chain(factory.CreateHandler(name));
+
+        // Assert
+        Assert.DoesNotContain(chain, handler => handler is VpnSwitchableHttpMessageHandler);
+        Assert.DoesNotContain(chain, handler => handler is FirstPartyApiRoutingHandler);
+    }
+
     [Fact]
     public async Task Send_WhenTheVpnIsConnectedAndTheRequestHasAToken_GoesThroughTheVpnDialer()
     {

@@ -49,6 +49,8 @@ public class EnrichedGameService(
     private Timer? _apiTimer;
     private Timer? _bbcTimer;
     private int _apiFetchInFlight;
+    private long _apiFetchesStarted;
+    private long _apiFetchApplied; // guarded by _publishLock
     private int _bbcFetchInFlight;
     private bool _hasFetchedApi;
     private bool _initialBbcCompleted;
@@ -112,14 +114,41 @@ public class EnrichedGameService(
         });
     }
 
-    private async Task FetchApiGames()
+    public void RefreshOnReturn()
     {
-        if (Interlocked.CompareExchange(ref _apiFetchInFlight, 1, 0) != 0)
+        lock (_startLock)
+        {
+            if (!_timersStarted) return;
+        }
+
+        // Off the caller's (UI) thread: a head calls this from its foreground callback.
+        _ = Task.Run(async () =>
+        {
+            // "Unreachable" recorded while the app was away is not news on return; the fetch below says it again if so.
+            lock (_publishLock)
+            {
+                if (_errorSubject.Value == GamesServiceBanner.Unreachable) _errorSubject.OnNext(null);
+            }
+
+            _ = FetchBbcFixtures();
+            await FetchApiGames(onReturn: true);
+        });
+    }
+
+    private async Task FetchApiGames(bool onReturn = false)
+    {
+        // A fetch from before the return may wait a long time for an answer; the return does not queue behind it.
+        if (onReturn)
+        {
+            Interlocked.Increment(ref _apiFetchInFlight);
+        }
+        else if (Interlocked.CompareExchange(ref _apiFetchInFlight, 1, 0) != 0)
         {
             logger.LogInformation("[Enriched] Skipping API poll; previous fetch still in progress");
             return;
         }
 
+        var fetch = Interlocked.Increment(ref _apiFetchesStarted);
         try
         {
             try
@@ -127,17 +156,29 @@ public class EnrichedGameService(
                 logger.LogInformation("[Enriched] Polling API games...");
                 var games = await api.GetAllGamesAsync(true);
 
-                // Clear any previous error on successful fetch
-                _errorSubject.OnNext(null);
-
-                lock (_stateLock)
+                lock (_publishLock)
                 {
-                    _latestApiGames.Clear();
-                    foreach (var kvp in games) _latestApiGames[kvp.Key] = kvp.Value;
-                    _hasFetchedApi = true;
+                    // An answer older than one already shown is dropped.
+                    if (fetch < _apiFetchApplied) return;
+                    _apiFetchApplied = fetch;
+
+                    // Clear any previous error on successful fetch
+                    _errorSubject.OnNext(null);
+
+                    lock (_stateLock)
+                    {
+                        _latestApiGames.Clear();
+                        foreach (var kvp in games) _latestApiGames[kvp.Key] = kvp.Value;
+                        _hasFetchedApi = true;
+                    }
                 }
 
                 RunMatching(fromApiFetch: true);
+            }
+            catch (Exception ex) when (fetch < Interlocked.Read(ref _apiFetchesStarted))
+            {
+                // A newer fetch is under way or done, and reports for itself.
+                logger.LogInformation(ex, "[Enriched] An earlier games fetch failed after a newer one started");
             }
             catch (ApiUnauthorizedException ex)
             {
@@ -163,7 +204,10 @@ public class EnrichedGameService(
             catch (ApiSystemDownException ex)
             {
                 logger.LogError(ex, "[Enriched] API system is down");
-                _errorSubject.OnNext("The system is down right now. Try again later");
+                lock (_publishLock)
+                {
+                    _errorSubject.OnNext("The system is down right now. Try again later");
+                }
             }
             catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
             {
@@ -184,7 +228,7 @@ public class EnrichedGameService(
         }
         finally
         {
-            Interlocked.Exchange(ref _apiFetchInFlight, 0);
+            Interlocked.Decrement(ref _apiFetchInFlight);
         }
     }
 

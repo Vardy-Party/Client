@@ -74,6 +74,14 @@ public interface ILocalLanPlayService
     {
     }
 
+    /// <summary>
+    /// Restarts this instance's count of unanswered connections, without anything having answered (the app is
+    /// back in the foreground). Default: ignored.
+    /// </summary>
+    void ForgetConnectionFailures()
+    {
+    }
+
     /// <summary>The service answered an HTTP request (any status): the endpoint is alive, the failure count restarts. Default: ignored.</summary>
     void ReportServiceResponded()
     {
