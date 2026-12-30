@@ -13,7 +13,7 @@ public sealed class ChangeVersionsTests
         var sut = new ChangeVersions();
 
         // Act
-        sut.Report(Response("teamAliases=1798500000000, leagueAliases=1798400000000,ignoredLeagues=1798300000000"));
+        sut.Report(ChangeVersions.Read(Response("teamAliases=1798500000000, leagueAliases=1798400000000,ignoredLeagues=1798300000000")));
 
         // Assert
         Assert.Equal(1798500000000, sut.Reported(ChangeVersions.TeamAliases));
@@ -32,10 +32,10 @@ public sealed class ChangeVersionsTests
     {
         // Arrange
         var sut = new ChangeVersions();
-        sut.Report(Response("teamAliases=20"));
+        sut.Report(ChangeVersions.Read(Response("teamAliases=20")));
 
         // Act
-        sut.Report(Response(header));
+        sut.Report(ChangeVersions.Read(Response(header)));
 
         // Assert
         Assert.Equal(20, sut.Reported(ChangeVersions.TeamAliases));

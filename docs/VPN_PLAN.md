@@ -429,7 +429,10 @@ supplies a key or address.
 
 It asks every 5 minutes, and at once when the presence socket announces a saved
 server (Client#455, see "Announced changes" in `ARCHITECTURE.md`). The
-announcement changes only when it asks: the conditions below are the same.
+announcement changes only when it asks: the conditions below are the same. An
+answer older than one already used (by `X-Change-Version`, a missing one
+included) is ignored, and while an announced server is still being asked for,
+nothing moves.
 
 It moves only when all of these hold:
 

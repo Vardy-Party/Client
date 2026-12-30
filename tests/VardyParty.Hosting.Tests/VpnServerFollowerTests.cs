@@ -267,7 +267,7 @@ public sealed partial class VpnServerFollowerTests
     private VpnServerFollower Sut(string? recommended, ChangeVersions? versions = null)
     {
         var api = _fixture.GetMock<IBestVpnServerApi>();
-        api.Setup(a => a.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(recommended);
+        api.Setup(a => a.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new BestVpnServerAnswer(recommended));
         var relays = _fixture.GetMock<IVpnRelayList>();
         relays.Setup(r => r.GetRelaysAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Relays);
         var tunnel = _fixture.GetMock<IVpnServerSwitch>();

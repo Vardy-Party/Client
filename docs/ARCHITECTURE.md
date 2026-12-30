@@ -113,9 +113,12 @@ a socket as it connects (contract: API#139). `PresenceRuntime` passes it on:
   as soon as it may ask (see `VPN_PLAN.md`, "The best server").
 
 Each route's `X-Change-Version` header says which versions its answer holds
-(`ChangeVersions`). A route is fetched only for a version above the one it last
-reported. While it reports an older one, or none, it is asked again after 3, 6 and
-12 seconds, then left to the timed refresh.
+(`ChangeVersions`). A version counts as seen only when its answer is used: a
+games answer dropped as older than the one shown does not. A route is fetched only
+for a version above the one seen. While it reports an older one, or none, it is
+asked again after 3, 6 and 12 seconds, then left to the timed refresh. One games
+fetch follows announcements at a time: changes announced while it is unanswered
+share the next one, unless it has been unanswered for 10 seconds.
 
 The socket is connected while the viewer is signed in and the app is on screen,
 and for 30 seconds after it leaves the screen (`PresenceSession`). It does not

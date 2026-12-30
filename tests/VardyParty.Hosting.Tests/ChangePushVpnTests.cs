@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Moq;
@@ -141,6 +142,58 @@ public sealed partial class VpnServerFollowerTests
         Assert.Empty(_switches);
     }
 
+    [Theory]
+    [InlineData(19L)] // an older copy
+    [InlineData(null)] // the hub read timed out
+    public async Task BusinessRule_AnOlderAnswerNamingAnotherServer_DoesNotMoveTheTunnel(long? older)
+    {
+        // Arrange
+        (string?, long?) answer = (null, 20);
+        var sut = Followed(() => answer);
+        await sut.CheckAsync();
+        answer = (ThereName, older);
+        _time.Advance(VpnServerFollower.RefreshInterval);
+
+        // Act
+        await sut.CheckAsync();
+
+        // Assert
+        Assert.Equal(2, _asks);
+        Assert.Empty(_switches);
+    }
+
+    [Fact]
+    public async Task BusinessRule_WhileAnAnnouncedServerIsStillAskedFor_AnOlderAnswerDoesNotMoveTheTunnel()
+    {
+        // Arrange
+        var sut = Followed(() => (ThereName, 19));
+        sut.Announced(20);
+
+        // Act
+        await sut.CheckAsync();
+
+        // Assert
+        Assert.Empty(_switches);
+    }
+
+    [Fact]
+    public async Task BusinessRule_OnceAskingIsGivenUp_TheAnswerThereIsApplies()
+    {
+        // Arrange
+        var sut = Followed(() => (ThereName, null));
+        sut.Announced(20);
+
+        // Act
+        for (var check = 0; check < 8; check++)
+        {
+            await sut.CheckAsync();
+            _time.Advance(TimeSpan.FromSeconds(15));
+        }
+
+        // Assert
+        Assert.Equal([Moved], _switches.Distinct());
+    }
+
     private VpnServerFollower Followed(Func<(string? Server, long? Version)> answer)
     {
         var sut = Sut(recommended: null, _versions);
@@ -150,8 +203,7 @@ public sealed partial class VpnServerFollowerTests
             {
                 Interlocked.Increment(ref _asks);
                 var (server, version) = answer();
-                _versions.Report(ChangeHeader.Response(version is null ? null : $"vpnBestServer={version}"));
-                return server;
+                return new BestVpnServerAnswer(server, version ?? 0);
             });
         return sut;
     }

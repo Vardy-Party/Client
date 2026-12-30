@@ -4,7 +4,7 @@ using System.Globalization;
 namespace VardyParty.Kernel;
 
 /// <summary>
-/// The newest change version each API route has reported this run (Client#455, API#139): the
+/// The newest change version of each route's answers that the app has used this run (Client#455, API#139): the
 /// <c>X-Change-Version</c> header of <c>GET /new</c> and <c>GET /api/vpn/best-server</c>. A route's
 /// kinds are its own, so one table serves both. Versions only rise within a kind and are never
 /// compared across kinds.
@@ -31,14 +31,15 @@ public sealed class ChangeVersions
     private readonly ConcurrentDictionary<string, long> _reported = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Records the header of an answer the app could use. A response without one records nothing
-    /// (nothing saved yet, or the API could not read its versions).
+    /// The header's versions by kind. Empty without one (nothing saved yet, or the API could not
+    /// read its versions).
     /// </summary>
-    public void Report(HttpResponseMessage response)
+    public static IReadOnlyDictionary<string, long> Read(HttpResponseMessage response)
     {
+        var read = new Dictionary<string, long>(StringComparer.Ordinal);
         if (!response.Headers.TryGetValues(HeaderName, out var values))
         {
-            return;
+            return read;
         }
 
         foreach (var entry in values.SelectMany(value => value.Split(',')))
@@ -48,8 +49,19 @@ public sealed class ChangeVersions
                 && pair[0].Length > 0
                 && long.TryParse(pair[1], NumberStyles.None, CultureInfo.InvariantCulture, out var version))
             {
-                _reported.AddOrUpdate(pair[0], version, (_, known) => Math.Max(known, version));
+                read[pair[0]] = version;
             }
+        }
+
+        return read;
+    }
+
+    /// <summary>Records the versions of an answer the app has used.</summary>
+    public void Report(IReadOnlyDictionary<string, long> seen)
+    {
+        foreach (var (kind, version) in seen)
+        {
+            _reported.AddOrUpdate(kind, version, (_, known) => Math.Max(known, version));
         }
     }
 

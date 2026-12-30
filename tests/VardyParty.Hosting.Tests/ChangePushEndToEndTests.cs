@@ -44,8 +44,7 @@ public sealed class ChangePushEndToEndTests
             NullLogger<ApiService>.Instance,
             _fixture.GetMock<ILocalLanPlayService>().Object,
             Options.Create(new GamesApiSettings { RefreshSchedule = 3600, CallTimeoutSeconds = 5, M3U8CallTimeoutSeconds = 5, MaxRetries = 0 }),
-            Options.Create(_fixture.Build<APISettings>().With(s => s.HeadlessBaseUrl, "https://api.example.test").Create()),
-            versions);
+            Options.Create(_fixture.Build<APISettings>().With(s => s.HeadlessBaseUrl, "https://api.example.test").Create()));
         var bbc = _fixture.GetMock<IBbcFixturesService>();
         bbc.Setup(b => b.GetRollingWindowFixturesAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
         using var games = new EnrichedGameService(
@@ -54,7 +53,8 @@ public sealed class ChangePushEndToEndTests
             _fixture.GetMock<IGameMatcher>().Object,
             Options.Create(new BbcFixturesSettings { RefreshSchedule = 3600, CallTimeoutSeconds = 5, MaxRetries = 0 }),
             Options.Create(new GamesApiSettings { RefreshSchedule = 3600, CallTimeoutSeconds = 5, M3U8CallTimeoutSeconds = 5, MaxRetries = 0 }),
-            NullLogger<EnrichedGameService>.Instance);
+            NullLogger<EnrichedGameService>.Instance,
+            versions: versions);
         Dictionary<string, List<Game>>? board = null;
         games.GamesStream.Subscribe(value => board = value);
         using var follower = new CatalogChangeFollower(games, versions);

@@ -85,6 +85,8 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     /// <summary>Whether there is a tunnel to move (false: the head's coordinator cannot switch).</summary>
     internal bool FollowsATunnel => _tunnel is not null;
 
+    internal ChangeVersions Versions => _versions;
+
     public VpnServerFollower(
         IBestVpnServerApi api,
         IVpnRelayList relays,
@@ -207,9 +209,15 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
 
             if (askForAnnounced || now - _answeredAt >= RefreshInterval)
             {
-                _answer = await _api.GetAsync(cancellationToken).ConfigureAwait(false);
+                Keep(await _api.GetAsync(cancellationToken).ConfigureAwait(false));
                 _answeredAt = now;
                 NoteAsked(announced, now);
+            }
+
+            // Still asking for an announced server: what there is may be the one before it.
+            if (StillAsking())
+            {
+                return;
             }
 
             var server = _answer;
@@ -270,6 +278,33 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         lock (_announcedGate)
         {
             _askAgain?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// An answer older than one already used, or with no version once one is known, may be stale
+    /// (API#139): the previous answer stands.
+    /// </summary>
+    private void Keep(BestVpnServerAnswer answer)
+    {
+        if (answer.Version < _versions.Reported(ChangeVersions.VpnBestServer))
+        {
+            return;
+        }
+
+        _answer = answer.Server;
+        if (answer.Version > 0)
+        {
+            _versions.Report(new Dictionary<string, long> { [ChangeVersions.VpnBestServer] = answer.Version });
+        }
+    }
+
+    private bool StillAsking()
+    {
+        lock (_announcedGate)
+        {
+            return _announced > _versions.Reported(ChangeVersions.VpnBestServer)
+                && _asks <= ChangeVersions.RetryDelays.Count;
         }
     }
 

@@ -14,7 +14,8 @@ public class EnrichedGameService(
     IOptions<BbcFixturesSettings> bbcFixturesSettings,
     IOptions<GamesApiSettings> gamesApiSettings,
     ILogger<EnrichedGameService> logger,
-    TimeSpan? initialEnrichmentValve = null
+    TimeSpan? initialEnrichmentValve = null,
+    ChangeVersions? versions = null
 ) : IEnrichedGameService, IDisposable
 {
     /// <summary>
@@ -182,6 +183,8 @@ public class EnrichedGameService(
                         foreach (var kvp in games) _latestApiGames[kvp.Key] = kvp.Value;
                         _hasFetchedApi = true;
                     }
+
+                    if (games is GamesCatalogAnswer answer) versions?.Report(answer.Versions);
                 }
 
                 RunMatching(fromApiFetch: true);

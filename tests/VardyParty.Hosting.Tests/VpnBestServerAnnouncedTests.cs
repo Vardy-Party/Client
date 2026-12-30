@@ -33,7 +33,7 @@ public sealed partial class VpnProfileSwitchTests
                 BaseAddress = new Uri("https://api.example.test/"),
             });
         using var follower = new VpnServerFollower(
-            new BestVpnServerApi(factory.Object, NullLogger<BestVpnServerApi>.Instance, versions),
+            new BestVpnServerApi(factory.Object, NullLogger<BestVpnServerApi>.Instance),
             new VpnExitDescriber(factory.Object, rig.Sut, rig.Profiles, NullLogger<VpnExitDescriber>.Instance),
             rig.Sut,
             rig.Profiles,

@@ -76,7 +76,7 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .ConfigureHttpClient(client => client.Timeout = VpnExitDescriber.FetchTimeout);
         // Client#424: the best VPN server, applied to this device's own tunnel.
         services.TryAddSingleton<ViewingActivity>();
-        // Client#455: what the API's routes last reported, for the announced changes.
+        // Client#455: the change versions the app has used, shared by the games and the VPN server followers.
         services.TryAddSingleton<ChangeVersions>();
         services.TryAddSingleton<IBestVpnServerApi, BestVpnServerApi>();
         services.TryAddSingleton<IVpnServerChoice>(sp => new VpnServerFollower(

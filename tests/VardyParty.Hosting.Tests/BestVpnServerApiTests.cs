@@ -28,7 +28,7 @@ public sealed class BestVpnServerApiTests
         });
 
         // Act
-        var server = await sut.GetAsync(CancellationToken.None);
+        var server = (await sut.GetAsync(CancellationToken.None)).Server;
 
         // Assert
         Assert.Equal("zz-bbb-wg-002", server);
@@ -47,7 +47,7 @@ public sealed class BestVpnServerApiTests
         var sut = Sut(_ => Reply(status, body));
 
         // Act
-        var server = await sut.GetAsync(CancellationToken.None);
+        var server = (await sut.GetAsync(CancellationToken.None)).Server;
 
         // Assert
         Assert.Null(server);
@@ -60,7 +60,7 @@ public sealed class BestVpnServerApiTests
         var sut = Sut(_ => throw new HttpRequestException("unreachable"));
 
         // Act
-        var server = await sut.GetAsync(CancellationToken.None);
+        var server = (await sut.GetAsync(CancellationToken.None)).Server;
 
         // Assert
         Assert.Null(server);
@@ -74,32 +74,29 @@ public sealed class BestVpnServerApiTests
     [InlineData(HttpStatusCode.NotFound, "", 20L)] // none is set
     [InlineData(HttpStatusCode.OK, "not json", 0L)]
     [InlineData(HttpStatusCode.Unauthorized, "", 0L)]
-    public async Task Get_ReportsTheChangeVersion_OfAnAnswerItCouldRead(HttpStatusCode status, string body, long reported)
+    public async Task Get_CarriesTheChangeVersion_OfAnAnswerItCouldRead(HttpStatusCode status, string body, long version)
     {
         // Arrange
-        var versions = new ChangeVersions();
-        var sut = Sut(
-            _ =>
-            {
-                var reply = Reply(status, body);
-                reply.Headers.Add(ChangeVersions.HeaderName, "vpnBestServer=20");
-                return reply;
-            },
-            versions);
+        var sut = Sut(_ =>
+        {
+            var reply = Reply(status, body);
+            reply.Headers.Add(ChangeVersions.HeaderName, "vpnBestServer=20");
+            return reply;
+        });
 
         // Act
-        await sut.GetAsync(CancellationToken.None);
+        var answer = await sut.GetAsync(CancellationToken.None);
 
         // Assert
-        Assert.Equal(reported, versions.Reported(ChangeVersions.VpnBestServer));
+        Assert.Equal(version, answer.Version);
     }
 
-    private BestVpnServerApi Sut(Func<HttpRequestMessage, HttpResponseMessage> answer, ChangeVersions? versions = null)
+    private BestVpnServerApi Sut(Func<HttpRequestMessage, HttpResponseMessage> answer)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(BestVpnServerApi.HttpName))
             .Returns(() => new HttpClient(new Handler(answer)) { BaseAddress = new Uri("https://api.example.test/") });
-        return new BestVpnServerApi(factory.Object, NullLogger<BestVpnServerApi>.Instance, versions);
+        return new BestVpnServerApi(factory.Object, NullLogger<BestVpnServerApi>.Instance);
     }
 
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
