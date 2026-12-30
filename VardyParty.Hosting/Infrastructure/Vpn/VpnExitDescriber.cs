@@ -9,9 +9,9 @@ namespace VardyParty.Hosting;
 /// Names the WireGuard exit for the video-info panel. The device name and the
 /// relay address come from the profile in use: this device's own, loaded with
 /// no network call, or the one the other device runs, as local-service reports it. The relay hostname, city and country come
-/// from the provider's public relay list, fetched through the VPN-aware
-/// transport (fail-closed while reconnecting, never while VPN is off) and
-/// cached for hours. Fail-silent: a failed fetch keeps the profile-only
+/// from the provider's public relay list, fetched through the VPN while a
+/// verified exit exists and directly otherwise (Client#457), and cached for
+/// hours. The panel never fetches it while VPN is off. Fail-silent: a failed fetch keeps the profile-only
 /// description and retries after <see cref="FailureRetry"/>. One fetch is
 /// shared by every caller and runs on the describer's own lifetime and
 /// <see cref="FetchTimeout"/>, never on a caller's token, so one overlay
@@ -168,10 +168,9 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
         {
             fetch = _inFlight;
             var now = _time.GetUtcNow();
-            // Only through a proven route: never direct.
+            // Does not wait for the VPN (Client#457): a start needs it before the tunnel is up.
             if (fetch is null
                 && !_disposed.IsCancellationRequested
-                && _coordinator.ConnectionState == VpnConnectionState.Connected
                 && (_relays is null || now - _relaysAt >= RelayListTtl)
                 && now - _failedAt >= FailureRetry)
             {
@@ -205,8 +204,7 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
 
     private bool ShouldFetchUnlocked()
     {
-        // Never fetch when VPN is off: that would go direct. While
-        // reconnecting the transport is fail-closed, so a fetch just fails.
+        // Never fetch when VPN is off: nothing to name, and it would go direct.
         if (_coordinator.ConnectionState == VpnConnectionState.Off
             || (_peerPublicKey is null && _endpointHost is null))
         {
@@ -294,11 +292,14 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
                 _relaysAt = _time.GetUtcNow();
             }
 
-            var current = Current;
-            _logger.LogInformation(
-                "VPN exit: {Device} via {Exit}",
-                current?.DeviceName ?? "(no device name)",
-                current?.ExitLabel ?? "(relay not in the list)");
+            // Null when the list was read before any tunnel was up: there is no exit to name yet.
+            if (Current is { } current)
+            {
+                _logger.LogInformation(
+                    "VPN exit: {Device} via {Exit}",
+                    current.DeviceName ?? "(no device name)",
+                    current.ExitLabel ?? "(relay not in the list)");
+            }
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
         {

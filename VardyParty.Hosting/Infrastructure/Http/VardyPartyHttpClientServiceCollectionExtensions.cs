@@ -71,14 +71,27 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         services.TryAddSingleton<VpnExitDescriber>();
         services.TryAddSingleton<IVpnExitDescriber>(sp => sp.GetRequiredService<VpnExitDescriber>());
         services.TryAddSingleton<IVpnRelayList>(sp => sp.GetRequiredService<VpnExitDescriber>());
+        // Client#457: the public relay list, needed before the first tunnel is up: through the VPN while a
+        // verified exit exists, direct otherwise (owner decision 30 Dec 2026). It carries no token.
         services.AddHttpClient(VpnExitDescriber.HttpName)
-            .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
+            .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, requiresToken: false))
             .ConfigureHttpClient(client => client.Timeout = VpnExitDescriber.FetchTimeout);
         // Client#424: the best VPN server, applied to this device's own tunnel.
         services.TryAddSingleton<ViewingActivity>();
         // Client#455: the change versions the app has used, shared by the games and the VPN server followers.
         services.TryAddSingleton<ChangeVersions>();
         services.TryAddSingleton<IBestVpnServerApi, BestVpnServerApi>();
+        services.TryAddSingleton<VpnServerMemory>();
+        // The coordinator asks this at start; the relay list and library are resolved only then (no cycle).
+        services.TryAddSingleton<IVpnStartServer>(sp => new VpnStartServer(
+            sp.GetRequiredService<IBestVpnServerApi>(),
+            () => sp.GetRequiredService<IVpnRelayList>(),
+            sp.GetRequiredService<IVpnUsePreferencesStore>(),
+            sp.GetRequiredService<ViewingActivity>(),
+            sp.GetRequiredService<VpnServerMemory>(),
+            sp.GetRequiredService<ChangeVersions>(),
+            sp.GetRequiredService<ILogger<VpnStartServer>>(),
+            () => sp.GetService<IVpnProfileLibrary>()));
         services.TryAddSingleton<IVpnServerChoice>(sp => new VpnServerFollower(
             sp.GetRequiredService<IBestVpnServerApi>(),
             sp.GetRequiredService<IVpnRelayList>(),
@@ -88,7 +101,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             sp.GetRequiredService<ViewingActivity>(),
             sp.GetRequiredService<ILogger<VpnServerFollower>>(),
             sp.GetService<IVpnProfileLibrary>(),
-            versions: sp.GetRequiredService<ChangeVersions>()));
+            versions: sp.GetRequiredService<ChangeVersions>(),
+            tries: sp.GetRequiredService<VpnServerMemory>()));
         services.AddHttpClient(BestVpnServerApi.HttpName)
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
             .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, ignoreSslCertificateErrors))

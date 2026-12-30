@@ -38,7 +38,7 @@ public interface IVpnServerSwitch
 /// <summary>The provider's public relay list.</summary>
 public interface IVpnRelayList
 {
-    /// <summary>Null when it has not been read and cannot be read through the VPN now.</summary>
+    /// <summary>Null when it has not been read and cannot be read now.</summary>
     Task<IReadOnlyList<MullvadRelay>?> GetRelaysAsync(CancellationToken cancellationToken = default);
 }
 
@@ -78,8 +78,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     private readonly CancellationTokenSource _stopped = new();
     private string? _answer;
     private DateTimeOffset _answeredAt = DateTimeOffset.MinValue;
-    private string? _tried;
-    private DateTimeOffset _triedAt = DateTimeOffset.MinValue;
+    private readonly VpnServerMemory _tries;
     private int _started;
     private int _disposed;
     private int _handPicking;
@@ -105,7 +104,8 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         ILogger<VpnServerFollower> logger,
         IVpnProfileLibrary? library = null,
         TimeProvider? time = null,
-        ChangeVersions? versions = null)
+        ChangeVersions? versions = null,
+        VpnServerMemory? tries = null)
     {
         _api = api;
         _relays = relays;
@@ -117,6 +117,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         _library = library;
         _time = time ?? TimeProvider.System;
         _versions = versions ?? new ChangeVersions();
+        _tries = tries ?? new VpnServerMemory();
     }
 
     public bool PickedByHand => _preferences.LoadServerPickedByHand();
@@ -189,7 +190,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     public Task ChooseAutomaticAsync(CancellationToken cancellationToken = default)
     {
         _preferences.SaveServerPickedByHand(false);
-        _tried = null;
+        _tries.Clear();
         Changed?.Invoke();
         Wake();
         return Task.CompletedTask;
@@ -252,7 +253,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
                 return;
             }
 
-            if (string.Equals(server, _tried, StringComparison.OrdinalIgnoreCase) && now - _triedAt < RetryAfter)
+            if (_tries.TriedRecently(server, now))
             {
                 SetWaiting(Held(relays, server, "it did not work just now and will be tried again later"));
                 return;
@@ -277,13 +278,11 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             }
 
             _logger.LogInformation("Moving the VPN to the recommended server {Server}", VpnLogText.Clean(server));
-            var triedBefore = (_tried, _triedAt);
-            _tried = server;
-            _triedAt = now;
+            var notTried = _tries.Note(server, now);
             if (!await _tunnel.SwitchServerAsync(running, moved, MayMove, cancellationToken).ConfigureAwait(false))
             {
                 // Not judged (the viewer acted, or the claim could not be read): not tried, still waiting.
-                (_tried, _triedAt) = triedBefore;
+                notTried();
                 SetWaiting(_tunnel.OwnTunnelProfile is null || PickedByHand
                     ? null
                     : Held(relays, server, _tunnel is { ExitClientCount: 0, LocalServiceUsingExit: false }

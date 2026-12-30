@@ -72,6 +72,8 @@ public sealed class ProtocolClientHost : IAsyncDisposable
         services.Replace(ServiceDescriptor.Singleton<IVpnTunnelProgram>(Tunnel));
         services.Replace(ServiceDescriptor.Singleton<IVpnExitDescriber, FakeExitDescriber>());
         services.Replace(ServiceDescriptor.Singleton<IGeoLocationProbe, NullGeoLocationProbe>());
+        // The best server is no part of the protocol, and choosing it would read the real provider's relay list.
+        services.RemoveAll<IVpnStartServer>();
         services.RemoveAll<IDnsOverHttpsClient>();
         services.AddSingleton<IDnsOverHttpsClient, RefusingDohClient>();
         _services = services.BuildServiceProvider();

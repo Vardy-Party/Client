@@ -44,6 +44,28 @@ public sealed class VpnBestServerCompositionTests
     }
 
     [Fact]
+    public async Task TheAppContainer_GivesTheCoordinatorTheStartChooser_WhichResolvesWithoutACycle()
+    {
+        // Arrange — a profile picked up by no list: the pick ends without a server, after resolving its parts.
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(_fixture.GetMock<IAuthTokenProvider>().Object);
+        services.AddVardyPartyHttpClients();
+        var list = _fixture.GetMock<IVpnRelayList>();
+        services.AddSingleton(list.Object);
+        using var provider = services.BuildServiceProvider();
+        var coordinator = (VpnCoordinator)provider.GetRequiredService<IVpnCoordinator>();
+
+        // Act
+        var pick = await coordinator.StartServer!.PickAsync(VpnServerFixtures.Conf(), CancellationToken.None);
+
+        // Assert
+        Assert.IsType<VpnStartServer>(coordinator.StartServer);
+        Assert.Null(pick);
+        list.Verify(l => l.GetRelaysAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public void DisposingTheContainer_AfterAllThreeDescriberRegistrationsResolved_DoesNotThrow()
     {
         // Arrange

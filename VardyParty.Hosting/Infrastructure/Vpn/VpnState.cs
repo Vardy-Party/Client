@@ -106,6 +106,15 @@ internal sealed class VpnState
     /// </summary>
     public bool HeldThroughMove { get; set; }
 
+    /// <summary>Client#457: this process has started its own tunnel at least once, so it is past its start.</summary>
+    public bool TunnelHasStarted { get; set; }
+
+    /// <summary>
+    /// Client#457: the start went to the recommended server, which has not carried traffic yet. The unsaved
+    /// default is held until it has, or the saved server is back.
+    /// </summary>
+    public bool SettlingStartServer { get; set; }
+
     /// <summary>VPN is to be started again after a failed start: the viewer saved On, or a server move holds it on.</summary>
     public bool KeepsVpnOn => UseVpnChoice == true || HeldThroughMove;
 
