@@ -27,4 +27,10 @@ public interface IVpnServerChoice
     Task SupplyHandPickedAsync(string conf, Func<Task> apply, CancellationToken cancellationToken = default);
 
     Task ChooseAutomaticAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The presence socket announced a best server of this version (Client#455): ask for it now
+    /// rather than at the next poll. When the tunnel may move does not change.
+    /// </summary>
+    void Announced(long version) { }
 }

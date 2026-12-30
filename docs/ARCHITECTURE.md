@@ -102,6 +102,30 @@ sequenceDiagram
   Ctrl->>Eng: Switch / stop effects
 ```
 
+## Announced changes (Client#455)
+
+The API sends `{"t":"changed","versions":{...}}` on the presence socket when team
+aliases, league aliases, ignored leagues or the best VPN server are saved, and to
+a socket as it connects (contract: API#139). `PresenceRuntime` passes it on:
+
+- Aliases and ignored leagues: `CatalogChangeFollower` fetches `GET /new` at once.
+- `vpnBestServer`: `VpnServerFollower` asks `GET /api/vpn/best-server` at once, or
+  as soon as it may ask (see `VPN_PLAN.md`, "The best server").
+
+Each route's `X-Change-Version` header says which versions its answer holds
+(`ChangeVersions`). A version counts as seen only when its answer is used: a
+games answer dropped as older than the one shown does not. A route is fetched only
+for a version above the one seen. While it reports an older one, or none, it is
+asked again after 3, 6 and 12 seconds, then left to the timed refresh. One games
+fetch follows announcements at a time: changes announced while it is unanswered
+share the next one, unless it has been unanswered for 10 seconds.
+
+The socket is connected while the viewer is signed in and the app is on screen,
+and for 30 seconds after it leaves the screen (`PresenceSession`). It does not
+depend on "Share stream health data" or on the VPN being up. A client that is not
+connected relies on its timed refresh, and is told the versions when it
+reconnects.
+
 ## Related docs
 
 | Doc | Role |

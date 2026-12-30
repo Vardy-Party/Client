@@ -23,6 +23,12 @@ public interface IEnrichedGameService
     /// </summary>
     void RefreshOnReturn() { }
 
+    /// <summary>
+    /// Fetches the games now because the API announced a change (Client#455), even if an earlier fetch is
+    /// still waiting. Completes when this fetch is done. Does nothing until polling has started.
+    /// </summary>
+    Task FetchNowAsync() => Task.CompletedTask;
+
     // Stream of error messages (null when no error)
     IObservable<string?> ErrorStream { get; }
 
