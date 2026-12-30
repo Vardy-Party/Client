@@ -392,21 +392,10 @@ public sealed class PlaybackPoolCommandActions(
         return false;
     }
 
+    // The row is already playing: re-attaching it would re-/play the stream being left, so the
+    // index goes back without the publication hosts attach on.
     private void RevertIndexTo(EnrichedStream playing, Action<Action> runWithIndexSwitchSuppressed)
-    {
-        var healthy = switching.GetHealthyStreams();
-        for (var i = 0; i < healthy.Count; i++)
-        {
-            if (ReferenceEquals(healthy[i], playing))
-            {
-                var index = i;
-                // Suppressed: the row is already playing - re-attaching it would re-/play
-                // the stream being left.
-                runWithIndexSwitchSuppressed(() => switching.SwitchToStream(index));
-                return;
-            }
-        }
-    }
+        => runWithIndexSwitchSuppressed(() => switching.ReturnIndexTo(playing));
 
     /// <summary>
     /// The playing row's address can move (cleared after a failure, or answered again) so that no row

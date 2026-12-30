@@ -146,6 +146,14 @@ public interface IStreamSwitchingService
     /// </summary>
     void ConfirmPlaying(EnrichedStream? row) { }
 
+    /// <summary>
+    /// Moves the index back onto <paramref name="row"/>, which the player already holds. It does not
+    /// publish <see cref="CurrentStreamIndexChanged"/>, which hosts attach on: a publication made from
+    /// inside a subscriber is delivered after the host has cleared its suppression. False when the
+    /// row is not in the pool.
+    /// </summary>
+    bool ReturnIndexTo(EnrichedStream row);
+
     /// <summary>The pool row the player last showed video on; null when there is none or it has left the pool.</summary>
     EnrichedStream? RowOnScreen => null;
 

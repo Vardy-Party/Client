@@ -85,6 +85,69 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         Assert.Empty(attaches);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void ASkipInsideTheIndexSubscriber_ReturnsWithoutResolvingOrAttaching(bool addressMoved, bool noAddress)
+    {
+        // Arrange: a host that attaches on each index change, outside the pool's own suppression.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        south.RequestHeaders = null;
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        var resolves = new List<EnrichedStream>();
+        var attaches = new List<string>();
+        var session = new PlaybackSessionController();
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            (row, _) =>
+            {
+                resolves.Add(row);
+                return Task.FromResult<string?>(Playlist("north-fresh"));
+            },
+            (url, _, _) => attaches.Add(url),
+            _ => { });
+        session.BeginAttach(Playlist("north"), usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        _pool.ConfirmPlaying(north);
+        _pool.MarkTriedInCycle(north, Playlist("north"), "failed");
+        if (addressMoved)
+            north.ResolvedM3U8Url = null;
+        south.ResolvedM3U8Url = noAddress ? null : Playlist("north") + "?session=2";
+        var armed = false;
+        var suppressed = false;
+        void Suppressed(Action action)
+        {
+            suppressed = true;
+            try { action(); }
+            finally { suppressed = false; }
+        }
+
+        using var subscription = _pool.CurrentStreamIndexChanged.Subscribe(new Indexes(() =>
+        {
+            if (!armed || suppressed)
+                return;
+            var current = _pool.GetCurrentStream()!;
+            if (noAddress && ReferenceEquals(current, south))
+                actions.SkipFailedSwitchTarget(current, session.Snapshot.CurrentUrl, null, Suppressed);
+            else
+                _ = actions.SwitchToCurrentAsync(force: false, showStatus: null, Suppressed);
+        }));
+        armed = true;
+
+        // Act
+        _pool.SwitchToStream(1);
+
+        // Assert
+        Assert.Same(north, _pool.GetCurrentStream());
+        Assert.Empty(resolves);
+        Assert.Empty(attaches);
+    }
+
     [Fact]
     public async Task WithAnotherUntriedRow_TheFailedSwitchStillMovesOn()
     {
@@ -110,5 +173,18 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         // Assert
         Assert.Same(south, _pool.GetCurrentStream());
         Assert.True(Assert.Single(commands).SwitchPoolToNext);
+    }
+
+    private sealed class Indexes(Action changed) : IObserver<int>
+    {
+        public void OnNext(int value) => changed();
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
     }
 }

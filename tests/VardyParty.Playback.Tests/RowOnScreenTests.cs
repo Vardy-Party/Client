@@ -1,4 +1,4 @@
-using System.Threading.Tasks;
+using System;
 using AutoFixture;
 using Moq;
 using VardyParty.Kernel;
@@ -74,6 +74,46 @@ public class RowOnScreenTests
             actions.SkipFailedSwitchTarget(target, playing, null, action => action());
 
         // Assert
-        switching.Verify(s => s.SwitchToStream(0), Times.Exactly(returns));
+        switching.Verify(s => s.ReturnIndexTo(onScreen), Times.Exactly(returns));
+    }
+
+    [Fact]
+    public void ReturnIndexTo_MovesTheIndexWithoutPublishingIt()
+    {
+        // Arrange
+        var pool = new StreamSwitchingService();
+        var first = Row("first");
+        pool.AddHealthyStream(first);
+        pool.AddHealthyStream(Row("second"));
+        pool.SwitchToStream(1);
+        var indexes = 0;
+        EnrichedStream? published = null;
+        using var index = pool.CurrentStreamIndexChanged.Subscribe(new Watch<int>(_ => indexes++));
+        using var current = pool.CurrentStreamChanged.Subscribe(new Watch<EnrichedStream?>(row => published = row));
+        indexes = 0;
+
+        // Act
+        var returned = pool.ReturnIndexTo(first);
+        var unknown = pool.ReturnIndexTo(Row("elsewhere"));
+
+        // Assert
+        Assert.True(returned);
+        Assert.False(unknown);
+        Assert.Same(first, pool.GetCurrentStream());
+        Assert.Same(first, published);
+        Assert.Equal(0, indexes);
+    }
+
+    private sealed class Watch<T>(Action<T> next) : IObserver<T>
+    {
+        public void OnNext(T value) => next(value);
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
     }
 }

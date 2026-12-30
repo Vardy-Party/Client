@@ -200,7 +200,11 @@ public class SameRowTwiceEndToEndTests
         var attaches = new List<string>();
         var session = new PlaybackSessionController();
         var actions = new PlaybackPoolCommandActions(
-            session, pool, (_, _) => Task.FromResult<string?>(null), (url, _, _) => attaches.Add(url), _ => { });
+            session,
+            pool,
+            (row, _) => Task.FromResult(ReferenceEquals(row, onScreen) ? "https://cdn.example.test/again/index.m3u8" : null),
+            (url, _, _) => attaches.Add(url),
+            _ => { });
         session.BeginAttach(address, usedCachedUrl: false);
         session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
         pool.ConfirmPlaying(onScreen);
@@ -211,8 +215,24 @@ public class SameRowTwiceEndToEndTests
         actions.ClearCurrentResolvedUrl();
         other.ResolvedM3U8Url = null;
         other.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
+        onScreen.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
+        // As a host does: attach on each index change, unless the change is suppressed.
+        var armed = false;
+        var suppressed = false;
+        using var host = pool.CurrentStreamIndexChanged.Subscribe(new Indexes(() =>
+        {
+            if (!armed || suppressed)
+                return;
+            _ = actions.SwitchToCurrentAsync(force: false, showStatus: null, action =>
+            {
+                suppressed = true;
+                try { action(); }
+                finally { suppressed = false; }
+            });
+        }));
+        armed = true;
         pool.SwitchToStream(1);
-        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+        armed = false;
         freshAddresses = true;
         var waitsBefore = Volatile.Read(ref sweepWaits);
         var asked = await UntilAsync(() =>
@@ -235,6 +255,19 @@ public class SameRowTwiceEndToEndTests
         Assert.Contains("-later", second.ResolvedM3U8Url, StringComparison.Ordinal);
         Assert.Same(onScreen, current);
         Assert.Empty(attaches);
+    }
+
+    private sealed class Indexes(Action changed) : IObserver<int>
+    {
+        public void OnNext(int value) => changed();
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
     }
 
     private sealed class Watch(Action<StreamResolutionProgress> next) : IObserver<StreamResolutionProgress>

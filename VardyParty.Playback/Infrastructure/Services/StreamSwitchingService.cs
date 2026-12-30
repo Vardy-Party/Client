@@ -841,6 +841,30 @@ public class StreamSwitchingService(
         }
     }
 
+    /// <inheritdoc />
+    public bool ReturnIndexTo(EnrichedStream row)
+    {
+        try
+        {
+            lock (_healthyStreams)
+            {
+                var index = _healthyStreams.FindIndex(held => ReferenceEquals(held, row));
+                if (index < 0)
+                    return false;
+
+                _currentStreamIndex = index;
+                Publish(_currentStreamSubject, row);
+                PublishEntryReplaced();
+                return true;
+            }
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
     public EnrichedStream? GetCurrentStream()
     {
         lock (_healthyStreams)
