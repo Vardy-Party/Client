@@ -168,6 +168,12 @@ public sealed class PlaybackSessionController
     /// </summary>
     public Func<int>? HealthyStreamCountProvider { get; set; }
 
+    /// <summary>
+    /// Whether the current pool entry holds a newer, untried answer for its page and chip, which
+    /// takes the channel when the entry is removed.
+    /// </summary>
+    public Func<bool>? NewerAnswerProvider { get; set; }
+
     public PlaybackSessionSnapshot Snapshot => new()
     {
         State = _state,
@@ -404,7 +410,7 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.ClearResolvedUrl, Reason: reason),
             new(PlaybackEffectKind.RemoveCurrentFromPool, Reason: reason)
         };
-        _healthyStreamCount = Math.Max(0, _healthyStreamCount - 1);
+        _healthyStreamCount = CountAfterRemovingCurrent();
         if (_healthyStreamCount >= 1 && HasUntriedStream())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
@@ -991,7 +997,7 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.RemoveCurrentFromPool, Reason: message)
         };
 
-        var remaining = Math.Max(0, _healthyStreamCount - 1);
+        var remaining = CountAfterRemovingCurrent();
         _healthyStreamCount = remaining;
 
         if (remaining >= 1 && HasUntriedStream())
@@ -1120,6 +1126,32 @@ public sealed class PlaybackSessionController
         }
     }
 
+    private bool HasNewerAnswer()
+    {
+        try
+        {
+            return NewerAnswerProvider?.Invoke() == true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private int CountAfterRemovingCurrent()
+        => Math.Max(0, _healthyStreamCount - 1) + (HasNewerAnswer() ? 1 : 0);
+
+    /// <summary>
+    /// For a failure that keeps the entry: put its newer answer on the channel and play that,
+    /// rather than leave or close with it untried. Nothing is reported.
+    /// </summary>
+    private static List<PlaybackEffect> ReplaceWithNewerAnswer(List<PlaybackEffect> effects, string reason)
+    {
+        effects.Add(new PlaybackEffect(PlaybackEffectKind.RemoveCurrentFromPool, Reason: reason));
+        effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
+        return effects;
+    }
+
     private List<PlaybackEffect> FailSwitchAndRevert(string reason)
     {
         ResetSameStreamRecovery(clearBudget: true);
@@ -1131,7 +1163,7 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.RemoveCurrentFromPool, Reason: reason)
         };
 
-        _healthyStreamCount = Math.Max(0, _healthyStreamCount - 1);
+        _healthyStreamCount = CountAfterRemovingCurrent();
 
         if (HasEligibleLastGood())
         {
@@ -1292,6 +1324,12 @@ public sealed class PlaybackSessionController
     {
         ResetSameStreamRecovery(clearBudget: true);
         _isPreparing = false;
+        if (HasNewerAnswer())
+        {
+            return ReplaceWithNewerAnswer(
+                [new(PlaybackEffectKind.ClearResolvedUrl, Url: _currentUrl, Reason: reason)], reason);
+        }
+
         _cdnUnreachableSkips++;
         var message = $"{PlaybackCloseReasons.CdnUnreachable}: {reason}";
         var effects = new List<PlaybackEffect>
@@ -1336,6 +1374,9 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.ClearResolvedUrl, Url: _currentUrl, Reason: reason)
         };
 
+        if (HasNewerAnswer())
+            return ReplaceWithNewerAnswer(effects, reason);
+
         if (_healthyStreamCount > 1 && HasUntriedStream())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
@@ -1363,7 +1404,7 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.RemoveCurrentFromPool, Reason: reason)
         };
 
-        _healthyStreamCount = Math.Max(0, _healthyStreamCount - 1);
+        _healthyStreamCount = CountAfterRemovingCurrent();
         _isPreparing = false;
 
         if (_healthyStreamCount >= 1 && HasUntriedStream())
@@ -1406,7 +1447,7 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.RemoveCurrentFromPool, Reason: reason)
         };
 
-        _healthyStreamCount = Math.Max(0, _healthyStreamCount - 1);
+        _healthyStreamCount = CountAfterRemovingCurrent();
         _isPreparing = false;
         _hasEstablishedPlayback = false;
 

@@ -124,7 +124,7 @@ public class StreamResolutionOrchestrator(
 
     private bool _hasBufferingOccurred;
     private int _healthyStreamCount;
-    private int _sameStreamPages;
+    private readonly SameStreamPages _sameStreamPages = new();
     private bool _isResolving;
     private string _status = string.Empty;
 
@@ -350,12 +350,13 @@ public class StreamResolutionOrchestrator(
                 _announcedDeadEnd = null;
                 var poolBefore = streamSwitchingService.GetHealthyStreams();
                 var poolCountBefore = poolBefore?.Count ?? 0;
-                var alreadyPooled = poolBefore?.Any(existing => ReferenceEquals(existing, readyStream)) == true;
+                var alreadyPooled = poolBefore?.Any(existing => ReferenceEquals(existing, readyStream)
+                    || CatalogRowIdentity.Same(existing.Stream, readyStream.Stream)) == true;
                 streamSwitchingService.AddHealthyStream(readyStream);
                 // Same stream as a page already in the pool (dedup merged it): count it
                 // so the overlay can say "+N same stream" instead of hiding the page.
                 if (!alreadyPooled && StreamPoolDedupCount.WasMerged(poolCountBefore, streamSwitchingService.GetHealthyStreams()?.Count ?? 0))
-                    Interlocked.Increment(ref _sameStreamPages);
+                    _sameStreamPages.Add(readyStream.Stream);
                 if (!hasPlayedFirstStream)
                 {
                     hasPlayedFirstStream = true;
@@ -1377,7 +1378,7 @@ public class StreamResolutionOrchestrator(
             _totalStreams = 0;
             _streamsTested = 0;
             _healthyStreamCount = 0;
-            _sameStreamPages = 0;
+            _sameStreamPages.Clear();
             _isResolving = false;
             _status = string.Empty;
             _awaitingAnswer = false;
@@ -2746,6 +2747,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            LivePageRefreshPolicy.RestoreCatalogName(enriched.Stream, catalogRows);
                             priorityVerdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
                             onAnswer(enriched);
@@ -2965,6 +2967,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            LivePageRefreshPolicy.RestoreCatalogName(enriched.Stream, catalogRows);
                             verdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
                             onAnswer(enriched);
@@ -3086,7 +3089,9 @@ public class StreamResolutionOrchestrator(
         {
             foreach (var row in streamSwitchingService.GetHealthyStreams())
             {
-                if (row.Stream != null && LivePageRefreshPolicy.SameStream(row.Stream, probed))
+                // A failed row lets the new answer through, so it can take the channel.
+                if (row.Stream != null && LivePageRefreshPolicy.SameStream(row.Stream, probed)
+                    && !streamSwitchingService.IsSkippedInCycle(row))
                     return true;
             }
         }
@@ -3397,7 +3402,7 @@ public class StreamResolutionOrchestrator(
                 TotalStreams = _totalStreams,
                 StreamsTested = _streamsTested,
                 HealthyStreams = _healthyStreamCount,
-                SameStreamPages = _sameStreamPages,
+                SameStreamPages = _sameStreamPages.Count,
                 StillChecking = StillChecking,
                 NextCheckInSeconds = StillChecking ? _nextCheckInSeconds : null
             });
