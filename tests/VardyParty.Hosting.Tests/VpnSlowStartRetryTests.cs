@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
+using Microsoft.Extensions.Logging;
 using Moq;
 using VardyParty.TestSupport;
 using Xunit;
@@ -11,36 +12,42 @@ namespace VardyParty.Hosting.Tests;
 /// <summary>Client#457: a tunnel program that is slow to become ready is started again at once.</summary>
 public sealed class VpnSlowStartRetryTests
 {
+    // Fictional: nothing here reaches a program.
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private int _starts;
 
     [Fact]
-    public async Task AProgramThatIsNotReadyInTime_IsStartedAgainAtOnce()
+    public async Task AProgramThatIsNotReadyInTime_IsStartedAgainAtOnce_AndSaidSo()
     {
         // Arrange
-        var sut = Sut(failures: 1, WireProxyHost.DidNotBecomeReady);
+        var logger = _fixture.GetMock<ILogger>();
+        var sut = Sut(failures: 1, new TunnelNotReadyException(), logger.Object);
 
         // Act
         await sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None);
 
         // Assert
         Assert.Equal(2, _starts);
+        Assert.Contains(logger.Invocations, i => i.Arguments[2].ToString()!.Contains("starting it once more", StringComparison.Ordinal));
     }
 
     [Theory]
-    [InlineData(WireProxyHost.DidNotBecomeReady, 2)] // once more, never a loop
-    [InlineData(WireProxyHost.CouldNotBeStarted, 1)] // nothing a second try would change
-    public async Task AStartThatKeepsFailing_GivesUp(string message, int starts)
+    [InlineData(true, 2)] // not ready: once more, never a loop
+    [InlineData(false, 1)] // anything else, even in the same words: a second try would change nothing
+    public async Task AStartThatKeepsFailing_GivesUp(bool notReady, int starts)
     {
         // Arrange
-        var sut = Sut(failures: 5, message);
+        var thrown = notReady
+            ? new TunnelNotReadyException()
+            : new InvalidOperationException(new TunnelNotReadyException().Message);
+        var sut = Sut(failures: 5, thrown);
 
         // Act
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(
+        var failure = await Assert.ThrowsAnyAsync<InvalidOperationException>(
             () => sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None));
 
         // Assert
-        Assert.Equal(message, failure.Message);
+        Assert.Same(thrown, failure);
         Assert.Equal(starts, _starts);
     }
 
@@ -55,25 +62,25 @@ public sealed class VpnSlowStartRetryTests
             {
                 _starts++;
                 await sut!.StopAsync();
-                throw new InvalidOperationException(WireProxyHost.DidNotBecomeReady);
+                throw new TunnelNotReadyException();
             });
         sut = new TrackedVpnTunnel(inner.Object);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(
+        await Assert.ThrowsAsync<TunnelNotReadyException>(
             () => sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None));
 
         // Assert
         Assert.Equal(1, _starts);
     }
 
-    private TrackedVpnTunnel Sut(int failures, string message)
+    private TrackedVpnTunnel Sut(int failures, InvalidOperationException thrown, ILogger? logger = null)
     {
         var inner = _fixture.GetMock<IVpnTunnelProgram>();
         inner.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns(() => ++_starts <= failures
-                ? Task.FromException(new InvalidOperationException(message))
+                ? Task.FromException(thrown)
                 : Task.CompletedTask);
-        return new TrackedVpnTunnel(inner.Object);
+        return new TrackedVpnTunnel(inner.Object, logger);
     }
 }

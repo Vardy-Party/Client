@@ -163,7 +163,10 @@ internal sealed class VpnProfileSupply
             && !string.IsNullOrWhiteSpace(_state.Conf)
             && SameProfile(_state.Conf, moved);
 
+        var onMoved = StillOnMoved();
         var proven = await _route.ProveOwnRouteAsync(StillOnMoved, cancellationToken).ConfigureAwait(false);
+        // Client#457: VPN turned off, paused or changed before the route was proven or failed. Not judged.
+        var abandoned = !proven && !StillOnMoved() && (onMoved || !_state.UseVpn || _state.ExitRoleSuspended);
         var rolledBack = false;
         if (!proven && StillOnMoved())
         {
@@ -178,7 +181,7 @@ internal sealed class VpnProfileSupply
             // The viewer may have supplied a profile meanwhile: theirs is already saved.
             if (_state.ProvenConf is null)
             {
-                return true;
+                return !abandoned;
             }
 
             _state.ProvenConf = null;
@@ -211,7 +214,7 @@ internal sealed class VpnProfileSupply
             _status.RaiseChanged();
         }
 
-        return true;
+        return !abandoned;
     }
 
     /// <summary>True when this device's tunnel was stopped to start <paramref name="conf"/>.</summary>

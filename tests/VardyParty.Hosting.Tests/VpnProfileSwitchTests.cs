@@ -615,6 +615,10 @@ public sealed partial class VpnProfileSwitchTests
         /// <summary>The service already holds a profile, as a household's does before this device starts.</summary>
         public void HoldProfile(string conf) => StoredConf = conf;
 
+        /// <summary>Another device has claimed the exit and is not ready yet.</summary>
+        public void ClaimByAnotherDevice(string device) => (Device, _listenHost, _listenPort, Enabled, ExitReady, Token) =
+            (device, "192.0.2.50", 4000, true, false, "other-token");
+
         public void RunByAnotherDevice(string device, string host, int port)
         {
             (Device, _listenHost, _listenPort, Enabled, ExitReady, Token) = (device, host, port, true, true, "other-token");

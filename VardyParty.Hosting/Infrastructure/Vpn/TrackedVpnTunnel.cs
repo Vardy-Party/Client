@@ -1,5 +1,8 @@
 using VardyParty.Ports;
 
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace VardyParty.Hosting;
 
 /// <summary>
@@ -11,14 +14,16 @@ namespace VardyParty.Hosting;
 internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
 {
     private readonly IVpnTunnelProgram _inner;
+    private readonly ILogger _logger;
     private readonly object _gate = new();
     private int _exits;
     private int _replaced;
     private bool _stopped;
 
-    public TrackedVpnTunnel(IVpnTunnelProgram inner)
+    public TrackedVpnTunnel(IVpnTunnelProgram inner, ILogger? logger = null)
     {
         _inner = inner;
+        _logger = logger ?? NullLogger.Instance;
         _inner.ExitedUnexpectedly += OnExited;
     }
 
@@ -52,10 +57,9 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
         {
             await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
         }
-        catch (InvalidOperationException ex) when (ex.Message == WireProxyHost.DidNotBecomeReady
-            && !cancellationToken.IsCancellationRequested
-            && !IsStopped)
+        catch (TunnelNotReadyException) when (!cancellationToken.IsCancellationRequested && !IsStopped)
         {
+            _logger.LogInformation("The WireGuard tunnel program was not ready in time; starting it once more");
             await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
         }
 

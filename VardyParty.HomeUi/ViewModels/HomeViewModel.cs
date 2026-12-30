@@ -915,10 +915,6 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
 
             var state = vpn.ConnectionState;
             var phase = vpn.PhaseStatus;
-            if (!UseVpnEnabled && vpn.StartFailed)
-            {
-                return VpnIndicator.StartFailed;
-            }
 
             if (state == VpnConnectionState.Off && !UseVpnEnabled)
             {
@@ -936,6 +932,12 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
             }
 
             var chip = VpnStageDisplay.Update(state, phase).WithSharedClients(vpn.ExitClientCount);
+            // Client#457: after the update, so no stage step of the failed start stays queued.
+            if (!UseVpnEnabled && vpn.StartFailed)
+            {
+                return VpnIndicator.StartFailed;
+            }
+
             // Another device is the exit: the stage says so while coming up, the coordinator says so once connected.
             return chip.WithRemoteExit(chip.UsesRemoteExit || vpn.UsesRemoteExit);
         }

@@ -1,8 +1,10 @@
 using System;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using AutoFixture;
@@ -22,7 +24,8 @@ public sealed partial class VpnProfileSwitchTests
     {
         // Arrange — the menu and video info have already read the old server's name.
         var rig = await ConnectedRig();
-        using var describer = Describer(rig);
+        var logger = _fixture.GetMock<ILogger<VpnExitDescriber>>();
+        using var describer = Describer(rig, logger.Object);
         await describer.EnsureFreshAsync();
         var before = describer.Current?.ExitLabel;
 
@@ -32,6 +35,9 @@ public sealed partial class VpnProfileSwitchTests
         // Assert — nothing asks again: the move itself is what says the name changed.
         Assert.Equal(HereName + " \u00b7 Northtown, Testland", before);
         await Until(() => describer.Current?.ExitLabel == ThereName + " \u00b7 Southtown, Testland");
+        await Until(() => logger.Invocations.Any(i =>
+            i.Arguments[2].ToString()!.StartsWith("VPN exit: ", StringComparison.Ordinal)
+            && i.Arguments[2].ToString()!.Contains(ThereName, StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -62,7 +68,7 @@ public sealed partial class VpnProfileSwitchTests
         rig.OnTunnelStart = _ =>
         {
             if (++tries == 1)
-                throw new InvalidOperationException(WireProxyHost.DidNotBecomeReady);
+                throw new TunnelNotReadyException();
         };
 
         // Act
@@ -80,7 +86,7 @@ public sealed partial class VpnProfileSwitchTests
         // Arrange
         var time = new FakeTimeProvider();
         var rig = await DefaultStartRig(time);
-        rig.OnTunnelStart = _ => throw new InvalidOperationException(WireProxyHost.DidNotBecomeReady);
+        rig.OnTunnelStart = _ => throw new TunnelNotReadyException();
         await rig.Sut.RefreshAsync();
         var failed = (rig.Sut.StartFailed, rig.Sut.WantsVpn, rig.Sut.Status);
 
@@ -100,7 +106,7 @@ public sealed partial class VpnProfileSwitchTests
     {
         // Arrange
         var rig = await DefaultStartRig();
-        rig.OnTunnelStart = _ => throw new InvalidOperationException(WireProxyHost.DidNotBecomeReady);
+        rig.OnTunnelStart = _ => throw new TunnelNotReadyException();
         await rig.Sut.RefreshAsync();
 
         // Act
@@ -108,6 +114,96 @@ public sealed partial class VpnProfileSwitchTests
 
         // Assert
         Assert.False(rig.Sut.StartFailed);
+    }
+
+    [Fact]
+    public async Task APollInsideTheRetryPause_StillSaysWhyTheVpnIsOff()
+    {
+        // Arrange
+        var rig = await FailedDefaultStart(new FakeTimeProvider());
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Sut.StartFailed);
+        Assert.Equal(VpnCoordinator.DefaultStartFailedStatus, rig.Sut.Status);
+    }
+
+    [Theory]
+    [InlineData("no profile")]
+    [InlineData("local service gone")]
+    [InlineData("another device's claim")]
+    public async Task WhenNothingWillBeTriedAgain_ItStopsSayingSo(string what)
+    {
+        // Arrange
+        var rig = await FailedDefaultStart(new FakeTimeProvider());
+        var changes = 0;
+        rig.Sut.Changed += () => changes++;
+        if (what == "no profile")
+            rig.Service.HoldProfile(null!);
+        else if (what == "local service gone")
+            rig.Service.Unreachable = true;
+        else
+            rig.Service.ClaimByAnotherDevice("Other Eel");
+
+        // Act
+        await Record.ExceptionAsync(() => rig.Sut.RefreshAsync());
+
+        // Assert
+        Assert.False(rig.Sut.StartFailed);
+        Assert.NotEqual(VpnCoordinator.DefaultStartFailedStatus, rig.Sut.Status);
+        Assert.True(changes > 0);
+    }
+
+    [Fact]
+    public async Task ARetryThatFindsTheExitInUse_NoLongerSaysItCouldNotStart()
+    {
+        // Arrange — another device claims the exit while the retry is starting.
+        var time = new FakeTimeProvider();
+        var rig = await FailedDefaultStart(time);
+        rig.OnTunnelStart = _ => rig.Service.RunByAnotherDevice("Other Eel", "192.0.2.50", 4000);
+        time.Advance(VpnCoordinator.AutoStartRetry + TimeSpan.FromSeconds(1));
+
+        // Act
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.False(rig.Sut.StartFailed);
+    }
+
+    [Fact]
+    public async Task VpnTurnedOffBeforeTheNewRouteIsJudged_DoesNotCountAgainstTheServer()
+    {
+        // Arrange
+        var rig = await ConnectedRig();
+        rig.Carries = conf => conf != Moved;
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        using var follower = Follower(rig, HttpStatusCode.OK, ThereName);
+        var move = follower.CheckAsync();
+        await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
+        await rig.Sut.SetEnabledAsync(false);
+        await move;
+        rig.Carries = _ => true;
+        await rig.Sut.SetEnabledAsync(true);
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+
+        // Act
+        await follower.CheckAsync();
+
+        // Assert
+        Assert.Null(follower.Waiting);
+        Assert.Equal(Moved, rig.TunnelStarts[^1]);
+    }
+
+    private async Task<Rig> FailedDefaultStart(TimeProvider time)
+    {
+        var rig = await DefaultStartRig(time);
+        rig.OnTunnelStart = _ => throw new TunnelNotReadyException();
+        await rig.Sut.RefreshAsync();
+        Assert.True(rig.Sut.StartFailed);
+        rig.OnTunnelStart = null;
+        return rig;
     }
 
     private async Task<Rig> DefaultStartRig(TimeProvider? time = null)
@@ -121,12 +217,12 @@ public sealed partial class VpnProfileSwitchTests
         return rig;
     }
 
-    private VpnExitDescriber Describer(Rig rig)
+    private VpnExitDescriber Describer(Rig rig, ILogger<VpnExitDescriber> logger)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(VpnExitDescriber.HttpName))
             .Returns(() => new HttpClient(new Fixed(HttpStatusCode.OK, RelayListJsonWithPlaces)));
-        return new VpnExitDescriber(factory.Object, rig.Sut, rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+        return new VpnExitDescriber(factory.Object, rig.Sut, rig.Profiles, logger);
     }
 
     private static string RelayListJsonWithPlaces => System.Text.Json.JsonSerializer.Serialize(new

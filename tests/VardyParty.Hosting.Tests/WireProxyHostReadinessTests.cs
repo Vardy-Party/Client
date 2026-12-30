@@ -57,7 +57,7 @@ public sealed class WireProxyHostReadinessTests : IDisposable
         using var other = await _program.ListenOnTheConfiguredPortAsync(asTheProgram: false);
 
         // Act
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => starting);
+        var error = await Assert.ThrowsAsync<TunnelNotReadyException>(() => starting);
 
         // Assert
         Assert.Contains("did not become ready", error.Message, StringComparison.Ordinal);
@@ -127,7 +127,7 @@ public sealed class WireProxyHostReadinessTests : IDisposable
             asTheProgram: true, says: "Health metric request: /");
 
         // Act
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => starting);
+        var error = await Assert.ThrowsAsync<TunnelNotReadyException>(() => starting);
 
         // Assert
         Assert.Contains("did not become ready", error.Message, StringComparison.Ordinal);

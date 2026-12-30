@@ -25,6 +25,7 @@ public sealed class VpnServerWaitingTests
     private readonly FakeTimeProvider _time = new();
     private readonly List<string> _switches = [];
     private string _running = Conf();
+    private Func<bool> _switch = () => true;
 
     [Fact]
     public async Task WhileSomethingPlays_ItSaysSo_AndStopsSayingItOnceMoved()
@@ -125,6 +126,72 @@ public sealed class VpnServerWaitingTests
         Assert.Null(sut.Waiting);
     }
 
+    [Fact]
+    public async Task AMoveThatDidNotGoAhead_SaysWhyItIsStillWaiting()
+    {
+        // Arrange — a local-service starts using the exit as the switch is asked for.
+        var sut = Sut(ThereName);
+        _switch = () =>
+        {
+            _fixture.GetMock<IVpnServerSwitch>().SetupGet(t => t.LocalServiceUsingExit).Returns(true);
+            return false;
+        };
+
+        // Act
+        await sut.CheckAsync();
+
+        // Assert
+        Assert.EndsWith("the local service is using this VPN.", sut.Waiting, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AMoveThatCouldNotBeMade_SaysItWillBeTriedAgain()
+    {
+        // Arrange — the claim cannot be read; nobody else is using the exit.
+        var sut = Sut(ThereName);
+        _switch = () => false;
+
+        // Act
+        await sut.CheckAsync();
+
+        // Assert
+        Assert.EndsWith("it could not be changed just now and will be tried again.", sut.Waiting, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AHeldMove_HappensAtTheNextRecheck_WhenNothingAnnouncesTheExitIsFree()
+    {
+        // Arrange
+        var sut = Sut(ThereName);
+        var tunnel = _fixture.GetMock<IVpnServerSwitch>();
+        tunnel.SetupGet(t => t.LocalServiceUsingExit).Returns(true);
+        sut.Start();
+        await Wait(() => sut.Waiting is not null);
+        tunnel.SetupGet(t => t.LocalServiceUsingExit).Returns(false);
+
+        // Act — only time passes: no Changed, no BecameIdle.
+        await Wait(() =>
+        {
+            _time.Advance(VpnServerFollower.HeldRecheck);
+            return _switches.Count == 1;
+        });
+        sut.Dispose();
+
+        // Assert
+        Assert.Equal([Moved], _switches);
+        Assert.Null(sut.Waiting);
+    }
+
+    private static async Task Wait(Func<bool> until)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!until())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "timed out");
+            await Task.Delay(20);
+        }
+    }
+
     private VpnServerFollower Sut(string? recommended)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();
@@ -141,7 +208,7 @@ public sealed class VpnServerWaitingTests
             .Returns((string _, string moved, Func<bool> _, CancellationToken _) =>
             {
                 _switches.Add(moved);
-                return Task.FromResult(true);
+                return Task.FromResult(_switch());
             });
         return new VpnServerFollower(
             api, relays.Object, tunnel.Object, _profiles, _preferences, _activity,

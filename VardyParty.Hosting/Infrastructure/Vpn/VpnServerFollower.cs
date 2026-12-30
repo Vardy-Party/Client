@@ -28,7 +28,8 @@ public interface IVpnServerSwitch
     /// nothing unless it still runs <paramref name="running"/> and <paramref name="stillWanted"/>
     /// holds. Returns once the new route has carried traffic, or after a bounded wait has put
     /// <paramref name="running"/> back; <paramref name="moved"/> is saved only once it is proven.
-    /// Never turns Use VPN on or saves a choice. False when the tunnel was not restarted.
+    /// Never turns Use VPN on or saves a choice. False when the new server was not judged: the tunnel
+    /// was not restarted on it, or it was turned off or replaced before traffic did or did not get through.
     /// </summary>
     Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default);
 }
@@ -211,7 +212,9 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             using var hold = _activity.IsIdle && MayMove() ? _activity.TryBeginSwitch() : null;
             if (hold is null)
             {
-                SetWaiting(Held(relays, server, HeldBy()));
+                SetWaiting(Held(relays, server, _activity.IsIdle
+                    ? HeldBy()
+                    : "something is playing or a search is running"));
                 return;
             }
 
@@ -229,8 +232,13 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             _triedAt = now;
             if (!await _tunnel.SwitchServerAsync(running, moved, MayMove, cancellationToken).ConfigureAwait(false))
             {
-                // Never restarted on it (the viewer acted, or the claim could not be read): not tried.
+                // Not judged (the viewer acted, or the claim could not be read): not tried, still waiting.
                 (_tried, _triedAt) = triedBefore;
+                SetWaiting(_tunnel.OwnTunnelProfile is null || PickedByHand
+                    ? null
+                    : Held(relays, server, _tunnel is { ExitClientCount: 0, LocalServiceUsingExit: false }
+                        ? "it could not be changed just now and will be tried again"
+                        : HeldBy()));
             }
         }
         finally
@@ -256,8 +264,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     }
 
     private string HeldBy() =>
-        !_activity.IsIdle ? "something is playing or a search is running"
-        : _tunnel is { ExitClientCount: > 0 } ? "other devices are using this VPN"
+        _tunnel is { ExitClientCount: > 0 } ? "other devices are using this VPN"
         : "the local service is using this VPN";
 
     private static string Held(IReadOnlyList<MullvadRelay> relays, string server, string reason)
@@ -330,7 +337,9 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
                     _logger.LogWarning("Following the recommended VPN server failed ({ExceptionType})", ex.GetType().Name);
                 }
 
-                await _wake.WaitAsync(Waiting is null ? RefreshInterval : HeldRecheck, cancellationToken).ConfigureAwait(false);
+                using var due = _time.CreateTimer(
+                    _ => Wake(), null, Waiting is null ? RefreshInterval : HeldRecheck, Timeout.InfiniteTimeSpan);
+                await _wake.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

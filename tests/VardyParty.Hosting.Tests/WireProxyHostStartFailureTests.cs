@@ -132,7 +132,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         using var sut = new WireProxyHost(HangingProgram("ERROR: bind refused for 203.0.113.7:51820"), logger, _root);
 
         // Act
-        await Assert.ThrowsAsync<InvalidOperationException>(() => StartOnAnUnansweredPortAsync(sut));
+        await Assert.ThrowsAsync<TunnelNotReadyException>(() => StartOnAnUnansweredPortAsync(sut));
 
         // Assert
         var warning = Assert.Single(logger.Warnings);

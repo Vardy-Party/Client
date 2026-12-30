@@ -55,6 +55,42 @@ public sealed class VpnHeldAndFailedTests
         Assert.Equal(startFailed ? "VPN off · it could not start, trying again" : "VPN off", sut.VpnIndicatorLongText);
     }
 
+    [Fact]
+    public void AStageStepPendingWhenTheStartFailed_IsDropped()
+    {
+        // Arrange — the chip is still catching up through the stages of the start that fails.
+        var vpn = Vpn(useVpn: true);
+        var phase = new VpnPhaseStatus(VpnPhase.BringingTunnelUp);
+        var on = true;
+        vpn.SetupGet(v => v.WantsVpn).Returns(() => on);
+        vpn.SetupGet(v => v.ConnectionState).Returns(() => on ? VpnConnectionState.Reconnecting : VpnConnectionState.Off);
+        vpn.SetupGet(v => v.PhaseStatus).Returns(() => phase);
+        using var sut = NewSut(vpn.Object, _fixture.GetMock<IVpnServerChoice>().Object);
+        sut.VpnStageDisplay = new VpnStageDisplay(new StoppedClock());
+        _ = sut.VpnIndicatorState;
+        phase = new VpnPhaseStatus(VpnPhase.VerifyingTraffic);
+        _ = sut.VpnIndicatorState;
+        var pending = sut.VpnStageDisplay.NextStepIn;
+        on = false;
+        phase = new VpnPhaseStatus(VpnPhase.Off);
+        vpn.SetupGet(v => v.StartFailed).Returns(true);
+
+        // Act
+        var chip = sut.VpnIndicatorState;
+
+        // Assert
+        Assert.NotNull(pending);
+        Assert.Equal(VpnIndicator.StartFailed, chip);
+        Assert.Null(sut.VpnStageDisplay.NextStepIn);
+        Assert.Equal(VpnPhase.Off, sut.VpnStageDisplay.Shown.Phase);
+    }
+
+    /// <summary>No stage is ever due, so a queued step stays queued.</summary>
+    private sealed class StoppedClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => new(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+    }
+
     private Mock<IVpnCoordinator> Vpn(bool useVpn)
     {
         var vpn = _fixture.GetMock<IVpnCoordinator>();

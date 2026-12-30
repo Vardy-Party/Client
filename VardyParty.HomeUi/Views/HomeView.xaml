@@ -93,9 +93,10 @@
                     </VerticalStackLayout>
                     <!-- VPN chip (every head: Android/TV, Windows, Linux share
                          this view). Sits left of the clock + menu, or beneath the
-                         title on a narrow phone (Layout.VpnChip*). Only shown
-                         while Use VPN is on (HomeViewModel.ShowVpnIndicator);
-                         what it says comes from the coordinator's
+                         title on a narrow phone (Layout.VpnChip*). Shown while
+                         Use VPN is on, and as a "VPN off" warning when the VPN
+                         that turns itself on could not start
+                         (HomeViewModel.ShowVpnIndicator); what it says comes from the coordinator's
                          ConnectionState via VpnIndicator, never from the
                          switch: green check only while Connected; amber
                          warning while blocked/reconnecting. Glyph + wording
