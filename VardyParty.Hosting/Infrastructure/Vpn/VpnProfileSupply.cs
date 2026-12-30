@@ -171,6 +171,7 @@ internal sealed class VpnProfileSupply
             rolledBack = await SupplyAsync(running, moved, () => true, cancellationToken).ConfigureAwait(false);
         }
 
+        var saved = false;
         await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -186,6 +187,7 @@ internal sealed class VpnProfileSupply
                 if (proven)
                 {
                     await _profileStore.SaveAsync(moved, cancellationToken).ConfigureAwait(false);
+                    saved = true;
                 }
                 else
                 {
@@ -201,6 +203,12 @@ internal sealed class VpnProfileSupply
         finally
         {
             _state.Gate.Release();
+        }
+
+        // Client#457: the saved profile names the exit, and only now is it the new one.
+        if (saved)
+        {
+            _status.RaiseChanged();
         }
 
         return true;

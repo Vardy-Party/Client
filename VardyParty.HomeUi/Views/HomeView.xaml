@@ -481,6 +481,10 @@
                                    TextColor="#9CA3AF"
                                    FontSize="13"
                                    IsVisible="{Binding ShowVpnServer}" />
+                            <Label Text="{Binding VpnServerWaitingText}"
+                                   TextColor="#FBBF24"
+                                   FontSize="13"
+                                   IsVisible="{Binding ShowVpnServerWaiting}" />
                             <Button Text="Use the best server automatically"
                                     IsVisible="{Binding ShowAutomaticVpnServer}"
                                     Clicked="OnAutomaticVpnServerClicked"

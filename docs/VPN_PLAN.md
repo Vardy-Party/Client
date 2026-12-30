@@ -457,6 +457,16 @@ and a failed restart is retried with traffic blocked. A profile picked by hand
 that is refused while a new server is unproven changes nothing: the move goes on.
 `measuredAt` is not used: a recommendation has no expiry.
 
+A move that is held back is said in the menu, with the reason: something is
+playing or a search runs, other devices or a local-service use the exit, or the
+server did not work a moment ago (Client#457). While one is held the client looks
+again every 30 seconds. After a move the new server is named in the menu and
+video info and logged.
+
+A tunnel program that is not ready in time is started once more at once. If the
+VPN that turns itself on (no saved choice) still cannot start, the device stays
+off it, the home chip and status say so, and it is tried again (Client#457).
+
 Known limits:
 
 - A viewer on another device who pauses for more than 30 seconds, with no

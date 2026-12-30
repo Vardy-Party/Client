@@ -849,6 +849,11 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
 
     public bool ShowVpnServer => VpnServerText.Length > 0;
 
+    /// <summary>Menu: the recommended server that is held back, and why (Client#457).</summary>
+    public string VpnServerWaitingText => UseVpnEnabled ? _vpnServerChoice?.Waiting ?? "" : "";
+
+    public bool ShowVpnServerWaiting => VpnServerWaitingText.Length > 0;
+
     public bool ShowAutomaticVpnServer => ShowVpnProfilePicker && _vpnServerChoice?.PickedByHand == true;
 
     /// <summary>Menu: go back to following the best server.</summary>
@@ -868,6 +873,8 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
     {
         Raise(nameof(VpnServerText));
         Raise(nameof(ShowVpnServer));
+        Raise(nameof(VpnServerWaitingText));
+        Raise(nameof(ShowVpnServerWaiting));
         Raise(nameof(ShowAutomaticVpnServer));
     }
 
@@ -908,6 +915,11 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
 
             var state = vpn.ConnectionState;
             var phase = vpn.PhaseStatus;
+            if (!UseVpnEnabled && vpn.StartFailed)
+            {
+                return VpnIndicator.StartFailed;
+            }
+
             if (state == VpnConnectionState.Off && !UseVpnEnabled)
             {
                 // Use VPN is off: the chip is off (and hidden), whatever a tunnel is doing.
@@ -933,9 +945,10 @@ public sealed partial class HomeViewModel : INotifyPropertyChanged, IDisposable
     /// The chip is drawn only while Use VPN is on (the coordinator is
     /// committed: a tunnel is supplying or an exit is adopted). While off —
     /// or when the probe found no exit and the switch snapped back — the
-    /// header shows no chip at all; the status row still explains why.
+    /// header shows no chip at all; the status row still explains why. The exception is a VPN
+    /// that turns itself on and could not start (Client#457): the chip says it is off.
     /// </summary>
-    public bool ShowVpnIndicator => _vpn is not null && UseVpnEnabled;
+    public bool ShowVpnIndicator => _vpn is not null && (UseVpnEnabled || _vpn.StartFailed);
 
     public string VpnIndicatorGlyph => VpnIndicatorState.Glyph;
 

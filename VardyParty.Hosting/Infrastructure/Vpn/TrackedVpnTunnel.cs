@@ -6,6 +6,7 @@ namespace VardyParty.Hosting;
 /// Client#436: remembers that the tunnel program exited until a later start succeeds or the tunnel is stopped
 /// on purpose. The exit event alone can arrive while a start still holds the VPN gate, when there is nothing to
 /// restart yet, so the coordinator and its collaborators drive the program through this.
+/// Client#457: a program that is slow to become ready is started once more, at once.
 /// </summary>
 internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
 {
@@ -47,8 +48,29 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
             before = _exits;
         }
 
-        await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (ex.Message == WireProxyHost.DidNotBecomeReady
+            && !cancellationToken.IsCancellationRequested
+            && !IsStopped)
+        {
+            await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+        }
+
         Volatile.Write(ref _replaced, before);
+    }
+
+    private bool IsStopped
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _stopped;
+            }
+        }
     }
 
     public Task StopAsync()

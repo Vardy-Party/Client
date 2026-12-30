@@ -7,6 +7,8 @@ internal interface IVpnStatusSink
 {
     bool Enabled { get; }
     void SetStatus(string status);
+    /// <summary>Raises the coordinator's <c>Changed</c> for a fact no other member moves.</summary>
+    void RaiseChanged();
     void SetEnabledState(bool enabled, string status);
     void SetEnabledFlag(bool enabled, string reason);
     void SetUseVpn(bool enabled);

@@ -252,8 +252,10 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         // Assert
         Assert.False(sut.Enabled);
         Assert.Contains("did not become ready", error?.Message ?? sut.Status, StringComparison.Ordinal);
-        AssertWaitedOnAnUnansweredPort(
-            Assert.Single(logger.Warnings, w => w.Contains("waiting on the network", StringComparison.Ordinal)));
+        // Client#457: started once more at once, and each try logs what it said.
+        var tries = logger.Warnings.Where(w => w.Contains("waiting on the network", StringComparison.Ordinal)).ToList();
+        Assert.Equal(2, tries.Count);
+        Assert.All(tries, AssertWaitedOnAnUnansweredPort);
     }
 
     private async Task StartOnAnUnansweredPortAsync(WireProxyHost sut) =>

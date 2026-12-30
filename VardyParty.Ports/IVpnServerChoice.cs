@@ -8,6 +8,12 @@ public interface IVpnServerChoice
 {
     bool PickedByHand { get; }
 
+    /// <summary>
+    /// The recommended server that is not in use yet and why (Client#457), worded for the viewer;
+    /// null when nothing is held back. Raised with <see cref="Changed"/>.
+    /// </summary>
+    string? Waiting => null;
+
     event Action? Changed;
 
     /// <summary>Starts following the recommendation. Safe to call more than once.</summary>

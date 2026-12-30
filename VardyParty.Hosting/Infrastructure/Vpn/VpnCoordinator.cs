@@ -913,7 +913,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             : null;
 
     /// <inheritdoc />
-    public Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
+    public bool StartFailed => _defaultStartFailed && !WantsVpn && _state.UseVpnChoice is null;
+
+    void IVpnStatusSink.RaiseChanged() => _publisher.Raise();
+
+    /// <inheritdoc />
+    public Task<bool> SwitchServerAsync(string running,string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
         _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken);
 
     /// <summary>How long a new server has to carry traffic before the previous one is put back.</summary>
@@ -1248,7 +1253,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _state.NextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
         _logger.LogWarning(failure, "VPN default could not start this device's exit; staying direct and retrying later (no saved choice)");
         await TurnOffLockedAsync(persist: false, cancellationToken).ConfigureAwait(false);
+        if (failure is not null and not VpnExitInUseException)
+        {
+            // Client#457: off without being asked is said, not only logged.
+            _defaultStartFailed = true;
+            SetStatus(DefaultStartFailedStatus);
+        }
     }
+
+    internal const string DefaultStartFailedStatus = "VPN is off: it could not start. Trying again shortly.";
+
+    private volatile bool _defaultStartFailed;
 
     /// <summary>
     /// A saved On (an explicit choice, kept across restarts) with no exit anywhere: start this device's
@@ -1534,6 +1549,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         Enabled = enabled;
         if (enabled)
         {
+            _defaultStartFailed = false;
             Volatile.Write(ref _tunnelStarting, 0);
             _wantedButNoExitSinceUtc = default;
         }

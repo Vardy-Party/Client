@@ -123,6 +123,12 @@ public interface IVpnCoordinator
     /// </summary>
     bool LocalServiceReachable => true;
 
+    /// <summary>
+    /// The VPN that turns itself on could not start, so this device is off it until a retry works
+    /// (Client#457). Raised with <see cref="Changed"/>.
+    /// </summary>
+    bool StartFailed => false;
+
     /// <summary>False on Android TV, which cannot scan or drop a profile.</summary>
     bool CanSupply { get; }
 

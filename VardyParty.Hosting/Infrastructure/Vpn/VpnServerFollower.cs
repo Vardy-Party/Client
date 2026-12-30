@@ -54,6 +54,13 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     /// <summary>A server that was tried is not tried again for this long, so a failed move cannot loop.</summary>
     public static readonly TimeSpan RetryAfter = TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// How often a held-back move is looked at again (Client#457): nothing announces that a
+    /// local-service stopped using the exit.
+    /// </summary>
+    internal static readonly TimeSpan HeldRecheck = TimeSpan.FromSeconds(30);
+
+    private string? _waiting;
     private readonly IBestVpnServerApi _api;
     private readonly IVpnRelayList _relays;
     private readonly IVpnServerSwitch? _tunnel;
@@ -100,6 +107,8 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     }
 
     public bool PickedByHand => _preferences.LoadServerPickedByHand();
+
+    public string? Waiting => Volatile.Read(ref _waiting);
 
     public event Action? Changed;
 
@@ -158,8 +167,11 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         await _checking.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_tunnel?.OwnTunnelProfile is not { } running || !MayMove())
+            if (_tunnel?.OwnTunnelProfile is not { } running
+                || PickedByHand
+                || Volatile.Read(ref _handPicking) != 0)
             {
+                SetWaiting(null);
                 return;
             }
 
@@ -171,23 +183,39 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             }
 
             var server = _answer;
-            if (string.IsNullOrWhiteSpace(server)
-                || (string.Equals(server, _tried, StringComparison.OrdinalIgnoreCase) && now - _triedAt < RetryAfter))
+            if (string.IsNullOrWhiteSpace(server))
             {
+                SetWaiting(null);
                 return;
             }
 
             var relays = await _relays.GetRelaysAsync(cancellationToken).ConfigureAwait(false);
-            if (relays is null || WireGuardPeerSwap.Move(running, relays, server) is not { } moved)
+            if (relays is null)
             {
                 return;
             }
 
-            using var hold = _activity.TryBeginSwitch();
-            if (hold is null)
+            if (WireGuardPeerSwap.Move(running, relays, server) is not { } moved)
             {
+                SetWaiting(null);
                 return;
             }
+
+            if (string.Equals(server, _tried, StringComparison.OrdinalIgnoreCase) && now - _triedAt < RetryAfter)
+            {
+                SetWaiting(Held(relays, server, "it did not work just now and will be tried again later"));
+                return;
+            }
+
+            // Client#457: a move that is held back says so, and why.
+            using var hold = _activity.IsIdle && MayMove() ? _activity.TryBeginSwitch() : null;
+            if (hold is null)
+            {
+                SetWaiting(Held(relays, server, HeldBy()));
+                return;
+            }
+
+            SetWaiting(null);
 
             if (_library is not null)
             {
@@ -225,6 +253,35 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
 
         _activity.BecameIdle -= Wake;
         _stopped.Cancel();
+    }
+
+    private string HeldBy() =>
+        !_activity.IsIdle ? "something is playing or a search is running"
+        : _tunnel is { ExitClientCount: > 0 } ? "other devices are using this VPN"
+        : "the local service is using this VPN";
+
+    private static string Held(IReadOnlyList<MullvadRelay> relays, string server, string reason)
+    {
+        var relay = relays.FirstOrDefault(r => string.Equals(r.Hostname, server.Trim(), StringComparison.OrdinalIgnoreCase));
+        var label = relay is null
+            ? server
+            : new VpnExitDescription(null, null, relay.Hostname, relay.City, relay.Country).ExitLabel;
+        return "Recommended VPN server " + label + " is not in use yet: " + reason + ".";
+    }
+
+    private void SetWaiting(string? waiting)
+    {
+        if (string.Equals(Interlocked.Exchange(ref _waiting, waiting), waiting, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (waiting is not null)
+        {
+            _logger.LogInformation("{Waiting}", VpnLogText.Clean(waiting));
+        }
+
+        Changed?.Invoke();
     }
 
     private bool MayMove() =>
@@ -273,7 +330,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
                     _logger.LogWarning("Following the recommended VPN server failed ({ExceptionType})", ex.GetType().Name);
                 }
 
-                await _wake.WaitAsync(RefreshInterval, cancellationToken).ConfigureAwait(false);
+                await _wake.WaitAsync(Waiting is null ? RefreshInterval : HeldRecheck, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
