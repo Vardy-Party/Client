@@ -53,7 +53,7 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         string? newAddress, string? resolved)
     {
         // Arrange: north's picture is up, its feed has failed and its row no longer holds the address;
-        // the switch to south then finds nothing (or only north's failed feed).
+        // the switch to south then finds nothing (or only north's failed feed, at another address).
         var north = Row(North, Playlist("north"));
         var south = Row(South, Playlist("south"));
         _pool.AddHealthyStream(north);
@@ -63,7 +63,7 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         var actions = new PlaybackPoolCommandActions(
             session,
             _pool,
-            (_, _) => Task.FromResult(resolved is null ? null : Playlist(resolved)),
+            (_, _) => Task.FromResult(resolved is null ? null : Playlist(resolved) + "?session=2"),
             (url, _, _) => attaches.Add(url),
             _ => { });
         session.BeginAttach(Playlist("north"), usedCachedUrl: false);
