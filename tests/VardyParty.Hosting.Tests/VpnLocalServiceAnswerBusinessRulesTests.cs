@@ -1,0 +1,70 @@
+using System;
+using System.Threading.Tasks;
+using VardyParty.Ports;
+using Xunit;
+
+namespace VardyParty.Hosting.Tests;
+
+/// <summary>
+/// Client#485: local-service saying its own VPN is off (or its own exit is not up) is about local-service. It never
+/// marks this device's proven tunnel as failed. Uses the rig and the fake local-service of the profile switch.
+/// </summary>
+public sealed partial class VpnProfileSwitchTests
+{
+    [Fact]
+    public async Task WhileAServerMoveAttaches_LocalServiceSayingItsVpnIsOff_LeavesTheProvenTunnelConnected()
+    {
+        // Arrange — the new tunnel carries traffic; local-service holds the new profile and is not enabled yet.
+        var (rig, attach) = await RigWithAMoveHeldAtTheAttach();
+
+        // Act
+        await rig.Sut.RunDiagnosticsAsync();
+        await Until(() => rig.Sut.Status.Contains("vpn.enabled", StringComparison.Ordinal)
+            || rig.Sut.Status.Contains("vpn is off", StringComparison.Ordinal));
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Equal(VpnPhase.Connected, rig.Sut.PhaseStatus.Phase);
+        Assert.StartsWith("VPN is on (this device). local-service reports: ", rig.Sut.Status, StringComparison.Ordinal);
+        attach.SetResult();
+    }
+
+    [Fact]
+    public async Task ADeviceOnAnotherDevicesExit_IsStillMarkedFailed_WhenLocalServiceSaysItsVpnIsOff()
+    {
+        // Arrange — this device's traffic goes through that exit, so local-service's answer is about its path.
+        var rig = NewRig();
+        rig.Carries = _ => true;
+        rig.Service.HoldProfile(RelayConf("192.0.2.71"));
+        rig.Service.RunByAnotherDevice("Famed Toucan", "192.0.2.30", 48800);
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.71"));
+        rig.Sut.MarkRouteVerified(); // a dial got through that exit
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        rig.Service.SelfTestReportsState = true;
+        rig.Service.TurnOff();
+
+        // Act
+        await rig.Sut.RunDiagnosticsAsync();
+        await Until(() => rig.Sut.Status.Contains("failed at vpn.enabled", StringComparison.Ordinal));
+
+        // Assert
+        Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+    }
+
+    /// <summary>This device is the exit, then moves server; <c>/vpn/enable</c> is held until the source is set.</summary>
+    private async Task<(Rig Rig, TaskCompletionSource Attach)> RigWithAMoveHeldAtTheAttach()
+    {
+        var rig = NewRig();
+        rig.Carries = _ => true;
+        rig.Sut.RouteProbeBackoff = TimeSpan.Zero;
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.71"));
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+        rig.Service.SelfTestReportsState = true;
+        var attach = new TaskCompletionSource();
+        rig.Service.EnableGate = attach.Task;
+        var enables = rig.Service.EnablesAsked;
+        _ = rig.Sut.SwitchServerAsync(RelayConf("192.0.2.71"), RelayConf("192.0.2.72"), () => true);
+        await Until(() => rig.Service.EnablesAsked > enables && rig.Sut.IsRouteVerified);
+        return (rig, attach);
+    }
+}

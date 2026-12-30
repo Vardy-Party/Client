@@ -2909,7 +2909,8 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             }
 
             var tunnelPathFailed = !report.Ok && IsTunnelPathFailure(report);
-            var latch = tunnelPathFailed && SelfTestFailureIsThisDevicesPath(report);
+            var latch = tunnelPathFailed
+                && SelfTestFailureIsThisDevicesPath(_state.Role, _state.AttachedToLocalService, report.FailedHop);
             var loud = Loud();
             if (!loud && !latch)
             {
@@ -2969,7 +2970,9 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 _logger.LogInformation(
                     "VPN self-test failure at {Hop} is local-service's exit path, not this device's tunnel",
                     report.FailedHop);
-                text = (_state.TunnelStoppedUntilAttached ? "" : "VPN is on (this device). ")
+                // "This device" only where its own tunnel is in fact up: it may have none (Client#485).
+                var ownTunnelOn = !_state.TunnelStoppedUntilAttached && (_state.IsOwner || IsOwnRouteProven);
+                text = (ownTunnelOn ? "VPN is on (this device). " : "")
                     + "local-service reports: " + text;
             }
 
@@ -3096,26 +3099,28 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     /// <summary>
     /// Whether a self-test hop failure reported by LocalService is about the
-    /// path this device's own traffic takes. A watcher's traffic goes through
-    /// LocalService's exit, so every tunnel-path hop counts. A device on its
-    /// own tunnel that is not attached has LocalService nowhere in its path:
-    /// nothing counts. The attached exit owner: only the hops that go through
-    /// its tunnel (<c>proxy.*</c>, <c>egress.*</c>), not LocalService's own
-    /// <c>vpn.*</c> / <c>exit.*</c> / <c>tunnel.*</c> state.
+    /// path this device's own traffic takes. Only a watcher's traffic goes
+    /// through LocalService's exit, so for it every tunnel-path hop counts.
+    /// The attached exit owner: only the hops that go through its tunnel
+    /// (<c>proxy.*</c>, <c>egress.*</c>), not LocalService's own
+    /// <c>vpn.*</c> / <c>exit.*</c> / <c>tunnel.*</c> state. Every other device
+    /// has LocalService nowhere in its path, so nothing counts: that includes a
+    /// device whose server move or start has its own tunnel up and no role yet,
+    /// while LocalService holds the new profile with its VPN off (Client#485).
     /// </summary>
-    private bool SelfTestFailureIsThisDevicesPath(VpnSelfTestReport report)
+    internal static bool SelfTestFailureIsThisDevicesPath(VpnRole role, bool attachedToLocalService, string? failedHop)
     {
-        if (!_state.IsOwner)
+        if (role == VpnRole.Watcher)
         {
             return true;
         }
 
-        if (!_state.AttachedToLocalService)
+        if (!attachedToLocalService)
         {
             return false;
         }
 
-        var hop = report.FailedHop ?? "";
+        var hop = failedHop ?? "";
         return hop.StartsWith("proxy.", StringComparison.Ordinal)
             || hop.StartsWith("egress.", StringComparison.Ordinal);
     }
