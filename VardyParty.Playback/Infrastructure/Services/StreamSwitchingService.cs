@@ -64,9 +64,12 @@ public class StreamSwitchingService(
     // A later finding sweep said this pool row is no longer healthy. Unlike the
     // cycle TTL, this lasts until a sweep finds the row healthy again.
     private readonly HashSet<EnrichedStream> _sweepUnhealthy = new(ReferenceEqualityComparer.Instance);
-    // The row the player last showed video on. While a switch resolves it is still the picture,
-    // although the index already points at the target.
+    // The row the player last showed video on. While a switch resolves, or after a failure that
+    // left the picture up, the player still holds its address although the index or marks moved.
     private EnrichedStream? _playingRow;
+
+    // Spares that answered a page and chip at an address of their own, later than the entry hiding them.
+    private readonly HashSet<EnrichedStream> _newerAnswers = new(ReferenceEqualityComparer.Instance);
     private Func<DateTimeOffset> _clock = static () => DateTimeOffset.UtcNow;
 
     /// <summary>Test seam: the clock the tried-this-cycle TTL reads (a method so property-filling fixtures leave it alone).</summary>
@@ -262,8 +265,15 @@ public class StreamSwitchingService(
             return;
         lock (_healthyStreams)
         {
+            var left = _playingRow;
             _playingRow = row;
+            if (left is not null && !ReferenceEquals(left, row))
+            {
+                ReleaseNewerAnswer(left);
+            }
         }
+
+        DrainPublished();
 
         try
         {
@@ -305,6 +315,7 @@ public class StreamSwitchingService(
             _failedFeeds.Clear();
             _sweepUnhealthy.Clear();
             _playingRow = null;
+            _newerAnswers.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -374,6 +385,11 @@ public class StreamSwitchingService(
                         "[Dedup] same page and chip as channel {Channel}: feed={Feed} merged",
                         rowIndex + 1,
                         ToUri(stream.ResolvedM3U8Url) is { } uri ? AttachLogMessages.Feed(uri) : "?");
+                    if (!string.Equals(incomingKey, rowKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _newerAnswers.Add(stream);
+                    }
+
                     MergeDuplicate(rowIndex, rowKey, stream);
                     return;
                 }
@@ -513,8 +529,9 @@ public class StreamSwitchingService(
     }
 
     /// <summary>
-    /// A newer answer takes the channel from an entry that is not the picture playing. For the same
-    /// page and chip that is any such entry; for a chip hidden under another page only a skipped one.
+    /// A newer answer takes the channel from an entry whose address the player is not showing. For
+    /// the same page and chip that is any such entry, except a current row that has not failed; for a
+    /// chip hidden under another page only a skipped one.
     /// </summary>
     private bool ShouldTakeInPlace(int index, EnrichedStream incoming)
     {
@@ -525,8 +542,8 @@ public class StreamSwitchingService(
             return false;
         }
 
-        var failed = HasFailedMark(existing);
-        var onScreen = !failed && (index == _currentStreamIndex || ReferenceEquals(existing, _playingRow));
+        var onScreen = ReferenceEquals(existing, _playingRow)
+                       || (index == _currentStreamIndex && !HasFailedMark(existing));
         if (CatalogRowIdentity.Same(existing.Stream, incoming.Stream))
         {
             return !onScreen;
@@ -549,9 +566,40 @@ public class StreamSwitchingService(
         _identityKeys.Remove(existing);
         _triedRows.Remove(existing);
         _sweepUnhealthy.Remove(existing);
+        _newerAnswers.Remove(incoming);
         _healthyStreams[index] = incoming;
         Rekey(incoming, BuildDedupKey(incoming), alternates);
+
+        // Hosts attach on the index: with no picture up, nothing else would start this answer.
+        if (index == _currentStreamIndex && _playingRow is null)
+        {
+            Publish(_currentIndexSubject, index);
+            Publish(_currentStreamSubject, incoming);
+        }
+
         PublishEntryReplaced();
+    }
+
+    /// <summary>The newer answer held for <paramref name="key"/> whose own address has not failed.</summary>
+    private EnrichedStream? UntriedNewerAnswer(string key) =>
+        _fallbacks.TryGetValue(key, out var alternates)
+            ? alternates.LastOrDefault(a => _newerAnswers.Contains(a)
+                                            && !string.Equals(BuildDedupKey(a), key, StringComparison.OrdinalIgnoreCase)
+                                            && !TryGetFailedFeed(BuildDedupKey(a), out _))
+            : null;
+
+    /// <summary>A failed row the picture has left takes the answer that was held for it.</summary>
+    private void ReleaseNewerAnswer(EnrichedStream left)
+    {
+        var index = _healthyStreams.FindIndex(row => ReferenceEquals(row, left));
+        if (index < 0 || index == _currentStreamIndex || !HasFailedMark(left)
+            || !_identityKeys.TryGetValue(left, out var key)
+            || UntriedNewerAnswer(key) is not { } newer)
+        {
+            return;
+        }
+
+        TakeInPlace(index, key, newer);
     }
 
     private void Rekey(EnrichedStream entry, string key, List<EnrichedStream> alternates)
@@ -631,9 +679,11 @@ public class StreamSwitchingService(
             return false;
         }
 
-        // A spare whose own address has not failed first, then by reputation.
-        var best = 0;
-        for (var i = 1; i < alternates.Count; i++)
+        // An untried newer answer first; then a spare whose own address has not failed, then by
+        // reputation.
+        var preferred = UntriedNewerAnswer(key);
+        var best = preferred is null ? 0 : alternates.IndexOf(preferred);
+        for (var i = 0; preferred is null && i < alternates.Count; i++)
         {
             var untried = !TryGetFailedFeed(BuildDedupKey(alternates[i]), out _);
             var bestUntried = !TryGetFailedFeed(BuildDedupKey(alternates[best]), out _);
@@ -648,10 +698,9 @@ public class StreamSwitchingService(
         alternates.RemoveAt(best);
         _fallbacks.Remove(key);
 
-        // A newer answer for the same page and chip stands on its own address: the failed
-        // entry's mark is not its own.
+        // A newer answer stands on its own address: the failed entry's mark is not its own.
         var ownKey = BuildDedupKey(promoted);
-        var newer = CatalogRowIdentity.Same(failed.Stream, promoted.Stream) && ownKey.Length > 0;
+        var newer = _newerAnswers.Remove(promoted) && ownKey.Length > 0;
         Rekey(promoted, newer ? ownKey : key, alternates);
         return true;
     }
@@ -927,6 +976,7 @@ public class StreamSwitchingService(
             _failedFeeds.Clear();
             _sweepUnhealthy.Clear();
             _playingRow = null;
+            _newerAnswers.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -957,6 +1007,11 @@ public class StreamSwitchingService(
 
             // Same media from another source page: swap it in at the same index rather
             // than shrinking the pool (each source gets its own fresh /play token).
+            if (ReferenceEquals(_healthyStreams[_currentStreamIndex], _playingRow))
+            {
+                _playingRow = null;
+            }
+
             if (TryTakeFallback(_healthyStreams[_currentStreamIndex], out var promoted))
             {
                 _healthyStreams[_currentStreamIndex] = promoted;
@@ -1025,11 +1080,6 @@ public class StreamSwitchingService(
         lock (_healthyStreams)
         {
             var now = _clock();
-            if (ReferenceEquals(row, _playingRow))
-            {
-                _playingRow = null;
-            }
-
             if (row is not null)
             {
                 _triedRows[row] = (now, reason);
@@ -1159,10 +1209,7 @@ public class StreamSwitchingService(
                 : null;
             return current is not null
                    && _identityKeys.TryGetValue(current, out var key)
-                   && _fallbacks.TryGetValue(key, out var alternates)
-                   && alternates.Any(a => CatalogRowIdentity.Same(a.Stream, current.Stream)
-                                          && !string.Equals(BuildDedupKey(a), key, StringComparison.OrdinalIgnoreCase)
-                                          && !TryGetFailedFeed(BuildDedupKey(a), out _));
+                   && UntriedNewerAnswer(key) is not null;
         }
     }
 

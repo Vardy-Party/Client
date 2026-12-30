@@ -281,6 +281,28 @@ public static class LivePageRefreshPolicy
                && !verdict.FailedNames.Contains(name);
     }
 
+    /// <summary>
+    /// A v2/MP page is asked without its catalog name (<see cref="CopyForLocalAsk"/>). An answer
+    /// that names no chip is that catalog row again, so it takes the name back and the pool sees
+    /// the same page and chip.
+    /// </summary>
+    public static void RestoreCatalogName(StreamModel? answered, IEnumerable<StreamModel> catalogRows)
+    {
+        if (answered is not { RequiresV2StreamSelection: true }
+            || !string.IsNullOrWhiteSpace(answered.PlayerStream)
+            || !string.IsNullOrWhiteSpace(answered.Channel))
+        {
+            return;
+        }
+
+        var row = catalogRows.FirstOrDefault(r => string.Equals(r.Url, answered.Url, StringComparison.Ordinal));
+        if (row is null)
+            return;
+
+        answered.Channel = row.Channel;
+        answered.PlayerStream = row.PlayerStream;
+    }
+
     private static StreamModel CopyForLocalAsk(StreamModel row)
     {
         var mp = row.RequiresV2StreamSelection;

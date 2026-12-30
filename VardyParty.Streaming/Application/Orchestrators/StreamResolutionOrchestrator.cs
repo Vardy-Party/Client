@@ -2747,6 +2747,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            LivePageRefreshPolicy.RestoreCatalogName(enriched.Stream, catalogRows);
                             priorityVerdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
                             onAnswer(enriched);
@@ -2966,6 +2967,7 @@ public class StreamResolutionOrchestrator(
                                                pageCts.Token)
                                            .ConfigureAwait(false))
                         {
+                            LivePageRefreshPolicy.RestoreCatalogName(enriched.Stream, catalogRows);
                             verdicts.Add(enriched);
                             NoteConfirmedEmpty(confirmedEmpty, enriched);
                             onAnswer(enriched);

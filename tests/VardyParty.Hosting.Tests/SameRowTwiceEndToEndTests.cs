@@ -30,9 +30,10 @@ public class SameRowTwiceEndToEndTests
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
     [Theory]
-    [InlineData(2, false)]
-    [InlineData(1, true)]
-    public async Task ALaterSweepWithNewPlaylistAddresses_NeverListsTheChipTwice(int pageCount, bool failed)
+    [InlineData(2, false, "fb")]
+    [InlineData(1, true, "fb")]
+    [InlineData(1, false, "mp")]
+    public async Task ALaterSweepWithNewPlaylistAddresses_NeverListsTheChipTwice(int pageCount, bool failed, string source)
     {
         // Arrange: the pages carry one stream, so the pool lists it once.
         var game = _fixture.Build<Game>()
@@ -40,7 +41,7 @@ public class SameRowTwiceEndToEndTests
             .With(g => g.IsFinished, false)
             .Create();
         var candidates = new[] { FirstPage, SecondPage }.Take(pageCount)
-            .Select(url => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, Page(url)).Create())
+            .Select(url => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, Page(url, source)).Create())
             .ToList();
         _fixture.GetMock<IStreamSelectionCoordinator>()
             .Setup(c => c.GetOrderedCandidates())
@@ -149,11 +150,11 @@ public class SameRowTwiceEndToEndTests
         .With(r => r.RewrittenSegments, (List<string>?)null)
         .Create();
 
-    private StreamModel Page(string url) => _fixture.Build<StreamModel>()
+    private StreamModel Page(string url, string source) => _fixture.Build<StreamModel>()
         .With(s => s.Url, url)
         .With(s => s.Channel, Chip)
-        .With(s => s.Source, "fb")
-        .With(s => s.ResolutionStrategy, "v1")
+        .With(s => s.Source, source)
+        .With(s => s.ResolutionStrategy, source == "mp" ? "v2" : "v1")
         .With(s => s.PlayerStream, string.Empty)
         .With(s => s.PlayerStreams, [])
         .With(s => s.StreamStatus, string.Empty)

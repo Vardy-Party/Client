@@ -4,7 +4,9 @@ namespace VardyParty.Kernel;
 /// The catalog row a stream came from: its page and the chip on it. LocalService is asked for
 /// a playlist by these two, so two answers for them are the same stream, whatever address each
 /// playlist has (docs/STREAM_PLAYBACK_RULES.md "Healthy pool dedup"). The one rule for "same page
-/// and chip": the pool and the sweep both use it.
+/// and chip" row: the pool uses it, and so does the sweep when it checks whether the pool already
+/// has an answer. Which pages the sweep asks again, and which rows a page verdict covers, group by
+/// the page without its query (StreamHealthIdentity.NormalizeStreamUrl).
 /// </summary>
 public static class CatalogRowIdentity
 {
