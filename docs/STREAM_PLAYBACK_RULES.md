@@ -374,10 +374,19 @@ Rules (normative; tests in `HealthyPoolDedupBusinessRulesTests` and `StreamUrlNo
 5. **No URL, no merge.** An empty key never matches, so unresolved entries are not collapsed.
 6. Chip selection (`SwitchToMatchingStream`) naming a merged source selects its visible
    entry. It never reorders the pool (see "Stable channel numbering").
+7. **Same page and chip, one number (Client#459).** A later ask can answer a page and chip at a
+   new playlist address (a fresh harvest, another CDN path). `CatalogRowIdentity` (Kernel: the
+   same page URL, query included, and the same chip, else channel name) merges that answer into
+   the entry that is, or hides, that page and chip, as a hidden fallback, and aliases the new
+   address to it. At most one spare is kept per page and chip (the newest). A chip name on a
+   different page proves nothing: those rows merge only by rules 1 or "Proven mirrors". Tests:
+   `SameCatalogRowDedupBusinessRulesTests`, `SameRowTwiceEndToEndTests`, `CatalogRowIdentityTests`.
+   Every Android attach logs `Playback attach: channel=.. row=.. chip=.. source=host/hash
+   feed=hash`, as Windows does, so two rows on one feed can be proven from a log.
 
 The old page-URL `StreamDeduplicator` (catalog `stream.Url` + V2 label) was never called in
-production (only DI-registered) and was removed; dedup of catalog rows by page URL is not
-done - distinct pages are resolved and merged here by what they actually play.
+production (only DI-registered) and was removed; distinct pages are not merged by page URL -
+they are resolved and merged here by what they actually play (rule 7 covers one page asked twice).
 
 ## Proven mirrors (31 Oct 2026)
 

@@ -654,6 +654,11 @@ namespace VardyParty.Platforms.Android
                         }
 
                         _m3u8Url = m3u8Url;
+                        _logger?.LogInformation("{Message}", AttachLogMessages.RowAttach(
+                            CurrentAttachGeneration,
+                            m3u8Url,
+                            _switching?.GetHealthyStreams() ?? [],
+                            _switching?.GetCurrentStream()));
                         StartStatusWatchdog();
                         RefreshPlaybackStatus();
 

@@ -351,6 +351,20 @@ public class StreamSwitchingService(
                     _mirrorKeyAliases.Remove(incomingKey);
                 }
 
+                // Same page and chip answered at another address: the same stream, never a
+                // second channel number. Its address is aliased, as for a proven mirror.
+                var rowIndex = IndexOfCatalogRow(stream.Stream);
+                if (rowIndex >= 0 && _identityKeys.TryGetValue(_healthyStreams[rowIndex], out var rowKey))
+                {
+                    _logger.LogInformation(
+                        "[Dedup] same page and chip as channel {Channel}: feed={Feed} held as a spare",
+                        rowIndex + 1,
+                        ToUri(stream.ResolvedM3U8Url) is { } uri ? AttachLogMessages.Feed(uri) : "?");
+                    _mirrorKeyAliases[incomingKey] = rowKey;
+                    MergeDuplicate(rowIndex, rowKey, stream);
+                    return;
+                }
+
                 // Different URL, same media: only when the health check's segment clocks
                 // prove it (MirrorProofPolicy). Host-name similarity is never a reason.
                 if (TryFindProvenMirror(stream, out var mirrorIndex, out var mirrorKey, out var proof))
@@ -449,6 +463,26 @@ public class StreamSwitchingService(
         return -1;
     }
 
+    private static Uri? ToUri(string? url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri : null;
+
+    /// <summary>The visible entry that is, or hides, this catalog page and chip; -1 when none.</summary>
+    private int IndexOfCatalogRow(Kernel.Stream? row)
+    {
+        for (var i = 0; i < _healthyStreams.Count; i++)
+        {
+            var visible = _healthyStreams[i];
+            if (CatalogRowIdentity.Same(visible.Stream, row)
+                || (_identityKeys.TryGetValue(visible, out var key)
+                    && _fallbacks.TryGetValue(key, out var alternates)
+                    && alternates.Any(a => CatalogRowIdentity.Same(a.Stream, row))))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
     /// <summary>
     /// Same media as a visible entry: keep the visible one (first healthy, catalog order)
     /// unless the incoming one has a strictly higher reputation and the visible one is not
@@ -466,6 +500,9 @@ public class StreamSwitchingService(
         {
             return;
         }
+
+        // One spare per page and chip: the newest answer replaces an older one.
+        alternates.RemoveAll(a => CatalogRowIdentity.Same(a.Stream, incoming.Stream));
 
         var existing = _healthyStreams[existingIndex];
         var outranks = existingIndex != _currentStreamIndex && RankOf(incoming) > RankOf(existing);

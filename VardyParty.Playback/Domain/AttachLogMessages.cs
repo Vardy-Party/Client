@@ -57,6 +57,26 @@ public static class AttachLogMessages
         => $"Playback attach{(failed ? " failed" : string.Empty)}: channel={c.Channel} row={Clean(c.Row)} chip={Clean(c.Chip)} "
            + $"source={Source(uri)} feed={Feed(uri)} switch=#{c.SwitchId}";
 
+    /// <summary>
+    /// <see cref="Attach"/> for a player that is handed only the playlist address (Android): the
+    /// row holding that address, else <paramref name="current"/>, with its channel number.
+    /// </summary>
+    public static string RowAttach(long switchId, string url, IReadOnlyList<EnrichedStream> pool, EnrichedStream? current)
+    {
+        var row = pool.FirstOrDefault(r => string.Equals(r.ResolvedM3U8Url, url, StringComparison.Ordinal)) ?? current;
+        var channel = 0;
+        for (var i = 0; i < pool.Count && channel == 0; i++)
+        {
+            if (ReferenceEquals(pool[i], row))
+                channel = i + 1;
+        }
+
+        var context = new AttachLogContext(switchId, row?.Stream?.Channel ?? "(unknown)", row?.Stream?.PlayerStream ?? string.Empty, channel);
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            ? Attach(context, uri)
+            : $"Playback attach: {Who(context)} source=(unparseable)";
+    }
+
     public static string CreateStart(AttachLogContext c, Uri uri)
         => $"AdaptiveSource create start: {Who(c)} source={Source(uri)} feed={Feed(uri)}";
 

@@ -124,7 +124,8 @@ public class StreamResolutionOrchestrator(
 
     private bool _hasBufferingOccurred;
     private int _healthyStreamCount;
-    private int _sameStreamPages;
+    // Pages merged into another row, one entry per page and chip however often it is asked.
+    private readonly List<StreamModel> _sameStreamRows = [];
     private bool _isResolving;
     private string _status = string.Empty;
 
@@ -350,12 +351,14 @@ public class StreamResolutionOrchestrator(
                 _announcedDeadEnd = null;
                 var poolBefore = streamSwitchingService.GetHealthyStreams();
                 var poolCountBefore = poolBefore?.Count ?? 0;
-                var alreadyPooled = poolBefore?.Any(existing => ReferenceEquals(existing, readyStream)) == true;
+                var alreadyPooled = poolBefore?.Any(existing => ReferenceEquals(existing, readyStream)
+                    || CatalogRowIdentity.Same(existing.Stream, readyStream.Stream)) == true;
                 streamSwitchingService.AddHealthyStream(readyStream);
                 // Same stream as a page already in the pool (dedup merged it): count it
                 // so the overlay can say "+N same stream" instead of hiding the page.
-                if (!alreadyPooled && StreamPoolDedupCount.WasMerged(poolCountBefore, streamSwitchingService.GetHealthyStreams()?.Count ?? 0))
-                    Interlocked.Increment(ref _sameStreamPages);
+                if (!alreadyPooled && StreamPoolDedupCount.WasMerged(poolCountBefore, streamSwitchingService.GetHealthyStreams()?.Count ?? 0)
+                    && !_sameStreamRows.Any(row => CatalogRowIdentity.Same(row, readyStream.Stream)))
+                    _sameStreamRows.Add(readyStream.Stream);
                 if (!hasPlayedFirstStream)
                 {
                     hasPlayedFirstStream = true;
@@ -1377,7 +1380,7 @@ public class StreamResolutionOrchestrator(
             _totalStreams = 0;
             _streamsTested = 0;
             _healthyStreamCount = 0;
-            _sameStreamPages = 0;
+            _sameStreamRows.Clear();
             _isResolving = false;
             _status = string.Empty;
             _awaitingAnswer = false;
@@ -3397,7 +3400,7 @@ public class StreamResolutionOrchestrator(
                 TotalStreams = _totalStreams,
                 StreamsTested = _streamsTested,
                 HealthyStreams = _healthyStreamCount,
-                SameStreamPages = _sameStreamPages,
+                SameStreamPages = _sameStreamRows.Count,
                 StillChecking = StillChecking,
                 NextCheckInSeconds = StillChecking ? _nextCheckInSeconds : null
             });
