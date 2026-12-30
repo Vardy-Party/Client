@@ -223,6 +223,14 @@ public class EnrichedGameService(
                     _errorSubject.OnNext("The system is down right now. Try again later");
                 }
             }
+            catch (ApiBadAnswerException ex)
+            {
+                logger.LogWarning(ex, "[Enriched] No usable games answer; leaving the current board in place");
+                lock (_publishLock)
+                {
+                    _errorSubject.OnNext(GamesServiceBanner.BadAnswer);
+                }
+            }
             catch (Exception ex) when (NetworkFailure.IsUnreachable(ex))
             {
                 // Nothing answered (connect/socket failure, timeout, or a
