@@ -76,6 +76,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .ConfigureHttpClient(client => client.Timeout = VpnExitDescriber.FetchTimeout);
         // Client#424: the best VPN server, applied to this device's own tunnel.
         services.TryAddSingleton<ViewingActivity>();
+        // Client#455: what the API's routes last reported, for the announced changes.
+        services.TryAddSingleton<ChangeVersions>();
         services.TryAddSingleton<IBestVpnServerApi, BestVpnServerApi>();
         services.TryAddSingleton<IVpnServerChoice>(sp => new VpnServerFollower(
             sp.GetRequiredService<IBestVpnServerApi>(),
@@ -85,7 +87,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             sp.GetRequiredService<IVpnUsePreferencesStore>(),
             sp.GetRequiredService<ViewingActivity>(),
             sp.GetRequiredService<ILogger<VpnServerFollower>>(),
-            sp.GetService<IVpnProfileLibrary>()));
+            sp.GetService<IVpnProfileLibrary>(),
+            versions: sp.GetRequiredService<ChangeVersions>()));
         services.AddHttpClient(BestVpnServerApi.HttpName)
             .AddHttpMessageHandler<Auth0ApiTokenHandler>()
             .ConfigurePrimaryHttpMessageHandler(sp => FirstPartyApiRoutingHandler.Create(sp, ignoreSslCertificateErrors))

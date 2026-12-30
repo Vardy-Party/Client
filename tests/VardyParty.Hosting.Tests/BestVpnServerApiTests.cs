@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using AutoFixture;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using VardyParty.Kernel;
 using VardyParty.TestSupport;
 using Xunit;
 
@@ -68,12 +69,37 @@ public sealed class BestVpnServerApiTests
     private static HttpResponseMessage Reply(HttpStatusCode status, string body) =>
         new(status) { Content = new StringContent(body) };
 
-    private BestVpnServerApi Sut(Func<HttpRequestMessage, HttpResponseMessage> answer)
+    [Theory]
+    [InlineData(HttpStatusCode.OK, """{ "server": "zz-bbb-wg-002" }""", 20L)]
+    [InlineData(HttpStatusCode.NotFound, "", 20L)] // none is set
+    [InlineData(HttpStatusCode.OK, "not json", 0L)]
+    [InlineData(HttpStatusCode.Unauthorized, "", 0L)]
+    public async Task Get_ReportsTheChangeVersion_OfAnAnswerItCouldRead(HttpStatusCode status, string body, long reported)
+    {
+        // Arrange
+        var versions = new ChangeVersions();
+        var sut = Sut(
+            _ =>
+            {
+                var reply = Reply(status, body);
+                reply.Headers.Add(ChangeVersions.HeaderName, "vpnBestServer=20");
+                return reply;
+            },
+            versions);
+
+        // Act
+        await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(reported, versions.Reported(ChangeVersions.VpnBestServer));
+    }
+
+    private BestVpnServerApi Sut(Func<HttpRequestMessage, HttpResponseMessage> answer, ChangeVersions? versions = null)
     {
         var factory = _fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(BestVpnServerApi.HttpName))
             .Returns(() => new HttpClient(new Handler(answer)) { BaseAddress = new Uri("https://api.example.test/") });
-        return new BestVpnServerApi(factory.Object, NullLogger<BestVpnServerApi>.Instance);
+        return new BestVpnServerApi(factory.Object, NullLogger<BestVpnServerApi>.Instance, versions);
     }
 
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler

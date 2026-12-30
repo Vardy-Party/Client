@@ -14,7 +14,8 @@ public class ApiService(
     ILogger<ApiService> logger,
     ILocalLanPlayService localLanPlayService,
     IOptions<GamesApiSettings> gamesApiSettings,
-    IOptions<APISettings> apiSettings) : IApiService, IGamesCatalogApi
+    IOptions<APISettings> apiSettings,
+    ChangeVersions? changeVersions = null) : IApiService, IGamesCatalogApi
 {
     private readonly string _baseUrl = apiSettings.Value.HeadlessBaseUrl?.TrimEnd('/') ?? string.Empty;
     private readonly TimeSpan _callTimeout = TimeSpan.FromSeconds(gamesApiSettings.Value?.CallTimeoutSeconds ?? 45);
@@ -157,6 +158,7 @@ public class ApiService(
                         // night, all matches finished) — a semantic "no games",
                         // not a failure. Deliver an empty board, never retry.
                         logger.LogInformation("[Api] Games catalog is empty (404) — returning an empty board");
+                        changeVersions?.Report(response);
                         return new Dictionary<string, List<Game>>();
                     }
 
@@ -196,6 +198,8 @@ public class ApiService(
                         }) ?? new Dictionary<string, List<Game>>();
 
                     NormalizeGames(parsed);
+                    // Only an answer the app can use counts as seen (Client#455).
+                    changeVersions?.Report(response);
 
                     var total = parsed.Values.Sum(list => list?.Count ?? 0);
                     logger.LogInformation("[Api] Fetched {Count} games", total);

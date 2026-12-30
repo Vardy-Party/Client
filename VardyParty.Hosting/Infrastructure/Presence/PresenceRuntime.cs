@@ -9,7 +9,8 @@ namespace VardyParty.Hosting;
 /// <summary>
 /// Turns the shared player's facts (on screen, picture, gone) into presence
 /// facts and starts the socket. The match is the one picked when the player
-/// opened.
+/// opened. Announced changes (Client#455) are passed to the games and the VPN
+/// server followers.
 /// </summary>
 public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
 {
@@ -19,6 +20,8 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
     private readonly SelectionState _selection;
     private readonly IVpnClientTransport? _vpn;
     private readonly IVpnCoordinator? _coordinator;
+    private readonly CatalogChangeFollower? _catalog;
+    private readonly IVpnServerChoice? _server;
     private readonly object _routeGate = new();
     private bool _routeUp;
     private readonly ILogger<PresenceRuntime> _logger;
@@ -31,7 +34,9 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
         SelectionState selection,
         ILogger<PresenceRuntime> logger,
         IVpnClientTransport? vpn = null,
-        IVpnCoordinator? coordinator = null)
+        IVpnCoordinator? coordinator = null,
+        CatalogChangeFollower? catalog = null,
+        IVpnServerChoice? server = null)
     {
         _session = session;
         _socket = socket;
@@ -40,6 +45,8 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
         _logger = logger;
         _vpn = vpn;
         _coordinator = coordinator;
+        _catalog = catalog;
+        _server = server;
     }
 
     public void Start()
@@ -49,6 +56,7 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
             return;
         }
 
+        _session.ServerChanged += OnServerChanged;
         _player.PlaybackVisibilityChanged += OnPlayerVisibility;
         PlaybackRecoverySignals.PictureConfirmed += OnPicture;
         if (_vpn is not null)
@@ -69,6 +77,7 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
 
     public void Dispose()
     {
+        _session.ServerChanged -= OnServerChanged;
         _player.PlaybackVisibilityChanged -= OnPlayerVisibility;
         PlaybackRecoverySignals.PictureConfirmed -= OnPicture;
         if (_vpn is not null)
@@ -99,6 +108,23 @@ public sealed class PresenceRuntime : IPresenceRuntime, IDisposable
         }
 
         _socket.Reconnect();
+    }
+
+    // Raised on the socket's own loop: a failure here must not drop the connection.
+    private void OnServerChanged(IReadOnlyDictionary<string, long> versions)
+    {
+        try
+        {
+            _catalog?.Announced(versions);
+            if (versions.TryGetValue(ChangeVersions.VpnBestServer, out var server))
+            {
+                _server?.Announced(server);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[Presence] An announced change was not acted on");
+        }
     }
 
     // Raised on the player's own path: presence must never break it.

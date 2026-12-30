@@ -16,7 +16,7 @@ using static VardyParty.Hosting.Tests.VpnServerFixtures;
 namespace VardyParty.Hosting.Tests;
 
 /// <summary>Client#424: when this device's tunnel may move to the best server.</summary>
-public sealed class VpnServerFollowerTests
+public sealed partial class VpnServerFollowerTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly InMemoryVpnUsePreferencesStore _preferences = new();
@@ -264,7 +264,7 @@ public sealed class VpnServerFollowerTests
         Assert.NotNull(_activity.TryBeginSwitch());
     }
 
-    private VpnServerFollower Sut(string? recommended)
+    private VpnServerFollower Sut(string? recommended, ChangeVersions? versions = null)
     {
         var api = _fixture.GetMock<IBestVpnServerApi>();
         api.Setup(a => a.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(recommended);
@@ -282,6 +282,6 @@ public sealed class VpnServerFollowerTests
             });
         return new VpnServerFollower(
             api.Object, relays.Object, tunnel.Object, _profiles, _preferences, _activity,
-            NullLogger<VpnServerFollower>.Instance, time: _time);
+            NullLogger<VpnServerFollower>.Instance, time: _time, versions: versions);
     }
 }

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using VardyParty.Kernel;
 using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
@@ -44,7 +45,8 @@ public interface IVpnRelayList
 /// Applies the best VPN server (Client#424) to this device's own tunnel. It moves only
 /// while nothing is playing, no Find runs and no other device relays through this one. It does
 /// nothing when the viewer picked a profile by hand, when there is no recommendation, or when the
-/// name is not in the provider's list.
+/// name is not in the provider's list. It asks every <see cref="RefreshInterval"/>, and at once when the
+/// presence socket announces a saved server (Client#455).
 /// </summary>
 public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
 {
@@ -73,6 +75,12 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     private int _started;
     private int _disposed;
     private int _handPicking;
+    private readonly ChangeVersions _versions;
+    private readonly object _announcedGate = new();
+    private long _announced; // guarded by _announcedGate, as are the next three
+    private int _asks;
+    private DateTimeOffset _askAgainAt = DateTimeOffset.MinValue;
+    private ITimer? _askAgain;
 
     /// <summary>Whether there is a tunnel to move (false: the head's coordinator cannot switch).</summary>
     internal bool FollowsATunnel => _tunnel is not null;
@@ -86,7 +94,8 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         ViewingActivity activity,
         ILogger<VpnServerFollower> logger,
         IVpnProfileLibrary? library = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        ChangeVersions? versions = null)
     {
         _api = api;
         _relays = relays;
@@ -97,6 +106,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         _logger = logger;
         _library = library;
         _time = time ?? TimeProvider.System;
+        _versions = versions ?? new ChangeVersions();
     }
 
     public bool PickedByHand => _preferences.LoadServerPickedByHand();
@@ -143,6 +153,27 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         }
     }
 
+    public void Announced(long version)
+    {
+        if (version <= _versions.Reported(ChangeVersions.VpnBestServer))
+        {
+            return;
+        }
+
+        lock (_announcedGate)
+        {
+            // Told again after giving up (the socket reconnected): ask again.
+            if (version > _announced || _asks > ChangeVersions.RetryDelays.Count)
+            {
+                _announced = Math.Max(version, _announced);
+                _asks = 0;
+                _askAgainAt = DateTimeOffset.MinValue;
+            }
+        }
+
+        Wake();
+    }
+
     public Task ChooseAutomaticAsync(CancellationToken cancellationToken = default)
     {
         _preferences.SaveServerPickedByHand(false);
@@ -164,10 +195,21 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             }
 
             var now = _time.GetUtcNow();
-            if (now - _answeredAt >= RefreshInterval)
+            long announced;
+            bool askForAnnounced;
+            lock (_announcedGate)
+            {
+                announced = _announced;
+                askForAnnounced = announced > _versions.Reported(ChangeVersions.VpnBestServer)
+                    && _asks <= ChangeVersions.RetryDelays.Count
+                    && now >= _askAgainAt;
+            }
+
+            if (askForAnnounced || now - _answeredAt >= RefreshInterval)
             {
                 _answer = await _api.GetAsync(cancellationToken).ConfigureAwait(false);
                 _answeredAt = now;
+                NoteAsked(announced, now);
             }
 
             var server = _answer;
@@ -225,6 +267,33 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
 
         _activity.BecameIdle -= Wake;
         _stopped.Cancel();
+        lock (_announcedGate)
+        {
+            _askAgain?.Dispose();
+        }
+    }
+
+    /// <summary>While the answer is older than the announced server, or says no version, plans the next ask.</summary>
+    private void NoteAsked(long announced, DateTimeOffset now)
+    {
+        lock (_announcedGate)
+        {
+            // Something newer was announced meanwhile: that one is already due.
+            if (announced != _announced || announced <= _versions.Reported(ChangeVersions.VpnBestServer))
+            {
+                return;
+            }
+
+            if (++_asks > ChangeVersions.RetryDelays.Count)
+            {
+                return;
+            }
+
+            var delay = ChangeVersions.RetryDelays[_asks - 1];
+            _askAgainAt = now + delay;
+            _askAgain?.Dispose();
+            _askAgain = _time.CreateTimer(_ => Wake(), null, delay, Timeout.InfiniteTimeSpan);
+        }
     }
 
     private bool MayMove() =>

@@ -114,6 +114,16 @@ public class EnrichedGameService(
         });
     }
 
+    public Task FetchNowAsync()
+    {
+        lock (_startLock)
+        {
+            if (!_timersStarted) return Task.CompletedTask;
+        }
+
+        return Task.Run(() => FetchApiGames(atOnce: true));
+    }
+
     public void RefreshOnReturn()
     {
         lock (_startLock)
@@ -131,14 +141,15 @@ public class EnrichedGameService(
             }
 
             _ = FetchBbcFixtures();
-            await FetchApiGames(onReturn: true);
+            await FetchApiGames(atOnce: true);
         });
     }
 
-    private async Task FetchApiGames(bool onReturn = false)
+    private async Task FetchApiGames(bool atOnce = false)
     {
-        // A fetch from before the return may wait a long time for an answer; the return does not queue behind it.
-        if (onReturn)
+        // An earlier fetch may wait a long time for an answer, or predate an announced change; a fetch wanted
+        // at once (a return to the app, Client#455) does not queue behind it.
+        if (atOnce)
         {
             Interlocked.Increment(ref _apiFetchInFlight);
         }

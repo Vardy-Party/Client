@@ -68,6 +68,9 @@ public sealed class PresenceSession : IDisposable
     /// <summary>Raised (possibly off the UI thread) when the watchers change.</summary>
     public event Action? RosterChanged;
 
+    /// <summary>Raised on the socket's thread when the API announces saved changes (Client#455).</summary>
+    public event Action<IReadOnlyDictionary<string, long>>? ServerChanged;
+
     public PresenceNoticeFeed Notices { get; }
 
     public PresenceTarget Target
@@ -174,6 +177,9 @@ public sealed class PresenceSession : IDisposable
         {
             case PresenceRosterMessage roster:
                 ReplaceRoster(roster.Matches);
+                break;
+            case PresenceChangedMessage changed:
+                ServerChanged?.Invoke(changed.Versions);
                 break;
             case PresenceChangeMessage change:
                 bool forMe;
