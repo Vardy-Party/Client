@@ -29,15 +29,17 @@ public class SameRowTwiceEndToEndTests
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
-    [Fact]
-    public async Task ALaterSweepWithNewPlaylistAddresses_DoesNotListTheSameChipAgain()
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(1, true)]
+    public async Task ALaterSweepWithNewPlaylistAddresses_NeverListsTheChipTwice(int pageCount, bool failed)
     {
-        // Arrange: two pages carry one stream, so the pool lists it once.
+        // Arrange: the pages carry one stream, so the pool lists it once.
         var game = _fixture.Build<Game>()
             .With(g => g.Start, new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc))
             .With(g => g.IsFinished, false)
             .Create();
-        var candidates = new[] { FirstPage, SecondPage }
+        var candidates = new[] { FirstPage, SecondPage }.Take(pageCount)
             .Select(url => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, Page(url)).Create())
             .ToList();
         _fixture.GetMock<IStreamSelectionCoordinator>()
@@ -95,18 +97,23 @@ public class SameRowTwiceEndToEndTests
         var waiting = await UntilAsync(() => Volatile.Read(ref sweepWaits) > 0);
         var before = pool.GetHealthyStreams().Count;
 
-        // Act: the sweep asks again and each page now answers with its own new address.
+        // Act: the channel may have failed; the sweep asks again and gets new addresses.
+        if (failed)
+            pool.MarkTriedInCycle(pool.GetCurrentStream(), pool.GetCurrentStream()!.ResolvedM3U8Url, "failed");
         freshAddresses = true;
         var waitsBefore = Volatile.Read(ref sweepWaits);
         var asked = await UntilAsync(() =>
         {
-            if (Volatile.Read(ref sweepWaits) > waitsBefore && Volatile.Read(ref asksSinceFresh) >= 2)
+            if (Volatile.Read(ref sweepWaits) > waitsBefore && Volatile.Read(ref asksSinceFresh) >= pageCount)
                 return true;
             if (sweep.CurrentCount == 0)
                 sweep.Release();
             return false;
         });
         var after = pool.GetHealthyStreams().Count;
+        var current = pool.GetCurrentStream()!;
+        var newAddress = current.ResolvedM3U8Url!.Contains("pages-one", StringComparison.Ordinal);
+        var skipped = pool.IsSkippedInCycle(current);
         cancel.Cancel();
         viewer.TrySetResult(PlaybackResult.Completed("User closed"));
         await Record.ExceptionAsync(() => run);
@@ -116,7 +123,9 @@ public class SameRowTwiceEndToEndTests
         Assert.True(asked);
         Assert.Equal(1, before);
         Assert.Equal(1, after);
-        Assert.Equal(1, samePages);
+        Assert.Equal(pageCount - 1, samePages);
+        Assert.Equal(failed, newAddress);
+        Assert.False(skipped);
     }
 
     private sealed class Watch(Action<StreamResolutionProgress> next) : IObserver<StreamResolutionProgress>

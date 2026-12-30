@@ -124,8 +124,7 @@ public class StreamResolutionOrchestrator(
 
     private bool _hasBufferingOccurred;
     private int _healthyStreamCount;
-    // Pages merged into another row, one entry per page and chip however often it is asked.
-    private readonly List<StreamModel> _sameStreamRows = [];
+    private readonly SameStreamPages _sameStreamPages = new();
     private bool _isResolving;
     private string _status = string.Empty;
 
@@ -356,9 +355,8 @@ public class StreamResolutionOrchestrator(
                 streamSwitchingService.AddHealthyStream(readyStream);
                 // Same stream as a page already in the pool (dedup merged it): count it
                 // so the overlay can say "+N same stream" instead of hiding the page.
-                if (!alreadyPooled && StreamPoolDedupCount.WasMerged(poolCountBefore, streamSwitchingService.GetHealthyStreams()?.Count ?? 0)
-                    && !_sameStreamRows.Any(row => CatalogRowIdentity.Same(row, readyStream.Stream)))
-                    _sameStreamRows.Add(readyStream.Stream);
+                if (!alreadyPooled && StreamPoolDedupCount.WasMerged(poolCountBefore, streamSwitchingService.GetHealthyStreams()?.Count ?? 0))
+                    _sameStreamPages.Add(readyStream.Stream);
                 if (!hasPlayedFirstStream)
                 {
                     hasPlayedFirstStream = true;
@@ -1380,7 +1378,7 @@ public class StreamResolutionOrchestrator(
             _totalStreams = 0;
             _streamsTested = 0;
             _healthyStreamCount = 0;
-            _sameStreamRows.Clear();
+            _sameStreamPages.Clear();
             _isResolving = false;
             _status = string.Empty;
             _awaitingAnswer = false;
@@ -3089,7 +3087,9 @@ public class StreamResolutionOrchestrator(
         {
             foreach (var row in streamSwitchingService.GetHealthyStreams())
             {
-                if (row.Stream != null && LivePageRefreshPolicy.SameStream(row.Stream, probed))
+                // A failed row lets the new answer through, so it can take the channel.
+                if (row.Stream != null && LivePageRefreshPolicy.SameStream(row.Stream, probed)
+                    && !streamSwitchingService.IsSkippedInCycle(row))
                     return true;
             }
         }
@@ -3400,7 +3400,7 @@ public class StreamResolutionOrchestrator(
                 TotalStreams = _totalStreams,
                 StreamsTested = _streamsTested,
                 HealthyStreams = _healthyStreamCount,
-                SameStreamPages = _sameStreamRows.Count,
+                SameStreamPages = _sameStreamPages.Count,
                 StillChecking = StillChecking,
                 NextCheckInSeconds = StillChecking ? _nextCheckInSeconds : null
             });

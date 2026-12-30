@@ -375,14 +375,26 @@ Rules (normative; tests in `HealthyPoolDedupBusinessRulesTests` and `StreamUrlNo
 6. Chip selection (`SwitchToMatchingStream`) naming a merged source selects its visible
    entry. It never reorders the pool (see "Stable channel numbering").
 7. **Same page and chip, one number (Client#459).** A later ask can answer a page and chip at a
-   new playlist address (a fresh harvest, another CDN path). `CatalogRowIdentity` (Kernel: the
-   same page URL, query included, and the same chip, else channel name) merges that answer into
-   the entry that is, or hides, that page and chip, as a hidden fallback, and aliases the new
-   address to it. At most one spare is kept per page and chip (the newest). A chip name on a
-   different page proves nothing: those rows merge only by rules 1 or "Proven mirrors". Tests:
-   `SameCatalogRowDedupBusinessRulesTests`, `SameRowTwiceEndToEndTests`, `CatalogRowIdentityTests`.
-   Every Android attach logs `Playback attach: channel=.. row=.. chip=.. source=host/hash
-   feed=hash`, as Windows does, so two rows on one feed can be proven from a log.
+   new playlist address (a fresh harvest, another CDN path). `CatalogRowIdentity` (Kernel) is the
+   one rule for "same page and chip", used by the pool and by the sweep
+   (`LivePageRefreshPolicy.SameStream`): the same page URL (query kept, since `?id=` names a
+   match; fragment dropped) and the same chip, else channel name unless that is only a source
+   badge (`V1`, `V2`, `MP`, `FB`). The newer answer never gets a second channel number:
+   - if the entry is not the picture playing (another row, or a row that failed or is skipped),
+     the answer takes its channel in place, under its own address and with no failed marks;
+   - if the entry is the picture playing (the current row, or the last row that showed video
+     while a switch resolves), it is held as a spare. Never swap under the viewer. If that entry
+     then fails, the spare takes the channel under its own address. The session counts it as
+     untried: it neither closes nor stops, and a failure that would otherwise keep the entry
+     (CDN unreachable, no fresh `/play`) replaces it instead.
+   At most one spare is kept per page and chip (the newest). A spare promoted from another page
+   keeps the entry's address key, so a failed feed stays failed. A chip name on a different page
+   proves nothing: those rows merge only by rule 1 or "Proven mirrors". Tests:
+   `SameCatalogRowDedupBusinessRulesTests`, `SameCatalogRowFailureBusinessRulesTests`,
+   `SameRowTwiceEndToEndTests`, `CatalogRowIdentityTests`.
+   Android and Windows attach lines name their row through one method
+   (`AttachLogMessages.ContextFor`): `Playback attach: channel=.. row=.. chip=..
+   source=host/hash feed=hash`, so two rows on one feed can be proven from a log.
 
 The old page-URL `StreamDeduplicator` (catalog `stream.Url` + V2 label) was never called in
 production (only DI-registered) and was removed; distinct pages are not merged by page URL -

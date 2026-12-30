@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using VardyParty.Kernel;
+using VardyParty.Ports;
 
 namespace VardyParty.Playback;
 
@@ -58,20 +59,29 @@ public static class AttachLogMessages
            + $"source={Source(uri)} feed={Feed(uri)} switch=#{c.SwitchId}";
 
     /// <summary>
-    /// <see cref="Attach"/> for a player that is handed only the playlist address (Android): the
-    /// row holding that address, else <paramref name="current"/>, with its channel number.
+    /// Whose attach <paramref name="url"/> is, the same way on every player: the current row if it
+    /// holds that address, else the pool row that does, else the current row.
     /// </summary>
-    public static string RowAttach(long switchId, string url, IReadOnlyList<EnrichedStream> pool, EnrichedStream? current)
+    public static AttachLogContext ContextFor(long switchId, IStreamSwitchingService? switching, string url)
     {
-        var row = pool.FirstOrDefault(r => string.Equals(r.ResolvedM3U8Url, url, StringComparison.Ordinal)) ?? current;
+        var row = PlaybackRowRequestContext.FindRow(switching, url) ?? switching?.GetCurrentStream();
         var channel = 0;
+        var pool = switching?.GetHealthyStreams() ?? [];
         for (var i = 0; i < pool.Count && channel == 0; i++)
         {
             if (ReferenceEquals(pool[i], row))
                 channel = i + 1;
         }
 
-        var context = new AttachLogContext(switchId, row?.Stream?.Channel ?? "(unknown)", row?.Stream?.PlayerStream ?? string.Empty, channel);
+        var label = PlaylistReloadRowName.ForRow(row) ?? "(unknown)";
+        var chip = string.Equals(label, row?.Stream?.Channel, StringComparison.Ordinal) ? string.Empty : label;
+        return new AttachLogContext(switchId, label, chip, channel);
+    }
+
+    /// <summary><see cref="Attach"/> for a player that is handed only the playlist address (Android).</summary>
+    public static string RowAttach(long switchId, IStreamSwitchingService? switching, string url)
+    {
+        var context = ContextFor(switchId, switching, url);
         return Uri.TryCreate(url, UriKind.Absolute, out var uri)
             ? Attach(context, uri)
             : $"Playback attach: {Who(context)} source=(unparseable)";

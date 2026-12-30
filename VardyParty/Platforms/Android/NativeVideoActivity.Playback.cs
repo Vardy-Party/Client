@@ -273,7 +273,7 @@ namespace VardyParty.Platforms.Android
             {
                 if (isRevert)
                 {
-                    activity._logger?.LogWarning("[NativeVideoActivity] Reverting to last good stream: {Url}", url);
+                    activity._logger?.LogWarning("[NativeVideoActivity] Reverting to last good stream: {Url}", AttachLogMessages.SourceOrUnknown(url));
                 }
 
                 // Pool switches used to keep Intent/first-stream headers (often dembed.st)
@@ -505,7 +505,7 @@ namespace VardyParty.Platforms.Android
         private void ApplyRequestContext(PlaybackRequestContext context)
         {
             if (!string.Equals(context.Referer, _refererUrl, StringComparison.Ordinal))
-                _logger?.LogInformation("[NativeVideoActivity] Playback Referer: {Referer}", context.Referer);
+                _logger?.LogInformation("[NativeVideoActivity] Playback Referer: {Referer}", LogRedaction.RedactUrls(context.Referer));
             _refererUrl = context.Referer;
             _requestHeaders = context.Headers;
         }
@@ -548,7 +548,7 @@ namespace VardyParty.Platforms.Android
                 if (IsLifecycleClosing || generation != CurrentAttachGeneration)
                     return;
 
-                _logger?.LogWarning("[NativeVideoActivity] Download refused (HTTP {Status}) for {Url}", status, _m3u8Url);
+                _logger?.LogWarning("[NativeVideoActivity] Download refused (HTTP {Status}) for {Url}", status, AttachLogMessages.SourceOrUnknown(_m3u8Url));
                 SyncHealthyStreamCount();
                 var cmd = PlaybackCommand.FromEffects(
                     _session.NotifyDownloadFailure($"Segment download failed (status={status})", status));
@@ -581,7 +581,7 @@ namespace VardyParty.Platforms.Android
                 _m3u8Url = url;
                 _logger?.LogInformation(
                     "[LinkRefresh] Next playlist reload will use the new token {Url}",
-                    url);
+                    AttachLogMessages.SourceOrUnknown(url));
             });
         }
 
@@ -655,10 +655,7 @@ namespace VardyParty.Platforms.Android
 
                         _m3u8Url = m3u8Url;
                         _logger?.LogInformation("{Message}", AttachLogMessages.RowAttach(
-                            CurrentAttachGeneration,
-                            m3u8Url,
-                            _switching?.GetHealthyStreams() ?? [],
-                            _switching?.GetCurrentStream()));
+                            CurrentAttachGeneration, _switching, m3u8Url));
                         StartStatusWatchdog();
                         RefreshPlaybackStatus();
 
@@ -672,8 +669,8 @@ namespace VardyParty.Platforms.Android
                                 headers.TryGetValue("User-Agent", out var userAgent);
                                 _logger?.LogInformation(
                                     "[NativeVideoActivity] Playing stream. m3u8={Url} Referer={Referer} UserAgent={UA}",
-                                    m3u8Url,
-                                    referer ?? _refererUrl ?? string.Empty,
+                                    AttachLogMessages.SourceOrUnknown(m3u8Url),
+                                    LogRedaction.RedactUrls(referer ?? _refererUrl ?? string.Empty),
                                     userAgent ?? string.Empty);
                             }
                             catch (Exception ex) { LogIgnored("LogPlaybackHeaders", ex); }
@@ -721,7 +718,7 @@ namespace VardyParty.Platforms.Android
 
                             _logger?.LogInformation(
                                 "[NativeVideoActivity] Requested player to switch to {Url} (with header-injecting factory, liveOffset={Offset}s)",
-                                m3u8Url,
+                                AttachLogMessages.SourceOrUnknown(m3u8Url),
                                 PlaybackPolicy.DesiredLiveOffsetSeconds);
                             return;
                         }
@@ -741,8 +738,8 @@ namespace VardyParty.Platforms.Android
                         {
                             _logger?.LogInformation(
                                 "[NativeVideoActivity] Playing stream (fallback factory). m3u8={Url} Referer={Referer} UserAgent={UA}",
-                                m3u8Url,
-                                _refererUrl ?? string.Empty,
+                                AttachLogMessages.SourceOrUnknown(m3u8Url),
+                                LogRedaction.RedactUrls(_refererUrl ?? string.Empty),
                                 "VardyParty/1.0");
                         }
                         catch (Exception ex) { LogIgnored("LogFallbackPlaybackHeaders", ex); }
@@ -769,7 +766,7 @@ namespace VardyParty.Platforms.Android
                             fallbackPlayer.AddListener(_playerListener);
                         }
 
-                        _logger?.LogInformation("[NativeVideoActivity] Requested player to switch to {Url}", m3u8Url);
+                        _logger?.LogInformation("[NativeVideoActivity] Requested player to switch to {Url}", AttachLogMessages.SourceOrUnknown(m3u8Url));
                     }
                     catch (Exception ex)
                     {

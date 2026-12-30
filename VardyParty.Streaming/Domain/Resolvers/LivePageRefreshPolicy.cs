@@ -140,28 +140,8 @@ public static class LivePageRefreshPolicy
         return keys;
     }
 
-    /// <summary>
-    /// Same catalog page, and the same chip when either side names one.
-    /// A nameless row matches only another nameless row on that page.
-    /// </summary>
-    public static bool SameStream(StreamModel pool, StreamModel probed)
-    {
-        if (string.IsNullOrWhiteSpace(pool.Url) || string.IsNullOrWhiteSpace(probed.Url))
-            return false;
-
-        if (!string.Equals(
-                StreamHealthIdentity.NormalizeStreamUrl(pool.Url),
-                StreamHealthIdentity.NormalizeStreamUrl(probed.Url),
-                StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        var probedName = StreamHealthIdentity.GetStreamName(probed);
-        var poolName = StreamHealthIdentity.GetStreamName(pool);
-        if (string.IsNullOrEmpty(probedName))
-            return string.IsNullOrEmpty(poolName);
-
-        return string.Equals(poolName, probedName, StringComparison.OrdinalIgnoreCase);
-    }
+    /// <summary>Same catalog page and chip (<see cref="CatalogRowIdentity"/>).</summary>
+    public static bool SameStream(StreamModel pool, StreamModel probed) => CatalogRowIdentity.Same(pool, probed);
 
     /// <summary>
     /// Pool rows a completed page probe changes for switching. Deferred is not a

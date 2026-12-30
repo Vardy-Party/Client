@@ -64,6 +64,9 @@ public class StreamSwitchingService(
     // A later finding sweep said this pool row is no longer healthy. Unlike the
     // cycle TTL, this lasts until a sweep finds the row healthy again.
     private readonly HashSet<EnrichedStream> _sweepUnhealthy = new(ReferenceEqualityComparer.Instance);
+    // The row the player last showed video on. While a switch resolves it is still the picture,
+    // although the index already points at the target.
+    private EnrichedStream? _playingRow;
     private Func<DateTimeOffset> _clock = static () => DateTimeOffset.UtcNow;
 
     /// <summary>Test seam: the clock the tried-this-cycle TTL reads (a method so property-filling fixtures leave it alone).</summary>
@@ -257,6 +260,11 @@ public class StreamSwitchingService(
     {
         if (row is null)
             return;
+        lock (_healthyStreams)
+        {
+            _playingRow = row;
+        }
+
         try
         {
             _playingConfirmedSubject.OnNext(row);
@@ -296,6 +304,7 @@ public class StreamSwitchingService(
             _triedRows.Clear();
             _failedFeeds.Clear();
             _sweepUnhealthy.Clear();
+            _playingRow = null;
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -351,16 +360,20 @@ public class StreamSwitchingService(
                     _mirrorKeyAliases.Remove(incomingKey);
                 }
 
-                // Same page and chip answered at another address: the same stream, never a
-                // second channel number. Its address is aliased, as for a proven mirror.
+                // Same page and chip answered at another address (or an address a spare already
+                // holds): the same stream, never a second channel number.
                 var rowIndex = IndexOfCatalogRow(stream.Stream);
+                if (rowIndex < 0)
+                {
+                    rowIndex = IndexOfSpareAddress(incomingKey);
+                }
+
                 if (rowIndex >= 0 && _identityKeys.TryGetValue(_healthyStreams[rowIndex], out var rowKey))
                 {
                     _logger.LogInformation(
-                        "[Dedup] same page and chip as channel {Channel}: feed={Feed} held as a spare",
+                        "[Dedup] same page and chip as channel {Channel}: feed={Feed} merged",
                         rowIndex + 1,
                         ToUri(stream.ResolvedM3U8Url) is { } uri ? AttachLogMessages.Feed(uri) : "?");
-                    _mirrorKeyAliases[incomingKey] = rowKey;
                     MergeDuplicate(rowIndex, rowKey, stream);
                     return;
                 }
@@ -483,6 +496,82 @@ public class StreamSwitchingService(
         return -1;
     }
 
+    /// <summary>The entry hiding a spare whose own address is <paramref name="key"/>; -1 when none.</summary>
+    private int IndexOfSpareAddress(string key)
+    {
+        for (var i = 0; i < _healthyStreams.Count; i++)
+        {
+            if (_identityKeys.TryGetValue(_healthyStreams[i], out var entryKey)
+                && _fallbacks.TryGetValue(entryKey, out var alternates)
+                && alternates.Any(a => string.Equals(BuildDedupKey(a), key, StringComparison.OrdinalIgnoreCase)))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// A newer answer takes the channel from an entry that is not the picture playing. For the same
+    /// page and chip that is any such entry; for a chip hidden under another page only a skipped one.
+    /// </summary>
+    private bool ShouldTakeInPlace(int index, EnrichedStream incoming)
+    {
+        var existing = _healthyStreams[index];
+        var key = BuildDedupKey(incoming);
+        if (key.Length == 0 || TryGetFailedFeed(key, out _))
+        {
+            return false;
+        }
+
+        var failed = HasFailedMark(existing);
+        var onScreen = !failed && (index == _currentStreamIndex || ReferenceEquals(existing, _playingRow));
+        if (CatalogRowIdentity.Same(existing.Stream, incoming.Stream))
+        {
+            return !onScreen;
+        }
+
+        return !onScreen
+               && IsRowSkipped(existing)
+               && _identityKeys.TryGetValue(existing, out var entryKey)
+               && _fallbacks.TryGetValue(entryKey, out var alternates)
+               && alternates.Any(a => CatalogRowIdentity.Same(a.Stream, incoming.Stream));
+    }
+
+    /// <summary>Gives the channel to <paramref name="incoming"/> under its own address, with no marks.</summary>
+    private void TakeInPlace(int index, string key, EnrichedStream incoming)
+    {
+        var existing = _healthyStreams[index];
+        var alternates = _fallbacks.TryGetValue(key, out var held) ? held : new List<EnrichedStream>();
+        alternates.RemoveAll(a => CatalogRowIdentity.Same(a.Stream, incoming.Stream));
+        _fallbacks.Remove(key);
+        _identityKeys.Remove(existing);
+        _triedRows.Remove(existing);
+        _sweepUnhealthy.Remove(existing);
+        _healthyStreams[index] = incoming;
+        Rekey(incoming, BuildDedupKey(incoming), alternates);
+        PublishEntryReplaced();
+    }
+
+    private void Rekey(EnrichedStream entry, string key, List<EnrichedStream> alternates)
+    {
+        _identityKeys[entry] = key;
+        if (alternates.Count > 0)
+        {
+            _fallbacks[key] = alternates;
+        }
+    }
+
+    private void PublishEntryReplaced()
+    {
+        Publish(_healthyStreamsSubject, SnapshotHealthy());
+        Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
+            GetCurrentStream(),
+            GetCurrentStreamIndex(),
+            _healthyStreams.Count));
+    }
+
     /// <summary>
     /// Same media as a visible entry: keep the visible one (first healthy, catalog order)
     /// unless the incoming one has a strictly higher reputation and the visible one is not
@@ -490,15 +579,21 @@ public class StreamSwitchingService(
     /// </summary>
     private void MergeDuplicate(int existingIndex, string key, EnrichedStream incoming)
     {
+        if (_fallbacks.TryGetValue(key, out var held) && held.Any(a => ReferenceEquals(a, incoming)))
+        {
+            return;
+        }
+
+        if (ShouldTakeInPlace(existingIndex, incoming))
+        {
+            TakeInPlace(existingIndex, key, incoming);
+            return;
+        }
+
         if (!_fallbacks.TryGetValue(key, out var alternates))
         {
             alternates = new List<EnrichedStream>();
             _fallbacks[key] = alternates;
-        }
-
-        if (alternates.Any(a => ReferenceEquals(a, incoming)))
-        {
-            return;
         }
 
         // One spare per page and chip: the newest answer replaces an older one.
@@ -517,11 +612,7 @@ public class StreamSwitchingService(
         _healthyStreams[existingIndex] = incoming;
         alternates.Insert(0, existing);
 
-        Publish(_healthyStreamsSubject, SnapshotHealthy());
-        Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
-            GetCurrentStream(),
-            GetCurrentStreamIndex(),
-            _healthyStreams.Count));
+        PublishEntryReplaced();
     }
 
     /// <summary>Pops the best merged duplicate for <paramref name="failed"/>'s key, if any.</summary>
@@ -540,10 +631,14 @@ public class StreamSwitchingService(
             return false;
         }
 
+        // A spare whose own address has not failed first, then by reputation.
         var best = 0;
         for (var i = 1; i < alternates.Count; i++)
         {
-            if (RankOf(alternates[i]) > RankOf(alternates[best]))
+            var untried = !TryGetFailedFeed(BuildDedupKey(alternates[i]), out _);
+            var bestUntried = !TryGetFailedFeed(BuildDedupKey(alternates[best]), out _);
+            if ((untried && !bestUntried)
+                || (untried == bestUntried && RankOf(alternates[i]) > RankOf(alternates[best])))
             {
                 best = i;
             }
@@ -551,12 +646,13 @@ public class StreamSwitchingService(
 
         promoted = alternates[best];
         alternates.RemoveAt(best);
-        if (alternates.Count == 0)
-        {
-            _fallbacks.Remove(key);
-        }
+        _fallbacks.Remove(key);
 
-        _identityKeys[promoted] = key;
+        // A newer answer for the same page and chip stands on its own address: the failed
+        // entry's mark is not its own.
+        var ownKey = BuildDedupKey(promoted);
+        var newer = CatalogRowIdentity.Same(failed.Stream, promoted.Stream) && ownKey.Length > 0;
+        Rekey(promoted, newer ? ownKey : key, alternates);
         return true;
     }
 
@@ -830,6 +926,7 @@ public class StreamSwitchingService(
             _triedRows.Clear();
             _failedFeeds.Clear();
             _sweepUnhealthy.Clear();
+            _playingRow = null;
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -928,6 +1025,11 @@ public class StreamSwitchingService(
         lock (_healthyStreams)
         {
             var now = _clock();
+            if (ReferenceEquals(row, _playingRow))
+            {
+                _playingRow = null;
+            }
+
             if (row is not null)
             {
                 _triedRows[row] = (now, reason);
@@ -1034,11 +1136,33 @@ public class StreamSwitchingService(
             var current = _currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
                 ? _healthyStreams[_currentStreamIndex]
                 : null;
+            if (current is not null
+                && _identityKeys.TryGetValue(current, out var key)
+                && _fallbacks.TryGetValue(key, out var alternates)
+                && alternates.Count > 0
+                && !TryGetFailedFeed(key, out _))
+            {
+                return true;
+            }
+
+            return HasUntriedNewerAnswerForCurrent();
+        }
+    }
+
+    /// <inheritdoc />
+    public bool HasUntriedNewerAnswerForCurrent()
+    {
+        lock (_healthyStreams)
+        {
+            var current = _currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+                ? _healthyStreams[_currentStreamIndex]
+                : null;
             return current is not null
                    && _identityKeys.TryGetValue(current, out var key)
                    && _fallbacks.TryGetValue(key, out var alternates)
-                   && alternates.Count > 0
-                   && !TryGetFailedFeed(key, out _);
+                   && alternates.Any(a => CatalogRowIdentity.Same(a.Stream, current.Stream)
+                                          && !string.Equals(BuildDedupKey(a), key, StringComparison.OrdinalIgnoreCase)
+                                          && !TryGetFailedFeed(BuildDedupKey(a), out _));
         }
     }
 
@@ -1082,11 +1206,11 @@ public class StreamSwitchingService(
         return -1;
     }
 
-    private bool IsRowSkipped(EnrichedStream row)
-    {
-        if (_sweepUnhealthy.Contains(row))
-            return true;
+    private bool IsRowSkipped(EnrichedStream row) => _sweepUnhealthy.Contains(row) || HasFailedMark(row);
 
+    /// <summary>The row or its feed failed this cycle (a sweep verdict is not a failure).</summary>
+    private bool HasFailedMark(EnrichedStream row)
+    {
         if (_triedRows.TryGetValue(row, out var mark))
         {
             if (_clock() - mark.At < PlaybackPolicy.FailedInCycleTtl)

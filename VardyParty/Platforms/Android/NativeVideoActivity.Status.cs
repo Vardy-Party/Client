@@ -75,7 +75,7 @@ namespace VardyParty.Platforms.Android
                 var action = PlaybackLifecycleRules.OnResumeAction(before, _player != null, !string.IsNullOrEmpty(_m3u8Url));
                 if (action != ResumeAction.Reattach) return;
 
-                _logger?.LogInformation("[NativeVideoActivity] Resumed after suspend - re-attaching {Url}", _m3u8Url);
+                _logger?.LogInformation("[NativeVideoActivity] Resumed after suspend - re-attaching {Url}", AttachLogMessages.SourceOrUnknown(_m3u8Url));
                 AttachEngine(_m3u8Url);
             }
             catch (Exception ex) { LogIgnored("ResumePlaybackAfterSuspend", ex); }
