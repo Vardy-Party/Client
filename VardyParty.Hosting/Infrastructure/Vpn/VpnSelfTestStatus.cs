@@ -32,7 +32,8 @@ public static class VpnSelfTestStatus
 
     /// <summary>
     /// <paramref name="profileName"/> is the WireGuard profile's device name and <paramref name="endpoint"/> its
-    /// <c>host:port</c>; either may be null. Neither is key material.
+    /// server and place, or its <c>host:port</c> when the provider's list does not say; either may be null.
+    /// Neither is key material.
     /// </summary>
     public static string Format(VpnSelfTestReport report, string? profileName, string? endpoint)
     {

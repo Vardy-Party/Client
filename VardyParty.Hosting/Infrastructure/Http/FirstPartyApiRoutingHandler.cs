@@ -5,7 +5,7 @@ namespace VardyParty.Hosting;
 /// <summary>
 /// The one routing policy for first-party API-host clients (Auth0 sign-in, the games API,
 /// stream-health reports, remote compute, the LocalService update catalogue) and, with
-/// <c>requiresToken: false</c>, the token-less BBC fixtures client. Decided per
+/// <c>requiresToken: false</c>, the token-less BBC fixtures and VPN relay list clients. Decided per
 /// request, at send time:
 /// <list type="bullet">
 /// <item>VPN route verified up and connected (<see cref="VpnConnectionState.Connected"/> with an
@@ -19,7 +19,7 @@ namespace VardyParty.Hosting;
 /// made the refresh need the very token it was fetching ("Can't reach the games service while VPN
 /// is on").</item>
 /// </list>
-/// <c>requiresToken: false</c> (BBC fixtures only, Client#232): there is no token to wait for, so every
+/// <c>requiresToken: false</c> (BBC fixtures, Client#232, and the VPN provider's public relay list, Client#457): there is no token to wait for, so every
 /// request goes through the VPN while the route is verified up and direct otherwise, never fail-closed.
 /// Stream, candidate, playback and probe traffic does not use this policy and stays
 /// fail-closed. Owner decision, 10 Dec 2026; see docs/VPN_PLAN.md. The Client's link to LocalService

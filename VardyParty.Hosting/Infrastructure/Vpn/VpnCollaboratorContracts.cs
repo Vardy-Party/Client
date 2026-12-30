@@ -72,6 +72,15 @@ internal interface IVpnExitControl
     Task TurnOffUnsavedDefaultAsync(CancellationToken cancellationToken);
     Task TurnOffLockedAsync(bool persist, CancellationToken cancellationToken);
     Task<string?> FetchProfileFromServiceAsync(CancellationToken cancellationToken);
+
+    /// <summary>Client#457: the server to start on instead of <paramref name="conf"/>; null after the start.</summary>
+    Task<VpnStartServerPick?> PickStartServerAsync(string conf, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Proves the picked server's route or puts <paramref name="saved"/> back, then releases the pick. Call once
+    /// the start has ended, however it ended; the caller holds the gate.
+    /// </summary>
+    void SettleStartServer(string saved, VpnStartServerPick pick);
     void NoteStaleClaim();
     void ClearStaleClaimClock();
     bool ShouldTakeOverStaleClaim();

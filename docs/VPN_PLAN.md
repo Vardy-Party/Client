@@ -106,6 +106,8 @@ The token exception exists because a device that uses another device's exit cann
 
 **BBC fixtures: VPN when a verified exit exists, direct otherwise (Client#232, owner decision 20 Dec 2026).** The scores and fixtures page (`https://www.bbc.com/sport/football/scores-fixtures/<date>`) is public metadata about the matches, not about what the viewer streams, and a direct fetch from a UK address worked without a VPN (HTTP 200). Fail-closed meant that with the VPN on and no live exit the board lost its scores for as long as the exit was down. `BbcFixturesService` now uses `FirstPartyApiRoutingHandler` with `requiresToken: false`, so every BBC request goes through the VPN **only while the VPN is `Connected` (a verified exit exists)** and over the ordinary gateway otherwise. It is never blocked by the fail-closed dialer and it never goes direct while a verified exit exists. A fetch that fails for every page throws `BbcFixturesUnavailableException`, so `EnrichedGameService` keeps the enrichment it already has (a total failure used to return an empty list and blank it). Pinned by `FirstPartyHttpClientsRoutingTests` (the business-rule table: direct only with no verified exit, never with one), `BbcFixturesServiceTests` and `EnrichedGameServiceTests`. Two limits: the direct path is only proven from a UK address, so BBC may refuse or redirect a non-UK device with no verified exit, which then gets no BBC enrichment (the fetch fails and the kept cache, if any, stays). And the kept enrichment is the last successful fetch with no age limit: scores and live minutes stay frozen at those values until a fetch succeeds again. That staleness is accepted for now (a stale score beats a blank one); ageing it out would be a separate ticket.
 
+**The provider's public relay list (Client#457, owner decision 30 Dec 2026).** `VpnExitDescriber` reads it under the same token-less policy as BBC: through the VPN while a verified exit exists, direct otherwise, so a start can use it before any tunnel is up. The provider's API then sees this device's real IP and no account identity. The video panel never fetches it while VPN is off. Nothing that calls a Vardy Party endpoint or BBC waits for the VPN.
+
 **Stream, candidate, playback and probe traffic stays fail-closed.** `PlaybackHttpClients.Probe`, `Media`, `StreamApi`, the stream health checker, the race and switch-back probes keep the VPN transport with no direct fallback, and a test asserts that none of them take the first-party policy.
 
 **The Client's own link to local-service is not fail-closed (Client#454, owner decision 29 Dec 2026).** It is on the LAN: play calls, discovery, health checks and the `/vpn` calls connect directly and never wait for the VPN, whatever state it is in. What local-service then fetches from the internet for a VPN caller still goes through the exit.
@@ -428,7 +430,17 @@ relay list and rewrites the `[Peer]` PublicKey and Endpoint of this device's own
 profile (`WireGuardPeerSwap`). `[Interface]` never changes and the API never
 supplies a key or address.
 
-It asks every 5 minutes, and at once when the presence socket announces a saved
+**At start (Client#457).** Before the first tunnel a process starts for itself,
+`VpnStartServer` asks for the recommendation and reads the relay list, both
+without waiting for the VPN, for at most 5 seconds, and the tunnel connects once:
+to the recommended server, else to the saved one. A profile picked by hand is
+not replaced, and nothing is asked. The saved profile changes only once the new
+route has carried traffic; if it carries none within 45 seconds, the saved server
+is started again and that recommendation is not tried for an hour. Finds wait
+meanwhile. An answer that comes too late is acted on by the rules below. A tunnel
+started because the viewer switches VPN on or picks a profile is not affected.
+
+After that it asks every 5 minutes, and at once when the presence socket announces a saved
 server (Client#455, see "Announced changes" in `ARCHITECTURE.md`). The
 announcement changes only when it asks: the conditions below are the same. An
 answer older than one already used (by `X-Change-Version`, a missing one
@@ -469,7 +481,7 @@ A move that is held back is said in the menu, with the reason: something is
 playing or a search runs, other devices or a local-service use the exit, or the
 server did not work a moment ago (Client#457). While one is held the client looks
 again every 30 seconds. After a move the new server is named in the menu and
-video info and logged.
+video info, in the diagnostics line, and logged.
 
 A tunnel program that is not ready in time is started once more at once. If the
 VPN that turns itself on (no saved choice) still cannot start, the device stays

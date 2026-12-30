@@ -493,7 +493,8 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Equal(0, rig.Service.Releases);
     }
 
-    private Rig NewRig(TimeProvider? time = null)
+    private Rig NewRig(
+        TimeProvider? time = null, IVpnStartServer? startServer = null, IVpnUsePreferencesStore? preferences = null)
     {
         var service = new FakeLocalService();
         var lan = _fixture.GetMock<ILocalLanPlayService>();
@@ -525,8 +526,10 @@ public sealed partial class VpnProfileSwitchTests
             new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profiles,
+            usePreferences: preferences,
             time: time,
-            ownRouteDialerFactory: _ => new RunningServerDialer(() => rig!));
+            ownRouteDialerFactory: _ => new RunningServerDialer(() => rig!),
+            startServer: startServer);
         rig = new Rig(sut, service, transport, profiles);
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns((string conf, int _, CancellationToken _) =>
