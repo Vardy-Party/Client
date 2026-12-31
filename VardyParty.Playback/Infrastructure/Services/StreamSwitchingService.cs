@@ -12,7 +12,10 @@ namespace VardyParty.Playback;
 /// number when it first becomes healthy (append), keeps it while the user cycles
 /// (Next/Prev/wraparound/chips) or recommendations change, and only a drop shifts the
 /// later numbers down to close the gap. Merged duplicates never take a number; a
-/// promoted fallback takes over its entry's number in place. Nothing re-sorts the list.
+/// promoted fallback takes over its entry's number in place. Nothing re-sorts the list,
+/// with one exception: a game searched again after an exit change keeps the order its
+/// channels were listed in before, so a stream that answers late takes its old place
+/// among the others and the numbers after it move (Client#505).
 /// Next, Previous and auto-advance walk this order (with wrap), skipping rows
 /// tried or failed this cycle (docs/STREAM_PLAYBACK_RULES.md). A later local-service
 /// sweep can skip a pool row until a sweep finds it healthy again, and that skip
@@ -74,6 +77,9 @@ public class StreamSwitchingService(
     // Spares that answered a page and chip at an address of their own, later than the entry hiding them.
     private readonly HashSet<EnrichedStream> _newerAnswers = new(ReferenceEqualityComparer.Instance);
     private Func<DateTimeOffset> _clock = static () => DateTimeOffset.UtcNow;
+
+    // Client#505 (docs "Exit changes"). Initialize and Cleanup keep it.
+    private readonly ListedChannelOrder _listedOrder = new();
 
     /// <summary>Test seam: the clock the tried-this-cycle TTL reads (a method so property-filling fixtures leave it alone).</summary>
     public void SetClock(Func<DateTimeOffset> clock) => _clock = clock ?? (static () => DateTimeOffset.UtcNow);
@@ -319,6 +325,7 @@ public class StreamSwitchingService(
     {
         lock (_healthyStreams)
         {
+            _listedOrder.Begin((league, homeTeam, awayTeam), connection?.ExitGeneration ?? 0);
             _league = league;
             _homeTeam = homeTeam;
             _awayTeam = awayTeam;
@@ -339,11 +346,72 @@ public class StreamSwitchingService(
         }
     }
 
+    /// <summary>The catalog rows behind one channel: the visible entry and the spares it hides.</summary>
+    private IEnumerable<Kernel.Stream> RowsOfChannel(EnrichedStream entry)
+    {
+        if (entry.Stream is { } visible)
+            yield return visible;
+        if (!_identityKeys.TryGetValue(entry, out var key) || !_fallbacks.TryGetValue(key, out var alternates))
+            yield break;
+        foreach (var alternate in alternates)
+        {
+            if (alternate.Stream is { } spare)
+                yield return spare;
+        }
+    }
+
+    /// <summary>
+    /// Moves the pool into the order being followed. The current entry stays current under its new
+    /// number, and the index is not published: hosts attach on it, and nothing on screen changes.
+    /// </summary>
+    private bool FollowListedOrder()
+    {
+        if (!_listedOrder.IsFollowing)
+            return false;
+
+        // OrderBy is stable: channels that were not listed stay in the order they were found.
+        var ordered = _healthyStreams.OrderBy(entry => _listedOrder.PlaceOf(RowsOfChannel(entry))).ToList();
+        if (ordered.SequenceEqual(_healthyStreams, ReferenceEqualityComparer.Instance))
+            return false;
+
+        var current = _currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+            ? _healthyStreams[_currentStreamIndex]
+            : null;
+        _healthyStreams.Clear();
+        _healthyStreams.AddRange(ordered);
+        if (current is not null)
+            _currentStreamIndex = _healthyStreams.FindIndex(row => ReferenceEquals(row, current));
+        return true;
+    }
+
+    /// <summary>
+    /// Records the channel <paramref name="added"/> joined, as its own number or hidden behind another.
+    /// Only that channel is read: the pool lock is held.
+    /// </summary>
+    private void NoteListedOrder(EnrichedStream added)
+    {
+        var entry = _healthyStreams.Find(row => ReferenceEquals(row, added))
+                    ?? _healthyStreams.Find(row => _identityKeys.TryGetValue(row, out var held)
+                                                   && _fallbacks.TryGetValue(held, out var alternates)
+                                                   && alternates.Contains(added));
+        if (entry is not null)
+            _listedOrder.Note(RowsOfChannel(entry).ToList());
+    }
+
     public void AddHealthyStream(EnrichedStream stream)
     {
         try
         {
-            AddHealthyStreamCore(stream);
+            lock (_healthyStreams)
+            {
+                var appended = AddHealthyStreamCore(stream);
+                // A merge can change which place a channel has, so this follows every add. An
+                // appended row is placed before it is published: it is never seen at the end first.
+                var moved = FollowListedOrder();
+                if (appended || moved)
+                    PublishEntryReplaced();
+                NoteListedOrder(stream);
+            }
         }
         finally
         {
@@ -352,13 +420,14 @@ public class StreamSwitchingService(
         }
     }
 
-    private void AddHealthyStreamCore(EnrichedStream stream)
+    /// <summary>True when the row took a number of its own: the caller places and publishes it.</summary>
+    private bool AddHealthyStreamCore(EnrichedStream stream)
     {
         lock (_healthyStreams)
         {
             if (_healthyStreams.Any(existing => ReferenceEquals(existing, stream)))
             {
-                return;
+                return false;
             }
 
             // Empty key (no resolved URL) is never a dedup match - collapsing every
@@ -370,7 +439,7 @@ public class StreamSwitchingService(
                 if (existingIndex >= 0)
                 {
                     MergeDuplicate(existingIndex, incomingKey, stream);
-                    return;
+                    return false;
                 }
 
                 // Same URL as an already-proven mirror: merge into the entry it mirrors.
@@ -380,7 +449,7 @@ public class StreamSwitchingService(
                     if (aliasedIndex >= 0)
                     {
                         MergeDuplicate(aliasedIndex, aliasedKey, stream);
-                        return;
+                        return false;
                     }
 
                     _mirrorKeyAliases.Remove(incomingKey);
@@ -406,7 +475,7 @@ public class StreamSwitchingService(
                     }
 
                     MergeDuplicate(rowIndex, rowKey, stream);
-                    return;
+                    return false;
                 }
 
                 // Different URL, same media: only when the health check's segment clocks
@@ -418,7 +487,7 @@ public class StreamSwitchingService(
                         Describe(stream), Describe(_healthyStreams[mirrorIndex]), proof.Reason);
                     _mirrorKeyAliases[incomingKey] = mirrorKey;
                     MergeDuplicate(mirrorIndex, mirrorKey, stream);
-                    return;
+                    return false;
                 }
 
                 _identityKeys[stream] = incomingKey;
@@ -435,13 +504,7 @@ public class StreamSwitchingService(
                 Publish(_currentStreamSubject, cur);
             }
 
-            Publish(_healthyStreamsSubject, SnapshotHealthy());
-
-            // Always update overlay info so UI sees new totals and current stream metadata
-            Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
-                GetCurrentStream(),
-                GetCurrentStreamIndex(),
-                _healthyStreams.Count));
+            return true;
         }
     }
 
@@ -584,6 +647,8 @@ public class StreamSwitchingService(
         _newerAnswers.Remove(incoming);
         _healthyStreams[index] = incoming;
         Rekey(incoming, BuildDedupKey(incoming), alternates);
+        if (existing.Stream is { } replaced)
+            _listedOrder.Note([.. RowsOfChannel(incoming), replaced]);
 
         // Hosts attach on the index: with no picture up, nothing else would start this answer.
         if (index == _currentStreamIndex && _playingRow is null)
@@ -803,6 +868,23 @@ public class StreamSwitchingService(
 
             int prevIndex = (_currentStreamIndex - 1 + _healthyStreams.Count) % _healthyStreams.Count;
             return SwitchToStream(prevIndex);
+        }
+    }
+
+    /// <inheritdoc />
+    public bool SwitchToRow(EnrichedStream row)
+    {
+        try
+        {
+            lock (_healthyStreams)
+            {
+                return SwitchToStreamCore(_healthyStreams.FindIndex(held => ReferenceEquals(held, row)));
+            }
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
         }
     }
 
@@ -1053,9 +1135,13 @@ public class StreamSwitchingService(
                 _playingRow = null;
             }
 
-            if (TryTakeFallback(_healthyStreams[_currentStreamIndex], out var promoted))
+            var failed = _healthyStreams[_currentStreamIndex];
+            if (TryTakeFallback(failed, out var promoted))
             {
                 _healthyStreams[_currentStreamIndex] = promoted;
+                // The promoted row is now the one the viewer knows by this number.
+                if (failed.Stream is { } replaced)
+                    _listedOrder.Note([.. RowsOfChannel(promoted), replaced]);
                 Publish(_currentIndexSubject, _currentStreamIndex);
                 Publish(_currentStreamSubject, promoted);
                 Publish(_healthyStreamsSubject, SnapshotHealthy());

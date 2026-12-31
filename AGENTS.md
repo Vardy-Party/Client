@@ -230,7 +230,9 @@ these without an explicit, documented exception and tests.
 - **Next walks channel numbers** in order, with wrap, skipping only rows
   tried or failed this cycle. Channel numbers are stable and append-only
   (a drop closes the gap). A later High or Medium row is appended and
-  reached in number order.
+  reached in number order. The one exception is a game searched again after
+  a VPN exit change: numbers may move, the listed order does not ("Exit
+  changes" in `docs/STREAM_PLAYBACK_RULES.md`).
 - **Retry the same stream before switching** on an established stream.
   **CDN-unreachable is never dead** (Deferred, rechecked) — connection
   failures, 5xx, and similar are not `ConfirmedDead`. Running out of

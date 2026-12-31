@@ -1,0 +1,221 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AutoFixture;
+using Moq;
+using VardyParty.Kernel;
+using VardyParty.Playback;
+using VardyParty.Ports;
+using VardyParty.Streaming;
+using VardyParty.TestSupport;
+using Xunit;
+using StreamModel = VardyParty.Kernel.Stream;
+
+namespace VardyParty.Streaming.Tests;
+
+/// <summary>
+/// Client#505: a late answer can number a channel ahead of others at any time, so the orchestrator
+/// moves the pool by row and never by a number it read earlier.
+/// </summary>
+public class ChannelOrderPoolMoveTests
+{
+    private readonly IFixture _fixture = AutoMoqFixture.Create();
+    private readonly LocalServiceConnection _connection = new();
+    private readonly StreamSwitchingService _pool;
+    private readonly Game _game;
+
+    public ChannelOrderPoolMoveTests()
+    {
+        _pool = new StreamSwitchingService(connection: _connection);
+        _game = _fixture.Create<Game>();
+    }
+
+    // ---- unit ----
+
+    [Fact]
+    public void RemoveFromPool_MovesToTheRowItselfBeforeRemoving()
+    {
+        // Arrange
+        var (current, failed) = (Row("one"), Row("two"));
+        var switching = _fixture.GetMock<IStreamSwitchingService>();
+        switching.Setup(s => s.GetCurrentStream()).Returns(current);
+        switching.Setup(s => s.GetHealthyStreams()).Returns([current, failed]);
+        switching.Setup(s => s.SwitchToRow(failed)).Returns(true);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+
+        // Act
+        sut.RemoveFromPool(failed);
+
+        // Assert
+        switching.Verify(s => s.SwitchToRow(failed), Times.Once);
+        switching.Verify(s => s.SwitchToStream(It.IsAny<int>()), Times.Never);
+        switching.Verify(s => s.RemoveCurrentStream(), Times.Once);
+    }
+
+    // ---- business rules ----
+
+    [Fact]
+    public void ALateAnswerDuringARemoval_DoesNotCostAHealthyChannel()
+    {
+        // Arrange — "late" is numbered ahead just as the pool is read.
+        Listed("late", "one", "two");
+        var one = Add("one");
+        var two = Add("two");
+        var arrive = Arrives("late");
+        var sut = OverThePool(arrive);
+        arrive.Armed = true;
+
+        // Act
+        sut.RemoveFromPool(two);
+
+        // Assert
+        Assert.Equal(["late", "one"], Channels());
+        Assert.Same(one, _pool.GetCurrentStream());
+    }
+
+    // ---- end to end ----
+
+    [Fact]
+    public async Task AFailedStart_RemovesOnlyItsOwnChannel_WhenALateAnswerArrivesDuringIt()
+    {
+        // Arrange — the row to start has no link and gets none.
+        Listed("late", "one", "two");
+        var one = Add("one");
+        var two = Add("two");
+        two.ResolvedM3U8Url = null;
+        var arrive = Arrives("late");
+        var api = _fixture.GetMock<IApiService>();
+        api.Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .Callback(() => arrive.Armed = true)
+            .ReturnsAsync((M3U8Response?)null);
+        var sut = OverThePool(arrive);
+
+        // Act
+        await sut.RunPlaybackChainAsync(_game, two, Closes(), () => { }, new object(), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(["late", "one"], Channels());
+    }
+
+    [Fact]
+    public async Task NextOpensThePreparedRow_WhenAChannelIsNumberedAheadOfItAsItIsPicked()
+    {
+        // Arrange
+        Listed("one", "two", "three");
+        var one = Add("one");
+        var three = Add("three");
+        var arrive = Arrives("two");
+        var sut = OverThePool(arrive);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async (string _, string _, string _, Func<Task>? next, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                arrive.Armed = true;
+                await next!();
+                return new PlaybackResult { Success = true, Message = PlaybackCloseReasons.UserClosed };
+            });
+
+        // Act
+        await sut.RunPlaybackChainAsync(_game, one, player.Object, () => { }, new object(), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(["one", "two", "three"], Channels());
+        Assert.Same(three, _pool.GetCurrentStream());
+    }
+
+    private sealed class Arrival(Action add)
+    {
+        public bool Armed { get; set; }
+
+        public void Now()
+        {
+            if (!Armed)
+                return;
+            Armed = false;
+            add();
+        }
+    }
+
+    private Arrival Arrives(string channel) => new(() => Add(channel));
+
+    /// <summary>The pool, with an answer landing as it is next read or moved.</summary>
+    private StreamResolutionOrchestrator OverThePool(Arrival arrival)
+    {
+        var switching = _fixture.GetMock<IStreamSwitchingService>();
+        switching.Setup(s => s.GetCurrentStream()).Returns(() => _pool.GetCurrentStream());
+        switching.Setup(s => s.CurrentExit).Returns(() => _pool.CurrentExit);
+        switching.Setup(s => s.CurrentWantsVpn).Returns(() => _pool.CurrentWantsVpn);
+        switching.Setup(s => s.IsSkippedInCycle(It.IsAny<EnrichedStream?>()))
+            .Returns((EnrichedStream? row) => _pool.IsSkippedInCycle(row));
+        switching.Setup(s => s.WouldWrapOnNext()).Returns(() => _pool.WouldWrapOnNext());
+        switching.Setup(s => s.GetHealthyStreams()).Returns(() =>
+        {
+            var read = _pool.GetHealthyStreams().ToArray();
+            arrival.Now();
+            return read;
+        });
+        switching.Setup(s => s.SwitchToStream(It.IsAny<int>())).Returns((int index) => _pool.SwitchToStream(index));
+        switching.Setup(s => s.SwitchToRow(It.IsAny<EnrichedStream>())).Returns((EnrichedStream row) =>
+        {
+            arrival.Now();
+            return ((IStreamSwitchingService)_pool).SwitchToRow(row);
+        });
+        switching.Setup(s => s.RemoveCurrentStream()).Returns(() => _pool.RemoveCurrentStream());
+        switching.Setup(s => s.GetNextHealthyStream()).Returns(() =>
+        {
+            var next = _pool.GetNextHealthyStream();
+            arrival.Now();
+            return next;
+        });
+        switching.Setup(s => s.SwitchToNextStream()).Returns(() => _pool.SwitchToNextStream());
+        return _fixture.Create<StreamResolutionOrchestrator>();
+    }
+
+    private IPlaybackLauncher Closes()
+    {
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .ReturnsAsync(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+        return player.Object;
+    }
+
+    /// <summary>An earlier search listed these; the exit then changed and a new search began.</summary>
+    private void Listed(params string[] channels)
+    {
+        _pool.Initialize(_game.ApiLeague, _game.Home, _game.Away);
+        foreach (var channel in channels)
+            Add(channel);
+        _connection.NoteExitChanged();
+        _pool.Initialize(_game.ApiLeague, _game.Home, _game.Away);
+    }
+
+    private EnrichedStream Add(string channel)
+    {
+        var row = Row(channel);
+        _pool.AddHealthyStream(row);
+        return row;
+    }
+
+    private EnrichedStream Row(string channel) => _fixture.Build<EnrichedStream>()
+        .With(e => e.Stream, _fixture.Build<StreamModel>()
+            .With(s => s.Url, $"https://streams.example.test/{channel}")
+            .With(s => s.Channel, channel)
+            .With(s => s.Reputation, StreamReputation.None)
+            .Without(s => s.PlayerStream)
+            .Create())
+        .With(e => e.ResolvedM3U8Url, $"https://cdn.example.test/{channel}/index.m3u8")
+        .With(e => e.ResolvedUnderExit, () => _connection.ExitGeneration)
+        .Without(e => e.ResolvedUnderVpn)
+        .Without(e => e.Health)
+        .Create();
+
+    private IEnumerable<string?> Channels() => _pool.GetHealthyStreams().Select(r => r.Stream.Channel);
+}

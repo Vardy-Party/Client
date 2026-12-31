@@ -109,7 +109,7 @@ Android phone and Android TV share the same ExoPlayer activity; TV differs mainl
 1. Build candidate queue (`StreamSelectionCoordinator`); apply crowd recommendations when confidence is high/medium.
 2. Expand V2 chips. Try-order (`StreamTestOrderPolicy`): recommended streams first (confidence, then API order), then MP (V2) rows in catalog order, then FB rows in catalog order. With no matching recommendations: MP first, then FB rotated by the session salt. Try-order only decides what is probed first.
    - Recommended tiers first (Jon, 13 Nov 2026: "highly recommended streams come before finding", "Top tier is High confidence only", "Option B, head start then overlap", "medium-confidence should NOT be disregarded", "high can occupy 2 slots on local-service / medium only one / then fit in v1 and v2 into gaps", "Medium limited to one slot always", "Let a second Medium use a slot only when nothing else is queued", "Let finding go before a third High"): High-confidence recommended rows may use both LocalService slots (the first two High rows running or found healthy; a third or later High row waits while an FB finding row or a harvested finding chip could take the slot), Medium-confidence rows one (every pass of the session, not only the first pass's 12s head start, `TopTierHeadStart.Duration`; a second Medium only takes a slot no finding row could take, and the cap lifts while a stream plays with no backup), and finding (Low recommendations, MP `/mp`, FB `/play`; MP lane first) fills every slot they leave from the first second. A slot a dead High row frees goes to the next High row, else to a Medium row. Chips of a High (Medium) MP page are High (Medium). After the 12s, first come, first served in try-order, with the same Medium rule. No High or Medium recommendation: unchanged. Details: docs/PROBE_SCHEDULING_RULES.md rule 1.
-   - First come, first served (Jon, 13 Nov 2026: "first come first served on playable streams"): no row holds first play. The first row - recommended or not, MP or FB - to get a healthy, playable verdict plays first, and every healthy row joins the pool as its verdict lands (appended, so channel numbers stay stable and follow verdict order). Rules: `StreamResolutionOrchestratorTests.StartAsync_FasterLaterCandidate_PlaysFirst_FirstComeFirstServed`, `StartAsync_SlowMpAtIndexZero_DoesNotHoldHealthyFbFirstPlay`; timeline cases "R1 R9" (docs/PROBE_SCHEDULING_RULES.md rule 9).
+   - First come, first served (Jon, 13 Nov 2026: "first come first served on playable streams"): no row holds first play. The first row - recommended or not, MP or FB - to get a healthy, playable verdict plays first, and every healthy row joins the pool as its verdict lands (appended, so channel numbers stay stable and follow verdict order; the one exception is in "Exit changes"). Rules: `StreamResolutionOrchestratorTests.StartAsync_FasterLaterCandidate_PlaysFirst_FirstComeFirstServed`, `StartAsync_SlowMpAtIndexZero_DoesNotHoldHealthyFbFirstPlay`; timeline cases "R1 R9" (docs/PROBE_SCHEDULING_RULES.md rule 9).
 3. Skip streams with countdown active on the page.
 4. Resolve M3U8 via LAN play service / API; probe with `StreamHealthChecker`.
 5. Probe outcomes: `Healthy` | `ManifestUnreachable` | `InvalidManifest` | `EmptyManifest` | `SegmentUnreachable`.
@@ -452,8 +452,8 @@ Observed (v223, UTC): edgestream2 `-944307180.ts` at 20:21:45.362 and `-95364045
 
 A channel number is the row's position in `StreamSwitchingService.GetHealthyStreams()` plus one. Every platform renders that list, so the numbers are the same on Android, Windows, Linux and Apple. Rules (tests in `StableChannelNumberingBusinessRulesTests`):
 
-1. **Numbers do not move while cycling.** (One exception: a Find run again for a new exit, see "Exit changes".) Next, Previous, wraparound, chip selection and recommendations change only the current index, never the order. `ReorderHealthyStreams` was removed.
-2. **New healthy streams are appended** and take the next number.
+1. **Numbers do not move while cycling.** (One exception: a game searched again after an exit change, see "Exit changes".) Next, Previous, wraparound, chip selection and recommendations change only the current index, never the order. `ReorderHealthyStreams` was removed.
+2. **New healthy streams are appended** and take the next number (except as in "Exit changes").
 3. **A drop closes the gap.** Rows after it move up one and keep their relative order. A merged fallback promoted in place keeps the number.
 4. **Merged duplicates never take a number** (hidden fallbacks, see "Healthy pool dedup").
 5. **Wraparound:** Next on the last channel goes to channel 1; Previous on channel 1 goes to the last. Wraparound force-refreshes recommendations (chips and first pick) but does not jump to a "preferred recommended" stream and does not reorder. The old "switch to the preferred recommended stream on wraparound" behaviour was removed: it made Next land on an unexpected number.
@@ -592,14 +592,29 @@ Links and cookies can be tied to the address they were asked from.
 3. **The Find.** With no player open it is stopped and run again, and recent working and failed marks
    for hosts and pages are forgotten. A chain of starts, one row after another, counts as playing, so
    a move does not happen between a failed start and the next row.
-4. **Exception to stable channel numbers.** A Find run again is a new Find: its list and its tried
-   rows start empty and channels are numbered in the order they are found again. No player is open
-   when that happens, but one that has closed may have shown other numbers.
+4. **Exception to stable channel numbers: numbers may change, the order does not** (Jon,
+   31 December 2026, Client#505). A game searched again after the exit changed, whether the Find was
+   run again by itself or the viewer picked the match again, starts with an empty list and no tried
+   rows, and follows the order its channels were listed in before (`StreamSwitchingService`):
+   - Streams that were listed keep their order relative to each other, however quickly each answers.
+   - One that has not come back leaves no gap.
+   - One that was not listed goes after those that were, in the order found.
+   - A stream is the same one by catalog page and chip, not by its link. A page that was hidden
+     behind a channel takes that channel's place. When both answer on their own, the one the
+     channel showed goes first.
+   - Channels that merge take the earliest of their places, and a promoted duplicate keeps it.
+   - A stream that answers late takes its old place, so the numbers after it move. The entry on
+     screen stays current, its index is not published, and nothing is attached or reloaded. Next and
+     Previous walk the numbers as they then stand.
+   - A run stopped or empty does not lose the order. It is held for the last game searched only,
+     while the app runs, and later searches of that game keep following it.
+   - A search of the same game with no exit change in between is numbered as found, as before,
+     unless that game is already following an order.
 5. **An open player is not touched.** It is not stopped, reloaded or moved. The next switch or Next
    resolves afresh.
 
 Tests: `PlaybackUrlExitReuseTests` (Kernel), `PlaybackPoolCommandActionsTests`,
-`SwitchBackRouteStampTests` (Playback), `ExitChangeSearchTests` (Streaming),
+`SwitchBackRouteStampTests`, `ChannelOrderAfterExitChangeTests`, `ListedChannelOrderTests` (Playback), `ChannelOrderPoolMoveTests`, `ExitChangeSearchTests` (Streaming),
 `VpnExitChangeEffectTests`, `VpnProfileSwitchTests` (Hosting).
 
 ## First play open + early Next capacity (`FirstPlayOpenStrategy`)
@@ -650,7 +665,7 @@ Next, Previous, auto-advance and the prewarmer walk channel numbers in order (wi
 skipping only tried or failed rows. Tiers (High, Medium, finding) are for LocalService slot
 scheduling only (docs/PROBE_SCHEDULING_RULES.md rule 1), not for which channel Next opens
 (`StreamSwitchingService.GetUpcoming`, `PlaybackUrlReusePolicy.UpcomingInSwitchOrder`;
-docs/PROBE_SCHEDULING_RULES.md rule 11). Channel numbers stay append-only.
+docs/PROBE_SCHEDULING_RULES.md rule 11). Channel numbers stay append-only, except as in "Exit changes".
 
 `PlaybackRacePolicy` / `PlaybackUrlRacer` remain for playlist classification helpers
 (`NeedsFreshPlay`, `PickPartner`, `LoserTakeBy`, `RaceLegState`). The blocking dual-leg
