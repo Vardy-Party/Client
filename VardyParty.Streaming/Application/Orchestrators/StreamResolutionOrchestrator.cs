@@ -1561,9 +1561,9 @@ public class StreamResolutionOrchestrator(
             && !string.IsNullOrEmpty(enrichedStream.ResolvedM3U8Url);
         var oneShot = LocalServiceSoakTrust.RequiresFreshM3u8ForPlayback(enrichedStream)
             && !PlaybackUrlReusePolicy.CanReuseCached(enrichedStream, DateTimeOffset.UtcNow);
-        // A URL minted under the other VPN route can be bound to the old exit: resolve again.
+        // A URL minted under the other VPN route or an earlier exit can be bound to it: resolve again.
         var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(
-            enrichedStream, streamSwitchingService.CurrentWantsVpn);
+            enrichedStream, streamSwitchingService.CurrentWantsVpn, streamSwitchingService.CurrentExit);
         bool usedCachedUrl = !otherRoute
             && (racePlayReady || (!oneShot && !string.IsNullOrEmpty(enrichedStream.ResolvedM3U8Url)));
         string? m3u8Url;
@@ -1815,7 +1815,7 @@ public class StreamResolutionOrchestrator(
             && warmUrls.Peek(nextStream) is { } peek
             && peek.Expiry - now > PlaybackUrlReusePolicy.MinComfortableLife;
         var nextPlan = FirstPlayOpenStrategy.PlanNextPrepare(
-            nextStream, now, warmReady, streamSwitchingService.CurrentWantsVpn);
+            nextStream, now, warmReady, streamSwitchingService.CurrentWantsVpn, streamSwitchingService.CurrentExit);
 
         if (nextPlan == FirstPlayOpenStrategy.NextPrepareKind.ApplyWarmUnused
             && warmUrls is not null
@@ -1850,6 +1850,7 @@ public class StreamResolutionOrchestrator(
 
             string? resolved;
             var askedUnderVpn = streamSwitchingService.CurrentWantsVpn;
+            var askedUnderExit = streamSwitchingService.CurrentExit;
             try
             {
                 resolved = await apiService.ResolveM3U8ForPlaybackAsync(
@@ -1878,6 +1879,7 @@ public class StreamResolutionOrchestrator(
 
             nextStream.ResolvedM3U8Url = resolved;
             nextStream.ResolvedUnderVpn = askedUnderVpn;
+            nextStream.ResolvedUnderExit = askedUnderExit;
             nextStream.UnusedResolvedUrl = true;
             logger.LogInformation("[StreamResolution] Resolved fresh M3U8 for next stream {Channel}",
                 nextStream.Stream.Channel);
@@ -1969,6 +1971,7 @@ public class StreamResolutionOrchestrator(
             try
             {
                 var askedUnderVpn = streamSwitchingService.CurrentWantsVpn;
+                var askedUnderExit = streamSwitchingService.CurrentExit;
                 var resolved = await apiService.ResolveM3U8ForPlaybackAsync(stream, path, cancellationToken);
                 if (string.IsNullOrEmpty(resolved))
                 {
@@ -1984,6 +1987,7 @@ public class StreamResolutionOrchestrator(
                 {
                     stillUpcoming.ResolvedM3U8Url = resolved;
                     stillUpcoming.ResolvedUnderVpn = askedUnderVpn;
+                    stillUpcoming.ResolvedUnderExit = askedUnderExit;
                     logger.LogInformation(
                         "[StreamResolution] Prefetched fresh M3U8 for upcoming stream {Channel}",
                         channel);
@@ -2024,6 +2028,9 @@ public class StreamResolutionOrchestrator(
         FirstPlayDelayDiag? firstPlayDiag = null,
         IDisposable? startHold = null)
     {
+        using var chain = launcher is IPlaybackChainLauncher chained
+            ? await chained.BeginChainAsync(cancellationToken).ConfigureAwait(false)
+            : null;
         var stream = first;
         while (true)
         {
@@ -2171,7 +2178,7 @@ public class StreamResolutionOrchestrator(
             healthy = streamSwitchingService.GetHealthyStreams();
 
         var plan = FirstPlayOpenStrategy.PlanStart(
-            stream, healthy, now, warmUrls.IsWarmOrInFlight, streamSwitchingService.CurrentWantsVpn);
+            stream, healthy, now, warmUrls.IsWarmOrInFlight, streamSwitchingService.CurrentWantsVpn, streamSwitchingService.CurrentExit);
         if (plan.Kind == FirstPlayOpenStrategy.StartKind.UseExisting)
             return new RaceStart(false, null, null);
 

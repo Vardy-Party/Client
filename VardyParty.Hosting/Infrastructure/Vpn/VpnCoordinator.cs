@@ -1,6 +1,8 @@
 using System.Net.WebSockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Security.Cryptography;
+using System.Text;
 using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
@@ -439,6 +441,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _supply = supply ?? new FixedVpnSupplyGate(true);
         ArgumentNullException.ThrowIfNull(route);
         _clientRoute = route;
+        _state.WatchedServerChanged = route.NoteExitChanged;
         _profileStore = profileStore ?? new InMemoryVpnProfileStore();
         _usePreferences = usePreferences;
         _state.UseVpnChoice = usePreferences?.LoadUseVpn();
@@ -1705,10 +1708,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 }
             }
 
-            await StopLocalTunnelAsync().ConfigureAwait(false);
-            _state.ResetExit();
-            ClearRemoteTransport();
+            // Blocked and held blocked: nothing goes direct while the tunnel stops or is started again on
+            // return, so the same server started again is not a change of exit (Client#456).
+            _blockHeld = true;
             UseRoute(FailClosedDialer.Instance);
+            await StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
+            _state.ResetExit();
+            ForgetRemoteExit();
             _logger.LogInformation("VPN: app is in the background; this device's tunnel is stopped and the exit claim is released; Use VPN stays on");
             SetEnabledState(true, "VPN is on. Paused while the app is in the background.");
         }
@@ -1844,7 +1850,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _state.RemoteTunnelToken = pinSha256;
         var dialer = RemoteDialerFactory?.Invoke(listenHost, listenPort, pinSha256)
             ?? new RemoteExitProxyDialer(listenHost, listenPort, _directory.AccessTokenAsync, pinSha256);
-        var generation = UseRoute(dialer);
+        var generation = UseRoute(dialer, $"remote:{listenHost}:{listenPort}:{pinSha256}");
         StartAdopterProof(dialer, generation);
     }
 
@@ -2004,11 +2010,26 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 dialer = FailClosedDialer.Instance;
             }
 
-            generation = InstallRouteLocked(dialer);
+            generation = InstallRouteLocked(dialer, OwnExitName(_state.Conf));
         }
 
         PublishStateIfMoved();
         return dialer is FailClosedDialer ? Task.CompletedTask : ProbeInstalledRouteAsync(dialer, generation, port);
+    }
+
+    /// <summary>
+    /// Names this device's own exit by the server it reaches, so that a profile rewritten for the same server
+    /// is not a change of exit (Client#456). Holds nothing from the profile in the clear.
+    /// </summary>
+    internal static string OwnExitName(string? conf)
+    {
+        var server = string.Join(
+            '\n',
+            (conf ?? string.Empty).Split('\n')
+                .Select(line => line.Trim())
+                .Where(line => line.StartsWith("PublicKey", StringComparison.OrdinalIgnoreCase)
+                    || line.StartsWith("Endpoint", StringComparison.OrdinalIgnoreCase)));
+        return "own:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(server)));
     }
 
     private async Task ProbeInstalledRouteAsync(IVpnDialer dialer, int generation, int port)
@@ -2099,19 +2120,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     }
 
     /// <summary>Installs a route and returns the generation that install created (call with <see cref="_routeLock"/> free).</summary>
-    internal int UseRoute(IVpnDialer dialer)
+    internal int UseRoute(IVpnDialer dialer) => UseRoute(dialer, null);
+
+    private int UseRoute(IVpnDialer dialer, string? exit)
     {
         int generation;
         lock (_routeLock)
         {
-            generation = InstallRouteLocked(dialer);
+            generation = InstallRouteLocked(dialer, exit);
         }
 
         PublishStateIfMoved();
         return generation;
     }
 
-    private int InstallRouteLocked(IVpnDialer dialer)
+    private int InstallRouteLocked(IVpnDialer dialer, string? exit = null)
     {
         var generation = ++_routeGeneration;
         _probeCts?.Cancel();
@@ -2123,7 +2146,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         Interlocked.Exchange(ref _routeVerified, 0);
         // Failures against the previous route say nothing about the new one.
         ResetConnectFailures();
-        _clientRoute.Use(dialer);
+        _clientRoute.Use(dialer, exit);
         return generation;
     }
 

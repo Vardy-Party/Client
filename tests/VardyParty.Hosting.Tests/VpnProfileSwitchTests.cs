@@ -493,6 +493,8 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Equal(0, rig.Service.Releases);
     }
 
+    private readonly LocalServiceConnection _connection = new();
+
     private Rig NewRig(
         TimeProvider? time = null, IVpnStartServer? startServer = null, IVpnUsePreferencesStore? preferences = null)
     {
@@ -514,7 +516,7 @@ public sealed partial class VpnProfileSwitchTests
         carrier.SetupGet(c => c.RelayedRecently).Returns(false);
         carrier.Setup(c => c.StartAsync(It.IsAny<VpnCarrierRequest>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
-        var transport = new VpnClientTransport();
+        var transport = new VpnClientTransport(_connection);
         var profiles = new InMemoryVpnProfileStore();
         Rig? rig = null;
         var sut = new VpnCoordinator(
