@@ -15,7 +15,7 @@ public sealed partial class VpnProfileSwitchTests
     public async Task WhileAServerMoveAttaches_LocalServiceSayingItsVpnIsOff_LeavesTheProvenTunnelConnected()
     {
         // Arrange — the new tunnel carries traffic; local-service holds the new profile and is not enabled yet.
-        var (rig, attach) = await RigWithAMoveHeldAtTheAttach();
+        var (rig, attach, move) = await RigWithAMoveHeldAtTheAttach();
 
         // Act
         await rig.Sut.RunDiagnosticsAsync();
@@ -27,6 +27,25 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Equal(VpnPhase.Connected, rig.Sut.PhaseStatus.Phase);
         Assert.StartsWith("VPN is on (this device). local-service reports: ", rig.Sut.Status, StringComparison.Ordinal);
         attach.SetResult();
+        Assert.True(await move);
+    }
+
+    [Fact]
+    public async Task ADeviceWithNoTunnelOfItsOwn_ReportsLocalServicesAnswer_WithoutSayingItIsOn()
+    {
+        // Arrange — Use VPN is on and nothing has been started or adopted here.
+        var preferences = new InMemoryVpnUsePreferencesStore();
+        preferences.SaveUseVpn(true);
+        var rig = NewRig(preferences: preferences);
+        rig.Sut.State.Conf = RelayConf("192.0.2.71");
+        rig.Service.SelfTestReportsState = true;
+
+        // Act
+        await rig.Sut.RunDiagnosticsAsync();
+        await Until(() => rig.Sut.Status.Contains("failed at vpn.enabled", StringComparison.Ordinal));
+
+        // Assert
+        Assert.StartsWith("local-service reports: ", rig.Sut.Status, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -52,7 +71,7 @@ public sealed partial class VpnProfileSwitchTests
     }
 
     /// <summary>This device is the exit, then moves server; <c>/vpn/enable</c> is held until the source is set.</summary>
-    private async Task<(Rig Rig, TaskCompletionSource Attach)> RigWithAMoveHeldAtTheAttach()
+    private async Task<(Rig Rig, TaskCompletionSource Attach, Task<bool> Move)> RigWithAMoveHeldAtTheAttach()
     {
         var rig = NewRig();
         rig.Carries = _ => true;
@@ -63,8 +82,8 @@ public sealed partial class VpnProfileSwitchTests
         var attach = new TaskCompletionSource();
         rig.Service.EnableGate = attach.Task;
         var enables = rig.Service.EnablesAsked;
-        _ = rig.Sut.SwitchServerAsync(RelayConf("192.0.2.71"), RelayConf("192.0.2.72"), () => true);
+        var move = rig.Sut.SwitchServerAsync(RelayConf("192.0.2.71"), RelayConf("192.0.2.72"), () => true);
         await Until(() => rig.Service.EnablesAsked > enables && rig.Sut.IsRouteVerified);
-        return (rig, attach);
+        return (rig, attach, move);
     }
 }

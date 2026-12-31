@@ -2971,7 +2971,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                     "VPN self-test failure at {Hop} is local-service's exit path, not this device's tunnel",
                     report.FailedHop);
                 // "This device" only where its own tunnel is in fact up: it may have none (Client#485).
-                var ownTunnelOn = !_state.TunnelStoppedUntilAttached && (_state.IsOwner || IsOwnRouteProven);
+                // Asked now, after the await above: the role may have changed, and another exit is not its own tunnel.
+                var ownTunnelOn = !_state.TunnelStoppedUntilAttached
+                    && _state.ActiveLocalTunnelPort > 0
+                    && (_state.IsOwner || IsOwnRouteProven);
                 text = (ownTunnelOn ? "VPN is on (this device). " : "")
                     + "local-service reports: " + text;
             }
@@ -3107,6 +3110,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     /// has LocalService nowhere in its path, so nothing counts: that includes a
     /// device whose server move or start has its own tunnel up and no role yet,
     /// while LocalService holds the new profile with its VPN off (Client#485).
+    /// It also covers a watch that failed before this device was committed to it
+    /// (the carrier to the other exit would not start): that no longer marks
+    /// Failed either. The poll's status says why, a held block stays in place and
+    /// <see cref="ConnectionState"/> still does not read connected.
     /// </summary>
     internal static bool SelfTestFailureIsThisDevicesPath(VpnRole role, bool attachedToLocalService, string? failedHop)
     {

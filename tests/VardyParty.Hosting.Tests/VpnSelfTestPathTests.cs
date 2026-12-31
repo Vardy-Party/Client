@@ -54,4 +54,20 @@ public sealed class VpnSelfTestPathTests
         // Assert
         Assert.Equal(expected, itsPath);
     }
+
+    [Theory]
+    [InlineData("vpn.enabled")]
+    [InlineData("proxy.open")]
+    [InlineData("egress.probe")]
+    public void AnExitThatIsNotAttached_IsNotInLocalServicesPath(string hop)
+    {
+        // Arrange — this device runs its own tunnel with no local-service in front of it.
+        var role = VpnRole.Owner;
+
+        // Act
+        var itsPath = VpnCoordinator.SelfTestFailureIsThisDevicesPath(role, attachedToLocalService: false, hop);
+
+        // Assert
+        Assert.False(itsPath);
+    }
 }

@@ -47,6 +47,9 @@ public sealed partial class VpnProfileSwitchTests
         Assert.True(moved);
         Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
         lock (phases) Assert.DoesNotContain(VpnPhase.Failed, phases);
-        await Until(() => rig.Sut.Status.Contains("192.0.2.72", StringComparison.Ordinal));
+        // The moved exit is tested again; the line from the window is gone and this one is its OK.
+        await Until(() => rig.Sut.Status.Contains("egress via VPN is OK", StringComparison.Ordinal));
+        Assert.Contains("192.0.2.72", rig.Sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("vpn is off", rig.Sut.Status, StringComparison.Ordinal);
     }
 }
