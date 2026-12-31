@@ -259,6 +259,30 @@ public sealed class VpnProfileSupplyTests
         Assert.Equal(message, coordinator.Status);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SupplyProfileAsync_WhenTheTunnelWillNotStart_AsksNoSelfTest_AndKeepsTheReason(bool canPrompt)
+    {
+        // Arrange
+        var (coordinator, sut) = NewSut(canSupply: true, canPrompt: canPrompt);
+        using var _ = coordinator;
+        var message = _fixture.Create<string>();
+        var conf = _fixture.Create<string>();
+        coordinator.State.Conf = conf;
+        _fixture.GetMock<IVpnTunnelProgram>()
+            .Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException(message));
+
+        // Act
+        await sut.SupplyProfileAsync(conf);
+
+        // Assert
+        Assert.Equal(message, coordinator.Status);
+        _fixture.GetMock<IVpnDirectory>()
+            .Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task SupplyProfileAsync_WhenCancelledWhileWaitingForTheGate_ThrowsAndLeavesTheGateFree()
     {
