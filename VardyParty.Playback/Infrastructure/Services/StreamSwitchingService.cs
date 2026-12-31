@@ -23,12 +23,66 @@ namespace VardyParty.Playback;
 /// the next rows in the same order. Tiers are for LocalService scheduling only
 /// (docs/PROBE_SCHEDULING_RULES.md rule 1), not for which channel Next opens.
 /// </summary>
-public class StreamSwitchingService(
-    ILogger<StreamSwitchingService>? logger = null,
-    LocalServiceConnection? connection = null,
-    IPlaybackStrainSink? strain = null)
+public class StreamSwitchingService
     : IStreamSwitchingService, IDisposable
 {
+    private readonly LocalServiceConnection? connection;
+    private readonly IPlaybackStrainSink? strain;
+
+    // Client#493: rows dropped from the pool, with the exit their link was asked under.
+    private readonly List<(EnrichedStream Row, int Exit, string Feed)> _dropped = new();
+
+    /// <inheritdoc />
+    public event Action? DroppedStreamsChanged;
+
+    public StreamSwitchingService(
+        ILogger<StreamSwitchingService>? logger = null,
+        LocalServiceConnection? connection = null,
+        IPlaybackStrainSink? strain = null)
+    {
+        this.connection = connection;
+        this.strain = strain;
+        _logger = (ILogger?)logger ?? NullLogger.Instance;
+        if (connection is not null)
+            connection.ExitChanged += NoteDroppedStreamsChanged;
+    }
+
+    // Said under the VPN's locks: subscribers only signal.
+    private void NoteDroppedStreamsChanged() => DroppedStreamsChanged?.Invoke();
+
+    /// <inheritdoc />
+    public IReadOnlyList<Kernel.Stream> TakeDroppedUnderEarlierExit()
+    {
+        lock (_healthyStreams)
+        {
+            var taken = new List<Kernel.Stream>();
+            var exit = connection?.ExitGeneration ?? 0;
+            for (var i = 0; i < _dropped.Count; i++)
+            {
+                var (row, droppedExit, feed) = _dropped[i];
+                if (droppedExit == exit)
+                    continue;
+                _dropped.RemoveAt(i--);
+                // What failed through the earlier exit is not held against it now.
+                _triedRows.Remove(row);
+                _failedFeeds.Remove(feed);
+                if (row.Stream is { } stream && IndexOfCatalogRow(stream) < 0 && !taken.Contains(stream))
+                    taken.Add(stream);
+            }
+
+            return taken;
+        }
+    }
+
+    /// <summary>Records a row leaving the pool. Called under the pool lock, before it is removed.</summary>
+    private void NoteDropped(EnrichedStream row)
+    {
+        if (connection is null)
+            return;
+        _identityKeys.TryGetValue(row, out var feed);
+        _dropped.Add((row, row.ResolvedUnderExit ?? connection.ExitGeneration, feed ?? string.Empty));
+    }
+
     public void NotePlaybackStrain() => strain?.NotePlaybackStrain(HasUntriedOther());
 
     public void NotePlaybackHealthy() => strain?.NotePlaybackHealthy();
@@ -39,7 +93,7 @@ public class StreamSwitchingService(
     /// <inheritdoc />
     public int? CurrentExit => connection?.ExitGeneration;
 
-    private readonly ILogger _logger = (ILogger?)logger ?? NullLogger.Instance;
+    private readonly ILogger _logger;
 
     private readonly List<EnrichedStream> _healthyStreams = new();
     private int _currentStreamIndex = -1;
@@ -338,6 +392,7 @@ public class StreamSwitchingService(
             _sweepUnhealthy.Clear();
             _playingRow = null;
             _newerAnswers.Clear();
+            _dropped.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -1100,6 +1155,7 @@ public class StreamSwitchingService(
             _sweepUnhealthy.Clear();
             _playingRow = null;
             _newerAnswers.Clear();
+            _dropped.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -1120,6 +1176,7 @@ public class StreamSwitchingService(
         {
             // Subscribers run after the pool lock is released (see Publish).
             DrainPublished();
+            NoteDroppedStreamsChanged();
         }
     }
 
@@ -1139,6 +1196,7 @@ public class StreamSwitchingService(
                 _playingRow = null;
             }
 
+            NoteDropped(row);
             if (!TryReplaceWithFallback(index, out _))
             {
                 _healthyStreams.RemoveAt(index);
@@ -1175,6 +1233,7 @@ public class StreamSwitchingService(
         {
             // Subscribers run after the pool lock is released (see Publish).
             DrainPublished();
+            NoteDroppedStreamsChanged();
         }
     }
 
@@ -1191,6 +1250,7 @@ public class StreamSwitchingService(
                 _playingRow = null;
             }
 
+            NoteDropped(_healthyStreams[_currentStreamIndex]);
             if (TryReplaceWithFallback(_currentStreamIndex, out var promoted))
             {
                 Publish(_currentIndexSubject, _currentStreamIndex);
@@ -1511,6 +1571,8 @@ public class StreamSwitchingService(
 
     public void Dispose()
     {
+        if (connection is not null)
+            connection.ExitChanged -= NoteDroppedStreamsChanged;
         _healthyStreamsSubject?.Dispose();
         _currentIndexSubject?.Dispose();
         _currentStreamSubject?.Dispose();

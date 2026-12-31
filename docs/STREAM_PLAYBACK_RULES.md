@@ -612,8 +612,19 @@ Links and cookies can be tied to the address they were asked from.
      unless that game is already following an order.
 5. **An open player is not touched.** It is not stopped, reloaded or moved. The next switch or Next
    resolves afresh.
+6. **Dropped streams are tested again with the player open** (Client#493). A row dropped from the pool
+   whose link was asked through an earlier exit, whether it failed before or after the change, is asked
+   for and probed again while the player stays open. Its tried and failed-feed marks are cleared. One
+   that works rejoins the pool as a new number at the end, and nothing is attached or reloaded. One with
+   no verdict is asked again as in the first pass, or rechecked while the CDN is unreachable. With no
+   player open the Find is run again instead (point 3).
+7. **Switch-back asks for a new link** (Client#493). This is the one time option 2 asks LocalService
+   for a link: when the watched stream's link is from an earlier exit, one is asked for before the next
+   probe. The old link is not probed. With none to be had the stream counts as not answering and the
+   schedule goes on. Good probes of the old link no longer count.
 
-Tests: `PlaybackUrlExitReuseTests` (Kernel), `PlaybackPoolCommandActionsTests`,
+Tests: `DroppedStreamsAfterExitChangeTests` (Playback), `DroppedStreamRetestTests` (Streaming),
+`SwitchBackAfterExitChangeEndToEndTests` (Hosting), `PlaybackUrlExitReuseTests` (Kernel), `PlaybackPoolCommandActionsTests`,
 `SwitchBackRouteStampTests`, `ChannelOrderAfterExitChangeTests`, `ListedChannelOrderTests` (Playback), `ChannelOrderPoolMoveTests`, `ExitChangeSearchTests` (Streaming),
 `VpnExitChangeEffectTests`, `VpnProfileSwitchTests` (Hosting).
 
@@ -734,7 +745,7 @@ Platforms already fetch playlists themselves (Android `UnwrappingDataSource`, Wi
 
 ### Mid-play switch-back (option 2, 14 Nov 2026)
 
-When option 1 gives up, it is right to switch so video keeps playing. The left row stays in the pool with its channel number (CDN-unreachable is never tried+failed). Option 2 then re-probes **only that row's playlist** (no LocalService `/play` unless a probe is 401/403/404/410, which cancels auto-return).
+When option 1 gives up, it is right to switch so video keeps playing. The left row stays in the pool with its channel number (CDN-unreachable is never tried+failed). Option 2 then re-probes **only that row's playlist** (no LocalService `/play`, except for a new link after an exit change, see "Exit changes"; a probe answering 401/403/404/410 cancels auto-return).
 
 - Default combination: `GamesApi:PlaylistReloadStrategy` = `RetrySameUrlThenSwitchBack`. Set `RetrySameUrl` for option 1 only. Fetch-layer `Decide()` is always option 1.
 - Probe schedule: 5s, 15s, then 30s / 60s / 120s backoff. After **2** consecutive `#EXTM3U` 200s, switch back automatically if this was the user-chosen / previous stream. Always switch immediately when its last known height is higher than the backup's; otherwise wait out a **30s** dwell on the backup (flap guard).

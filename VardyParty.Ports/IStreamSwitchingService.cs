@@ -80,6 +80,16 @@ public interface IStreamSwitchingService
     /// </summary>
     bool SwitchToRow(EnrichedStream row);
 
+    /// <summary>A row left the pool, or the exit changed: <see cref="TakeDroppedUnderEarlierExit"/> may now give rows.</summary>
+    event Action? DroppedStreamsChanged;
+
+    /// <summary>
+    /// Client#493: the catalog rows dropped from the pool whose link was asked under an earlier exit, to be
+    /// tested again. Each is given once, and the marks that dropped it no longer count. Rows the pool holds
+    /// again are left out.
+    /// </summary>
+    IReadOnlyList<Kernel.Stream> TakeDroppedUnderEarlierExit();
+
     /// <summary>
     /// Gets the current stream being played
     /// </summary>

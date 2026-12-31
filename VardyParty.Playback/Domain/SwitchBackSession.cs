@@ -42,6 +42,9 @@ public readonly record struct SwitchBackDecision(
 /// </summary>
 public readonly record struct SwitchBackProbeResult(bool Playable, int StatusCode, string? Progress = null)
 {
+    /// <summary>The same stream with a link asked for again, to be watched from now on (Client#493).</summary>
+    public SwitchBackCandidate? Renewed { get; init; }
+
     public static SwitchBackProbeResult Unreachable { get; } = new(false, 0);
 }
 
@@ -196,6 +199,14 @@ public sealed class SwitchBackSession
                 return Decide(SwitchBackAction.Stop, null, "no abandoned stream");
             if (_cancelled)
                 return Decide(SwitchBackAction.Stop, null, _cancelReason ?? "cancelled");
+
+            if (result.Renewed is { } renewed)
+            {
+                // What the earlier link showed was seen through an earlier exit: it no longer counts.
+                _candidate = renewed;
+                _consecutiveGood = 0;
+                _lastGoodProgress = null;
+            }
 
             var statusCode = result.StatusCode;
             if (PlaylistReloadEvaluation.IsAuthRejection(statusCode)

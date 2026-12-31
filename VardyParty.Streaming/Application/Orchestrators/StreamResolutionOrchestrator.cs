@@ -908,8 +908,9 @@ public class StreamResolutionOrchestrator(
 
             // The two rechecks run side by side, so neither holds back the other's rows.
             var cdnRows = RecheckCdnRowsAsync();
-            var viewerLeftDuringRechecks = await Task.WhenAll(cdnRows, RecheckAfterGiveUpsAsync(cdnRows))
-                .ConfigureAwait(false);
+            var giveUps = RecheckAfterGiveUpsAsync(cdnRows);
+            var dropped = RetestDroppedAsync(Task.WhenAll(priorityAsk, liveScan, lateAnswers, giveUps));
+            var viewerLeftDuringRechecks = await Task.WhenAll(cdnRows, giveUps, dropped).ConfigureAwait(false);
             if (viewerLeftDuringRechecks.Contains(true))
                 return outcome;
 
@@ -939,14 +940,22 @@ public class StreamResolutionOrchestrator(
                 {
                     var next = Volatile.Read(ref changed).Task;
                     var noMoreAnswers = lateAnswers.IsCompleted;
+                    var playing = playbackTask;
+                    // A dropped row tested again (Client#493) can be queued while the player is open.
+                    var playerOpen = playing is { IsCompleted: false };
                     int waiting;
                     lock (cdnDeferred)
                         waiting = cdnDeferred.Count;
                     if (waiting == 0)
                     {
-                        if (noMoreAnswers)
+                        if (noMoreAnswers && !playerOpen)
                             return false;
-                        await Task.WhenAny(lateAnswers, next).ConfigureAwait(false);
+                        var wake = new List<Task> { next };
+                        if (!noMoreAnswers)
+                            wake.Add(lateAnswers);
+                        if (playerOpen)
+                            wake.Add(playing!);
+                        await Task.WhenAny(wake).ConfigureAwait(false);
                         continue;
                     }
 
@@ -968,6 +977,67 @@ public class StreamResolutionOrchestrator(
                         return true;
 
                     cancellationToken.ThrowIfCancellationRequested();
+                }
+            }
+
+            // Client#493: a row the player dropped was judged through the exit its link was asked under.
+            // After a change of exit it is tested again, without touching the open player, and joins the
+            // pool if it works. With no player open the whole Find is run again instead
+            // (ViewingAwareStreamResolutionOrchestrator). True when the viewer has left.
+            async Task<bool> RetestDroppedAsync(Task others)
+            {
+                void Wake() => Signal();
+                streamSwitchingService.DroppedStreamsChanged += Wake;
+                try
+                {
+                    while (true)
+                    {
+                        var next = Volatile.Read(ref changed).Task;
+                        var playing = playbackTask;
+                        if (playing is not { IsCompleted: false })
+                        {
+                            if (others.IsCompleted)
+                                return false;
+                            await Task.WhenAny(others, next).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        var rows = streamSwitchingService.TakeDroppedUnderEarlierExit()?.ToList() ?? [];
+                        if (rows.Count == 0)
+                        {
+                            await Task.WhenAny(playing, next).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        logger.LogInformation(
+                            "[StreamResolution] Exit changed: testing {Count} dropped stream(s) again", rows.Count);
+                        for (var pass = 0; rows.Count > 0; pass++)
+                        {
+                            var noVerdict = new List<StreamModel>();
+                            await foreach (var answer in ResolveExclusive(rows, 2, probeGate, enumerationCts.Token)
+                                               .ConfigureAwait(false))
+                            {
+                                if (await ViewerLeftAsync())
+                                    return true;
+                                Accept(answer, requeued: true, skipPooled: true);
+                                if (answer.Status == StreamResolutionStatus.Deferred
+                                    && answer.DeferReason != StreamDeferReason.CdnUnreachable)
+                                    noVerdict.Add(answer.Stream);
+                            }
+
+                            // The service gave no verdict: ask again as the first pass does.
+                            rows = noVerdict;
+                            if (rows.Count == 0 || pass >= DeferredRequeueDelays.Length)
+                                break;
+                            lock (deferred)
+                                deferred.RemoveAll(rows.Contains);
+                            await DelayAsync(DeferredRequeueDelays[pass], enumerationCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                }
+                finally
+                {
+                    streamSwitchingService.DroppedStreamsChanged -= Wake;
                 }
             }
 

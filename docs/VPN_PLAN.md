@@ -507,8 +507,6 @@ The playback rules are in `STREAM_PLAYBACK_RULES.md`, "Exit changes".
 
 Known limits:
 
-- A stream dropped as failed while a player was open stays dropped until the game
-  is picked again, and the switch-back check still asks for the old link.
 - A viewer on another device who pauses for more than 30 seconds, with no
   connection held open, stops counting, so the exit can be moved under the pause.
 - A server that carried traffic and stops later is not replaced automatically:

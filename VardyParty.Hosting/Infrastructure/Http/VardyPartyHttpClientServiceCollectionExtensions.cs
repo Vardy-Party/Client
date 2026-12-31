@@ -203,10 +203,19 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(5));
 
         // Option 2 switch-back playlist probe: one shared implementation for every platform.
-        services.AddHttpClient<ISwitchBackProbe, HttpSwitchBackProbe>()
+        services.AddHttpClient<HttpSwitchBackProbe>(nameof(ISwitchBackProbe))
             .AddHttpMessageHandler(Guard)
             .ConfigurePrimaryHttpMessageHandler(sp => CreateHandler(sp))
             .ConfigureHttpClient(client => client.Timeout = HttpSwitchBackProbe.Timeout);
+
+        // Client#493: after an exit change the watched row is given a new link before it is probed.
+        services.AddTransient<ISwitchBackProbe>(sp =>
+        {
+            var probe = sp.GetRequiredService<HttpSwitchBackProbe>();
+            return sp.GetService<IStreamSwitchingService>() is { } switching
+                ? new ExitAwareSwitchBackProbe(probe, switching, sp.GetRequiredService<ResolveFreshPlaybackUrlAsync>())
+                : probe;
+        });
 
         // Named client for Android ExoPlayer / managed media fetches (DoH-aware).
         // Timeout is infinite so Media3 Open/Close own stall detection.
