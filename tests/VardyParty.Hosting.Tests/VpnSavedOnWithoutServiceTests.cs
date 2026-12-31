@@ -68,6 +68,23 @@ public sealed class VpnSavedOnWithoutServiceTests
         Assert.Empty(rig.TunnelStarts);
     }
 
+    [Fact]
+    public async Task SavedOn_WhenTheTunnelWillNotStart_TheReasonStaysOnTheStatus()
+    {
+        // Arrange
+        var rig = await NewRig(savedOn: true, profile: true);
+        rig.Service.Absent = true;
+        rig.FailTunnel = true;
+        rig.TunnelFailure = _fixture.Create<string>();
+
+        // Act
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+        await rig.Sut.RefreshAsyncIgnoringUnreachable();
+
+        // Assert
+        Assert.Equal(rig.TunnelFailure, rig.Sut.Status);
+    }
+
     // ---- business rules ----
 
     [Fact]
