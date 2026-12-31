@@ -647,6 +647,8 @@ public class StreamSwitchingService(
         _newerAnswers.Remove(incoming);
         _healthyStreams[index] = incoming;
         Rekey(incoming, BuildDedupKey(incoming), alternates);
+        if (existing.Stream is { } replaced)
+            _listedOrder.Note([.. RowsOfChannel(incoming), replaced]);
 
         // Hosts attach on the index: with no picture up, nothing else would start this answer.
         if (index == _currentStreamIndex && _playingRow is null)

@@ -53,7 +53,41 @@ public class ChannelOrderAfterExitChangeTests
         Assert.Equal(2, _pool.GetCurrentStreamIndex());
     }
 
+    [Fact]
+    public void ATakeoverByAHiddenRow_RanksItAheadOfTheRowItReplaced()
+    {
+        // Arrange
+        Search("one", "two");
+        TakeOverChannelOne();
+        _connection.NoteExitChanged();
+        Restart();
+
+        // Act
+        _pool.AddHealthyStream(Row("one"));
+        _pool.AddHealthyStream(Row("one-mirror"));
+
+        // Assert
+        Assert.Equal(["one-mirror", "one"], Channels());
+    }
+
     // ---- business rules ----
+
+    [Fact]
+    public void ARowThatTookAChannelOver_IsNumberedFirstOnTheNextSearch()
+    {
+        // Arrange
+        Search("one", "two");
+        TakeOverChannelOne();
+        var takenOver = Channels().ToList();
+        _connection.NoteExitChanged();
+
+        // Act
+        Search("one", "two", "one-mirror");
+
+        // Assert
+        Assert.Equal(["one-mirror", "two"], takenOver);
+        Assert.Equal(["one-mirror", "one", "two"], Channels());
+    }
 
     [Fact]
     public void VerdictsInReverseOrder_KeepTheListedOrder()
@@ -295,6 +329,14 @@ public class ChannelOrderAfterExitChangeTests
         // Assert
         Assert.Equal(["new", "two"], merged);
         Assert.Equal(["new", "one", "two"], Channels());
+    }
+
+    /// <summary>Channel 1 stalls, and the page hidden behind it answers again: that one takes the channel.</summary>
+    private void TakeOverChannelOne()
+    {
+        _pool.AddHealthyStream(RowOnFeedOf("one-mirror", "one"));
+        _pool.MarkTriedInCycle(_pool.GetHealthyStreams()[0], null, "stalled");
+        _pool.AddHealthyStream(RowOnFeedOf("one-mirror", "one"));
     }
 
     private EnrichedStream RowOnFeedOf(string channel, string other)
