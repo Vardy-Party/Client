@@ -73,6 +73,23 @@ public interface IStreamSwitchingService
     bool SwitchToStream(int index);
 
     /// <summary>
+    /// Switches to <paramref name="row"/> wherever it is now numbered; false when it is not in the pool.
+    /// A search can add a channel ahead of it at any time (Client#505), so an index read earlier can
+    /// name another row.
+    /// </summary>
+    bool SwitchToRow(EnrichedStream row)
+    {
+        var rows = GetHealthyStreams();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (ReferenceEquals(rows[i], row))
+                return SwitchToStream(i);
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Gets the current stream being played
     /// </summary>
     EnrichedStream? GetCurrentStream();

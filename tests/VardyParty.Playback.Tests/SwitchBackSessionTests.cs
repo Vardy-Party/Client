@@ -440,7 +440,7 @@ public class SwitchBackSessionTests
         var switching = _fixture.GetMock<IStreamSwitchingService>();
         switching.Setup(s => s.GetCurrentStream()).Returns(row);
         switching.Setup(s => s.GetHealthyStreams()).Returns([row]);
-        switching.Setup(s => s.SwitchToStream(0)).Returns(true);
+        switching.Setup(s => s.SwitchToRow(row)).Returns(true);
         var probe = _fixture.GetMock<ISwitchBackProbe>();
         var probes = 0;
         probe.Setup(p => p.ProbeAsync(It.IsAny<SwitchBackCandidate>(), It.IsAny<CancellationToken>()))
@@ -464,7 +464,7 @@ public class SwitchBackSessionTests
         var armedHeight = controller.SwitchBack.Candidate?.LastHeight;
         runner.NoteBackupHeight(648);
         await WaitUntilAsync(() => !dispatched.IsEmpty);
-        var switchedBeforeDispatch = switching.Invocations.Count(i => i.Method.Name == nameof(IStreamSwitchingService.SwitchToStream));
+        var switchedBeforeDispatch = switching.Invocations.Count(i => i.Method.Name == nameof(IStreamSwitchingService.SwitchToRow));
         dispatched.TryDequeue(out var onUi);
         onUi!();
         await WaitUntilAsync(() => controller.SwitchBack.IsCancelled);
@@ -473,7 +473,7 @@ public class SwitchBackSessionTests
         // Assert
         Assert.Equal(1080, armedHeight);
         Assert.Equal(0, switchedBeforeDispatch);
-        switching.Verify(s => s.SwitchToStream(0), Times.Once);
+        switching.Verify(s => s.SwitchToRow(row), Times.Once);
         Assert.True(row.UnusedResolvedUrl);
     }
 

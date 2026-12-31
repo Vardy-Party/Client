@@ -94,7 +94,7 @@ public static class SwitchBackCommands
             row.ResolvedUnderVpn = candidate.ResolvedUnderVpn; // the route this URL was minted under
             row.ResolvedUnderExit = candidate.ResolvedUnderExit;
             row.UnusedResolvedUrl = true;
-            return switching.SwitchToStream(i);
+            return switching.SwitchToRow(row);
         }
 
         return false;

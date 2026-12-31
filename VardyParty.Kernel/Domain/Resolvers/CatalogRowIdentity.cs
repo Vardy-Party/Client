@@ -15,17 +15,15 @@ public static class CatalogRowIdentity
     /// and the same chip: <see cref="Stream.PlayerStream"/>, else <see cref="Stream.Channel"/>
     /// unless that is only a source badge. A row with no page URL matches nothing.
     /// </summary>
-    public static bool Same(Stream? first, Stream? second)
-    {
-        if (first is null || second is null
-            || string.IsNullOrWhiteSpace(first.Url) || string.IsNullOrWhiteSpace(second.Url))
-        {
-            return false;
-        }
+    public static bool Same(Stream? first, Stream? second) =>
+        Key(first) is { } key && string.Equals(key, Key(second), StringComparison.OrdinalIgnoreCase);
 
-        return string.Equals(Page(first.Url), Page(second.Url), StringComparison.OrdinalIgnoreCase)
-               && string.Equals(Chip(first), Chip(second), StringComparison.OrdinalIgnoreCase);
-    }
+    /// <summary>
+    /// The page and chip of <paramref name="row"/> as one value, to be compared ignoring case;
+    /// null for a row with no page URL.
+    /// </summary>
+    public static string? Key(Stream? row) =>
+        row is null || string.IsNullOrWhiteSpace(row.Url) ? null : $"{Page(row.Url)}\n{Chip(row)}";
 
     private static string Page(string url)
     {

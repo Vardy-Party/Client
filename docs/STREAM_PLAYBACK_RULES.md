@@ -452,7 +452,7 @@ Observed (v223, UTC): edgestream2 `-944307180.ts` at 20:21:45.362 and `-95364045
 
 A channel number is the row's position in `StreamSwitchingService.GetHealthyStreams()` plus one. Every platform renders that list, so the numbers are the same on Android, Windows, Linux and Apple. Rules (tests in `StableChannelNumberingBusinessRulesTests`):
 
-1. **Numbers do not move while cycling.** (One exception: a Find run again for a new exit, see "Exit changes".) Next, Previous, wraparound, chip selection and recommendations change only the current index, never the order. `ReorderHealthyStreams` was removed.
+1. **Numbers do not move while cycling.** (One exception: a game searched again after an exit change, see "Exit changes".) Next, Previous, wraparound, chip selection and recommendations change only the current index, never the order. `ReorderHealthyStreams` was removed.
 2. **New healthy streams are appended** and take the next number.
 3. **A drop closes the gap.** Rows after it move up one and keep their relative order. A merged fallback promoted in place keeps the number.
 4. **Merged duplicates never take a number** (hidden fallbacks, see "Healthy pool dedup").
@@ -592,14 +592,27 @@ Links and cookies can be tied to the address they were asked from.
 3. **The Find.** With no player open it is stopped and run again, and recent working and failed marks
    for hosts and pages are forgotten. A chain of starts, one row after another, counts as playing, so
    a move does not happen between a failed start and the next row.
-4. **Exception to stable channel numbers.** A Find run again is a new Find: its list and its tried
-   rows start empty and channels are numbered in the order they are found again. No player is open
-   when that happens, but one that has closed may have shown other numbers.
+4. **Exception to stable channel numbers: numbers may change, the order does not** (Jon,
+   31 December 2026, Client#505). A game searched again after the exit changed, whether the Find was
+   run again by itself or the viewer picked the match again, starts with an empty list and no tried
+   rows, and follows the order its channels were listed in before (`StreamSwitchingService`):
+   - Streams that were listed keep their order relative to each other, however quickly each answers.
+   - One that has not come back leaves no gap.
+   - One that was not listed goes after those that were, in the order found.
+   - A stream is the same one by catalog page and chip, not by its link. A page that was hidden
+     behind a channel takes that channel's place.
+   - A stream that answers late takes its old place, so the numbers after it move. The entry on
+     screen stays current, its index is not published, and nothing is attached or reloaded. Next and
+     Previous walk the numbers as they then stand.
+   - A run stopped or empty does not lose the order. It is held for the last game searched only,
+     while the app runs, and later searches of that game keep following it.
+   - A search of the same game with no exit change in between is numbered as found, as before,
+     unless that game is already following an order.
 5. **An open player is not touched.** It is not stopped, reloaded or moved. The next switch or Next
    resolves afresh.
 
 Tests: `PlaybackUrlExitReuseTests` (Kernel), `PlaybackPoolCommandActionsTests`,
-`SwitchBackRouteStampTests` (Playback), `ExitChangeSearchTests` (Streaming),
+`SwitchBackRouteStampTests`, `ChannelOrderAfterExitChangeTests` (Playback), `ExitChangeSearchTests` (Streaming),
 `VpnExitChangeEffectTests`, `VpnProfileSwitchTests` (Hosting).
 
 ## First play open + early Next capacity (`FirstPlayOpenStrategy`)

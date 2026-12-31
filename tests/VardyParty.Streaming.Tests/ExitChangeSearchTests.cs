@@ -286,38 +286,105 @@ public class ExitChangeSearchTests
         Assert.NotEmpty(playedAtIdle);
         Assert.All(playedAtIdle, count => Assert.Equal(2, count));
     }
-
     [Fact]
-    public async Task ASearchRunAgainForANewExit_NumbersItsChannelsAfresh()
+    public async Task ASearchRunAgainForANewExit_KeepsTheOrderWhenVerdictsArriveInReverse()
     {
-        // Arrange — docs/STREAM_PLAYBACK_RULES.md: the one exception to stable channel numbers.
-        var streams = Rows(2);
-        var failedOnce = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pass = 0;
-        Resolves((all, token) => ++pass == 1
-            ? Interrupted(all, failedOnce, token)
-            : AllHealthy(all.AsEnumerable().Reverse().ToList()));
-        var switching = (IStreamSwitchingService)_fixture.Create<StreamSwitchingService>();
+        // Arrange — three rows are listed, the player gives up, and the exit changes while the search goes on.
+        var streams = Rows(3);
+        var listed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listedAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, token) => _connection.ExitGeneration == 0
+            ? HealthyThenOpen(all, listed, token)
+            : HealthyThenOpen(all.AsEnumerable().Reverse().ToList(), listedAgain, CancellationToken.None, wait: false));
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
         _fixture.Inject(switching);
-        var numbered = new List<string>();
         var player = _fixture.GetMock<IPlaybackLauncher>();
         player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
                 It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
-            .Returns(() =>
+            .Returns(async () =>
             {
-                numbered.AddRange(switching.GetHealthyStreams().Select(r => r.Stream.Url));
-                return Task.FromResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+                if (_connection.ExitGeneration == 0)
+                {
+                    await listed.Task;
+                    return PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true);
+                }
+
+                await listedAgain.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
             });
         var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
         var search = sut.StartAsync(RecentGame(), player.Object);
-        await failedOnce.Task;
+        await listed.Task;
+        // An open player is left alone: the change is said once the player has given up.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        while (_activity.IsPlaying)
+        {
+            await Task.Delay(10, limit.Token);
+        }
 
         // Act
         _connection.NoteExitChanged();
         await search.WaitAsync(TimeSpan.FromSeconds(20));
 
         // Assert
-        Assert.Equal(streams[1].Url, numbered[0]);
+        Assert.Equal(streams.Select(s => s.Url), switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    [Fact]
+    public async Task TheSameGamePickedAgainAfterAServerSwitch_KeepsTheOrderTheViewerKnew()
+    {
+        // Arrange — watched and closed, then the move happens and the match is picked again.
+        var streams = Rows(3);
+        var pass = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, _) => HealthyThenOpen(
+            ++pass == 1 ? all : all.AsEnumerable().Reverse().ToList(), answered, CancellationToken.None, wait: false));
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
+        _fixture.Inject(switching);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async () =>
+            {
+                await answered.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+            });
+        var game = RecentGame();
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+        switching.Cleanup();
+        answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _connection.NoteExitChanged();
+
+        // Act
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(streams.Select(s => s.Url), switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    private static async IAsyncEnumerable<EnrichedStream> HealthyThenOpen(
+        List<StreamModel> all,
+        TaskCompletionSource listed,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token,
+        bool wait = true)
+    {
+        foreach (var stream in all)
+        {
+            await Task.Yield();
+            yield return new EnrichedStream
+            {
+                Stream = stream,
+                Status = StreamResolutionStatus.Healthy,
+                ResolvedM3U8Url = $"https://cdn.example.test/{stream.Channel!.Replace(' ', '-')}.m3u8",
+            };
+        }
+
+        listed.TrySetResult();
+        if (wait)
+        {
+            await Task.Delay(Timeout.Infinite, token);
+        }
     }
 
     [Fact]
