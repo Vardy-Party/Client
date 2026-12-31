@@ -181,7 +181,7 @@ public class NothingFoundBusinessRulesTests
     {
         // Arrange: the game is past the live window, so the search ends once every page has had its turn.
         var row = Row(StreamResolutionStatus.Deferred, StreamDeferReason.LocalService);
-        row.ServiceSlow = true;
+        row.MarkServiceSlow(null);
         row.RequestUnanswered = true;
         Answers(() => Yield(row));
         var progress = new List<StreamResolutionProgress>();
@@ -881,6 +881,224 @@ public class NothingFoundBusinessRulesTests
     }
 
     [Fact]
+    public async Task AnAnswerThatLandsBetweenTheSlowVerdictAndTheSearchReadingIt_IsStillRead()
+    {
+        // Arrange: the row carries the answer that was open at its verdict; by the time the search
+        // reads the row, that answer has landed and nothing is open any more.
+        var pending = PendingAnswer(out _);
+        var answered = false;
+        var asks = 0;
+        Answers(rows => rows.Select(r =>
+        {
+            if (answered)
+                return Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r);
+            var slow = Slow(r);
+            if (++asks == 1 + StreamResolutionOrchestrator.DeferredRequeueDelays.Length)
+            {
+                answered = true;
+                pending.SetResult();
+            }
+
+            return slow;
+        }));
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+
+        // Act
+        var outcome = await sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.True(outcome.NoWorkingStreams, string.Join(" | ", _statuses));
+        Assert.False(outcome.LocalServiceSlow);
+    }
+
+    [Fact]
+    public async Task BothRechecksWaiting_ShowOneLine_WithEveryRowAndTheNearestNextCheck()
+    {
+        // Arrange: one page plays, the other's CDN cannot be reached.
+        var other = OtherPage("v1");
+        Catalog(other, _page);
+        var viewer = Player();
+        Answers(rows => rows.Select(r => r.Url == other.Url
+            ? Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r)
+            : Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)));
+        var waits = new List<TimeSpan>();
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (wait, ct) =>
+        {
+            lock (waits)
+                waits.Add(wait);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => Opened() == 1 && Count(waits) == 1);
+
+        // Act: the player gives up, so both rechecks wait.
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        var both = await AsyncWait.UntilAsync(() => Count(waits) == 2);
+        var line = _statuses[^1];
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(both);
+        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: 2 stream(s), next check in 30s", line);
+    }
+
+    [Fact]
+    public async Task WhenOneRecheckEnds_TheLineCountsOnlyWhatTheOtherStillWaitsFor()
+    {
+        // Arrange: both rechecks wait; the CDN row turns out to be dead.
+        var other = OtherPage("v1");
+        Catalog(other, _page);
+        var viewer = Player();
+        var dead = false;
+        Answers(rows => rows.Select(r => r.Url == other.Url
+            ? Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r)
+            : dead
+                ? Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r)
+                : Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)));
+        var cdnWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waits = new List<TimeSpan>();
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (wait, ct) =>
+        {
+            lock (waits)
+                waits.Add(wait);
+            return wait == CdnReachabilityPolicy.FirstRecheckWithoutBackup
+                ? cdnWait.Task.WaitAsync(ct)
+                : Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => Opened() == 1 && Count(waits) == 1);
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        await AsyncWait.UntilAsync(() => Count(waits) == 2);
+        var expected = $"{CdnReachabilityPolicy.RecheckingMessage}: 1 stream(s), next check in 2 min";
+
+        // Act
+        dead = true;
+        cdnWait.SetResult();
+        var said = await AsyncWait.UntilAsync(() => _statuses[^1] == expected);
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(said, string.Join(" | ", _statuses));
+    }
+
+    [Fact]
+    public async Task ALinePublishedWhileACdnRoundRuns_CountsARowItHasPutBackOnce()
+    {
+        // Arrange: the CDN round has its row's verdict (still unreachable) but has not ended.
+        var other = OtherPage("v1");
+        Catalog(other, _page);
+        var viewer = Player();
+        var cdnWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var putBack = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var roundOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cdnAsks = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                var answers = rows.Select(r => r.Url == other.Url
+                    ? Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r)
+                    : Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)).ToList();
+                return rows is [{ } only] && only.Url == _page.Url && ++cdnAsks == 1
+                    ? ThenWait(answers[0], putBack, roundOpen.Task, ct)
+                    : Each(answers);
+            });
+        var waits = new List<TimeSpan>();
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (wait, ct) =>
+        {
+            lock (waits)
+                waits.Add(wait);
+            return wait == CdnReachabilityPolicy.FirstRecheckWithoutBackup
+                ? cdnWait.Task.WaitAsync(ct)
+                : Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => Opened() == 1 && Count(waits) == 1);
+        cdnWait.SetResult();
+        await putBack.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act: the player gives up, and the pool recheck starts its wait.
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        var waiting = await AsyncWait.UntilAsync(() => Count(waits) == 2);
+        var line = _statuses[^1];
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(waiting);
+        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: 2 stream(s), next check in 2 min", line);
+    }
+
+    [Fact]
+    public async Task RowsThatJoinAWaitingPoolRecheck_KeepTheNextCheckOnTheLine()
+    {
+        // Arrange: two pooled rows; after the first recheck one plays again and the other still waits.
+        var other = OtherPage("v1");
+        Catalog(other, _page);
+        var viewer = Player();
+        var recheck = false;
+        Answers(rows => rows.Select(r =>
+        {
+            if (r.Url != other.Url && recheck)
+                return Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r);
+            // Its own playlist, so the two rows are two pool entries.
+            var healthy = Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r);
+            healthy.ResolvedM3U8Url = $"{r.Url}/live.m3u8";
+            return healthy;
+        }));
+        var firstWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waits = new List<TimeSpan>();
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (wait, ct) =>
+        {
+            int count;
+            lock (waits)
+            {
+                waits.Add(wait);
+                count = waits.Count;
+            }
+
+            return count == 1 ? firstWait.Task.WaitAsync(ct) : Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => Opened() == 1);
+        var second = Player();
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        await AsyncWait.UntilAsync(() => Count(waits) == 1);
+        recheck = true;
+        firstWait.SetResult();
+        await AsyncWait.UntilAsync(() => Opened() == 2 && Count(waits) == 2);
+        var expected = $"{CdnReachabilityPolicy.RecheckingMessage}: 2 stream(s), next check in 5 min";
+
+        // Act
+        second.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        var said = await AsyncWait.UntilAsync(() => _statuses[^1] == expected);
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(said, $"{Opened()} {Count(waits)} {string.Join(" | ", _statuses)}");
+    }
+
+    private static int Count(List<TimeSpan> waits)
+    {
+        lock (waits)
+            return waits.Count;
+    }
+
+    [Fact]
     public async Task ACdnRowFromOneSlowPage_IsRecheckedWhileAnotherPageIsStillAwaited()
     {
         // Arrange: two pages are slow; only the first answers.
@@ -1300,8 +1518,9 @@ public class NothingFoundBusinessRulesTests
     private EnrichedStream Slow(StreamModel row)
     {
         var slow = Row(StreamResolutionStatus.Deferred, StreamDeferReason.LocalService, row);
-        slow.ServiceSlow = true;
         slow.RequestUnanswered = true;
+        // As the resolver does: the answer open at the verdict goes with the row.
+        slow.MarkServiceSlow(_play.Object.PendingV2Answer(row.Url));
         return slow;
     }
 
@@ -1344,7 +1563,6 @@ public class NothingFoundBusinessRulesTests
         StreamResolutionStatus status, StreamDeferReason reason, StreamModel? stream = null) =>
         _fixture.Build<EnrichedStream>()
             .With(e => e.Stream, stream ?? _page)
-            .With(e => e.ServiceSlow, false)
             .With(e => e.RequestUnanswered, false)
             .With(e => e.Status, status)
             .With(e => e.DeferReason, reason)

@@ -75,6 +75,28 @@ public class DeferredResolutionRulesTests
     }
 
     [Fact]
+    public async Task Resolver_SlowVerdict_CarriesTheAnswerStillOpen()
+    {
+        // Arrange
+        var stream = CreateStream();
+        var open = new TaskCompletionSource().Task;
+        var probing = _fixture.GetMock<IProbingPlayService>();
+        probing.Setup(s => s.ResolveM3U8UrlAsync(stream.Url, It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(Unavailable());
+        probing.Setup(s => s.PendingV2Answer(stream.Url)).Returns(open);
+        _fixture.Inject<ILocalLanPlayService>(probing.Object);
+
+        // Act
+        var results = await CollectAsync(CreateResolver().ResolveStreamsIncrementallyAsync([stream]));
+
+        // Assert
+        var row = Assert.Single(results);
+        Assert.True(row.ServiceSlow);
+        Assert.Same(open, row.OpenAnswer);
+    }
+
+    [Fact]
     public async Task Resolver_ServiceAnswersNoPlaylist_IsStillFailed()
     {
         var stream = CreateStream();
