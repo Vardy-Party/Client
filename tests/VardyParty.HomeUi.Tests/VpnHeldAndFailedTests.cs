@@ -18,14 +18,14 @@ public sealed class VpnHeldAndFailedTests
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
     [Theory]
-    [InlineData(true, "Recommended VPN server zz-bbb-wg-002 is not in use yet: something is playing or a search is running.")]
+    [InlineData(true, "Recommended VPN server zz-bbb-wg-002 is not in use yet: something is playing.")]
     [InlineData(false, "")]
     public void TheMenu_SaysWhatIsWaiting_WhileUseVpnIsOn(bool useVpn, string expected)
     {
         // Arrange
         var choice = _fixture.GetMock<IVpnServerChoice>();
         choice.SetupGet(c => c.Waiting).Returns(
-            "Recommended VPN server zz-bbb-wg-002 is not in use yet: something is playing or a search is running.");
+            "Recommended VPN server zz-bbb-wg-002 is not in use yet: something is playing.");
         var vpn = Vpn(useVpn);
 
         // Act

@@ -476,7 +476,6 @@ A move never ends a Use VPN that is on only by default (no saved choice): the
 default does not go back to direct until a tunnel has verified traffic again,
 and a failed restart is retried with traffic blocked. A profile picked by hand
 that is refused while a new server is unproven changes nothing: the move goes on.
-While a new server is unproven, Finds no longer wait for it; a player does.
 `measuredAt` is not used: a recommendation has no expiry.
 
 A move that is held back is said in the menu, with the reason: something is

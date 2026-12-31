@@ -140,10 +140,10 @@ public sealed class VpnStartServerTests
     }
 
     [Fact]
-    public async Task WhileSomethingIsViewed_NothingIsPicked()
+    public async Task WhileSomethingPlays_NothingIsPicked()
     {
         // Arrange
-        using var viewing = await _activity.BeginViewingAsync();
+        using var viewing = await _activity.BeginPlayingAsync();
         var sut = Sut(ThereName);
 
         // Act

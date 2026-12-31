@@ -152,7 +152,7 @@ public sealed class VpnExitGenerationTests
         seen.Add(connection.ExitGeneration);
         transport.Use(FailClosedDialer.Instance);
         seen.Add(connection.ExitGeneration);
-        transport.Use(_fixture.Create<Mock<IVpnDialer>>().Object);
+        transport.Use(AutoMoqFixture.Create().GetMock<IVpnDialer>().Object);
         seen.Add(connection.ExitGeneration);
         transport.Clear();
         seen.Add(connection.ExitGeneration);
