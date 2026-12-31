@@ -26,6 +26,14 @@ namespace VardyParty.Platforms.Android
             return session;
         }
 
+        private void ClearMeasuredPicture()
+        {
+            _pictureSizeSettler.Reset();
+            CancelPictureSizeSettleTick();
+            _videoWidth = null;
+            _videoHeight = null;
+        }
+
         private void ObserveDecodedPictureSize(int width, int height)
         {
             var published = _pictureSizeSettler.Observe(width, height);
@@ -234,7 +242,8 @@ namespace VardyParty.Platforms.Android
                 _switching,
                 _resolveFresh,
                 (url, usedCached, force) => RunOnUiThread(() => AttachViaSession(url, usedCached, force)),
-                cmd => RunOnUiThread(() => ApplyPlaybackCommand(cmd)));
+                cmd => RunOnUiThread(() => ApplyPlaybackCommand(cmd)),
+                () => RunOnUiThread(ClearMeasuredPicture));
         }
 
         private sealed class NativePlaybackCommandHost(NativeVideoActivity activity) : IPlaybackCommandHost

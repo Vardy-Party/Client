@@ -840,7 +840,11 @@ public class LocalLanPlayService(
         _usedRemote = true;
         logger.LogInformation("[LocalLanPlay] No LAN service; resolving {Url} via paired compute host", streamUrl);
         var useMp = ShouldUseV2Endpoint(resolutionStrategy, source, PairedHostAssumedCapabilities);
-        return StampRouteAsync(remoteCompute.ResolveAsync(useMp, streamUrl, playerStreamName, cancellationToken), CurrentWantsVpn);
+        var askedUnderExit = CurrentExit;
+        return StampRouteAsync(
+            remoteCompute.ResolveAsync(useMp, streamUrl, playerStreamName, cancellationToken),
+            CurrentWantsVpn,
+            askedUnderExit);
     }
 
     /// <summary>
@@ -1177,6 +1181,7 @@ public class LocalLanPlayService(
                 {
                     EndpointPath = path,
                     WantsVpn = CurrentWantsVpn,
+                    ExitGeneration = CurrentExit,
                     ServiceIdentity = CurrentServiceIdentity,
                 };
                 harvestCts = new CancellationTokenSource();
@@ -1262,7 +1267,10 @@ public class LocalLanPlayService(
 
         // The playlist and its segment tokens belong to the route the harvest started under.
         if (response is not null)
+        {
             response.ResolvedUnderVpn = harvest.WantsVpn;
+            response.ResolvedUnderExit = harvest.ExitGeneration;
+        }
 
         return response;
     }
@@ -1320,11 +1328,18 @@ public class LocalLanPlayService(
     /// </summary>
     private bool CurrentWantsVpn => connection?.WantsVpn != false;
 
-    private static async Task<M3U8Response?> StampRouteAsync(Task<M3U8Response?> resolving, bool askedUnderVpn)
+    private int CurrentExit => connection?.ExitGeneration ?? 0;
+
+    private static async Task<M3U8Response?> StampRouteAsync(
+        Task<M3U8Response?> resolving, bool askedUnderVpn, int askedUnderExit)
     {
         var response = await resolving.ConfigureAwait(false);
         if (response is not null)
+        {
             response.ResolvedUnderVpn = askedUnderVpn;
+            response.ResolvedUnderExit = askedUnderExit;
+        }
+
         return response;
     }
 
@@ -1350,7 +1365,8 @@ public class LocalLanPlayService(
     internal string CurrentServiceIdentityForTests => CurrentServiceIdentity;
 
     private bool CanReuseHarvest(V2HarvestSession harvest, string? page, string streamUrl) =>
-        harvest.CanReuseFor(page, streamUrl, CurrentWantsVpn, CurrentServiceIdentity);
+        harvest.ExitGeneration == CurrentExit
+        && harvest.CanReuseFor(page, streamUrl, CurrentWantsVpn, CurrentServiceIdentity);
 
     /// <summary>Never completes: the route signal when there is no connection (the route cannot change).</summary>
     private static readonly Task NeverRouteChanges = new TaskCompletionSource().Task;
@@ -1367,6 +1383,7 @@ public class LocalLanPlayService(
 
     private bool HarvestIdentityChanged(V2HarvestSession harvest) =>
         harvest.WantsVpn != CurrentWantsVpn
+        || harvest.ExitGeneration != CurrentExit
         || !string.Equals(harvest.ServiceIdentity, CurrentServiceIdentity, StringComparison.Ordinal);
 
     /// <summary>
@@ -1381,8 +1398,9 @@ public class LocalLanPlayService(
 
         var cts = _mpHarvestCts;
         logger.LogInformation(
-            "[LocalLanPlay] V2 harvest identity changed (route was {Was}, now {Now}; local service {ServiceChanged}); dropping the harvest minted under the old one",
+            "[LocalLanPlay] V2 harvest identity changed (route was {Was}, now {Now}; exit {Exit}; local service {ServiceChanged}); dropping the harvest minted under the old one",
             harvest.WantsVpn ? "vpn" : "direct", CurrentWantsVpn ? "vpn" : "direct",
+            harvest.ExitGeneration == CurrentExit ? "unchanged" : "changed",
             string.Equals(harvest.ServiceIdentity, CurrentServiceIdentity, StringComparison.Ordinal) ? "unchanged" : "changed");
         _mpHarvest = null;
         _mpHarvestPage = null;
@@ -1791,6 +1809,7 @@ public class LocalLanPlayService(
             ApplyScrapeHealthHeaders(request);
             // The route this call goes out under (the VPN header is set from it above).
             var routeWantsVpn = CurrentWantsVpn;
+            var routeExit = CurrentExit;
             var response = await httpClient.SendAsync(request, cts.Token);
             RecordServiceResponded();
             _slowStreams.TryRemove(resolveKey, out _);
@@ -1878,6 +1897,7 @@ public class LocalLanPlayService(
             }
 
             result.ResolvedUnderVpn = routeWantsVpn;
+            result.ResolvedUnderExit = routeExit;
             logger.LogInformation("[LocalLanPlay] Resolved m3u8 via local service for {StreamUrl}", streamUrl);
             return result;
         }

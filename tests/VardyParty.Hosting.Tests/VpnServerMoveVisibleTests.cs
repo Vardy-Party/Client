@@ -46,7 +46,7 @@ public sealed partial class VpnProfileSwitchTests
         // Arrange
         var rig = await ConnectedRig();
         using var follower = Follower(rig, HttpStatusCode.OK, ThereName);
-        var viewing = await _activity.BeginViewingAsync();
+        var viewing = await _activity.BeginPlayingAsync();
         follower.Start();
         await Until(() => follower.Waiting is not null);
         var startsWhilePlaying = rig.TunnelStarts.Count;

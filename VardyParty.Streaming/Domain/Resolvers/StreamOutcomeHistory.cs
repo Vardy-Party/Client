@@ -114,6 +114,21 @@ public sealed class StreamOutcomeHistory
         }
     }
 
+    /// <summary>
+    /// Client#456: what was measured through another exit no longer counts. Forgets the recent failures
+    /// and "worked here" marks; the longer host history and the "without VPN" outcomes stay.
+    /// </summary>
+    public void ForgetRecent()
+    {
+        lock (_gate)
+        {
+            _state.WorkedPages.Clear();
+            foreach (var entry in _state.Hosts.Values)
+                entry.Failures.Clear();
+            Save();
+        }
+    }
+
     public bool WorkedHereRecently(string matchKey, string? url, string? streamName)
     {
         if (string.IsNullOrWhiteSpace(url))

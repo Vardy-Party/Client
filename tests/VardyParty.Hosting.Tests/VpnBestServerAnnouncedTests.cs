@@ -48,7 +48,7 @@ public sealed partial class VpnProfileSwitchTests
         Volatile.Write(ref saved, true);
         follower.Announced(20);
         await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Equal(Moved, rig.TunnelStarts[1]);

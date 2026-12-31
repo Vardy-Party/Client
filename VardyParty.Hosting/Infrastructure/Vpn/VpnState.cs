@@ -52,6 +52,8 @@ internal sealed class VpnState
         if (Role == VpnRole.None)
         {
             Role = VpnRole.Watcher;
+            // The poll that led here read the server before there was anything to watch.
+            NoteWatchedServer(LastSnapshot?.ServerLabel);
         }
     }
 
@@ -68,6 +70,7 @@ internal sealed class VpnState
     public void ResetExit()
     {
         Role = VpnRole.None;
+        // The watched server is kept: the same proxy may lead elsewhere by the time it is watched again.
         AttachedToLocalService = false;
         ReattachPending = false;
         DisarmReattachDeadline();
@@ -265,7 +268,40 @@ internal sealed class VpnState
     public DateTimeOffset NextDeferredAttachUtc { get; set; } = DateTimeOffset.MinValue;
 
     /// <summary>Last directory snapshot this process read (for diagnostic wording only).</summary>
-    public VpnSnapshot? LastSnapshot { get; set; }
+    public VpnSnapshot? LastSnapshot
+    {
+        get => _lastSnapshot;
+        set
+        {
+            _lastSnapshot = value;
+            if (Role == VpnRole.Watcher)
+            {
+                NoteWatchedServer(value?.ServerLabel);
+            }
+        }
+    }
+
+    /// <summary>Client#456: a watcher's route stays as it is while the owner moves to another server.</summary>
+    private void NoteWatchedServer(string? server)
+    {
+        if (string.IsNullOrWhiteSpace(server))
+        {
+            return;
+        }
+
+        var previous = _watchedServer;
+        _watchedServer = server;
+        if (previous is not null && !string.Equals(previous, server, StringComparison.OrdinalIgnoreCase))
+        {
+            WatchedServerChanged?.Invoke();
+        }
+    }
+
+    /// <summary>Raised when the server of the exit this device watches through changes.</summary>
+    public Action? WatchedServerChanged { get; set; }
+
+    private VpnSnapshot? _lastSnapshot;
+    private string? _watchedServer;
 
     /// <summary>
     /// The app is not in the foreground (Android: no started activity). This device must not be, or become,
