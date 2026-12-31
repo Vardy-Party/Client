@@ -53,6 +53,8 @@ public class EnrichedGameService(
     private long _apiFetchesStarted;
     private long _apiFetchApplied; // guarded by _publishLock
     private int _bbcFetchInFlight;
+    private long _bbcFetchesStarted;
+    private long _bbcFetchApplied; // guarded by _stateLock
     private bool _hasFetchedApi;
     private bool _initialBbcCompleted;
     private bool _initialApiPublishHeld;
@@ -142,7 +144,7 @@ public class EnrichedGameService(
                     _errorSubject.OnNext(null);
             }
 
-            _ = FetchBbcFixtures();
+            _ = FetchBbcFixtures(atOnce: true);
             await FetchApiGames(atOnce: true);
         });
     }
@@ -255,14 +257,20 @@ public class EnrichedGameService(
         }
     }
 
-    private async Task FetchBbcFixtures()
+    private async Task FetchBbcFixtures(bool atOnce = false)
     {
-        if (Interlocked.CompareExchange(ref _bbcFetchInFlight, 1, 0) != 0)
+        // As for the games: a return to the app does not queue behind an earlier, unanswered fetch (Client#461).
+        if (atOnce)
+        {
+            Interlocked.Increment(ref _bbcFetchInFlight);
+        }
+        else if (Interlocked.CompareExchange(ref _bbcFetchInFlight, 1, 0) != 0)
         {
             logger.LogInformation("[Enriched] Skipping BBC poll; previous fetch still in progress");
             return;
         }
 
+        var fetch = Interlocked.Increment(ref _bbcFetchesStarted);
         var fetched = false;
         try
         {
@@ -270,6 +278,9 @@ public class EnrichedGameService(
             var fixtures = await bbc.GetRollingWindowFixturesAsync();
             lock (_stateLock)
             {
+                // An answer older than one already applied is dropped before the live-reading guard sees it.
+                if (fetch < _bbcFetchApplied) return;
+                _bbcFetchApplied = fetch;
                 _latestBbcFixtures = _liveReadings.Apply(fixtures);
             }
 
@@ -287,21 +298,26 @@ public class EnrichedGameService(
         }
         finally
         {
-            bool publish;
+            var publish = false;
             lock (_stateLock)
             {
-                var wasInitial = !_initialBbcCompleted;
-                _initialBbcCompleted = true;
+                // Nothing to report from an earlier fetch with no answer to use once a newer one has started:
+                // the newer one reports for itself.
+                if (fetched || fetch == Interlocked.Read(ref _bbcFetchesStarted))
+                {
+                    var wasInitial = !_initialBbcCompleted;
+                    _initialBbcCompleted = true;
 
-                // Publish on success (new fixtures), or — when the very first
-                // BBC fetch failed — to release an initial API board whose
-                // publish was held for enrichment (the failure valve: a down
-                // fixtures endpoint releases the API-only board immediately).
-                publish = fetched || (wasInitial && _initialApiPublishHeld);
+                    // Publish on success (new fixtures), or — when the very first
+                    // BBC fetch failed — to release an initial API board whose
+                    // publish was held for enrichment (the failure valve: a down
+                    // fixtures endpoint releases the API-only board immediately).
+                    publish = fetched || (wasInitial && _initialApiPublishHeld);
+                }
             }
 
             if (publish) RunMatching(fromApiFetch: false);
-            Interlocked.Exchange(ref _bbcFetchInFlight, 0);
+            Interlocked.Decrement(ref _bbcFetchInFlight);
         }
     }
 
