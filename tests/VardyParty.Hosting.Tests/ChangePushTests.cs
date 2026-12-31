@@ -163,6 +163,7 @@ public sealed class ChangePushTests
 
         // Act
         _held.Dequeue().SetResult();
+        await FetchedAgain();
         await Advance(TimeSpan.FromSeconds(1));
 
         // Assert
@@ -181,6 +182,7 @@ public sealed class ChangePushTests
 
         // Act
         sut.Announced(Changed(ChangeVersions.TeamAliases, 30));
+        await FetchedAgain();
         await Advance(TimeSpan.FromSeconds(1));
 
         // Assert
@@ -189,15 +191,23 @@ public sealed class ChangePushTests
     }
 
     private readonly Queue<TaskCompletionSource> _held = new();
+    private readonly TaskCompletionSource _secondHeldFetch = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // The follower resumes on the thread pool, so its next fetch is awaited rather than given a moment.
+    private Task FetchedAgain() => _secondHeldFetch.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
     private CatalogChangeFollower Held()
     {
         var games = _fixture.GetMock<IEnrichedGameService>();
         games.Setup(g => g.FetchNowAsync()).Returns(() =>
         {
-            Interlocked.Increment(ref _fetches);
             var call = new TaskCompletionSource();
             _held.Enqueue(call);
+            if (Interlocked.Increment(ref _fetches) == 2)
+            {
+                _secondHeldFetch.TrySetResult();
+            }
+
             return call.Task;
         });
         return new CatalogChangeFollower(games.Object, _versions, _time);
