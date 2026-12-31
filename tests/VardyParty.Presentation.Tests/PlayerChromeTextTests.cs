@@ -95,6 +95,8 @@ public class PlayerChromeTextTests
             .With(s => s.Stream, stream)
             .With(s => s.Status, StreamResolutionStatus.Healthy)
             .With(s => s.Health, health)
+            // The line under test has no route badge.
+            .With(s => s.VpnMadePlayable, false)
             .Create();
         var overlay = _fixture.Build<PlayerOverlayInfo>()
             .With(i => i.Index, 2)
