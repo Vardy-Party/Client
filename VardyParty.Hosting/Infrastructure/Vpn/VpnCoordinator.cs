@@ -2948,16 +2948,6 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 return;
             }
 
-            // Client#268: the profile was switched while this run was in flight. Its answer is about the old exit, so
-            // it must not put the old name back on the row; ask again about the new one.
-            if (!string.IsNullOrWhiteSpace(localConf) && !string.IsNullOrWhiteSpace(_state.Conf)
-                && !VpnProfileSupply.SameProfile(localConf, _state.Conf))
-            {
-                _logger.LogInformation("VPN self-test result dropped: the profile changed while it ran");
-                stale = true;
-                return;
-            }
-
             // Name the profile first: a report from another laptop or profile must not be mistaken for this one.
             // On another device's exit that is its profile, not the one saved here (Client#391).
             var inUse = RemoteProfileInUse;
@@ -2982,6 +2972,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             catch (OperationCanceledException) when (!_watch.IsCancellationRequested)
             {
                 // Only the name is missing: the finished report is shown with the endpoint.
+            }
+
+            // Client#268: the profile was switched while this run was in flight. Its answer is about the old exit, so
+            // it must not put the old name back on the row; ask again about the new one. Checked after the naming
+            // above, which can wait on the relay list (Client#480).
+            if (!string.IsNullOrWhiteSpace(localConf) && !string.IsNullOrWhiteSpace(_state.Conf)
+                && !VpnProfileSupply.SameProfile(localConf, _state.Conf))
+            {
+                _logger.LogInformation("VPN self-test result dropped: the profile changed while it ran");
+                stale = true;
+                return;
             }
 
             var text = VpnSelfTestStatus.Format(report, profileName, server ?? endpoint);
