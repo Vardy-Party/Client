@@ -823,6 +823,9 @@ public class StreamResolver(
                     or LocalServiceUnavailableReason.ConnectionFailed
                     or LocalServiceUnavailableReason.EndpointUnknown;
                 enriched.ErrorMessage = $"Local service unavailable ({ex.Reason}): {ex.Message}";
+                // Taken with the verdict: an answer landing before the search reads the row is still read.
+                if (enriched.ServiceSlow)
+                    enriched.NoteOpenAnswer((localLanPlayService as IV2HarvestProbe)?.PendingV2Answer(stream.Url));
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);
             }
