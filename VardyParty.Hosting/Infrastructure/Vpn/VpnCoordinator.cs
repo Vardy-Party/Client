@@ -2896,6 +2896,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 ? (_state.IsOwner || _supply.CanSupply ? "no WireGuard conf loaded on this device" : null)
                 : WireGuardConfDiagnostics.Validate(localConf);
 
+            var attaches = _state.ExitAttaches;
             var report = await _directory.RunSelfTestAsync(linked.Token).ConfigureAwait(false);
             if (_watch.IsCancellationRequested)
             {
@@ -2985,6 +2986,15 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 && !VpnProfileSupply.SameProfile(localConf, _state.Conf))
             {
                 _logger.LogInformation("VPN self-test result dropped: the profile changed while it ran");
+                stale = true;
+                return;
+            }
+
+            // Client#488: the exit was attached while this run was in flight. A late answer is about local-service
+            // before that, and the check asked for after the attach was skipped because this run held the slot.
+            if (_state.ExitAttaches != attaches)
+            {
+                _logger.LogInformation("VPN self-test result dropped: the exit was attached while it ran");
                 stale = true;
                 return;
             }

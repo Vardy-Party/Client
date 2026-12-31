@@ -52,4 +52,39 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Contains("192.0.2.72", rig.Sut.Status, StringComparison.Ordinal);
         Assert.DoesNotContain("vpn is off", rig.Sut.Status, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task ASelfTestAnsweringAfterTheServerMove_DoesNotLeaveVpnIsOffOnTheRow()
+    {
+        // Arrange — Diagnose is pressed while local-service holds the new profile with its VPN off; the reply is slow.
+        var rig = NewRig();
+        rig.Carries = _ => true;
+        rig.Sut.RouteProbeBackoff = TimeSpan.Zero;
+        await rig.Sut.SupplyProfileAsync(RelayConf("192.0.2.71"));
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+        rig.Service.SelfTestReportsState = true;
+        var attach = new TaskCompletionSource();
+        rig.Service.EnableGate = attach.Task;
+        var enables = rig.Service.EnablesAsked;
+        var move = rig.Sut.SwitchServerAsync(RelayConf("192.0.2.71"), RelayConf("192.0.2.72"), () => true);
+        await Until(() => rig.Service.EnablesAsked > enables && rig.Sut.IsRouteVerified);
+        var reply = new TaskCompletionSource();
+        rig.Service.SelfTestGate = reply.Task;
+        var asked = rig.Service.SelfTests;
+        await rig.Sut.RunDiagnosticsAsync();
+        await Until(() => rig.Service.SelfTests > asked);
+
+        // Act
+        attach.SetResult();
+        var moved = await move;
+        reply.SetResult();
+        await Until(() => rig.Sut.Status.Contains("egress via VPN is OK", StringComparison.Ordinal)
+            || rig.Sut.Status.Contains("vpn is off", StringComparison.Ordinal));
+
+        // Assert — the row is about the exit that works now.
+        Assert.True(moved);
+        Assert.Equal(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.Contains("192.0.2.72", rig.Sut.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("vpn is off", rig.Sut.Status, StringComparison.Ordinal);
+    }
 }
