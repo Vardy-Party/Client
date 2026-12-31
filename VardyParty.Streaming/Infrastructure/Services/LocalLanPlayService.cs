@@ -143,9 +143,8 @@ public class LocalLanPlayService(
     private readonly object _resolveGate = new();
     private readonly Dictionary<string, SharedResolve> _resolveFlights = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _slowStreams = new(StringComparer.Ordinal);
-    private int _consecutiveConnectionFailures;
 
-    internal int ConsecutiveConnectionFailuresForTests => Volatile.Read(ref _consecutiveConnectionFailures);
+    internal int ConsecutiveConnectionFailuresForTests => _mp.Service.ConnectionFailures;
 
     /// <summary>
     /// Test seam so a failed /play can invalidate discovery without a real UDP probe.
@@ -264,7 +263,7 @@ public class LocalLanPlayService(
 
     public void ReportServiceResponded() => RecordServiceResponded();
 
-    public void ForgetConnectionFailures() => Interlocked.Exchange(ref _consecutiveConnectionFailures, 0);
+    public void ForgetConnectionFailures() => _mp.Service.ClearConnectionFailures();
 
     public Task<string?> RediscoverAsync(CancellationToken cancellationToken = default)
     {
@@ -359,7 +358,7 @@ public class LocalLanPlayService(
 
         logger.LogInformation("[LocalLanPlay] Local service moved from {Old} to {New}", currentBaseUrl, normalized);
         _mp.Service.Moved(normalized, DateTimeOffset.UtcNow);
-        Interlocked.Exchange(ref _consecutiveConnectionFailures, 0);
+        _mp.Service.ClearConnectionFailures();
         return normalized;
     }
 
@@ -766,7 +765,7 @@ public class LocalLanPlayService(
     }
 
     /// <summary>Any HTTP response from the service proves the endpoint is alive.</summary>
-    private void RecordServiceResponded() => Interlocked.Exchange(ref _consecutiveConnectionFailures, 0);
+    private void RecordServiceResponded() => _mp.Service.ClearConnectionFailures();
 
     /// <summary>
     /// A call got no HTTP response at all. After
@@ -775,7 +774,7 @@ public class LocalLanPlayService(
     /// </summary>
     private void RecordConnectionFailure(string baseUrl, Exception? exception)
     {
-        var failures = Interlocked.Increment(ref _consecutiveConnectionFailures);
+        var failures = _mp.Service.CountConnectionFailure();
         if (failures < ConnectionFailuresBeforeInvalidate)
         {
             logger.LogInformation(
@@ -787,7 +786,7 @@ public class LocalLanPlayService(
         logger.LogWarning(exception,
             "[LocalLanPlay] {Count} consecutive connection failures to {BaseUrl}; invalidating endpoint",
             failures, baseUrl);
-        Interlocked.Exchange(ref _consecutiveConnectionFailures, 0);
+        _mp.Service.ClearConnectionFailures();
         InvalidateDiscoveryCache();
     }
 
