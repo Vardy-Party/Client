@@ -43,8 +43,9 @@ public interface IVpnRelayList
 }
 
 /// <summary>
-/// Applies the best VPN server (Client#424) to this device's own tunnel. It moves only
-/// while nothing is playing, no Find runs and no other device relays through this one. It does
+/// Applies the best VPN server (Client#424) to this device's own tunnel, as soon as it is told
+/// (Client#456). It moves only while nothing is playing and no other device relays through this one; a
+/// Find that runs is run again on the new server. It does
 /// nothing when the viewer picked a profile by hand, when there is no recommendation, or when the
 /// name is not in the provider's list. It asks every <see cref="RefreshInterval"/>, and at once when the
 /// presence socket announces a saved server (Client#455).
@@ -134,7 +135,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         }
 
         _tunnel.Changed += Wake;
-        _activity.BecameIdle += Wake;
+        _activity.MoveUnblocked += Wake;
         _ = RunAsync(_stopped.Token);
     }
 
@@ -259,13 +260,16 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
                 return;
             }
 
+            // Read before the switch stops the Find.
+            var searching = _activity.IsSearching;
             // Client#457: a move that is held back says so, and why.
-            using var hold = _activity.IsIdle && MayMove() ? _activity.TryBeginSwitch() : null;
+            using var hold = !_activity.IsPlaying && MayMove(searching) ? _activity.TryBeginSwitch() : null;
             if (hold is null)
             {
-                SetWaiting(Held(relays, server, _activity.IsIdle
-                    ? HeldBy()
-                    : "something is playing or a search is running"));
+                SetWaiting(Held(relays, server,
+                    _activity.IsPlaying ? "something is playing"
+                    : !MayMove(searching) ? HeldBy()
+                    : "it could not be changed just now and will be tried again"));
                 return;
             }
 
@@ -279,13 +283,13 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
 
             _logger.LogInformation("Moving the VPN to the recommended server {Server}", VpnLogText.Clean(server));
             var notTried = _tries.Note(server, now);
-            if (!await _tunnel.SwitchServerAsync(running, moved, MayMove, cancellationToken).ConfigureAwait(false))
+            if (!await _tunnel.SwitchServerAsync(running, moved, () => MayMove(searching), cancellationToken).ConfigureAwait(false))
             {
                 // Not judged (the viewer acted, or the claim could not be read): not tried, still waiting.
                 notTried();
                 SetWaiting(_tunnel.OwnTunnelProfile is null || PickedByHand
                     ? null
-                    : Held(relays, server, _tunnel is { ExitClientCount: 0, LocalServiceUsingExit: false }
+                    : Held(relays, server, MayMove(searching)
                         ? "it could not be changed just now and will be tried again"
                         : HeldBy()));
             }
@@ -308,7 +312,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             _tunnel.Changed -= Wake;
         }
 
-        _activity.BecameIdle -= Wake;
+        _activity.MoveUnblocked -= Wake;
         _stopped.Cancel();
         lock (_announcedGate)
         {
@@ -394,10 +398,15 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         Changed?.Invoke();
     }
 
-    private bool MayMove() =>
+    /// <summary>
+    /// While this device's own Find runs, the local-service's use of the exit is that Find, which is run
+    /// again; a device that uses the VPN itself is counted in <see cref="IVpnServerSwitch.ExitClientCount"/>.
+    /// </summary>
+    private bool MayMove(bool searching) =>
         !PickedByHand
         && Volatile.Read(ref _handPicking) == 0
-        && _tunnel is { ExitClientCount: 0, LocalServiceUsingExit: false };
+        && _tunnel is { ExitClientCount: 0 }
+        && (searching || !_tunnel.LocalServiceUsingExit);
 
     private async Task<string?> LoadSavedAsync(CancellationToken cancellationToken)
     {

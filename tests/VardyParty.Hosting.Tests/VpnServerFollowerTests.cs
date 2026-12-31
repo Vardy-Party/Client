@@ -61,7 +61,7 @@ public sealed partial class VpnServerFollowerTests
     {
         // Arrange
         var sut = Sut(ThereName);
-        var viewing = await _activity.BeginViewingAsync();
+        var viewing = await _activity.BeginPlayingAsync();
         await sut.CheckAsync();
         var whileViewing = _switches.Count;
 
@@ -241,7 +241,7 @@ public sealed partial class VpnServerFollowerTests
 
         // Assert
         Assert.False(startedDuringSwitch);
-        Assert.True(_activity.IsIdle);
+        Assert.False(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching);
     }
 
     [Fact]
@@ -249,9 +249,9 @@ public sealed partial class VpnServerFollowerTests
     {
         // Arrange
         var ended = 0;
-        _activity.BecameIdle += () => ended++;
-        var first = await _activity.BeginViewingAsync();
-        var second = await _activity.BeginViewingAsync();
+        _activity.MoveUnblocked += () => ended++;
+        var first = await _activity.BeginPlayingAsync();
+        var second = await _activity.BeginPlayingAsync();
         first.Dispose();
         var refused = _activity.TryBeginSwitch();
 

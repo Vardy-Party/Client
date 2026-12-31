@@ -1217,7 +1217,7 @@ namespace VardyParty.Platforms.Windows
                 try
                 {
                     var current = switchingService.GetCurrentStream();
-                    var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, switchingService.CurrentWantsVpn);
+                    var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, switchingService.CurrentWantsVpn, switchingService.CurrentExit);
                     _host._logger.LogInformation(
                         "Switching playback source (force={Force}) to {Channel}: {Plan} ({Reason})",
                         force,

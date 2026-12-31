@@ -1,57 +1,70 @@
 namespace VardyParty.Ports;
 
 /// <summary>
-/// What must not be interrupted: a Find and the playback it leads to. A change that restarts the
-/// network path (moving to another VPN server) takes <see cref="TryBeginSwitch"/>, which is refused
-/// while anything is viewing; a Find started during a switch waits for it to finish.
+/// Searches and playback. A change that restarts the network path (moving to another VPN server) takes
+/// <see cref="TryBeginSwitch"/>, which only an open player refuses (Client#456); a search is stopped and
+/// run again instead. A search or a player started during a switch waits for it to finish.
 /// </summary>
 public sealed class ViewingActivity
 {
     private readonly object _gate = new();
-    private int _viewers;
+    private int _searches;
+    private int _players;
     private TaskCompletionSource? _switching;
 
-    /// <summary>Raised when the last viewing session ends.</summary>
-    public event Action? BecameIdle;
+    /// <summary>
+    /// Something that could hold a move has ended: the last playback, or the last search with nothing playing.
+    /// </summary>
+    public event Action? MoveUnblocked;
 
-    public bool IsIdle
+    /// <summary>A Find runs (it may also be playing).</summary>
+    public bool IsSearching
     {
         get
         {
             lock (_gate)
             {
-                return _viewers == 0 && _switching is null;
+                return _searches > 0;
+            }
+        }
+    }
+
+    public bool IsPlaying
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _players > 0;
+            }
+        }
+    }
+
+    public bool IsSwitching
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _switching is not null;
             }
         }
     }
 
     /// <summary>Marks a Find (and its playback) as running until the result is disposed.</summary>
-    public async Task<IDisposable> BeginViewingAsync(CancellationToken cancellationToken = default)
-    {
-        while (true)
-        {
-            Task switching;
-            lock (_gate)
-            {
-                if (_switching is null)
-                {
-                    _viewers++;
-                    return new Hold(EndViewing);
-                }
+    public Task<IDisposable> BeginSearchingAsync(CancellationToken cancellationToken = default) =>
+        BeginAsync(() => _searches++, EndSearching, cancellationToken);
 
-                switching = _switching.Task;
-            }
+    /// <summary>Marks the player as open until the result is disposed.</summary>
+    public Task<IDisposable> BeginPlayingAsync(CancellationToken cancellationToken = default) =>
+        BeginAsync(() => _players++, EndPlaying, cancellationToken);
 
-            await switching.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>Null while something is viewing or another switch runs.</summary>
+    /// <summary>Null while something is playing or another switch runs.</summary>
     public IDisposable? TryBeginSwitch()
     {
         lock (_gate)
         {
-            if (_viewers > 0 || _switching is not null)
+            if (_players > 0 || _switching is not null)
             {
                 return null;
             }
@@ -61,17 +74,51 @@ public sealed class ViewingActivity
         }
     }
 
-    private void EndViewing()
+    private async Task<IDisposable> BeginAsync(Action count, Action end, CancellationToken cancellationToken)
     {
-        bool idle;
+        while (true)
+        {
+            Task switching;
+            lock (_gate)
+            {
+                if (_switching is null)
+                {
+                    count();
+                    return new Hold(end);
+                }
+
+                switching = _switching.Task;
+            }
+
+            await switching.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private void EndSearching()
+    {
+        bool unblocked;
         lock (_gate)
         {
-            idle = --_viewers == 0;
+            unblocked = --_searches == 0 && _players == 0;
         }
 
-        if (idle)
+        if (unblocked)
         {
-            BecameIdle?.Invoke();
+            MoveUnblocked?.Invoke();
+        }
+    }
+
+    private void EndPlaying()
+    {
+        bool unblocked;
+        lock (_gate)
+        {
+            unblocked = --_players == 0;
+        }
+
+        if (unblocked)
+        {
+            MoveUnblocked?.Invoke();
         }
     }
 

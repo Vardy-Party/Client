@@ -90,7 +90,7 @@ public sealed partial class VpnServerFollowerTests
         string? recommended = null;
         var sut = Followed(() => (recommended, recommended is null ? 10 : 20));
         await sut.CheckAsync();
-        var viewing = await _activity.BeginViewingAsync();
+        var viewing = await _activity.BeginPlayingAsync();
         recommended = ThereName;
         sut.Announced(20);
         await sut.CheckAsync();

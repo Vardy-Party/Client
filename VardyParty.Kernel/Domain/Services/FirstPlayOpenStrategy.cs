@@ -97,13 +97,14 @@ public static class FirstPlayOpenStrategy
         IReadOnlyList<EnrichedStream> healthy,
         DateTimeOffset now,
         Func<EnrichedStream, bool>? isWarmOrInFlight = null,
-        bool? currentWantsVpn = null)
+        bool? currentWantsVpn = null,
+        int? currentExit = null)
     {
         ArgumentNullException.ThrowIfNull(recommended);
         ArgumentNullException.ThrowIfNull(healthy);
 
         // A URL minted under the other VPN route is not reused: it can be bound to the old exit.
-        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(recommended, currentWantsVpn);
+        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(recommended, currentWantsVpn, currentExit);
         if (!otherRoute && !PlaybackRacePolicy.NeedsFreshPlay(recommended, now))
         {
             return new StartPlan(
@@ -254,11 +255,12 @@ public static class FirstPlayOpenStrategy
         EnrichedStream next,
         DateTimeOffset now,
         bool warmEntryReady,
-        bool? currentWantsVpn = null)
+        bool? currentWantsVpn = null,
+        int? currentExit = null)
     {
         ArgumentNullException.ThrowIfNull(next);
 
-        if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(next, currentWantsVpn))
+        if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(next, currentWantsVpn, currentExit))
         {
             if (warmEntryReady)
                 return NextPrepareKind.ApplyWarmUnused;

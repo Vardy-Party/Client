@@ -107,7 +107,9 @@ public class SameRowTwiceEndToEndTests
         var waitsBefore = Volatile.Read(ref sweepWaits);
         var asked = await UntilAsync(() =>
         {
-            if (Volatile.Read(ref sweepWaits) > waitsBefore && Volatile.Read(ref asksSinceFresh) >= pageCount)
+            // Asked is not answered: a failed channel is read only once the new answer has taken it.
+            if (Volatile.Read(ref sweepWaits) > waitsBefore && Volatile.Read(ref asksSinceFresh) >= pageCount
+                && (!failed || Holds(pool, pool.GetCurrentStream()!, "pages-one")))
                 return true;
             if (sweep.CurrentCount == 0)
                 sweep.Release();
@@ -180,6 +182,11 @@ public class SameRowTwiceEndToEndTests
                 It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<IReadOnlyDictionary<string, string>?>()))
             .Returns(viewer.Task);
+        // Every address here comes from the pages' answers: the player's look-ahead for the next
+        // channel, asked in the background, gets none (an unset mock would invent one).
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.ResolveM3U8ForPlaybackAsync(It.IsAny<StreamModel>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
         var sweep = new SemaphoreSlim(0);
         var sweepWaits = 0;
         var sut = _fixture.Create<StreamResolutionOrchestrator>();
@@ -237,7 +244,11 @@ public class SameRowTwiceEndToEndTests
         var waitsBefore = Volatile.Read(ref sweepWaits);
         var asked = await UntilAsync(() =>
         {
-            if (Volatile.Read(ref sweepWaits) > waitsBefore && Volatile.Read(ref asksSinceFresh) >= 2)
+            // Asked is not answered: read only once both new addresses are in the pool, the one
+            // for the channel on screen as its spare.
+            if (Volatile.Read(ref sweepWaits) > waitsBefore && Volatile.Read(ref asksSinceFresh) >= 2
+                && pool.GetHealthyStreams()[1].ResolvedM3U8Url?.Contains("-later", StringComparison.Ordinal) == true
+                && Holds(pool, onScreen, "-later"))
                 return true;
             if (sweep.CurrentCount == 0)
                 sweep.Release();
@@ -256,6 +267,11 @@ public class SameRowTwiceEndToEndTests
         Assert.Same(onScreen, current);
         Assert.Empty(attaches);
     }
+
+    /// <summary>The channel, or a spare merged into it, has an address containing <paramref name="part"/>.</summary>
+    private static bool Holds(StreamSwitchingService pool, EnrichedStream channel, string part) =>
+        pool.GetMergedFallbacks(channel).Prepend(channel)
+            .Any(row => row.ResolvedM3U8Url?.Contains(part, StringComparison.Ordinal) == true);
 
     private sealed class Indexes(Action changed) : IObserver<int>
     {
