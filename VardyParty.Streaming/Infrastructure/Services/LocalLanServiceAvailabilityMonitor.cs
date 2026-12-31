@@ -81,7 +81,7 @@ public sealed class LocalLanServiceAvailabilityMonitor(
             if (foreground)
             {
                 _resumedAt = _time.GetUtcNow();
-                // Connection failures this monitor's client counted before the return start again from none.
+                // Connection failures counted before the return, by any play client, start again from none.
                 localLanPlayService.ForgetConnectionFailures();
                 _warningSubject.OnNext(null);
             }
