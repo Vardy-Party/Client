@@ -477,6 +477,114 @@ public class SwitchBackSessionTests
         Assert.True(row.UnusedResolvedUrl);
     }
 
+    [Theory]
+    [InlineData(true)] // the row still holds its playlist
+    [InlineData(false)] // it was cleared when it failed
+    public void RestoreAndSwitchTo_PicksTheChipItLeft_NotTheFirstChipOfThePage(bool stillHoldsPlaylist)
+    {
+        // Arrange
+        var other = Chip("Chip A");
+        var left = Chip("Chip B");
+        var candidate = SwitchBackCommands.FromRow(left)!;
+        if (!stillHoldsPlaylist)
+            left.ResolvedM3U8Url = null;
+        var switching = _fixture.GetMock<IStreamSwitchingService>();
+        switching.Setup(s => s.GetHealthyStreams()).Returns([other, left]);
+        var otherPlaylist = other.ResolvedM3U8Url;
+
+        // Act
+        SwitchBackCommands.RestoreAndSwitchTo(switching.Object, candidate);
+
+        // Assert
+        switching.Verify(s => s.SwitchToRow(left), Times.Once);
+        Assert.Equal(otherPlaylist, other.ResolvedM3U8Url);
+        Assert.Equal(candidate.PlaylistUrl, left.ResolvedM3U8Url);
+    }
+
+    [Fact]
+    public void RestoreAndSwitchTo_WithTheOtherChipNumberedAhead_ReturnsToTheChipItLeft()
+    {
+        // Arrange — the other chip answers later and takes its old place in front.
+        var connection = new LocalServiceConnection();
+        var pool = new StreamSwitchingService(connection: connection);
+        var game = (League: _fixture.Create<string>(), Home: _fixture.Create<string>(), Away: _fixture.Create<string>());
+        pool.Initialize(game.League, game.Home, game.Away);
+        pool.AddHealthyStream(Chip("Chip A"));
+        pool.AddHealthyStream(Chip("Chip B"));
+        connection.NoteExitChanged();
+        pool.Initialize(game.League, game.Home, game.Away);
+        var left = Chip("Chip B");
+        pool.AddHealthyStream(left);
+        var candidate = SwitchBackCommands.FromRow(left)!;
+        left.ResolvedM3U8Url = null;
+        var other = Chip("Chip A");
+        pool.AddHealthyStream(other);
+        pool.SwitchToStream(0);
+
+        // Act
+        var switched = SwitchBackCommands.RestoreAndSwitchTo(pool, candidate);
+
+        // Assert
+        Assert.True(switched);
+        Assert.Same(left, pool.GetCurrentStream());
+        Assert.NotEqual(candidate.PlaylistUrl, other.ResolvedM3U8Url);
+    }
+
+    [Fact]
+    public async Task RunnerCreate_WithAChipInsertedAheadWhileItWatches_ReturnsToTheChipItLeft()
+    {
+        // Arrange
+        var connection = new LocalServiceConnection();
+        var pool = new StreamSwitchingService(connection: connection);
+        var game = (League: _fixture.Create<string>(), Home: _fixture.Create<string>(), Away: _fixture.Create<string>());
+        pool.Initialize(game.League, game.Home, game.Away);
+        pool.AddHealthyStream(Chip("Chip A"));
+        pool.AddHealthyStream(Chip("Chip B"));
+        connection.NoteExitChanged();
+        pool.Initialize(game.League, game.Home, game.Away);
+        var left = Chip("Chip B");
+        pool.AddHealthyStream(left);
+        var controller = new PlaybackSessionController();
+        var probe = _fixture.GetMock<ISwitchBackProbe>();
+        var probes = 0;
+        probe.Setup(p => p.ProbeAsync(It.IsAny<SwitchBackCandidate>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new SwitchBackProbeResult(true, 200, $"{++probes}|seg.ts"));
+        var dispatched = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        var clock = new FakeClock(T0);
+        var runner = SwitchBackRunner.Create(
+            controller,
+            pool,
+            probe.Object,
+            settledHeight: () => 1080,
+            runOnUi: SwitchBackRunner.Dispatch(dispatched.Enqueue),
+            delay: clock.Delay,
+            clock: clock.Now);
+        runner.Consider(PlaybackCommand.FromEffects([
+            new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: $"{PlaybackCloseReasons.CdnUnreachable}: network connection failed")
+        ]));
+        var other = Chip("Chip A");
+        pool.AddHealthyStream(other);
+        pool.SwitchToStream(0);
+        runner.NoteBackupHeight(648);
+
+        // Act
+        await WaitUntilAsync(() => !dispatched.IsEmpty);
+        dispatched.TryDequeue(out var onUi);
+        onUi!();
+        await WaitUntilAsync(() => controller.SwitchBack.IsCancelled);
+        runner.Stop();
+
+        // Assert
+        Assert.Same(left, pool.GetCurrentStream());
+    }
+
+    private EnrichedStream Chip(string chip)
+    {
+        var row = Row($"https://cdn.example.com/{chip.Replace(' ', '-')}.m3u8", probedHeight: 720);
+        row.Stream.Channel = chip;
+        return row;
+    }
+
     [Fact]
     public void RunnerCreate_RowProbedHeightWinsOverTheSettledHeight()
     {

@@ -27,7 +27,8 @@ public interface IStreamSwitchingService
     IObservable<IReadOnlyList<EnrichedStream>> HealthyStreamsUpdated { get; }
 
     /// <summary>
-    /// Observable for current playback stream index
+    /// Observable for current playback stream index. The current row's number can also move without
+    /// a publication, when a channel is numbered ahead of it (Client#505).
     /// </summary>
     IObservable<int> CurrentStreamIndexChanged { get; }
 
@@ -77,17 +78,7 @@ public interface IStreamSwitchingService
     /// A search can add a channel ahead of it at any time (Client#505), so an index read earlier can
     /// name another row.
     /// </summary>
-    bool SwitchToRow(EnrichedStream row)
-    {
-        var rows = GetHealthyStreams();
-        for (var i = 0; i < rows.Count; i++)
-        {
-            if (ReferenceEquals(rows[i], row))
-                return SwitchToStream(i);
-        }
-
-        return false;
-    }
+    bool SwitchToRow(EnrichedStream row);
 
     /// <summary>
     /// Gets the current stream being played
@@ -118,7 +109,8 @@ public interface IStreamSwitchingService
     IReadOnlyList<EnrichedStream> GetHealthyStreams();
 
     /// <summary>
-    /// Gets the current stream index (1-based for display)
+    /// Gets the current stream index (1-based for display). It can move while the same row stays
+    /// current (Client#505).
     /// </summary>
     int GetCurrentStreamIndex();
 

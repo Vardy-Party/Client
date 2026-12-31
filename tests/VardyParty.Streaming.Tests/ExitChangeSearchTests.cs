@@ -286,6 +286,7 @@ public class ExitChangeSearchTests
         Assert.NotEmpty(playedAtIdle);
         Assert.All(playedAtIdle, count => Assert.Equal(2, count));
     }
+
     [Fact]
     public async Task ASearchRunAgainForANewExit_KeepsTheOrderWhenVerdictsArriveInReverse()
     {
@@ -361,6 +362,127 @@ public class ExitChangeSearchTests
 
         // Assert
         Assert.Equal(streams.Select(s => s.Url), switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    [Fact]
+    public async Task AStreamThatWasHidden_DoesNotTakeTheNumberOfTheOneThatHadIt()
+    {
+        // Arrange — the third page first gives the first one's feed, then a feed of its own.
+        var streams = Rows(3);
+        var pass = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, _) => ++pass == 1
+            ? Healthy([all[0], all[1], all[2]], answered, mirrored: all[2])
+            : Healthy([all[2], all[1], all[0]], answered));
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
+        _fixture.Inject(switching);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async () =>
+            {
+                await answered.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+            });
+        var game = RecentGame();
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+        switching.Cleanup();
+        answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _connection.NoteExitChanged();
+
+        // Act
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal([streams[0].Url, streams[2].Url, streams[1].Url],
+            switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    [Fact]
+    public async Task APromotedDuplicate_KeepsItsNumberWhenALaterVerdictArrives()
+    {
+        // Arrange — after the switch the third page hides behind channel 1, which then fails to start.
+        var streams = Rows(4);
+        var pass = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var promoted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, _) => ++pass == 1
+            ? Healthy([all[0], all[1], all[2]], answered)
+            : Healthy([all[0], all[1], all[2], all[3]], answered, mirrored: all[2], before: (all[3], hidden, promoted.Task)));
+        // No fresh link to be had: a start that fails drops its row.
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((M3U8Response?)null);
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
+        _fixture.Inject(switching);
+        var plays = 0;
+        var secondRun = false;
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async () =>
+            {
+                if (!secondRun)
+                {
+                    await answered.Task;
+                    return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+                }
+
+                if (++plays == 1)
+                {
+                    await hidden.Task;
+                    return new PlaybackResult { Message = "no picture" };
+                }
+
+                promoted.TrySetResult();
+                await answered.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+            });
+        var game = RecentGame();
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+        switching.Cleanup();
+        answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        secondRun = true;
+        _connection.NoteExitChanged();
+
+        // Act
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal([streams[2].Url, streams[1].Url, streams[3].Url],
+            switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    /// <summary>Healthy verdicts in the order given; <paramref name="mirrored"/> answers with the first row's feed.</summary>
+    private static async IAsyncEnumerable<EnrichedStream> Healthy(
+        StreamModel[] rows,
+        TaskCompletionSource answered,
+        StreamModel? mirrored = null,
+        (StreamModel Row, TaskCompletionSource Reached, Task Gate)? before = null)
+    {
+        foreach (var stream in rows)
+        {
+            if (before is { } held && ReferenceEquals(held.Row, stream))
+            {
+                held.Reached.TrySetResult();
+                await held.Gate;
+            }
+
+            await Task.Yield();
+            var feed = ReferenceEquals(stream, mirrored) ? rows.MinBy(r => r.Url)! : stream;
+            yield return new EnrichedStream
+            {
+                Stream = stream,
+                Status = StreamResolutionStatus.Healthy,
+                ResolvedM3U8Url = $"https://cdn.example.test/{feed.Channel!.Replace(' ', '-')}.m3u8",
+            };
+        }
+
+        answered.TrySetResult();
     }
 
     private static async IAsyncEnumerable<EnrichedStream> HealthyThenOpen(

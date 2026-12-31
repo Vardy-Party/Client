@@ -226,6 +226,84 @@ public class ChannelOrderAfterExitChangeTests
         Assert.Equal(["two", "one"], Channels());
     }
 
+    [Fact]
+    public void APromotedDuplicate_KeepsTheNumberOfTheChannelItTookOver()
+    {
+        // Arrange — "three" now gives the same feed as "one", so it hides behind channel 1.
+        Search("one", "two", "three");
+        _connection.NoteExitChanged();
+        Search("one", "two");
+        _pool.AddHealthyStream(RowOnFeedOf("three", "one"));
+        _pool.SwitchToStream(0);
+        _pool.RemoveCurrentStream();
+
+        // Act
+        _pool.AddHealthyStream(Row("new"));
+
+        // Assert
+        Assert.Equal(["three", "two", "new"], Channels());
+    }
+
+    [Fact]
+    public void APromotedDuplicate_IsAheadOfTheOneItReplaced_OnTheNextSearch()
+    {
+        // Arrange
+        Search("one", "two", "three");
+        _connection.NoteExitChanged();
+        Search("one", "two");
+        _pool.AddHealthyStream(RowOnFeedOf("three", "one"));
+        _pool.SwitchToStream(0);
+        _pool.RemoveCurrentStream();
+        _connection.NoteExitChanged();
+
+        // Act
+        Search("one", "two", "three");
+
+        // Assert
+        Assert.Equal(["three", "one", "two"], Channels());
+    }
+
+    [Fact]
+    public void AStreamThatWasHidden_GoesAfterTheOneThatHadTheNumber_WhenBothComeBack()
+    {
+        // Arrange
+        Search("one", "two");
+        _pool.AddHealthyStream(RowOnFeedOf("one-mirror", "one"));
+        _connection.NoteExitChanged();
+
+        // Act
+        Search("one-mirror", "two", "one");
+
+        // Assert
+        Assert.Equal(["one", "one-mirror", "two"], Channels());
+    }
+
+    [Fact]
+    public void AChannelThatALaterMergeMoves_IsListedThereFromThenOn()
+    {
+        // Arrange — "new" takes over the place of "one" when the page of "one" joins it.
+        Search("one", "two");
+        _connection.NoteExitChanged();
+        Search("two", "new");
+        _pool.AddHealthyStream(RowOnFeedOf("one", "new"));
+        var merged = Channels().ToList();
+        _connection.NoteExitChanged();
+
+        // Act
+        Search("two", "one", "new");
+
+        // Assert
+        Assert.Equal(["new", "two"], merged);
+        Assert.Equal(["new", "one", "two"], Channels());
+    }
+
+    private EnrichedStream RowOnFeedOf(string channel, string other)
+    {
+        var row = Row(channel);
+        row.ResolvedM3U8Url = Feed(other);
+        return row;
+    }
+
     private void Restart() => _pool.Initialize(_game.League, _game.Home, _game.Away);
 
     private void Search(params string[] verdicts)
@@ -241,6 +319,7 @@ public class ChannelOrderAfterExitChangeTests
         .With(e => e.Stream, _fixture.Build<StreamModel>()
             .With(s => s.Url, $"https://streams.example.test/{channel}")
             .With(s => s.Channel, channel)
+            .With(s => s.Reputation, StreamReputation.None)
             .Without(s => s.PlayerStream)
             .Create())
         .With(e => e.ResolvedM3U8Url, Feed(channel))

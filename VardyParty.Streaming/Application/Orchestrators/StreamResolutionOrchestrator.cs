@@ -1890,7 +1890,10 @@ public class StreamResolutionOrchestrator(
                 nextStream.Stream.Channel);
         }
 
-        if (streamSwitchingService.SwitchToNextStream())
+        // The prepared row itself: a verdict landing since it was picked can number another one
+        // ahead of it (Client#505). Next as usual when it has since left the pool or been skipped.
+        if ((!streamSwitchingService.IsSkippedInCycle(nextStream) && streamSwitchingService.SwitchToRow(nextStream))
+            || streamSwitchingService.SwitchToNextStream())
         {
             // Only a request: the player attaches (and may fail and stay, or move on);
             // the switch is counted when video shows (ProbeSessionTrace, PlayingConfirmed).
@@ -2636,43 +2639,14 @@ public class StreamResolutionOrchestrator(
     }
 
     /// <summary>Moves the pool index onto <paramref name="row"/>. False when it is no longer in the pool.</summary>
-    private bool SelectInPool(EnrichedStream row)
+    internal bool SelectInPool(EnrichedStream row) =>
+        ReferenceEquals(streamSwitchingService.GetCurrentStream(), row) || streamSwitchingService.SwitchToRow(row);
+
+    internal void RemoveFromPool(EnrichedStream failed)
     {
-        if (ReferenceEquals(streamSwitchingService.GetCurrentStream(), row))
-            return true;
-        var healthy = streamSwitchingService.GetHealthyStreams();
-        for (var i = 0; i < healthy.Count; i++)
-        {
-            if (ReferenceEquals(healthy[i], row))
-            {
-                streamSwitchingService.SwitchToStream(i);
-                return true;
-            }
-        }
-
-        return false;
-    }
-    private void RemoveFromPool(EnrichedStream failed)
-    {
-        if (!ReferenceEquals(streamSwitchingService.GetCurrentStream(), failed))
-        {
-            var healthy = streamSwitchingService.GetHealthyStreams();
-            var index = -1;
-            for (var i = 0; i < healthy.Count; i++)
-            {
-                if (ReferenceEquals(healthy[i], failed))
-                {
-                    index = i;
-                    break;
-                }
-            }
-
-            // Already gone (the native session removed it): nothing to do.
-            if (index < 0 || !streamSwitchingService.SwitchToStream(index))
-                return;
-        }
-
-        streamSwitchingService.RemoveCurrentStream();
+        // False when it is already gone (the native session removed it): nothing to do.
+        if (SelectInPool(failed))
+            streamSwitchingService.RemoveCurrentStream();
     }
 
     /// <summary>Whether a <see cref="PlayStreamAsync"/> call got as far as opening the player.</summary>
