@@ -12,7 +12,8 @@ public sealed record SwitchBackCandidate(
     IReadOnlyDictionary<string, string>? RequestHeaders,
     string? Referer,
     bool? ResolvedUnderVpn = null,
-    int? ResolvedUnderExit = null);
+    int? ResolvedUnderExit = null,
+    string? CatalogKey = null);
 
 public enum SwitchBackAction
 {

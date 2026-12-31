@@ -447,14 +447,7 @@ public sealed class PlaybackPoolCommandActions(
         if (row is null || ReferenceEquals(row, switching.GetCurrentStream()))
             return false;
 
-        var healthy = switching.GetHealthyStreams();
-        for (var i = 0; i < healthy.Count; i++)
-        {
-            if (ReferenceEquals(healthy[i], row))
-                return switching.SwitchToStream(i);
-        }
-
-        return false;
+        return switching.SwitchToRow(row);
     }
 
     // The row is already playing: re-attaching it would re-/play the stream being left, so the

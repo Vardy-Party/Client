@@ -288,36 +288,265 @@ public class ExitChangeSearchTests
     }
 
     [Fact]
-    public async Task ASearchRunAgainForANewExit_NumbersItsChannelsAfresh()
+    public async Task ASearchRunAgainForANewExit_KeepsTheOrderWhenVerdictsArriveInReverse()
     {
-        // Arrange — docs/STREAM_PLAYBACK_RULES.md: the one exception to stable channel numbers.
-        var streams = Rows(2);
-        var failedOnce = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pass = 0;
-        Resolves((all, token) => ++pass == 1
-            ? Interrupted(all, failedOnce, token)
-            : AllHealthy(all.AsEnumerable().Reverse().ToList()));
-        var switching = (IStreamSwitchingService)_fixture.Create<StreamSwitchingService>();
+        // Arrange — three rows are listed, the player gives up, and the exit changes while the search goes on.
+        var streams = Rows(3);
+        var listed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listedAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, token) => _connection.ExitGeneration == 0
+            ? HealthyThenOpen(all, listed, token)
+            : HealthyThenOpen(all.AsEnumerable().Reverse().ToList(), listedAgain, CancellationToken.None, wait: false));
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
         _fixture.Inject(switching);
-        var numbered = new List<string>();
         var player = _fixture.GetMock<IPlaybackLauncher>();
         player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
                 It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
-            .Returns(() =>
+            .Returns(async () =>
             {
-                numbered.AddRange(switching.GetHealthyStreams().Select(r => r.Stream.Url));
-                return Task.FromResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+                if (_connection.ExitGeneration == 0)
+                {
+                    await listed.Task;
+                    return PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true);
+                }
+
+                await listedAgain.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
             });
         var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
         var search = sut.StartAsync(RecentGame(), player.Object);
-        await failedOnce.Task;
+        await listed.Task;
+        // An open player is left alone: the change is said once the player has given up.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        while (_activity.IsPlaying)
+        {
+            await Task.Delay(10, limit.Token);
+        }
 
         // Act
         _connection.NoteExitChanged();
         await search.WaitAsync(TimeSpan.FromSeconds(20));
 
         // Assert
-        Assert.Equal(streams[1].Url, numbered[0]);
+        Assert.Equal(streams.Select(s => s.Url), switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    [Fact]
+    public async Task TheSameGamePickedAgainAfterAServerSwitch_KeepsTheOrderTheViewerKnew()
+    {
+        // Arrange — watched and closed, then the move happens and the match is picked again.
+        var streams = Rows(3);
+        var pass = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, _) => HealthyThenOpen(
+            ++pass == 1 ? all : all.AsEnumerable().Reverse().ToList(), answered, CancellationToken.None, wait: false));
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
+        _fixture.Inject(switching);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async () =>
+            {
+                await answered.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+            });
+        var game = RecentGame();
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+        switching.Cleanup();
+        answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _connection.NoteExitChanged();
+
+        // Act
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(streams.Select(s => s.Url), switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    [Fact]
+    public async Task AStreamThatWasHidden_DoesNotTakeTheNumberOfTheOneThatHadIt()
+    {
+        // Arrange — the third page first gives the first one's feed, then a feed of its own.
+        var streams = Rows(3);
+        var pass = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, _) => ++pass == 1
+            ? Healthy([all[0], all[1], all[2]], answered, mirrored: all[2])
+            : Healthy([all[2], all[1], all[0]], answered));
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
+        _fixture.Inject(switching);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async () =>
+            {
+                await answered.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+            });
+        var game = RecentGame();
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+        switching.Cleanup();
+        answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _connection.NoteExitChanged();
+
+        // Act
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal([streams[0].Url, streams[2].Url, streams[1].Url],
+            switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    [Fact]
+    public async Task ARowThatTookAChannelOver_IsNumberedFirstWhenTheGameIsSearchedAgain()
+    {
+        // Arrange — the third page hides behind channel 1, which stalls; the third page answers again.
+        var streams = Rows(3);
+        var pass = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
+        _fixture.Inject(switching);
+        Resolves((all, _) => ++pass == 1
+            ? Healthy([all[0], all[1], all[2], all[2]], answered, mirrored: all[2],
+                beforeRepeat: () => switching.MarkTriedInCycle(switching.GetHealthyStreams()[0], null, "stalled"))
+            : Healthy([all[0], all[1], all[2]], answered));
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async () =>
+            {
+                await answered.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+            });
+        var game = RecentGame();
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+        var takenOver = switching.GetHealthyStreams().Select(r => r.Stream.Url).ToList();
+        switching.Cleanup();
+        answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _connection.NoteExitChanged();
+
+        // Act
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal([streams[2].Url, streams[1].Url], takenOver);
+        Assert.Equal([streams[2].Url, streams[0].Url, streams[1].Url],
+            switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    [Fact]
+    public async Task APromotedDuplicate_KeepsItsNumberWhenALaterVerdictArrives()
+    {
+        // Arrange — after the switch the third page hides behind channel 1, which then fails to start.
+        var streams = Rows(4);
+        var pass = 0;
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var promoted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Resolves((all, _) => ++pass == 1
+            ? Healthy([all[0], all[1], all[2]], answered)
+            : Healthy([all[0], all[1], all[2], all[3]], answered, mirrored: all[2], before: (all[3], hidden, promoted.Task)));
+        // No fresh link to be had: a start that fails drops its row.
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((M3U8Response?)null);
+        var switching = (IStreamSwitchingService)new StreamSwitchingService(connection: _connection);
+        _fixture.Inject(switching);
+        var plays = 0;
+        var secondRun = false;
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(async () =>
+            {
+                if (!secondRun)
+                {
+                    await answered.Task;
+                    return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+                }
+
+                if (++plays == 1)
+                {
+                    await hidden.Task;
+                    return new PlaybackResult { Message = "no picture" };
+                }
+
+                promoted.TrySetResult();
+                await answered.Task;
+                return new PlaybackResult { Message = PlaybackCloseReasons.UserClosed };
+            });
+        var game = RecentGame();
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+        switching.Cleanup();
+        answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        secondRun = true;
+        _connection.NoteExitChanged();
+
+        // Act
+        await sut.StartAsync(game, player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal([streams[2].Url, streams[1].Url, streams[3].Url],
+            switching.GetHealthyStreams().Select(r => r.Stream.Url));
+    }
+
+    /// <summary>Healthy verdicts in the order given; <paramref name="mirrored"/> answers with the first row's feed.</summary>
+    private async IAsyncEnumerable<EnrichedStream> Healthy(
+        StreamModel[] rows,
+        TaskCompletionSource answered,
+        StreamModel? mirrored = null,
+        (StreamModel Row, TaskCompletionSource Reached, Task Gate)? before = null,
+        Action? beforeRepeat = null)
+    {
+        var given = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
+        foreach (var stream in rows)
+        {
+            if (!given.Add(stream))
+                beforeRepeat?.Invoke();
+
+            if (before is { } held && ReferenceEquals(held.Row, stream))
+            {
+                held.Reached.TrySetResult();
+                await held.Gate;
+            }
+
+            await Task.Yield();
+            var feed = ReferenceEquals(stream, mirrored) ? rows.MinBy(r => r.Url)! : stream;
+            yield return HealthyRow(stream, feed);
+        }
+
+        answered.TrySetResult();
+    }
+
+    private EnrichedStream HealthyRow(StreamModel stream, StreamModel feed) => _fixture.Build<EnrichedStream>()
+        .OmitAutoProperties()
+        .With(e => e.Stream, stream)
+        .With(e => e.Status, StreamResolutionStatus.Healthy)
+        .With(e => e.ResolvedM3U8Url, $"https://cdn.example.test/{feed.Channel!.Replace(' ', '-')}.m3u8")
+        .Create();
+
+    private async IAsyncEnumerable<EnrichedStream> HealthyThenOpen(
+        List<StreamModel> all,
+        TaskCompletionSource listed,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token,
+        bool wait = true)
+    {
+        foreach (var stream in all)
+        {
+            await Task.Yield();
+            yield return HealthyRow(stream, stream);
+        }
+
+        listed.TrySetResult();
+        if (wait)
+        {
+            await Task.Delay(Timeout.Infinite, token);
+        }
     }
 
     [Fact]

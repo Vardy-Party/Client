@@ -64,7 +64,8 @@ public static class SwitchBackCommands
             RequestHeaders: row.RequestHeaders,
             Referer: row.Referer,
             ResolvedUnderVpn: row.ResolvedUnderVpn,
-            ResolvedUnderExit: row.ResolvedUnderExit);
+            ResolvedUnderExit: row.ResolvedUnderExit,
+            CatalogKey: CatalogRowIdentity.Key(row.Stream));
     }
 
     /// <summary>
@@ -79,24 +80,25 @@ public static class SwitchBackCommands
         if (switching is null)
             return false;
 
+        // The playlist names the row; the page and chip do when it was cleared. Never the page
+        // alone while the chip is known: another chip of it can be numbered first (Client#505).
         var rows = switching.GetHealthyStreams();
-        for (var i = 0; i < rows.Count; i++)
-        {
-            var row = rows[i];
-            var catalog = row.Stream?.Url;
-            var match = (!string.IsNullOrWhiteSpace(candidate.IdentityKey)
-                    && string.Equals(catalog, candidate.IdentityKey, StringComparison.OrdinalIgnoreCase))
-                || string.Equals(row.ResolvedM3U8Url, candidate.PlaylistUrl, StringComparison.OrdinalIgnoreCase);
-            if (!match)
-                continue;
+        var row = rows.FirstOrDefault(held =>
+                      string.Equals(held.ResolvedM3U8Url, candidate.PlaylistUrl, StringComparison.OrdinalIgnoreCase))
+                  ?? rows.FirstOrDefault(held => IsSameCatalogRow(held, candidate));
+        if (row is null)
+            return false;
 
-            row.ResolvedM3U8Url = candidate.PlaylistUrl;
-            row.ResolvedUnderVpn = candidate.ResolvedUnderVpn; // the route this URL was minted under
-            row.ResolvedUnderExit = candidate.ResolvedUnderExit;
-            row.UnusedResolvedUrl = true;
-            return switching.SwitchToStream(i);
-        }
-
-        return false;
+        row.ResolvedM3U8Url = candidate.PlaylistUrl;
+        row.ResolvedUnderVpn = candidate.ResolvedUnderVpn; // the route this URL was minted under
+        row.ResolvedUnderExit = candidate.ResolvedUnderExit;
+        row.UnusedResolvedUrl = true;
+        return switching.SwitchToRow(row);
     }
+
+    private static bool IsSameCatalogRow(EnrichedStream row, SwitchBackCandidate candidate) =>
+        candidate.CatalogKey is { } key
+            ? string.Equals(CatalogRowIdentity.Key(row.Stream), key, StringComparison.OrdinalIgnoreCase)
+            : !string.IsNullOrWhiteSpace(candidate.IdentityKey)
+              && string.Equals(row.Stream?.Url, candidate.IdentityKey, StringComparison.OrdinalIgnoreCase);
 }
