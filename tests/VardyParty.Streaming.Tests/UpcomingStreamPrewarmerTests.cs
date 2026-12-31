@@ -80,6 +80,28 @@ public class UpcomingStreamPrewarmerTests
     }
 
     [Fact]
+    public async Task TickAsync_AnAnswerAskedForThroughAnEarlierExit_IsDropped()
+    {
+        // Arrange — the exit changed while the answer was on its way.
+        var connection = new LocalServiceConnection();
+        var pool = new StreamSwitchingService(connection: connection);
+        pool.Initialize("northgate-league", "Oak Lane", "Northgate");
+        var next = SoakRow("next");
+        pool.AddHealthyStream(SoakRow("current"));
+        pool.AddHealthyStream(next);
+        _api.Setup(a => a.GetM3U8UrlAsync(next.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback(connection.NoteExitChanged)
+            .ReturnsAsync(new M3U8Response { Url = UzhiUrl, ResolvedUnderExit = 0 });
+        var sut = new UpcomingStreamPrewarmer(_api.Object, pool, _cache, NullLogger<UpcomingStreamPrewarmer>.Instance, _time);
+
+        // Act
+        await sut.TickAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Null(_cache.Peek(next));
+    }
+
+    [Fact]
     public async Task TickAsync_RefreshesPlayingTokenInsideTheLead_BeforeTheNextRow()
     {
         // Arrange

@@ -960,7 +960,7 @@ namespace VardyParty.Platforms.Android
 
             BeginStreamSwitchOverlayScrub();
 
-            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching?.CurrentWantsVpn);
+            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching?.CurrentWantsVpn, _switching?.CurrentExit);
             _logger?.LogInformation(
                 "[NativeVideoActivity] Switch plan for {Channel}: {Plan} ({Reason})",
                 current.Stream?.Channel ?? "(null)",
@@ -1157,10 +1157,7 @@ namespace VardyParty.Platforms.Android
         {
             // Drop the previous picture size immediately so the toast / info row
             // cannot flash the last stream's height before the new one confirms.
-            _pictureSizeSettler.Reset();
-            CancelPictureSizeSettleTick();
-            _videoWidth = null;
-            _videoHeight = null;
+            ClearMeasuredPicture();
             if (!_streamSwitchInProgress)
             {
                 _streamSwitchInProgress = true;

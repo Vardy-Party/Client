@@ -36,9 +36,9 @@ public sealed class VpnStartServerTests
         // Assert
         Assert.NotNull(pick);
         Assert.Equal(Moved, pick.Conf);
-        Assert.False(_activity.IsIdle);
+        Assert.True(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching);
         pick.Hold.Dispose();
-        Assert.True(_activity.IsIdle);
+        Assert.False(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching);
     }
 
     [Theory]
@@ -56,7 +56,7 @@ public sealed class VpnStartServerTests
 
         // Assert
         Assert.Null(pick);
-        Assert.True(_activity.IsIdle);
+        Assert.False(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching);
     }
 
     [Fact]
@@ -93,7 +93,7 @@ public sealed class VpnStartServerTests
         // Assert
         Assert.False(early);
         Assert.Null(pick);
-        Assert.True(_activity.IsIdle);
+        Assert.False(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching);
     }
 
     [Fact]
@@ -140,10 +140,10 @@ public sealed class VpnStartServerTests
     }
 
     [Fact]
-    public async Task WhileSomethingIsViewed_NothingIsPicked()
+    public async Task WhileSomethingPlays_NothingIsPicked()
     {
         // Arrange
-        using var viewing = await _activity.BeginViewingAsync();
+        using var viewing = await _activity.BeginPlayingAsync();
         var sut = Sut(ThereName);
 
         // Act
