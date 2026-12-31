@@ -75,8 +75,8 @@ public interface ILocalLanPlayService
     }
 
     /// <summary>
-    /// Restarts this instance's count of unanswered connections, without anything having answered (the app is
-    /// back in the foreground). Default: ignored.
+    /// Restarts the app-wide count of unanswered connections, shared by every play client (Client#462), without
+    /// anything having answered (the app is back in the foreground). Default: ignored.
     /// </summary>
     void ForgetConnectionFailures()
     {

@@ -19,12 +19,24 @@ internal sealed class SharedLocalServiceState
 
     private bool _trustResetsKnown;
     private long _trustResetsSeen;
+    private int _connectionFailures;
 
     public SharedLocalServiceState(TimeSpan endpointTtl, TimeSpan failureBackoff) =>
         Endpoints = new LocalServiceEndpointCache(endpointTtl, failureBackoff);
 
     /// <summary>The learned endpoint (with its last-good fallback) every instance resolves through.</summary>
     public LocalServiceEndpointCache Endpoints { get; }
+
+    /// <summary>
+    /// Calls to LocalService in a row that got no answer, counted across every instance: it decides when the
+    /// shared endpoint is forgotten (Client#462).
+    /// </summary>
+    public int ConnectionFailures => Volatile.Read(ref _connectionFailures);
+
+    public int CountConnectionFailure() => Interlocked.Increment(ref _connectionFailures);
+
+    /// <summary>The service answered, or the run is to start again from none.</summary>
+    public void ClearConnectionFailures() => Interlocked.Exchange(ref _connectionFailures, 0);
 
     /// <summary>
     /// Which LocalService a harvest was minted by: the endpoint in use, the instance id its accepted
