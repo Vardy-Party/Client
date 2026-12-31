@@ -49,12 +49,11 @@ public class RowOnScreenTests
     }
 
     [Theory]
-    [InlineData(false, false, 1)]
-    [InlineData(true, false, 1)]
-    [InlineData(false, true, 0)]
-    [InlineData(true, true, 0)]
-    public void ASkippedTarget_ReturnsToTheRowOnScreenOnlyWithNothingUntried(
-        bool duplicate, bool untriedOther, int returns)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ASkippedTarget_ReturnsToTheRowOnScreenBeforeMovingOnOrStaying(bool duplicate, bool untriedOther)
     {
         // Arrange: no row holds the address the player was given.
         var onScreen = Row("moved");
@@ -74,7 +73,7 @@ public class RowOnScreenTests
             actions.SkipFailedSwitchTarget(target, playing, null, action => action());
 
         // Assert
-        switching.Verify(s => s.ReturnIndexTo(onScreen), Times.Exactly(returns));
+        switching.Verify(s => s.ReturnIndexTo(onScreen), Times.Once);
     }
 
     [Fact]

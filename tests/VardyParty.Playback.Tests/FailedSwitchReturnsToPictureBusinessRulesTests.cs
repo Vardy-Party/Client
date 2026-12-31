@@ -21,6 +21,7 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
     private const string North = "English - Channel North";
     private const string South = "English - Channel South";
     private const string East = "English - Channel East";
+    private const string West = "English - Channel West";
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly StreamSwitchingService _pool = new();
@@ -148,6 +149,60 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         Assert.Empty(attaches);
     }
 
+    [Theory]
+    [InlineData("north-moved", false, false, false)]
+    [InlineData(null, false, false, false)]
+    [InlineData("north-moved", true, false, false)]
+    [InlineData("north-moved", false, true, false)]
+    [InlineData(null, false, true, false)]
+    [InlineData("north-moved", true, true, false)]
+    [InlineData("north-moved", false, true, true)]
+    [InlineData(null, false, true, true)]
+    [InlineData("north-moved", true, true, true)]
+    public async Task MovingOnFromAFailedSwitch_NeverAttachesTheStreamAlreadyOnScreen(
+        string? newAddress, bool failedFeed, bool anotherRow, bool targetListedFirst)
+    {
+        // Arrange: north's picture is up and its row no longer holds the address the player was given;
+        // the switch to south finds nothing, or only a feed that already failed.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        var east = Row(East, Playlist("east"));
+        _pool.AddHealthyStream(targetListedFirst ? south : north);
+        _pool.AddHealthyStream(targetListedFirst ? north : south);
+        if (anotherRow)
+            _pool.AddHealthyStream(east);
+        var attaches = new List<string>();
+        var session = new PlaybackSessionController();
+        PlaybackPoolCommandActions actions = null!;
+        actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            (row, _) => Task.FromResult(
+                ReferenceEquals(row, north) ? Playlist("north-again")
+                : failedFeed ? Playlist("gone") : null),
+            (url, _, _) => attaches.Add(url),
+            command =>
+            {
+                // As a host does: move the index, then attach what it now rests on.
+                if (command.SwitchPoolToNext && _pool.SwitchToNextStream())
+                    _ = actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+            });
+        session.BeginAttach(Playlist("north"), usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        _pool.ConfirmPlaying(north);
+        _pool.MarkTriedInCycle(Row(West, Playlist("gone")), Playlist("gone"), "failed");
+        north.ResolvedM3U8Url = newAddress is null ? null : Playlist(newAddress);
+        south.ResolvedM3U8Url = null;
+        _pool.SwitchToRow(south);
+
+        // Act
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.Equal(anotherRow ? [Playlist("east")] : [], attaches);
+        Assert.Same(anotherRow ? east : north, _pool.GetCurrentStream());
+    }
+
     [Fact]
     public async Task WithAnotherUntriedRow_TheFailedSwitchStillMovesOn()
     {
@@ -171,7 +226,7 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
 
         // Assert
-        Assert.Same(south, _pool.GetCurrentStream());
+        Assert.Same(north, _pool.GetCurrentStream());
         Assert.True(Assert.Single(commands).SwitchPoolToNext);
     }
 

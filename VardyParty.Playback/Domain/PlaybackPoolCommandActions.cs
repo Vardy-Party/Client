@@ -100,8 +100,7 @@ public sealed class PlaybackPoolCommandActions(
     {
         switching.MarkTriedInCycle(target, null, why);
         var playing = FindPlayingRow(playingUrl, target);
-        if (playing != null)
-            RevertIndexTo(playing, runWithIndexSwitchSuppressed);
+        ReturnToStreamOnScreen(playingUrl, playing, runWithIndexSwitchSuppressed);
         if (switching.HasUntriedOther())
         {
             applyCommand(PlaybackCommand.FromEffects([new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: why)]));
@@ -110,10 +109,7 @@ public sealed class PlaybackPoolCommandActions(
 
         showStatus?.Invoke(PlaybackPolicy.NoOtherWorkingStreamText);
         if (playing is null)
-        {
-            ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
             applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
-        }
     }
 
     /// <summary>
@@ -135,8 +131,7 @@ public sealed class PlaybackPoolCommandActions(
         var channel = target.Stream?.Channel;
         switching.MarkTriedInCycle(target, null, "Couldn't switch");
         var playing = FindPlayingRow(playingUrl, target);
-        if (playing != null)
-            RevertIndexTo(playing, runWithIndexSwitchSuppressed);
+        ReturnToStreamOnScreen(playingUrl, playing, runWithIndexSwitchSuppressed);
         if (switching.HasUntriedOther())
         {
             showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchFailedMovingOnText(channel));
@@ -147,7 +142,6 @@ public sealed class PlaybackPoolCommandActions(
         showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchFailedText(channel));
         if (playing is null)
         {
-            ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
             if (!string.IsNullOrWhiteSpace(playingUrl) || string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
                 return;
             if (IsFromOtherRoute(target))
@@ -456,14 +450,21 @@ public sealed class PlaybackPoolCommandActions(
         => runWithIndexSwitchSuppressed(() => switching.ReturnIndexTo(playing));
 
     /// <summary>
-    /// The playing row's address can move (cleared after a failure, or answered again) so that no row
-    /// holds what the player was given. With nothing to move on to, the index must still not rest on
-    /// the failed target: a newer answer would take that number and be shown without being attached.
+    /// Puts the index back on the stream on screen before moving on from a skipped target. Its row's
+    /// address can move (cleared after a failure, or answered again) so that no row holds what the
+    /// player was given; the row on screen is then the one. Moving on starts after it, so it is never
+    /// attached again (Client#483), and with nothing to move on to the index does not rest on the
+    /// failed target, where a newer answer would be shown without being attached (Client#471).
     /// </summary>
-    private void ReturnToRowOnScreen(string? playingUrl, Action<Action> runWithIndexSwitchSuppressed)
+    private void ReturnToStreamOnScreen(
+        string? playingUrl,
+        EnrichedStream? playing,
+        Action<Action> runWithIndexSwitchSuppressed)
     {
-        if (!string.IsNullOrWhiteSpace(playingUrl) && switching.RowOnScreen is { } onScreen)
-            RevertIndexTo(onScreen, runWithIndexSwitchSuppressed);
+        if (playing is null && !string.IsNullOrWhiteSpace(playingUrl))
+            playing = switching.RowOnScreen;
+        if (playing is not null)
+            RevertIndexTo(playing, runWithIndexSwitchSuppressed);
     }
 
     public async Task RetryFreshResolveAsync()
