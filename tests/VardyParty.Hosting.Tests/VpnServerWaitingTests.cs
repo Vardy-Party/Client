@@ -34,7 +34,7 @@ public sealed class VpnServerWaitingTests
         var sut = Sut(ThereName);
         var changes = 0;
         sut.Changed += () => changes++;
-        var viewing = await _activity.BeginViewingAsync();
+        var viewing = await _activity.BeginPlayingAsync();
         await sut.CheckAsync();
         var whilePlaying = sut.Waiting;
 
@@ -45,7 +45,7 @@ public sealed class VpnServerWaitingTests
         // Assert
         Assert.Equal(
             "Recommended VPN server " + ThereName + " \u00b7 Southtown, Testland is not in use yet: "
-            + "something is playing or a search is running.",
+            + "something is playing.",
             whilePlaying);
         Assert.Null(sut.Waiting);
         Assert.Equal([Moved], _switches);
@@ -92,7 +92,7 @@ public sealed class VpnServerWaitingTests
     {
         // Arrange
         var sut = Sut(server);
-        using var viewing = await _activity.BeginViewingAsync();
+        using var viewing = await _activity.BeginPlayingAsync();
 
         // Act
         await sut.CheckAsync();
@@ -108,7 +108,7 @@ public sealed class VpnServerWaitingTests
     {
         // Arrange
         var sut = Sut(ThereName);
-        using var viewing = await _activity.BeginViewingAsync();
+        using var viewing = await _activity.BeginPlayingAsync();
         await sut.CheckAsync();
         if (handPicked)
         {
@@ -169,7 +169,7 @@ public sealed class VpnServerWaitingTests
         await Wait(() => sut.Waiting is not null);
         tunnel.SetupGet(t => t.LocalServiceUsingExit).Returns(false);
 
-        // Act — only time passes: no Changed, no BecameIdle.
+        // Act — only time passes: no Changed, no MoveUnblocked.
         await Wait(() =>
         {
             _time.Advance(VpnServerFollower.HeldRecheck);

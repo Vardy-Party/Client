@@ -35,13 +35,13 @@ public static class AutoMoqFixture
         => fixture.Freeze<Mock<T>>();
 
     /// <summary>
-    /// A generated pool row or response carries no VPN route stamp. A random one would make the route gate
+    /// A generated pool row or response carries no VPN route or exit stamp. A random one would make the route gate
     /// resolve again in tests that are not about it; a test about it sets the stamp.
     /// </summary>
     private sealed class UnstampedRouteSpecimenBuilder : ISpecimenBuilder
     {
         public object Create(object request, ISpecimenContext context)
-            => request is PropertyInfo { Name: "ResolvedUnderVpn" } ? new OmitSpecimen() : new NoSpecimen();
+            => request is PropertyInfo { Name: "ResolvedUnderVpn" or "ResolvedUnderExit" } ? new OmitSpecimen() : new NoSpecimen();
     }
 
     private sealed class NullLoggerSpecimenBuilder : ISpecimenBuilder

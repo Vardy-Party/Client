@@ -218,18 +218,21 @@ public static class PlaybackUrlReusePolicy
     }
 
     /// <summary>
-    /// The row's URL was minted under one VPN route and the connection is on the other. Both
-    /// routes must be known: an unstamped row (a bare URL, a probed candidate) or a host with
-    /// no route source is not gated.
+    /// The row's URL was minted under one VPN route and the connection is on the other, or
+    /// through an earlier exit (Client#456). Each pair must be known: an unstamped row (a bare
+    /// URL, a probed candidate) or a host with no route source is not gated.
     /// </summary>
-    public static bool ResolvedUnderOtherRoute(EnrichedStream? row, bool? currentWantsVpn)
-        => ResolvedUnderOtherRoute(row?.ResolvedUnderVpn, currentWantsVpn);
+    public static bool ResolvedUnderOtherRoute(EnrichedStream? row, bool? currentWantsVpn, int? currentExit = null)
+        => ResolvedUnderOtherRoute(row?.ResolvedUnderVpn, currentWantsVpn, row?.ResolvedUnderExit, currentExit);
 
-    /// <inheritdoc cref="ResolvedUnderOtherRoute(EnrichedStream?, bool?)"/>
-    public static bool ResolvedUnderOtherRoute(bool? resolvedUnderVpn, bool? currentWantsVpn)
-        => resolvedUnderVpn is { } resolvedUnder
-            && currentWantsVpn is { } now
-            && resolvedUnder != now;
+    /// <inheritdoc cref="ResolvedUnderOtherRoute(EnrichedStream?, bool?, int?)"/>
+    public static bool ResolvedUnderOtherRoute(
+        bool? resolvedUnderVpn,
+        bool? currentWantsVpn,
+        int? resolvedUnderExit = null,
+        int? currentExit = null)
+        => (resolvedUnderVpn is { } resolvedUnder && currentWantsVpn is { } now && resolvedUnder != now)
+            || (resolvedUnderExit is { } exit && currentExit is { } current && exit != current);
 
     /// <summary>
     /// Decision for an index-driven switch onto <paramref name="current"/>.
@@ -242,18 +245,18 @@ public static class PlaybackUrlReusePolicy
     /// that is playing keeps playing while the fresh URL resolves.
     /// </para>
     /// </summary>
-    public static PlaybackSwitchPlan PlanSwitch(EnrichedStream? current, DateTimeOffset now, bool? currentWantsVpn = null)
+    public static PlaybackSwitchPlan PlanSwitch(EnrichedStream? current, DateTimeOffset now, bool? currentWantsVpn = null, int? currentExit = null)
     {
         if (current?.Stream is null)
             return new PlaybackSwitchPlan(PlaybackSwitchKind.None, null, "no current stream");
 
         var url = current.ResolvedM3U8Url;
-        if (!string.IsNullOrWhiteSpace(url) && ResolvedUnderOtherRoute(current, currentWantsVpn))
+        if (!string.IsNullOrWhiteSpace(url) && ResolvedUnderOtherRoute(current, currentWantsVpn, currentExit))
         {
             return new PlaybackSwitchPlan(
                 PlaybackSwitchKind.ResolveFresh,
                 null,
-                "resolved under the other VPN route: the URL can be bound to the old exit");
+                "resolved under the other VPN route or an earlier exit: the URL can be bound to it");
         }
 
         if (!RequiresFreshM3u8ForPlayback(current))

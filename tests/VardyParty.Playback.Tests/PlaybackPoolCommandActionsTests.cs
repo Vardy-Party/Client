@@ -391,6 +391,240 @@ public class PlaybackPoolCommandActionsTests
         Assert.Empty(attaches);
     }
 
+    [Fact]
+    public async Task AttachCurrentFromPoolAsync_WhenTheOldExitsRowCannotBeResolved_TheNextRowIsTried()
+    {
+        // Arrange — Client#456: the exit changed, so the first row's link is old and it gives no new one.
+        var connection = new LocalServiceConnection();
+        var (first, second) = (OldExitRow("oak-lane"), OldExitRow("northgate"));
+        var pool = Pool(connection, first, second);
+        connection.NoteExitChanged();
+        var attaches = new List<string>();
+        var actions = new PlaybackPoolCommandActions(
+            Session(pool),
+            pool,
+            (row, _) => Task.FromResult<string?>(ReferenceEquals(row, second) ? "https://cdn.example.test/new.m3u8" : null),
+            attachViaSession: (url, _, _) => attaches.Add(url),
+            applyCommand: _ => { });
+
+        // Act
+        await actions.AttachCurrentFromPoolAsync();
+
+        // Assert
+        Assert.Equal(["https://cdn.example.test/new.m3u8"], attaches);
+        Assert.Same(second, pool.GetCurrentStream());
+        Assert.True(pool.IsSkippedInCycle(first));
+    }
+
+    [Theory]
+    [InlineData(false)] // no row gives a link
+    [InlineData(true)] // the service cannot be asked
+    public async Task AttachCurrentFromPoolAsync_AfterAnExitChangeWithNothingToAttach_TellsTheSession(bool serviceGone)
+    {
+        // Arrange
+        var connection = new LocalServiceConnection();
+        var (first, second) = (OldExitRow("oak-lane"), OldExitRow("northgate"));
+        var pool = Pool(connection, first, second);
+        connection.NoteExitChanged();
+        var attaches = new List<string>();
+        var applies = new List<PlaybackCommand>();
+        var actions = new PlaybackPoolCommandActions(
+            Session(pool),
+            pool,
+            (_, _) => serviceGone
+                ? Task.FromException<string?>(new InfrastructureUnavailableException("service gone"))
+                : Task.FromResult<string?>(null),
+            attachViaSession: (url, _, _) => attaches.Add(url),
+            applyCommand: applies.Add);
+
+        // Act
+        await actions.AttachCurrentFromPoolAsync();
+
+        // Assert — the session ends, no row is removed, no old link is attached.
+        Assert.Empty(attaches);
+        Assert.True(Assert.Single(applies).CloseSession);
+        Assert.Equal(2, pool.GetHealthyStreams().Count);
+    }
+
+    [Fact]
+    public void SkipFailedSwitchTarget_WithNothingOnScreen_NeverAttachesALinkFromTheOldExit()
+    {
+        // Arrange
+        var connection = new LocalServiceConnection();
+        var row = OldExitRow("oak-lane");
+        var pool = Pool(connection, row);
+        connection.NoteExitChanged();
+        var attaches = new List<string>();
+        var applies = new List<PlaybackCommand>();
+        var actions = new PlaybackPoolCommandActions(
+            Session(pool),
+            pool,
+            (_, _) => Task.FromResult<string?>(null),
+            attachViaSession: (url, _, _) => attaches.Add(url),
+            applyCommand: applies.Add);
+
+        // Act
+        actions.SkipFailedSwitchTarget(row, playingUrl: null, showStatus: null, run => run());
+
+        // Assert
+        Assert.Empty(attaches);
+        Assert.True(Assert.Single(applies).CloseSession);
+    }
+
+    [Theory]
+    [InlineData(false)] // the row on the index gives no link after an exit change
+    [InlineData(true)] // the row on the index already failed this cycle
+    public async Task AttachCurrentFromPoolAsync_MovingOn_WithHostsFollowingTheIndex_ResolvesAndAttachesOnce(bool alreadyFailed)
+    {
+        // Arrange — every platform attaches from the index publication.
+        var connection = new LocalServiceConnection();
+        var (first, second) = (OldExitRow("oak-lane"), OldExitRow("northgate"));
+        var pool = Pool(connection, first, second);
+        connection.NoteExitChanged();
+        if (alreadyFailed)
+            pool.MarkTriedInCycle(first, null, "failed");
+        var resolves = 0;
+        var attaches = new List<string>();
+        var answer = new TaskCompletionSource<string?>();
+        var shown = new List<EnrichedStream?>();
+        var actions = new PlaybackPoolCommandActions(
+            Session(pool),
+            pool,
+            (row, _) =>
+            {
+                if (!ReferenceEquals(row, second))
+                    return Task.FromResult<string?>(null);
+                resolves++;
+                return answer.Task;
+            },
+            attachViaSession: (url, _, _) => attaches.Add(url),
+            applyCommand: _ => { });
+        using var follows = pool.CurrentStreamIndexChanged.Subscribe(new Hears<int>(index =>
+            _ = actions.SwitchToCurrentAsync(false, null, run => run())));
+        using var overlay = pool.HealthyStreamsUpdated.Subscribe(new Hears<IReadOnlyList<EnrichedStream>>(_ =>
+            shown.Add(pool.GetCurrentStream())));
+
+        // Act
+        var attaching = actions.AttachCurrentFromPoolAsync();
+        answer.SetResult("https://cdn.example.test/new.m3u8");
+        await attaching;
+
+        // Assert
+        Assert.Equal(1, resolves);
+        Assert.Equal(["https://cdn.example.test/new.m3u8"], attaches);
+        Assert.Contains(second, shown);
+    }
+
+    [Theory]
+    [InlineData("none")] // the late answer is a failure
+    [InlineData("link")] // the late answer is a link
+    [InlineData("gone")] // the service cannot be asked
+    public async Task AttachCurrentFromPoolAsync_AnAnswerAfterTheViewersNext_IsDropped(string answer)
+    {
+        // Arrange
+        var connection = new LocalServiceConnection();
+        var rows = new[] { OldExitRow("oak-lane"), OldExitRow("northgate"), OldExitRow("westmere") };
+        var pool = Pool(connection, rows);
+        connection.NoteExitChanged();
+        var waiting = new TaskCompletionSource<string?>();
+        var attaches = new List<string>();
+        var applies = new List<PlaybackCommand>();
+        var actions = new PlaybackPoolCommandActions(
+            Session(pool),
+            pool,
+            (row, _) => ReferenceEquals(row, rows[0]) ? waiting.Task : Task.FromResult<string?>(null),
+            attachViaSession: (url, _, _) => attaches.Add(url),
+            applyCommand: applies.Add);
+        var attaching = actions.AttachCurrentFromPoolAsync();
+        pool.SwitchToNextStream();
+
+        // Act
+        if (answer == "gone")
+            waiting.SetException(new InfrastructureUnavailableException("service gone"));
+        else
+            waiting.SetResult(answer == "link" ? "https://cdn.example.test/late.m3u8" : null);
+        await attaching;
+
+        // Assert
+        Assert.Empty(attaches);
+        Assert.Empty(applies);
+        Assert.Same(rows[1], pool.GetCurrentStream());
+        Assert.False(pool.IsSkippedInCycle(rows[0]));
+    }
+
+    [Theory]
+    [InlineData("passedOver")] // the row on the index already failed this cycle
+    [InlineData("removed")] // the row on screen is removed and the next one attached
+    [InlineData("sameRow")] // the stream on screen is attached again
+    public async Task AttachCurrentFromPoolAsync_ForAnotherRow_DropsTheMeasuredPictureFirst(string how)
+    {
+        // Arrange — the player has measured the stream on screen; moving on publishes no index change.
+        var now = DateTimeOffset.UtcNow;
+        var settler = new DecodedPictureSizeSettler(() => now);
+        var (first, second) = (OldExitRow("oak-lane"), OldExitRow("northgate"));
+        var pool = Pool(new LocalServiceConnection(), first, second);
+        pool.ConfirmPlaying(first);
+        settler.Observe(1920, 1080);
+        now += DecodedPictureSizeSettler.Settle;
+        settler.Tick();
+        if (how == "passedOver")
+            pool.MarkTriedInCycle(first, null, "failed");
+        if (how == "removed")
+            pool.RemoveCurrentStream();
+        var sizeAtAttach = new List<(int Width, int Height)?>();
+        var actions = new PlaybackPoolCommandActions(
+            Session(pool),
+            pool,
+            (_, _) => Task.FromResult<string?>("https://cdn.example.test/new.m3u8"),
+            attachViaSession: (_, _, _) => sizeAtAttach.Add(settler.Published),
+            applyCommand: _ => { },
+            clearMeasuredPicture: settler.Reset);
+
+        // Act
+        await actions.AttachCurrentFromPoolAsync();
+
+        // Assert
+        Assert.Equal(how == "sameRow" ? (1920, 1080) : null, Assert.Single(sizeAtAttach));
+    }
+
+    private sealed class Hears<T>(Action<T> next) : IObserver<T>
+    {
+        public void OnNext(T value) => next(value);
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
+    }
+
+    private EnrichedStream OldExitRow(string name)
+    {
+        var row = CreateOakLane($"https://cdn.example.test/{name}-old.m3u8");
+        row.Stream.Channel = name;
+        row.Stream.Url = $"https://streams.example.test/{name}";
+        row.ResolvedUnderExit = 0;
+        return row;
+    }
+
+    private static StreamSwitchingService Pool(LocalServiceConnection connection, params EnrichedStream[] rows)
+    {
+        var pool = new StreamSwitchingService(connection: connection);
+        pool.Initialize("Fictional League", "Home United", "Away City");
+        foreach (var row in rows)
+            pool.AddHealthyStream(row);
+        return pool;
+    }
+
+    private static PlaybackSessionController Session(StreamSwitchingService pool)
+    {
+        var session = new PlaybackSessionController();
+        session.SetHealthyStreamCount(pool.GetHealthyStreams().Count);
+        return session;
+    }
+
     private EnrichedStream CreateOakLane(string? resolvedUrl)
         => _fixture.Build<EnrichedStream>()
             .With(stream => stream.Stream, _fixture.Build<Stream>()
