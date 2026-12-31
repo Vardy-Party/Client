@@ -33,7 +33,7 @@ public sealed partial class VpnProfileSwitchTests
 
         // Act
         await app.Rig.Sut.RefreshAsync();
-        await Until(() => app.Rig.Sut.ConnectionState == VpnConnectionState.Connected && _activity.IsIdle);
+        await Until(() => app.Rig.Sut.ConnectionState == VpnConnectionState.Connected && !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
         using var follower = app.Follower();
         await follower.CheckAsync();
 
@@ -56,7 +56,7 @@ public sealed partial class VpnProfileSwitchTests
 
         // Act
         await app.Rig.Sut.RefreshAsync();
-        await Until(() => app.Rig.TunnelStarts.Count == 2 && _activity.IsIdle
+        await Until(() => app.Rig.TunnelStarts.Count == 2 && !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching)
             && app.Rig.Sut.ConnectionState == VpnConnectionState.Connected);
         using var follower = app.Follower();
         await follower.CheckAsync();
@@ -116,7 +116,7 @@ public sealed partial class VpnProfileSwitchTests
         // Act
         time.Advance(VpnCoordinator.AutoStartRetry);
         await app.Rig.Sut.RefreshAsync();
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Equal(VpnServerFixtures.Conf(), keptAfterFailure);
@@ -134,7 +134,7 @@ public sealed partial class VpnProfileSwitchTests
 
         // Act
         await app.Rig.Sut.SetEnabledAsync(false);
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Single(app.Rig.TunnelStarts);
@@ -147,7 +147,7 @@ public sealed partial class VpnProfileSwitchTests
         // Arrange
         var app = await NewStart(savedChoice: true);
         await app.Rig.Sut.RefreshAsync();
-        await Until(() => app.Rig.Sut.ConnectionState == VpnConnectionState.Connected && _activity.IsIdle);
+        await Until(() => app.Rig.Sut.ConnectionState == VpnConnectionState.Connected && !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Act
         await app.Rig.Sut.RunDiagnosticsAsync();
@@ -163,7 +163,7 @@ public sealed partial class VpnProfileSwitchTests
         // Arrange
         var app = await NewStart(savedChoice: true, answerVersions: [7, 6]);
         await app.Rig.Sut.RefreshAsync();
-        await Until(() => app.Rig.Sut.ConnectionState == VpnConnectionState.Connected && _activity.IsIdle);
+        await Until(() => app.Rig.Sut.ConnectionState == VpnConnectionState.Connected && !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
         using var follower = app.Follower();
 
         // Act
@@ -181,13 +181,13 @@ public sealed partial class VpnProfileSwitchTests
         var app = await NewStart(savedChoice: true);
         _fixture.GetMock<IVpnCarrierHost>()
             .Setup(c => c.StopAsync())
-            .Returns(() => _activity.IsIdle
+            .Returns(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching)
                 ? Task.CompletedTask
                 : Task.FromException(new InvalidOperationException("the carrier did not stop")));
 
         // Act
         await Record.ExceptionAsync(() => app.Rig.Sut.RefreshAsync());
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Empty(app.Rig.TunnelStarts);
@@ -207,7 +207,7 @@ public sealed partial class VpnProfileSwitchTests
 
         // Act
         await Record.ExceptionAsync(() => app.Rig.Sut.RefreshAsync());
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Equal([Moved], app.Rig.TunnelStarts);
@@ -226,7 +226,7 @@ public sealed partial class VpnProfileSwitchTests
         // Two polls in a row, so a service that is only restarting is not raced for the key.
         await Record.ExceptionAsync(() => app.Rig.Sut.RefreshAsync());
         await app.Rig.Sut.RefreshAsync();
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Equal([Moved], app.Rig.TunnelStarts);
@@ -244,7 +244,7 @@ public sealed partial class VpnProfileSwitchTests
 
         // Act
         await app.Rig.Sut.SetForegroundAsync(false);
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Equal(VpnServerFixtures.Conf(), await app.Rig.Profiles.LoadAsync(CancellationToken.None));
@@ -261,7 +261,7 @@ public sealed partial class VpnProfileSwitchTests
         await app.Rig.Sut.RefreshAsync();
 
         // Act
-        var find = _activity.BeginViewingAsync();
+        var find = _activity.BeginSearchingAsync();
         var waited = !find.IsCompleted;
         Volatile.Write(ref carries, true);
         using var viewing = await find.WaitAsync(TimeSpan.FromSeconds(20));

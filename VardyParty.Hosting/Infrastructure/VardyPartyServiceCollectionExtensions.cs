@@ -31,7 +31,7 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<IHomePagePresentationService, HomePagePresentationService>();
         services.AddSingleton<IStreamSwitchingService, StreamSwitchingService>();
         // Find-streams memory of which pages/hosts worked on this device (known working first).
-        services.TryAddSingleton(_ => StreamOutcomeHistory.ForFile(Path.Combine(
+        services.TryAddSingleton(sp => OutcomesForThisExit(sp.GetService<LocalServiceConnection>(), Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "VardyParty",
             "stream-outcomes.tsv")));
@@ -54,7 +54,8 @@ public static class VardyPartyServiceCollectionExtensions
         services.AddSingleton<StreamResolutionOrchestrator>();
         services.AddSingleton<IStreamResolutionOrchestrator>(sp => new ViewingAwareStreamResolutionOrchestrator(
             sp.GetRequiredService<StreamResolutionOrchestrator>(),
-            sp.GetRequiredService<ViewingActivity>()));
+            sp.GetRequiredService<ViewingActivity>(),
+            sp.GetService<LocalServiceConnection>()));
         services.AddSingleton<IStreamHealthReporter, StreamHealthReporter>();
         services.AddSingleton<ISessionIdProvider, SessionIdProvider>();
         services.AddSingleton<SelectionState>();
@@ -89,5 +90,30 @@ public static class VardyPartyServiceCollectionExtensions
             return PlaylistReloadStrategies.Resolve(name);
         });
         return services;
+    }
+
+    /// <summary>
+    /// Client#456: recent verdicts are dropped when the exit changes. The first way out changes nothing when
+    /// the app started with Use VPN on; after direct traffic it is a change like any other.
+    /// </summary>
+    internal static StreamOutcomeHistory OutcomesForThisExit(LocalServiceConnection? connection, string path)
+    {
+        var history = StreamOutcomeHistory.ForFile(path);
+        if (connection is not null)
+        {
+            void Forget()
+            {
+                if (connection.ExitGeneration > 1 || (connection.ExitGeneration == 1 && connection.HasSentDirect))
+                {
+                    history.ForgetRecent();
+                }
+            }
+
+            connection.ExitChanged += Forget;
+            // The history may be first asked for after the exit has already changed.
+            Forget();
+        }
+
+        return history;
     }
 }

@@ -21,3 +21,13 @@ public interface IPlaybackLauncher
 
     PlaybackMetrics? GetCurrentMetrics();
 }
+
+/// <summary>
+/// Client#456: a launcher that counts a whole chain of starts, one row after another, as playing, so that
+/// nothing moves the exit between a failed start and the next row.
+/// </summary>
+public interface IPlaybackChainLauncher : IPlaybackLauncher
+{
+    /// <summary>The chain is running until the result is disposed.</summary>
+    Task<IDisposable> BeginChainAsync(CancellationToken cancellationToken);
+}

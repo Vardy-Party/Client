@@ -96,4 +96,36 @@ public class SwitchBackRouteStampTests
         Assert.True(switched);
         Assert.Equal([expectFresh ? FreshUrl : leftUrl], attaches);
     }
+
+    [Fact]
+    public async Task Rule_SwitchBackToALinkFromAnEarlierExit_ResolvesFresh()
+    {
+        // Arrange
+        var connection = new LocalServiceConnection();
+        var row = Row("channel-north", resolvedUnderVpn: true);
+        row.ResolvedUnderExit = 0;
+        var pool = Pool(connection, row, Row("channel-south", resolvedUnderVpn: true));
+        var session = new PlaybackSessionController();
+        session.SetHealthyStreamCount(2);
+        var attaches = new List<string>();
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            pool,
+            (_, _) => Task.FromResult<string?>(FreshUrl),
+            attachViaSession: (url, _, _) => attaches.Add(url),
+            applyCommand: _ => { });
+        var candidate = SwitchBackCommands.FromRow(row)!;
+        row.ResolvedM3U8Url = null;
+        row.ResolvedUnderExit = null;
+        pool.SwitchToStream(1);
+        connection.NoteExitChanged();
+
+        // Act
+        SwitchBackCommands.RestoreAndSwitchTo(pool, candidate);
+        await actions.SwitchToCurrentAsync(true, null, run => run());
+
+        // Assert
+        Assert.Equal(0, row.ResolvedUnderExit);
+        Assert.Equal([FreshUrl], attaches);
+    }
 }
