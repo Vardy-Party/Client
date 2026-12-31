@@ -114,6 +114,26 @@ public class SameCatalogRowFailureBusinessRulesTests
     }
 
     [Fact]
+    public void AHigherRankedDuplicate_DoesNotReplaceThePictureStillPlayingDuringASwitch()
+    {
+        // Arrange: north is playing while the viewer's switch to south resolves.
+        var playing = Row(PageOne, North, Playlist("north"));
+        _pool.AddHealthyStream(playing);
+        _pool.AddHealthyStream(Row(PageOne, South, Playlist("south")));
+        _pool.ConfirmPlaying(playing);
+        _pool.SwitchToStream(1);
+        var mirror = Row(PageTwo, North, Playlist("north"));
+        mirror.Stream.Reputation = StreamReputation.VeryGood;
+
+        // Act
+        _pool.AddHealthyStream(mirror);
+
+        // Assert
+        Assert.Same(playing, _pool.GetHealthyStreams()[0]);
+        Assert.Same(playing, _pool.RowOnScreen);
+    }
+
+    [Fact]
     public void AnotherPagesAnswerForAHiddenChip_ReplacesAFailedEntry()
     {
         // Arrange
