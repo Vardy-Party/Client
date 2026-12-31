@@ -163,6 +163,11 @@ public class ChannelOrderPoolMoveTests
         var one = Add("one");
         var three = Add("three");
         var arrive = Arrives("two");
+        // The answer must land on Next's own pick. A warm-up that gets an address reads the upcoming
+        // row again off the test's thread, and could take the answer first (Client#511).
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.ResolveM3U8ForPlaybackAsync(It.IsAny<StreamModel>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
         var sut = OverThePool(arrive);
         var player = _fixture.GetMock<IPlaybackLauncher>();
         player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
