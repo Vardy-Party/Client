@@ -33,6 +33,7 @@ public class StreamSwitchingService(
     /// <inheritdoc />
     public bool? CurrentWantsVpn => connection?.WantsVpn;
 
+    /// <inheritdoc />
     public int? CurrentExit => connection?.ExitGeneration;
 
     private readonly ILogger _logger = (ILogger?)logger ?? NullLogger.Instance;

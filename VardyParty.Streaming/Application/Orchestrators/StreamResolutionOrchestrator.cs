@@ -1980,6 +1980,9 @@ public class StreamResolutionOrchestrator(
         FirstPlayDelayDiag? firstPlayDiag = null,
         IDisposable? startHold = null)
     {
+        using var chain = launcher is IPlaybackChainLauncher chained
+            ? await chained.BeginChainAsync(cancellationToken).ConfigureAwait(false)
+            : null;
         var stream = first;
         while (true)
         {

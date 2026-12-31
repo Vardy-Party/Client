@@ -22,6 +22,18 @@ public sealed class LocalServiceConnection
     private bool _wantsVpn = true;
     private TaskCompletionSource _routeChanged = NewRouteSignal();
 
+    /// <summary>Use VPN has been off at some time since the app started, so traffic has gone direct.</summary>
+    public bool HasSentDirect
+    {
+        get
+        {
+            lock (_gate)
+                return _sentDirect;
+        }
+    }
+
+    private bool _sentDirect;
+
     /// <summary>Whether Use VPN is on for this device. Starts on (fail closed) until the VPN settings load.</summary>
     public bool WantsVpn
     {
@@ -40,6 +52,7 @@ public sealed class LocalServiceConnection
                     return;
 
                 _wantsVpn = value;
+                _sentDirect |= !value;
                 previous = _routeChanged;
                 _routeChanged = NewRouteSignal();
             }

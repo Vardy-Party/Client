@@ -1,6 +1,8 @@
 using System.Net.WebSockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Security.Cryptography;
+using System.Text;
 using VardyParty.Ports;
 
 namespace VardyParty.Hosting;
@@ -1702,10 +1704,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 }
             }
 
-            await StopLocalTunnelAsync().ConfigureAwait(false);
-            _state.ResetExit();
-            ClearRemoteTransport();
+            // Blocked and held blocked: nothing goes direct while the tunnel stops or is started again on
+            // return, so the same server started again is not a change of exit (Client#456).
+            _blockHeld = true;
             UseRoute(FailClosedDialer.Instance);
+            await StopLocalTunnelAsync(clearRoute: false).ConfigureAwait(false);
+            _state.ResetExit();
+            ForgetRemoteExit();
             _logger.LogInformation("VPN: app is in the background; this device's tunnel is stopped and the exit claim is released; Use VPN stays on");
             SetEnabledState(true, "VPN is on. Paused while the app is in the background.");
         }
@@ -2001,11 +2006,26 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 dialer = FailClosedDialer.Instance;
             }
 
-            generation = InstallRouteLocked(dialer, "own:" + _state.Conf);
+            generation = InstallRouteLocked(dialer, OwnExitName(_state.Conf));
         }
 
         PublishStateIfMoved();
         return dialer is FailClosedDialer ? Task.CompletedTask : ProbeInstalledRouteAsync(dialer, generation, port);
+    }
+
+    /// <summary>
+    /// Names this device's own exit by the server it reaches, so that a profile rewritten for the same server
+    /// is not a change of exit (Client#456). Holds nothing from the profile in the clear.
+    /// </summary>
+    internal static string OwnExitName(string? conf)
+    {
+        var server = string.Join(
+            '\n',
+            (conf ?? string.Empty).Split('\n')
+                .Select(line => line.Trim())
+                .Where(line => line.StartsWith("PublicKey", StringComparison.OrdinalIgnoreCase)
+                    || line.StartsWith("Endpoint", StringComparison.OrdinalIgnoreCase)));
+        return "own:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(server)));
     }
 
     private async Task ProbeInstalledRouteAsync(IVpnDialer dialer, int generation, int port)

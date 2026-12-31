@@ -169,7 +169,7 @@ public sealed class VpnServerWaitingTests
         await Wait(() => sut.Waiting is not null);
         tunnel.SetupGet(t => t.LocalServiceUsingExit).Returns(false);
 
-        // Act — only time passes: no Changed, no BecameIdle.
+        // Act — only time passes: no Changed, no MoveUnblocked.
         await Wait(() =>
         {
             _time.Advance(VpnServerFollower.HeldRecheck);

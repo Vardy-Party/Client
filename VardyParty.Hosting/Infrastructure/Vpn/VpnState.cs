@@ -52,6 +52,8 @@ internal sealed class VpnState
         if (Role == VpnRole.None)
         {
             Role = VpnRole.Watcher;
+            // The poll that led here read the server before there was anything to watch.
+            _watchedServer = string.IsNullOrEmpty(LastSnapshot?.ServerLabel) ? _watchedServer : LastSnapshot.ServerLabel;
         }
     }
 

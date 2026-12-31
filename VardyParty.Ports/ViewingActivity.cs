@@ -12,19 +12,10 @@ public sealed class ViewingActivity
     private int _players;
     private TaskCompletionSource? _switching;
 
-    /// <summary>Raised when the last playback ends, and when the last search ends with nothing playing.</summary>
-    public event Action? BecameIdle;
-
-    public bool IsIdle
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _searches == 0 && _players == 0 && _switching is null;
-            }
-        }
-    }
+    /// <summary>
+    /// Something that could hold a move has ended: the last playback, or the last search with nothing playing.
+    /// </summary>
+    public event Action? MoveUnblocked;
 
     /// <summary>A Find runs (it may also be playing).</summary>
     public bool IsSearching
@@ -61,8 +52,8 @@ public sealed class ViewingActivity
     }
 
     /// <summary>Marks a Find (and its playback) as running until the result is disposed.</summary>
-    public Task<IDisposable> BeginViewingAsync(CancellationToken cancellationToken = default) =>
-        BeginAsync(() => _searches++, EndViewing, cancellationToken);
+    public Task<IDisposable> BeginSearchingAsync(CancellationToken cancellationToken = default) =>
+        BeginAsync(() => _searches++, EndSearching, cancellationToken);
 
     /// <summary>Marks the player as open until the result is disposed.</summary>
     public Task<IDisposable> BeginPlayingAsync(CancellationToken cancellationToken = default) =>
@@ -103,31 +94,31 @@ public sealed class ViewingActivity
         }
     }
 
-    private void EndViewing()
+    private void EndSearching()
     {
-        bool idle;
+        bool unblocked;
         lock (_gate)
         {
-            idle = --_searches == 0 && _players == 0;
+            unblocked = --_searches == 0 && _players == 0;
         }
 
-        if (idle)
+        if (unblocked)
         {
-            BecameIdle?.Invoke();
+            MoveUnblocked?.Invoke();
         }
     }
 
     private void EndPlaying()
     {
-        bool idle;
+        bool unblocked;
         lock (_gate)
         {
-            idle = --_players == 0;
+            unblocked = --_players == 0;
         }
 
-        if (idle)
+        if (unblocked)
         {
-            BecameIdle?.Invoke();
+            MoveUnblocked?.Invoke();
         }
     }
 

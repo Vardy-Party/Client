@@ -6130,6 +6130,31 @@ public sealed class VpnCoordinatorTests
     /// A device that cannot supply and that sees a complete, enabled snapshot
     /// from another device's exit. Dispose the coordinator at the end of the test.
     /// </summary>
+    [Fact]
+    public async Task Refresh_WhenTheWatchedExitMovesServer_EmptiesTheCookiesThoughTheRouteStays()
+    {
+        // Arrange — Client#456, end to end: the poll, the coordinator, the route and the cookie jar.
+        var (sut, transport, directory, _) = NewAdoptedWatcher(OnPrefs());
+        using var jar = new PlaybackCookieJar(transport);
+        var snapshot = new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(snapshot with { ServerLabel = "zz-aaa-wg-001" });
+        await sut.RefreshAsync();
+        var page = new Uri("https://streams.example.test/");
+        jar.Container.Add(page, new System.Net.Cookie("session", "a"));
+        var route = transport.CurrentDialer;
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(snapshot with { ServerLabel = "zz-bbb-wg-002" });
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.Same(route, transport.CurrentDialer);
+        Assert.Empty(jar.Container.GetCookies(page));
+        sut.Dispose();
+    }
+
     private static (VpnCoordinator Sut, VpnClientTransport Transport, Mock<IVpnDirectory> Directory, Mock<IVpnCarrierHost> Carrier) NewAdoptedWatcher(
         IVpnUsePreferencesStore? usePreferences = null)
     {

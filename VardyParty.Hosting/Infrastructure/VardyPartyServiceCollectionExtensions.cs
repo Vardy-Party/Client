@@ -92,19 +92,26 @@ public static class VardyPartyServiceCollectionExtensions
         return services;
     }
 
-    /// <summary>Client#456: recent verdicts are dropped when the exit changes; the first way out changes nothing.</summary>
-    private static StreamOutcomeHistory OutcomesForThisExit(LocalServiceConnection? connection, string path)
+    /// <summary>
+    /// Client#456: recent verdicts are dropped when the exit changes. The first way out changes nothing when
+    /// the app started with Use VPN on; after direct traffic it is a change like any other.
+    /// </summary>
+    internal static StreamOutcomeHistory OutcomesForThisExit(LocalServiceConnection? connection, string path)
     {
         var history = StreamOutcomeHistory.ForFile(path);
         if (connection is not null)
         {
-            connection.ExitChanged += () =>
+            void Forget()
             {
-                if (connection.ExitGeneration > 1)
+                if (connection.ExitGeneration > 1 || (connection.ExitGeneration == 1 && connection.HasSentDirect))
                 {
                     history.ForgetRecent();
                 }
-            };
+            }
+
+            connection.ExitChanged += Forget;
+            // The history may be first asked for after the exit has already changed.
+            Forget();
         }
 
         return history;

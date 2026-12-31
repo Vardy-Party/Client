@@ -24,7 +24,7 @@ public sealed partial class VpnServerFollowerTests
     {
         // Arrange
         var sut = Sut(ThereName);
-        using var searching = await _activity.BeginViewingAsync();
+        using var searching = await _activity.BeginSearchingAsync();
 
         // Act
         await sut.CheckAsync();
@@ -42,7 +42,7 @@ public sealed partial class VpnServerFollowerTests
         var sut = Sut(ThereName);
         var tunnel = _fixture.GetMock<IVpnServerSwitch>();
         tunnel.SetupGet(t => t.LocalServiceUsingExit).Returns(true);
-        using var search = searching ? await _activity.BeginViewingAsync() : null;
+        using var search = searching ? await _activity.BeginSearchingAsync() : null;
 
         // Act
         await sut.CheckAsync();
@@ -58,7 +58,7 @@ public sealed partial class VpnServerFollowerTests
         var sut = Sut(ThereName);
         var tunnel = _fixture.GetMock<IVpnServerSwitch>();
         tunnel.SetupGet(t => t.LocalServiceUsingExit).Returns(true);
-        var search = await _activity.BeginViewingAsync();
+        var search = await _activity.BeginSearchingAsync();
         var wanted = false;
         tunnel.Setup(t => t.SwitchServerAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<bool>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, string _, Func<bool> stillWanted, CancellationToken _) =>
@@ -80,7 +80,7 @@ public sealed partial class VpnServerFollowerTests
     {
         // Arrange — a search is still running behind the player.
         var sut = Sut(ThereName);
-        using var searching = await _activity.BeginViewingAsync();
+        using var searching = await _activity.BeginSearchingAsync();
         var playing = await _activity.BeginPlayingAsync();
         await sut.CheckAsync();
         var whilePlaying = _switches.Count;
@@ -117,8 +117,8 @@ public sealed partial class VpnServerFollowerTests
     {
         // Arrange
         var said = 0;
-        _activity.BecameIdle += () => said++;
-        using var searching = await _activity.BeginViewingAsync();
+        _activity.MoveUnblocked += () => said++;
+        using var searching = await _activity.BeginSearchingAsync();
         var playing = await _activity.BeginPlayingAsync();
 
         // Act
@@ -249,7 +249,7 @@ public sealed partial class VpnProfileSwitchTests
         // Act
         closed.SetResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
         await session;
-        await Until(() => rig.TunnelStarts.Count == 2 && _activity.IsIdle);
+        await Until(() => rig.TunnelStarts.Count == 2 && !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Equal(1, startsWhilePlaying);

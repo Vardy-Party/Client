@@ -452,7 +452,7 @@ Observed (v223, UTC): edgestream2 `-944307180.ts` at 20:21:45.362 and `-95364045
 
 A channel number is the row's position in `StreamSwitchingService.GetHealthyStreams()` plus one. Every platform renders that list, so the numbers are the same on Android, Windows, Linux and Apple. Rules (tests in `StableChannelNumberingBusinessRulesTests`):
 
-1. **Numbers do not move while cycling.** Next, Previous, wraparound, chip selection and recommendations change only the current index, never the order. `ReorderHealthyStreams` was removed.
+1. **Numbers do not move while cycling.** (One exception: a Find run again for a new exit, see "Exit changes".) Next, Previous, wraparound, chip selection and recommendations change only the current index, never the order. `ReorderHealthyStreams` was removed.
 2. **New healthy streams are appended** and take the next number.
 3. **A drop closes the gap.** Rows after it move up one and keep their relative order. A merged fallback promoted in place keeps the number.
 4. **Merged duplicates never take a number** (hidden fallbacks, see "Healthy pool dedup").
@@ -572,6 +572,31 @@ the other route, and first play, Next preparation and the orchestrator's cached-
 A bare URL from the API path is stamped with the route wanted when it was asked for. Tests:
 `WarmPlaybackUrlCacheTests.Route_*`, `FirstPlayOpenStrategyTests.*OtherRoute*`,
 `FirstPlayOpenBusinessRulesTests.Rule_ResolvedBeforeAUseVpnFlip_*`, `RouteGateContainerTests` (Hosting).
+
+## Exit changes (Client#456)
+
+Links and cookies can be tied to the address they were asked from.
+
+1. **Exit generation.** `LocalServiceConnection.ExitGeneration` counts the ways out: a move to another
+   server, a profile picked by hand, Use VPN on or off, another device's exit taken over, lost or
+   moved. A blocked route is not one. The same server's tunnel started again is not one.
+2. **Link reuse.** Every resolved link carries the generation it was asked under
+   (`ResolvedUnderExit`). A cached, warmed, harvested or switch-back link from an earlier one is
+   never attached, not even when the fresh resolve fails: that row is marked tried this cycle
+   (nothing is reported or removed) and the next untried row is used, or the session says there is
+   none. It ends for infrastructure reasons when the service cannot be asked.
+3. **The Find.** With no player open it is stopped and run again, and recent working and failed marks
+   for hosts and pages are forgotten. A chain of starts, one row after another, counts as playing, so
+   a move does not happen between a failed start and the next row.
+4. **Exception to stable channel numbers.** A Find run again is a new Find: its list and its tried
+   rows start empty and channels are numbered in the order they are found again. No player is open
+   when that happens, but one that has closed may have shown other numbers.
+5. **An open player is not touched.** It is not stopped, reloaded or moved. The next switch or Next
+   resolves afresh.
+
+Tests: `PlaybackUrlExitReuseTests` (Kernel), `PlaybackPoolCommandActionsTests`,
+`SwitchBackRouteStampTests` (Playback), `ExitChangeSearchTests` (Streaming),
+`VpnExitChangeEffectTests`, `VpnProfileSwitchTests` (Hosting).
 
 ## First play open + early Next capacity (`FirstPlayOpenStrategy`)
 
@@ -736,7 +761,7 @@ On Windows the engine does not take a playlist URL. `AdaptiveMediaSource` is bui
    - **VPN on (`ManagedClient`):** the engine's own playlist requests are answered by `ManagedPlaylistFetcher` through `ManagedAdaptiveHttpFilter` and the Media client: the VPN, the shared cookie jar and the DoH-aware handler, like Android and Linux. **Fail closed:** an error is raised to the engine and is never retried through the engine stack. Only GET and HEAD are routed. `Accept-Encoding` is not forwarded (the managed handler negotiates and decodes gzip/deflate), and a body over 4 MiB (`ManagedPlaylistFetcher.DefaultMaxBodyBytes`) is refused. No cookie seeding is needed.
    - **VPN off (`EngineStack`):** the engine keeps WinRT networking, and `PlaylistCookieSeeder` copies the playlist host's session cookies from the shared jar (and the row's `Cookie` header) into the WinRT cookie store first. Seeded cookies expire after 10 minutes.
    - **Accepted window:** the route is not re-checked during a create. If the VPN comes up inside the 15 s or 8 s budget, that one source finishes on the engine stack. Every create after it, and every segment and mid-play playlist (`DownloadRequested`, always managed), is on the managed route. Re-checking and discarding a playable source for a window of seconds was weighed and not built.
-   - **Cookies across routes:** `PlaybackCookieJar` is emptied whenever `IVpnClientTransport.Changed` fires (the VPN turned on or off, or its exit changed), so a session cookie minted through one egress address is not replayed through another. A handler built with cookies off ignores the shared jar.
+   - **Cookies across routes:** `PlaybackCookieJar` is emptied whenever `IVpnClientTransport.Changed` fires (the VPN turned on or off, or its exit changed, including a watched exit moving server with the route left in place; see "Exit changes"), so a session cookie minted through one egress address is not replayed through another. A handler built with cookies off ignores the shared jar.
 6. **Logs name a host and a short hash, never a URL.** Every attach, create, route and managed-fetch line is built by `AttachLogMessages`: `source=host/hash8` and `feed=hash8`, plus the switch id, channel, row and chip. No query, token, cookie name or cookie value; free text that may hold a URL goes through `LogRedaction.RedactUrls`. Tests: `AttachLogMessagesTests`.
 
 ```mermaid

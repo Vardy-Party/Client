@@ -135,7 +135,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         }
 
         _tunnel.Changed += Wake;
-        _activity.BecameIdle += Wake;
+        _activity.MoveUnblocked += Wake;
         _ = RunAsync(_stopped.Token);
     }
 
@@ -312,7 +312,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
             _tunnel.Changed -= Wake;
         }
 
-        _activity.BecameIdle -= Wake;
+        _activity.MoveUnblocked -= Wake;
         _stopped.Cancel();
         lock (_announcedGate)
         {

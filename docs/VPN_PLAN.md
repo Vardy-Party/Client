@@ -495,6 +495,7 @@ change of exit (a move, a profile picked by hand, Use VPN on or off, another
 device's exit taken over, lost or moved) nothing resolved through the old one is
 used again. `LocalServiceConnection.ExitGeneration` counts the changes; a
 blocked route is not one, and neither is the same server's tunnel started again.
+The playback rules are in `STREAM_PLAYBACK_RULES.md`, "Exit changes".
 
 - Cookies are cleared with the route.
 - Every resolved link carries the generation it was asked under. A cached,
@@ -508,7 +509,6 @@ Known limits:
 
 - A stream dropped as failed while a player was open stays dropped until the game
   is picked again, and the switch-back check still asks for the old link.
-- local-service may keep its own results across a change of exit.
 - A viewer on another device who pauses for more than 30 seconds, with no
   connection held open, stops counting, so the exit can be moved under the pause.
 - A server that carried traffic and stops later is not replaced automatically:

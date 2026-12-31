@@ -25,8 +25,8 @@ public sealed class ViewingAwareStreamResolutionOrchestrator(
     {
         while (true)
         {
-            using var viewing = await activity.BeginViewingAsync(cancellationToken).ConfigureAwait(false);
-            using var search = new Search(activity, connection, launcher, cancellationToken);
+            using var searching = await activity.BeginSearchingAsync(cancellationToken).ConfigureAwait(false);
+            await using var search = new Search(activity, connection, launcher, cancellationToken);
             try
             {
                 var outcome = await inner.StartAsync(game, search, search.Token).ConfigureAwait(false);
@@ -48,7 +48,7 @@ public sealed class ViewingAwareStreamResolutionOrchestrator(
     public void Reset() => inner.Reset();
 
     /// <summary>One run of the Find: its launcher, and the token an exit change cancels.</summary>
-    private sealed class Search : IPlaybackLauncher, IDisposable
+    private sealed class Search : IPlaybackChainLauncher, IAsyncDisposable
     {
         private readonly ViewingActivity _activity;
         private readonly LocalServiceConnection? _connection;
@@ -58,6 +58,7 @@ public sealed class ViewingAwareStreamResolutionOrchestrator(
         private bool _open;
         private bool _over;
         private bool _disposed;
+        private Task _cancelling = Task.CompletedTask;
 
         public Search(
             ViewingActivity activity,
@@ -89,6 +90,9 @@ public sealed class ViewingAwareStreamResolutionOrchestrator(
         }
 
         public PlaybackMetrics? GetCurrentMetrics() => _launcher.GetCurrentMetrics();
+
+        public Task<IDisposable> BeginChainAsync(CancellationToken cancellationToken) =>
+            _activity.BeginPlayingAsync(cancellationToken);
 
         public async Task<PlaybackResult> PlayVideoAsync(
             string m3u8Url,
@@ -133,7 +137,7 @@ public sealed class ViewingAwareStreamResolutionOrchestrator(
             }
         }
 
-        public void Dispose()
+        public async ValueTask DisposeAsync()
         {
             if (_connection is not null)
             {
@@ -141,11 +145,16 @@ public sealed class ViewingAwareStreamResolutionOrchestrator(
                 _connection.RouteBlocked -= StopIfSwitching;
             }
 
+            Task cancelling;
             lock (_gate)
             {
                 _disposed = true;
-                _cts.Dispose();
+                cancelling = _cancelling;
             }
+
+            // A callback that threw must not fail a run that is over.
+            await cancelling.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            _cts.Dispose();
         }
 
         private void StopIfSwitching()
@@ -166,15 +175,8 @@ public sealed class ViewingAwareStreamResolutionOrchestrator(
                 }
 
                 Stale = true;
-            }
-
-            try
-            {
-                _cts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // The run ended meanwhile.
+                // The exit is said under the VPN's locks: none of the search's own code may run here.
+                _cancelling = _cts.CancelAsync();
             }
         }
     }

@@ -147,7 +147,11 @@ public sealed class PlaybackPoolCommandActions(
         if (playing is null)
         {
             ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
-            if (string.IsNullOrWhiteSpace(playingUrl) && !string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
+            if (!string.IsNullOrWhiteSpace(playingUrl) || string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
+                return;
+            if (IsFromOtherRoute(target))
+                applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
+            else
                 AttachAndConsume(target, target.ResolvedM3U8Url, true, true);
         }
     }
@@ -207,7 +211,7 @@ public sealed class PlaybackPoolCommandActions(
         // known single-use source) plays now; a failed start still re-/plays once.
         // A URL minted under the other VPN route can be bound to the old exit: never attached,
         // neither as a reuse nor as the fallback below.
-        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(current, switching.CurrentWantsVpn, switching.CurrentExit);
+        var otherRoute = IsFromOtherRoute(current);
         if (resolveFresh != null
             && !otherRoute
             && (PlaybackUrlReusePolicy.CanReuseCached(current, DateTimeOffset.UtcNow)
@@ -233,6 +237,13 @@ public sealed class PlaybackPoolCommandActions(
                     current.UnusedResolvedUrl = true;
                 }
             }
+            catch (InfrastructureUnavailableException ex) when (otherRoute)
+            {
+                // No verdict on the row, and no link that may be attached: the next row needs the same service.
+                applyCommand(PlaybackCommand.FromEffects(session.NotifyFreshResolveInfrastructureUnavailable(
+                    $"{PlaybackCloseReasons.For(ex)}: {ex.Message}")));
+                return;
+            }
             catch
             {
                 // Fall through to cached URL below.
@@ -246,12 +257,34 @@ public sealed class PlaybackPoolCommandActions(
         }
 
         if (string.IsNullOrWhiteSpace(url))
+        {
+            // Client#456: nothing may be attached for this row, so it is passed over for the next one.
+            if (otherRoute)
+                await AttachNextAfterAsync(current);
             return;
+        }
 
         if (TryRejectFailedFeed(url))
             return;
 
         AttachAndConsume(current, url, usedCachedUrl, true);
+    }
+
+    private bool IsFromOtherRoute(EnrichedStream row) =>
+        PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(row, switching.CurrentWantsVpn, switching.CurrentExit);
+
+    /// <summary>Marks the row tried this cycle (nothing is reported or removed) and attaches the next untried one.</summary>
+    private async Task AttachNextAfterAsync(EnrichedStream row)
+    {
+        switching.MarkTriedInCycle(row, null, "Couldn't get a link");
+        if (!switching.SwitchToNextStream() || switching.GetCurrentStream() is not { } next
+            || ReferenceEquals(next, row) || switching.IsSkippedInCycle(next))
+        {
+            applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
+            return;
+        }
+
+        await AttachCurrentFromPoolAsync();
     }
 
     /// <summary>Rule 3 on the auto-advance path: a URL whose feed failed this cycle is skipped, inheriting that failure.</summary>

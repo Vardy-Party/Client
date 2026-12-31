@@ -32,7 +32,7 @@ public sealed partial class VpnProfileSwitchTests
         // Act
         follower.Start();
         await Until(() => rig.TunnelStarts.Count == 2 && rig.Service.ExitReady);
-        await Until(() => _activity.IsIdle);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
 
         // Assert
         Assert.Equal(Moved, rig.TunnelStarts[1]);
@@ -77,7 +77,7 @@ public sealed partial class VpnProfileSwitchTests
         using var follower = Follower(rig, HttpStatusCode.OK, ThereName);
         var move = follower.CheckAsync();
         await Until(() => rig.TunnelStarts.Count == 2);
-        var find = _activity.BeginViewingAsync();
+        var find = _activity.BeginSearchingAsync();
         var startedWhileUnproven = find.IsCompleted;
 
         // Act

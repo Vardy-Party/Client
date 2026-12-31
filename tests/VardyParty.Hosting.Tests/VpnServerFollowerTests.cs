@@ -241,7 +241,7 @@ public sealed partial class VpnServerFollowerTests
 
         // Assert
         Assert.False(startedDuringSwitch);
-        Assert.True(_activity.IsIdle);
+        Assert.False(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching);
     }
 
     [Fact]
@@ -249,7 +249,7 @@ public sealed partial class VpnServerFollowerTests
     {
         // Arrange
         var ended = 0;
-        _activity.BecameIdle += () => ended++;
+        _activity.MoveUnblocked += () => ended++;
         var first = await _activity.BeginPlayingAsync();
         var second = await _activity.BeginPlayingAsync();
         first.Dispose();

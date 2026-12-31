@@ -240,6 +240,193 @@ public class ExitChangeSearchTests
         Assert.Equal(1, _connection.ExitGeneration);
     }
 
+    [Fact]
+    public async Task AnExitChange_RunsNothingOfTheSearchOnTheCallersThread()
+    {
+        // Arrange — the coordinator says so while it holds its route lock.
+        var runs = Searches(out var first);
+        var search = Sut().StartAsync(_fixture.Create<Game>(), _fixture.GetMock<IPlaybackLauncher>().Object);
+        await first;
+        using var release = new ManualResetEventSlim();
+        using var registered = runs[0].Register(() => release.Wait(TimeSpan.FromSeconds(30)));
+
+        // Act
+        var said = Task.Run(_connection.NoteExitChanged);
+        var returned = await Task.WhenAny(said, Task.Delay(TimeSpan.FromSeconds(5))) == said;
+        release.Set();
+        await search.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.True(returned);
+        Assert.Equal(2, runs.Count);
+    }
+
+    [Fact]
+    public async Task AFailedStart_DoesNotLetAMoveInBeforeTheNextRowPlays()
+    {
+        // Arrange — the real orchestrator: the first row fails to start, the second plays.
+        var streams = Rows(2);
+        Resolves((all, _) => AllHealthy(all));
+        var plays = 0;
+        var playedAtIdle = new List<int>();
+        _activity.MoveUnblocked += () => playedAtIdle.Add(plays);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(() => Task.FromResult(++plays == 1
+                ? new PlaybackResult { Message = "no picture" }
+                : new PlaybackResult { Message = PlaybackCloseReasons.UserClosed }));
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+
+        // Act
+        await sut.StartAsync(RecentGame(), player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(2, plays);
+        Assert.NotEmpty(playedAtIdle);
+        Assert.All(playedAtIdle, count => Assert.Equal(2, count));
+    }
+
+    [Fact]
+    public async Task ASearchRunAgainForANewExit_NumbersItsChannelsAfresh()
+    {
+        // Arrange — docs/STREAM_PLAYBACK_RULES.md: the one exception to stable channel numbers.
+        var streams = Rows(2);
+        var failedOnce = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = 0;
+        Resolves((all, token) => ++pass == 1
+            ? Interrupted(all, failedOnce, token)
+            : AllHealthy(all.AsEnumerable().Reverse().ToList()));
+        var switching = (IStreamSwitchingService)_fixture.Create<StreamSwitchingService>();
+        _fixture.Inject(switching);
+        var numbered = new List<string>();
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(() =>
+            {
+                numbered.AddRange(switching.GetHealthyStreams().Select(r => r.Stream.Url));
+                return Task.FromResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+            });
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+        var search = sut.StartAsync(RecentGame(), player.Object);
+        await failedOnce.Task;
+
+        // Act
+        _connection.NoteExitChanged();
+        await search.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(streams[1].Url, numbered[0]);
+    }
+
+    [Fact]
+    public async Task ACachedLinkFromAnEarlierExit_IsNotGivenToThePlayer()
+    {
+        // Arrange — the row arrives with a link asked for before the exit changed.
+        Rows(1);
+        _connection.NoteExitChanged();
+        Resolves((all, _) => AllHealthy(all));
+        _fixture.Inject<IStreamSwitchingService>(new StreamSwitchingService(connection: _connection));
+        var played = new List<string>();
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _, IReadOnlyDictionary<string, string>? _) =>
+            {
+                played.Add(url);
+                return Task.FromResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+            });
+        var sut = new ViewingAwareStreamResolutionOrchestrator(Inner(), _activity, _connection);
+
+        // Act
+        await sut.StartAsync(RecentGame(), player.Object).WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.DoesNotContain(played, url => url.Contains("old-exit", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ALinkFromThePairedComputeHost_CarriesTheExitItWasAskedUnder()
+    {
+        // Arrange — the exit changes while the answer is on its way.
+        var remote = _fixture.GetMock<IRemoteComputePlay>();
+        remote.SetupGet(r => r.IsPaired).Returns(true);
+        remote.Setup(r => r.ResolveAsync(It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback(_connection.NoteExitChanged)
+            .ReturnsAsync(new M3U8Response { Url = "https://cdn.example.test/live.m3u8" });
+        var service = new LocalLanPlayService(
+            new HttpClient(new ScriptHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound))),
+            Options.Create(new GamesApiSettings { CallTimeoutSeconds = 5, MaxRetries = 0, RefreshSchedule = 60, M3U8CallTimeoutSeconds = 5 }),
+            Array.Empty<IPlaybackTransportPlugin>(),
+            NullLogger<LocalLanPlayService>.Instance,
+            remoteCompute: remote.Object,
+            connection: _connection)
+        {
+            DiscoverOverrideForTests = _ => Task.FromResult<string?>(null),
+        };
+
+        // Act
+        var response = await service.ResolveM3U8UrlAsync(Page);
+
+        // Assert
+        Assert.Equal(0, response?.ResolvedUnderExit);
+    }
+
+    private StreamModel[] Rows(int count)
+    {
+        var streams = Enumerable.Range(1, count)
+            .Select(n => _fixture.Build<StreamModel>()
+                .With(s => s.Url, $"https://streams.example.test/{n}")
+                .With(s => s.Channel, $"lshls {n}")
+                .Create())
+            .ToArray();
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.SetupGet(s => s.UsesRemoteCompute).Returns(false);
+        lan.SetupGet(s => s.LastRemoteComputeError).Returns((string?)null);
+        lan.Setup(s => s.IsAvailableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(streams.Select(s => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, s).Create()).ToList());
+        return streams;
+    }
+
+    private void Resolves(Func<List<StreamModel>, CancellationToken, IAsyncEnumerable<EnrichedStream>> answer) =>
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(It.IsAny<List<StreamModel>>(), It.IsAny<int>(),
+                It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> all, int _, CancellationToken token, Action<int>? _) => answer(all, token));
+
+    private StreamResolutionOrchestrator Inner()
+    {
+        if (_fixture.Create<IStreamSwitchingService>() is not StreamSwitchingService)
+            _fixture.Inject<IStreamSwitchingService>(_fixture.Create<StreamSwitchingService>());
+        var inner = _fixture.Create<StreamResolutionOrchestrator>();
+        inner.DelayAsync = (_, _) => Task.CompletedTask;
+        inner.LiveRefreshDelayAsync = async (_, ct) => { ct.ThrowIfCancellationRequested(); await Task.Yield(); };
+        inner.CdnRecheckDelayAsync = (_, _) => Task.CompletedTask;
+        return inner;
+    }
+
+    private Game RecentGame() =>
+        _fixture.Build<Game>().With(g => g.IsFinished, false).With(g => g.Start, DateTime.UtcNow.AddDays(-2)).Create();
+
+    private static async IAsyncEnumerable<EnrichedStream> AllHealthy(List<StreamModel> all)
+    {
+        foreach (var stream in all)
+        {
+            await Task.Yield();
+            yield return new EnrichedStream
+            {
+                Stream = stream,
+                Status = StreamResolutionStatus.Healthy,
+                ResolvedM3U8Url = $"https://cdn.example.test/old-exit-{stream.Channel!.Replace(' ', '-')}.m3u8",
+                ResolvedUnderExit = 0
+            };
+        }
+    }
+
     private const string Page = "https://streams.example.test/match";
 
     private LocalLanPlayService Lan(out Func<int> posts, Action? onPlay = null)

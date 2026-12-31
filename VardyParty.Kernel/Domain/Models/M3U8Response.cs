@@ -46,7 +46,7 @@ public class M3U8Response
     public bool? ResolvedUnderVpn { get; set; }
 
     /// <summary><c>LocalServiceConnection.ExitGeneration</c> when the URL was asked for; null when unknown.</summary>
-    [System.Text.Json.Serialization.JsonIgnore]
+    [JsonIgnore]
     public int? ResolvedUnderExit { get; set; }
 
     /// <summary>An empty response for a page LocalService confirmed has no player and no chips.</summary>
