@@ -254,14 +254,15 @@ namespace VardyParty.Playback.Tests
         }
 
         [Fact]
-        public void RemoveCurrentStream_LastItem_ClampsToNewLast()
+        public void RemoveCurrentStream_LastNumber_WrapsToChannelOne()
         {
             // Arrange
             var svc = new StreamSwitchingService();
             svc.Initialize("L", "H", "A");
             svc.AddHealthyStream(MakeStream("http://a", "A"));
             svc.AddHealthyStream(MakeStream("http://b", "B"));
-            svc.SwitchToStream(1);
+            svc.AddHealthyStream(MakeStream("http://c", "C"));
+            svc.SwitchToStream(2);
 
             // Act
             var removed = svc.RemoveCurrentStream();
@@ -269,6 +270,47 @@ namespace VardyParty.Playback.Tests
             // Assert
             Assert.True(removed);
             Assert.Equal("A", svc.GetCurrentStream()!.Stream.Channel);
+            Assert.Equal(1, svc.GetCurrentStreamIndex());
+            Assert.Equal(2, svc.GetHealthyStreams().Count);
+        }
+
+        [Fact]
+        public void RemoveRow_AheadOfTheCurrentRow_KeepsItCurrentUnderItsNewNumber()
+        {
+            // Arrange
+            var svc = new StreamSwitchingService();
+            svc.Initialize("L", "H", "A");
+            var first = MakeStream("http://a", "A");
+            svc.AddHealthyStream(first);
+            svc.AddHealthyStream(MakeStream("http://b", "B"));
+            svc.SwitchToStream(1);
+            var attachedOn = new List<int>();
+            using var indexes = svc.CurrentStreamIndexChanged.Subscribe(attachedOn.Add);
+            attachedOn.Clear();
+
+            // Act
+            var removed = svc.RemoveRow(first);
+
+            // Assert
+            Assert.True(removed);
+            Assert.Equal("B", svc.GetCurrentStream()!.Stream.Channel);
+            Assert.Equal(1, svc.GetCurrentStreamIndex());
+            Assert.Empty(attachedOn);
+        }
+
+        [Fact]
+        public void RemoveRow_NotInThePool_ChangesNothing()
+        {
+            // Arrange
+            var svc = new StreamSwitchingService();
+            svc.Initialize("L", "H", "A");
+            svc.AddHealthyStream(MakeStream("http://a", "A"));
+
+            // Act
+            var removed = svc.RemoveRow(MakeStream("http://b", "B"));
+
+            // Assert
+            Assert.False(removed);
             Assert.Single(svc.GetHealthyStreams());
         }
 

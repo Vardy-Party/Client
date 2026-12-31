@@ -454,7 +454,7 @@ A channel number is the row's position in `StreamSwitchingService.GetHealthyStre
 
 1. **Numbers do not move while cycling.** (One exception: a game searched again after an exit change, see "Exit changes".) Next, Previous, wraparound, chip selection and recommendations change only the current index, never the order. `ReorderHealthyStreams` was removed.
 2. **New healthy streams are appended** and take the next number (except as in "Exit changes").
-3. **A drop closes the gap.** Rows after it move up one and keep their relative order. A merged fallback promoted in place keeps the number.
+3. **A drop closes the gap.** Rows after it move up one and keep their relative order. A merged fallback promoted in place keeps the number. Dropping a row that is not current leaves the current row current and publishes no index change, so nothing is attached (`RemoveRow`, Client#509). Dropping the current row moves to the one that took its number, and past the last number to channel 1.
 4. **Merged duplicates never take a number** (hidden fallbacks, see "Healthy pool dedup").
 5. **Wraparound:** Next on the last channel goes to channel 1; Previous on channel 1 goes to the last. Wraparound force-refreshes recommendations (chips and first pick) but does not jump to a "preferred recommended" stream and does not reorder. The old "switch to the preferred recommended stream on wraparound" behaviour was removed: it made Next land on an unexpected number.
 6. **Recommendations may jump** (chip selection selects the matching row) but never reorder.

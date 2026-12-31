@@ -175,16 +175,19 @@ public class StableChannelNumberingBusinessRulesTests
     }
 
     [Fact]
-    public void Rule5_DropOfLastChannel_LandsOnNewLast()
+    public void Rule5_DropOfLastChannel_WrapsToChannelOne()
     {
+        // Arrange
         var pool = MilanInter();
         pool.SwitchToStream(3);
 
+        // Act
         pool.RemoveCurrentStream();
 
+        // Assert
         Assert.Equal(3, pool.GetHealthyStreams().Count);
-        Assert.Equal("4Kstream", Current(pool));
-        Assert.Equal(3, pool.GetCurrentStreamIndex());
+        Assert.Equal("Goal stream", Current(pool));
+        Assert.Equal(1, pool.GetCurrentStreamIndex());
     }
 
     [Fact]

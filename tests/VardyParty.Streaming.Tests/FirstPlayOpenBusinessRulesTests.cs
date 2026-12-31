@@ -446,6 +446,50 @@ public class FirstPlayOpenBusinessRulesTests
         await start.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Fact]
+    public async Task Rule_PartnerVerdictWhilePlaying_LeavesTheViewerOnTheirChannel()
+    {
+        // Arrange — channel two is warming for Next while the viewer watches channel one.
+        var one = Soak("Channel One");
+        var two = Soak("Channel Two");
+        var three = Soak("Channel Three");
+        Candidates(one, two, three);
+        var releasePartner = new TaskCompletionSource<M3U8Response?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        FreshPlay(one, () => Task.FromResult<M3U8Response?>(new M3U8Response
+        {
+            Url = "https://hls.example.com/channel-one.m3u8",
+            RequestHeaders = new Dictionary<string, string> { ["Referer"] = PageUrl },
+        }));
+        FreshPlay(two, () => releasePartner.Task);
+        _fixture.Inject<IRacePlaylistProbe>(new StubProbe(_ => PlaylistVideoVerdict.Video));
+        ResolverYields(_ => _resolver.Yield(one, two, three));
+        var playing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var close = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var player = Player((url, _) =>
+        {
+            playing.TrySetResult(url);
+            return close.Task;
+        });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.PartnerLookoutAsync = _resolver.DrainedAsync;
+        var start = sut.StartAsync(_game, player.Object);
+        await playing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var attachedOn = new List<int>();
+        using var indexes = _switching.CurrentStreamIndexChanged.Subscribe(attachedOn.Add);
+        attachedOn.Clear();
+
+        // Act — the partner's /play comes back empty.
+        releasePartner.SetResult(null);
+        var removed = await AsyncWait.UntilAsync(() => _switching.GetHealthyStreams().Count == 2);
+
+        // Assert
+        Assert.True(removed, "the partner was never removed");
+        Assert.Same(one, _switching.GetCurrentStream());
+        Assert.Empty(attachedOn);
+        close.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        await start.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     // --- helpers -------------------------------------------------------------
 
     private EnrichedStream Soak(string name)
