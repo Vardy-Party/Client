@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using VardyParty.Ports;
 using Xunit;
@@ -68,6 +69,32 @@ public sealed partial class VpnProfileSwitchTests
 
         // Assert
         Assert.Equal(VpnConnectionState.Reconnecting, rig.Sut.ConnectionState);
+    }
+
+    [Fact]
+    public async Task AnAnswerAskedDuringAMove_ThatArrivesAfterTheAttach_IsDroppedAndAskedAgain()
+    {
+        // Arrange — the run starts inside the move window and its answer is held until the move has finished.
+        var (rig, attach, move) = await RigWithAMoveHeldAtTheAttach();
+        var answer = new TaskCompletionSource();
+        rig.Service.SelfTestGate = answer.Task;
+        var asked = rig.Service.SelfTests;
+        await rig.Sut.RunDiagnosticsAsync();
+        await Until(() => rig.Service.SelfTests > asked);
+        attach.SetResult();
+        Assert.True(await move);
+        var seen = new List<string>();
+        rig.Sut.Changed += () => { lock (seen) seen.Add(rig.Sut.Status); };
+
+        // Act
+        answer.SetResult();
+        await Until(() => rig.Sut.Status.Contains("egress via VPN is OK", StringComparison.Ordinal)
+            || rig.Sut.Status.Contains("vpn is off", StringComparison.Ordinal));
+
+        // Assert
+        lock (seen) Assert.DoesNotContain(seen, s => s.Contains("vpn is off", StringComparison.Ordinal));
+        Assert.Contains("egress via VPN is OK", rig.Sut.Status, StringComparison.Ordinal);
+        Assert.Equal(asked + 2, rig.Service.SelfTests);
     }
 
     /// <summary>This device is the exit, then moves server; <c>/vpn/enable</c> is held until the source is set.</summary>

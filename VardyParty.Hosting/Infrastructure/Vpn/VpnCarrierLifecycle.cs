@@ -845,6 +845,7 @@ internal sealed class VpnCarrierLifecycle
         }
 
         _state.ReattachPending = false;
+        _state.NoteExitAttached();
         // A tunnel that exited again during this attach keeps the deadline.
         ClaimConfirmed();
 

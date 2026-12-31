@@ -656,8 +656,10 @@ public sealed partial class VpnProfileSwitchTests
             if (path == "/vpn/self-test")
             {
                 SelfTests++;
+                // The answer is about the service as it was asked, however late it arrives.
+                var off = SelfTestReportsState && !Enabled;
                 await SelfTestGate.WaitAsync(cancellationToken);
-                if (SelfTestReportsState && !Enabled)
+                if (off)
                 {
                     return Reply(HttpStatusCode.OK, new
                     {

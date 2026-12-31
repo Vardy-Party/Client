@@ -122,4 +122,19 @@ public sealed class VpnStateTests
 
         return state;
     }
+
+    [Fact]
+    public void ForgettingTheExit_KeepsTheAttachCount_SoARunThatSpansBothStillSeesTheAttach()
+    {
+        // Arrange
+        var state = _fixture.Build<VpnState>().OmitAutoProperties().Create();
+        var asked = state.ExitAttaches;
+        state.NoteExitAttached();
+
+        // Act
+        state.ResetExit();
+
+        // Assert
+        Assert.NotEqual(asked, state.ExitAttaches);
+    }
 }

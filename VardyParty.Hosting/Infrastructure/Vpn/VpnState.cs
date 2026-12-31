@@ -134,6 +134,13 @@ internal sealed class VpnState
 
     public bool AttachedToLocalService { get; set; }
 
+    private int _exitAttaches;
+
+    /// <summary>How many times this device has attached its exit to local-service (a re-attach counts).</summary>
+    public int ExitAttaches => Volatile.Read(ref _exitAttaches);
+
+    public void NoteExitAttached() => Interlocked.Increment(ref _exitAttaches);
+
     /// <summary>
     /// Client#436, Client#444: this device's exit is not attached as it should be; the poll tries again.
     /// </summary>
