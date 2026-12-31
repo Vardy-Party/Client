@@ -37,6 +37,9 @@ public class EnrichedStream
     /// </summary>
     public bool? ResolvedUnderVpn { get; set; }
 
+    /// <summary><c>LocalServiceConnection.ExitGeneration</c> when the URL was asked for; null when unknown.</summary>
+    public int? ResolvedUnderExit { get; set; }
+
     public string? Referer { get; set; }
 
     /// <summary>

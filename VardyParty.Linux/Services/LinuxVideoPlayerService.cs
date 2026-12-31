@@ -392,7 +392,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             // Plan before looking at the URL: Next hands a one-shot row over with none, to be
             // resolved here.
             var current = _switching.GetCurrentStream();
-            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching.CurrentWantsVpn);
+            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching.CurrentWantsVpn, _switching.CurrentExit);
             if (plan.Kind == PlaybackSwitchKind.None)
             {
                 return;

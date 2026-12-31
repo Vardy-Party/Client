@@ -207,7 +207,7 @@ public sealed class PlaybackPoolCommandActions(
         // known single-use source) plays now; a failed start still re-/plays once.
         // A URL minted under the other VPN route can be bound to the old exit: never attached,
         // neither as a reuse nor as the fallback below.
-        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(current, switching.CurrentWantsVpn);
+        var otherRoute = PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(current, switching.CurrentWantsVpn, switching.CurrentExit);
         if (resolveFresh != null
             && !otherRoute
             && (PlaybackUrlReusePolicy.CanReuseCached(current, DateTimeOffset.UtcNow)
@@ -281,7 +281,7 @@ public sealed class PlaybackPoolCommandActions(
         ArgumentNullException.ThrowIfNull(runWithIndexSwitchSuppressed);
         var target = switching.GetCurrentStream();
         var playingUrl = session.Snapshot.CurrentUrl;
-        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn);
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
         if (plan.Kind == PlaybackSwitchKind.None || target is null)
             return false;
 

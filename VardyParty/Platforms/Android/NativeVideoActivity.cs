@@ -960,7 +960,7 @@ namespace VardyParty.Platforms.Android
 
             BeginStreamSwitchOverlayScrub();
 
-            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching?.CurrentWantsVpn);
+            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching?.CurrentWantsVpn, _switching?.CurrentExit);
             _logger?.LogInformation(
                 "[NativeVideoActivity] Switch plan for {Channel}: {Plan} ({Reason})",
                 current.Stream?.Channel ?? "(null)",

@@ -49,7 +49,7 @@ public sealed class LocalServiceConnection
     }
 
     /// <summary>
-    /// Completes the next time <see cref="WantsVpn"/> changes. A harvest waiter watches it so a
+    /// Completes the next time <see cref="WantsVpn"/> or <see cref="ExitGeneration"/> changes. A harvest waiter watches it so a
     /// route flip wakes it, and it re-checks the route it started under.
     /// </summary>
     public Task RouteChanged
@@ -60,6 +60,36 @@ public sealed class LocalServiceConnection
                 return _routeChanged.Task;
         }
     }
+
+    /// <summary>
+    /// How many times this device's traffic has been given a new way out (another tunnel, another exit, or
+    /// direct). A link resolved under an earlier number can be tied to the earlier exit's address.
+    /// </summary>
+    public int ExitGeneration => Volatile.Read(ref _exitGeneration);
+
+    private int _exitGeneration;
+
+    /// <summary>Raised after <see cref="ExitGeneration"/> moves.</summary>
+    public event Action? ExitChanged;
+
+    /// <summary>Raised when this device's traffic has just been blocked: no new way out yet.</summary>
+    public event Action? RouteBlocked;
+
+    public void NoteExitChanged()
+    {
+        TaskCompletionSource previous;
+        lock (_gate)
+        {
+            Interlocked.Increment(ref _exitGeneration);
+            previous = _routeChanged;
+            _routeChanged = NewRouteSignal();
+        }
+
+        previous.TrySetResult();
+        ExitChanged?.Invoke();
+    }
+
+    public void NoteRouteBlocked() => RouteBlocked?.Invoke();
 
     private static TaskCompletionSource NewRouteSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);

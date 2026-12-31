@@ -193,6 +193,9 @@ public interface IStreamSwitchingService
     /// </summary>
     bool? CurrentWantsVpn { get; }
 
+    /// <summary>The exit this device's traffic leaves by now (<c>LocalServiceConnection.ExitGeneration</c>).</summary>
+    int? CurrentExit => null;
+
     // Next, Previous, auto-advance and GetUpcoming walk channel numbers in order
     // (docs/PROBE_SCHEDULING_RULES.md rule 11). Tiers do not change that order.
 

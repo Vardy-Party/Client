@@ -55,12 +55,26 @@ public interface IVpnClientRoute
     void Use(IVpnDialer dialer);
 
     void Clear();
+
+    /// <summary>
+    /// <see cref="Use"/>, naming where the dialer leads, so that a dialer built again for the same exit
+    /// is not a change of exit (Client#456). The name is kept in memory and never logged.
+    /// </summary>
+    void Use(IVpnDialer dialer, string? exit) => Use(dialer);
+
+    /// <summary>The way out is the same route but another server at the far end of it.</summary>
+    void NoteExitChanged()
+    {
+    }
 }
 
 public sealed class VpnClientTransport : IVpnClientTransport, IVpnClientRoute
 {
     private readonly object _gate = new();
     private IVpnDialer? _dialer;
+    private readonly LocalServiceConnection? _connection;
+
+    public VpnClientTransport(LocalServiceConnection? connection = null) => _connection = connection;
 
     public bool IsActive
     {
@@ -91,16 +105,39 @@ public sealed class VpnClientTransport : IVpnClientTransport, IVpnClientRoute
 
     public event Action? ConnectSucceeded;
 
-    public void Use(IVpnDialer dialer)
+    /// <summary>The last way out that carried traffic: null before any, and after <see cref="Clear"/> directs it.</summary>
+    private object? _exit;
+
+    public void Use(IVpnDialer dialer) => Use(dialer, null);
+
+    public void Use(IVpnDialer dialer, string? exit)
     {
         ArgumentNullException.ThrowIfNull(dialer);
+        var blocks = dialer is FailClosedDialer;
+        bool moved;
         lock (_gate)
         {
             _dialer = dialer;
+            var next = (object?)exit ?? dialer;
+            moved = !blocks && !Equals(_exit, next);
+            if (moved)
+            {
+                _exit = next;
+            }
         }
 
         Changed?.Invoke();
+        if (blocks)
+        {
+            _connection?.NoteRouteBlocked();
+        }
+        else if (moved)
+        {
+            _connection?.NoteExitChanged();
+        }
     }
+
+    public void NoteExitChanged() => _connection?.NoteExitChanged();
 
     public void Clear()
     {
@@ -110,6 +147,7 @@ public sealed class VpnClientTransport : IVpnClientTransport, IVpnClientRoute
             if (_dialer is not null)
             {
                 _dialer = null;
+                _exit = null;
                 hadDialer = true;
             }
         }
@@ -117,6 +155,7 @@ public sealed class VpnClientTransport : IVpnClientTransport, IVpnClientRoute
         if (hadDialer)
         {
             Changed?.Invoke();
+            _connection?.NoteExitChanged();
         }
     }
 

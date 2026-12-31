@@ -439,6 +439,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _supply = supply ?? new FixedVpnSupplyGate(true);
         ArgumentNullException.ThrowIfNull(route);
         _clientRoute = route;
+        _state.WatchedServerChanged = route.NoteExitChanged;
         _profileStore = profileStore ?? new InMemoryVpnProfileStore();
         _usePreferences = usePreferences;
         _state.UseVpnChoice = usePreferences?.LoadUseVpn();
@@ -1840,7 +1841,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         _state.RemoteTunnelToken = pinSha256;
         var dialer = RemoteDialerFactory?.Invoke(listenHost, listenPort, pinSha256)
             ?? new RemoteExitProxyDialer(listenHost, listenPort, _directory.AccessTokenAsync, pinSha256);
-        var generation = UseRoute(dialer);
+        var generation = UseRoute(dialer, $"remote:{listenHost}:{listenPort}:{pinSha256}");
         StartAdopterProof(dialer, generation);
     }
 
@@ -2000,7 +2001,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 dialer = FailClosedDialer.Instance;
             }
 
-            generation = InstallRouteLocked(dialer);
+            generation = InstallRouteLocked(dialer, "own:" + _state.Conf);
         }
 
         PublishStateIfMoved();
@@ -2095,19 +2096,21 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     }
 
     /// <summary>Installs a route and returns the generation that install created (call with <see cref="_routeLock"/> free).</summary>
-    internal int UseRoute(IVpnDialer dialer)
+    internal int UseRoute(IVpnDialer dialer) => UseRoute(dialer, null);
+
+    private int UseRoute(IVpnDialer dialer, string? exit)
     {
         int generation;
         lock (_routeLock)
         {
-            generation = InstallRouteLocked(dialer);
+            generation = InstallRouteLocked(dialer, exit);
         }
 
         PublishStateIfMoved();
         return generation;
     }
 
-    private int InstallRouteLocked(IVpnDialer dialer)
+    private int InstallRouteLocked(IVpnDialer dialer, string? exit = null)
     {
         var generation = ++_routeGeneration;
         _probeCts?.Cancel();
@@ -2119,7 +2122,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         Interlocked.Exchange(ref _routeVerified, 0);
         // Failures against the previous route say nothing about the new one.
         ResetConnectFailures();
-        _clientRoute.Use(dialer);
+        _clientRoute.Use(dialer, exit);
         return generation;
     }
 

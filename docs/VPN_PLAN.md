@@ -437,7 +437,7 @@ to the recommended server, else to the saved one. A profile picked by hand is
 not replaced, and nothing is asked. The saved profile changes only once the new
 route has carried traffic; if it carries none within 45 seconds, the saved server
 is started again and that recommendation is not tried for an hour, while the app
-runs: this is not remembered across a restart. Finds wait meanwhile. An answer that comes too late is acted on by the rules below. A tunnel
+runs: this is not remembered across a restart. Finds and players wait meanwhile. An answer that comes too late is acted on by the rules below. A tunnel
 started because the viewer switches VPN on or picks a profile is not affected.
 
 After that it asks every 5 minutes, and at once when the presence socket announces a saved
@@ -447,14 +447,15 @@ answer older than one already used (by `X-Change-Version`, a missing one
 included) is ignored, and while an announced server is still being asked for,
 nothing moves.
 
-It moves only when all of these hold:
+It moves as soon as it is told (Client#456), when all of these hold:
 
 - Use VPN is on and this device runs a proven tunnel of its own. Watching
   devices follow the exit owner as before. LocalService plays no part.
-- Nothing is playing and no Find runs (`ViewingActivity`; a Find started during
-  the move waits for it), and no other device relays through this one.
-- No LocalService is fetching through this device's exit, on this machine or
-  another: no relay it asked for has opened or moved data, and nothing on this
+- No player is open (`ViewingActivity`; a Find or a player started during the
+  move waits for it), and no other device relays through this one. A Find that
+  runs does not hold the move: it is stopped and run again on the new server.
+- Unless this device's own Find runs, no LocalService is fetching through this
+  device's exit, on this machine or another: no relay it asked for has opened or moved data, and nothing on this
   device's own address has used the exit proxy, for 30 seconds
   (`ExitPeerTracker.Window`). An idle open relay does not count.
 - The viewer has not picked a profile by hand. Replacing a profile already in
@@ -475,10 +476,11 @@ A move never ends a Use VPN that is on only by default (no saved choice): the
 default does not go back to direct until a tunnel has verified traffic again,
 and a failed restart is retried with traffic blocked. A profile picked by hand
 that is refused while a new server is unproven changes nothing: the move goes on.
+While a new server is unproven, Finds no longer wait for it; a player does.
 `measuredAt` is not used: a recommendation has no expiry.
 
 A move that is held back is said in the menu, with the reason: something is
-playing or a search runs, other devices or a local-service use the exit, or the
+playing, other devices or a local-service use the exit, or the
 server did not work a moment ago (Client#457). While one is held the client looks
 again every 30 seconds. After a move the new server is named in the menu and
 video info, in the diagnostics line, and logged.
@@ -487,8 +489,27 @@ A tunnel program that is not ready in time is started once more at once. If the
 VPN that turns itself on (no saved choice) still cannot start, the device stays
 off it, the home chip and status say so, and it is tried again (Client#457).
 
+### After the exit changes (Client#456)
+
+Links and cookies can be tied to the address they were asked from, so after any
+change of exit (a move, a profile picked by hand, Use VPN on or off, another
+device's exit taken over, lost or moved) nothing resolved through the old one is
+used again. `LocalServiceConnection.ExitGeneration` counts the changes; a
+blocked route is not one, and neither is the same server's tunnel started again.
+
+- Cookies are cleared with the route.
+- Every resolved link carries the generation it was asked under. A cached,
+  warmed, harvested or switch-back link from an earlier one is asked for again.
+- A Find with no player open is stopped and run again, so every stream is tested
+  again. Recent working and failed marks for hosts and pages are forgotten.
+- An open player is not touched: not stopped, reloaded or moved. The next switch
+  or Next resolves afresh.
+
 Known limits:
 
+- A stream dropped as failed while a player was open stays dropped until the game
+  is picked again, and the switch-back check still asks for the old link.
+- local-service may keep its own results across a change of exit.
 - A viewer on another device who pauses for more than 30 seconds, with no
   connection held open, stops counting, so the exit can be moved under the pause.
 - A server that carried traffic and stops later is not replaced automatically:

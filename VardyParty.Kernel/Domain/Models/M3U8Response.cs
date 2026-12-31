@@ -45,6 +45,10 @@ public class M3U8Response
     [JsonIgnore]
     public bool? ResolvedUnderVpn { get; set; }
 
+    /// <summary><c>LocalServiceConnection.ExitGeneration</c> when the URL was asked for; null when unknown.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int? ResolvedUnderExit { get; set; }
+
     /// <summary>An empty response for a page LocalService confirmed has no player and no chips.</summary>
     public static M3U8Response ForConfirmedEmptyPage() => new() { ConfirmedEmpty = true };
 }

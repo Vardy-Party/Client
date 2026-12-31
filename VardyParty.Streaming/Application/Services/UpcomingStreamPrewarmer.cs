@@ -122,7 +122,9 @@ public sealed class UpcomingStreamPrewarmer(
                     return true;
                 }
 
-                if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(response.ResolvedUnderVpn, switching.CurrentWantsVpn))
+                if (PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(
+                        response.ResolvedUnderVpn, switching.CurrentWantsVpn,
+                        response.ResolvedUnderExit, switching.CurrentExit))
                 {
                     logger.LogInformation("[Prewarm] {Channel} resolved as the VPN route changed - dropped", stream.Channel);
                 }
@@ -136,6 +138,7 @@ public sealed class UpcomingStreamPrewarmer(
                         {
                             target.ResolvedM3U8Url = response.Url;
                             target.ResolvedUnderVpn = response.ResolvedUnderVpn;
+                            target.ResolvedUnderExit = response.ResolvedUnderExit;
                         }
                         logger.LogInformation(
                             "[LinkRefresh] Next token ready for {Channel}; swapping while the picture stays up",
