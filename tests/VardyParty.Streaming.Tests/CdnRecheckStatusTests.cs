@@ -1,8 +1,10 @@
 using System;
+using System.Linq;
 using AutoFixture;
 using VardyParty.Kernel;
 using VardyParty.TestSupport;
 using Xunit;
+using StreamModel = VardyParty.Kernel.Stream;
 
 namespace VardyParty.Streaming.Tests;
 
@@ -19,7 +21,7 @@ public class CdnRecheckStatusTests
     {
         // Arrange
         var now = _fixture.Create<DateTime>();
-        var rows = _fixture.Create<int>();
+        var rows = _fixture.CreateMany<StreamModel>().ToList();
         DateTime? first = firstSeconds is { } a ? now.AddSeconds(a) : null;
         DateTime? second = secondSeconds is { } b ? now.AddSeconds(b) : null;
 
@@ -27,7 +29,21 @@ public class CdnRecheckStatusTests
         var line = CdnRecheckStatus.Line(rows, now, first, second);
 
         // Assert
-        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: {rows} stream(s), next check in {next}", line);
+        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: {rows.Count} stream(s), next check in {next}", line);
+    }
+
+    [Fact]
+    public void Line_ARowListedTwice_CountsOnce()
+    {
+        // Arrange
+        var now = _fixture.Create<DateTime>();
+        var row = _fixture.Create<StreamModel>();
+
+        // Act
+        var line = CdnRecheckStatus.Line([row, row], now, now.AddMinutes(2));
+
+        // Assert
+        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: 1 stream(s), next check in 2 min", line);
     }
 
     [Fact]
@@ -37,7 +53,7 @@ public class CdnRecheckStatusTests
         var now = _fixture.Create<DateTime>();
 
         // Act
-        var line = CdnRecheckStatus.Line(_fixture.Create<int>(), now, null, null);
+        var line = CdnRecheckStatus.Line(_fixture.CreateMany<StreamModel>(), now, null, null);
 
         // Assert
         Assert.Null(line);

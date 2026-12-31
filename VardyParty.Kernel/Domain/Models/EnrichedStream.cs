@@ -86,7 +86,7 @@ public class EnrichedStream
     /// The deferred row's request timed out on a local service that is up and may still be
     /// working on it: slow, not unavailable.
     /// </summary>
-    public bool ServiceSlow { get; set; }
+    public bool ServiceSlow { get; private set; }
 
     /// <summary>
     /// The answer the local service still had open when the <see cref="ServiceSlow"/> verdict was taken:
@@ -94,8 +94,12 @@ public class EnrichedStream
     /// </summary>
     public Task? OpenAnswer { get; private set; }
 
-    /// <summary>Records the answer still open at the slow verdict (see <see cref="OpenAnswer"/>).</summary>
-    public void NoteOpenAnswer(Task? openAnswer) => OpenAnswer = openAnswer;
+    /// <summary>Records the slow verdict (see <see cref="ServiceSlow"/>) with the answer open at that moment.</summary>
+    public void MarkServiceSlow(Task? openAnswer)
+    {
+        ServiceSlow = true;
+        OpenAnswer = openAnswer;
+    }
 
     /// <summary>On a row deferred for <see cref="StreamDeferReason.VpnRefused"/>: viewer wording for LocalService's refusal.</summary>
     public string? VpnRefusalText { get; set; }

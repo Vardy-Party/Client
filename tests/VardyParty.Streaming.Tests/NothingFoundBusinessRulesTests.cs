@@ -181,7 +181,7 @@ public class NothingFoundBusinessRulesTests
     {
         // Arrange: the game is past the live window, so the search ends once every page has had its turn.
         var row = Row(StreamResolutionStatus.Deferred, StreamDeferReason.LocalService);
-        row.ServiceSlow = true;
+        row.MarkServiceSlow(null);
         row.RequestUnanswered = true;
         Answers(() => Yield(row));
         var progress = new List<StreamResolutionProgress>();
@@ -990,6 +990,57 @@ public class NothingFoundBusinessRulesTests
     }
 
     [Fact]
+    public async Task ALinePublishedWhileACdnRoundRuns_CountsARowItHasPutBackOnce()
+    {
+        // Arrange: the CDN round has its row's verdict (still unreachable) but has not ended.
+        var other = OtherPage("v1");
+        Catalog(other, _page);
+        var viewer = Player();
+        var cdnWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var putBack = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var roundOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cdnAsks = 0;
+        _fixture.GetMock<IStreamResolver>()
+            .Setup(r => r.ResolveStreamsIncrementallyAsync(
+                It.IsAny<List<StreamModel>>(), It.IsAny<int>(), It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
+            .Returns((List<StreamModel> rows, int _, CancellationToken ct, Action<int>? _) =>
+            {
+                var answers = rows.Select(r => r.Url == other.Url
+                    ? Row(StreamResolutionStatus.Healthy, StreamDeferReason.None, r)
+                    : Row(StreamResolutionStatus.Deferred, StreamDeferReason.CdnUnreachable, r)).ToList();
+                return rows is [{ } only] && only.Url == _page.Url && ++cdnAsks == 1
+                    ? ThenWait(answers[0], putBack, roundOpen.Task, ct)
+                    : Each(answers);
+            });
+        var waits = new List<TimeSpan>();
+        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
+        sut.CdnRecheckDelayAsync = (wait, ct) =>
+        {
+            lock (waits)
+                waits.Add(wait);
+            return wait == CdnReachabilityPolicy.FirstRecheckWithoutBackup
+                ? cdnWait.Task.WaitAsync(ct)
+                : Task.Delay(Timeout.Infinite, ct);
+        };
+        using var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await AsyncWait.UntilAsync(() => Opened() == 1 && Count(waits) == 1);
+        cdnWait.SetResult();
+        await putBack.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act: the player gives up, and the pool recheck starts its wait.
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        var waiting = await AsyncWait.UntilAsync(() => Count(waits) == 2);
+        var line = _statuses[^1];
+        cancel.Cancel();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.True(waiting);
+        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: 2 stream(s), next check in 2 min", line);
+    }
+
+    [Fact]
     public async Task RowsThatJoinAWaitingPoolRecheck_KeepTheNextCheckOnTheLine()
     {
         // Arrange: two pooled rows; after the first recheck one plays again and the other still waits.
@@ -1467,10 +1518,9 @@ public class NothingFoundBusinessRulesTests
     private EnrichedStream Slow(StreamModel row)
     {
         var slow = Row(StreamResolutionStatus.Deferred, StreamDeferReason.LocalService, row);
-        slow.ServiceSlow = true;
         slow.RequestUnanswered = true;
         // As the resolver does: the answer open at the verdict goes with the row.
-        slow.NoteOpenAnswer(_play.Object.PendingV2Answer(row.Url));
+        slow.MarkServiceSlow(_play.Object.PendingV2Answer(row.Url));
         return slow;
     }
 
@@ -1513,7 +1563,6 @@ public class NothingFoundBusinessRulesTests
         StreamResolutionStatus status, StreamDeferReason reason, StreamModel? stream = null) =>
         _fixture.Build<EnrichedStream>()
             .With(e => e.Stream, stream ?? _page)
-            .With(e => e.ServiceSlow, false)
             .With(e => e.RequestUnanswered, false)
             .With(e => e.Status, status)
             .With(e => e.DeferReason, reason)

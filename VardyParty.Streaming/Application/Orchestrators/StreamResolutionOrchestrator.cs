@@ -1120,11 +1120,19 @@ public class StreamResolutionOrchestrator(
                     return false;
                 lock (recheckLine)
                 {
-                    int rows;
+                    var rows = new List<StreamModel>();
                     lock (cdnDeferred)
-                        rows = cdnDeferred.Count + cdnInFlight.Count;
+                    {
+                        rows.AddRange(cdnDeferred);
+                        rows.AddRange(cdnInFlight);
+                    }
+
                     lock (poolPending)
-                        rows += poolPending.Count + poolInFlight.Count;
+                    {
+                        rows.AddRange(poolPending);
+                        rows.AddRange(poolInFlight);
+                    }
+
                     if (CdnRecheckStatus.Line(rows, UtcNow(), cdnNextCheck, poolNextCheck) is not { } line)
                         return false;
                     _status = line;
