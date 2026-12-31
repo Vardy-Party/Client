@@ -818,11 +818,13 @@ public class StreamResolver(
                 // stream. Never Failed, never reported; the orchestrator re-queues it.
                 enriched.Status = StreamResolutionStatus.Deferred;
                 enriched.DeferReason = StreamDeferReason.LocalService;
-                enriched.ServiceSlow = ex.Reason == LocalServiceUnavailableReason.CallTimeout;
                 enriched.RequestUnanswered = ex.Reason is LocalServiceUnavailableReason.CallTimeout
                     or LocalServiceUnavailableReason.ConnectionFailed
                     or LocalServiceUnavailableReason.EndpointUnknown;
                 enriched.ErrorMessage = $"Local service unavailable ({ex.Reason}): {ex.Message}";
+                // Taken with the verdict: an answer landing before the search reads the row is still read.
+                if (ex.Reason == LocalServiceUnavailableReason.CallTimeout)
+                    enriched.MarkServiceSlow((localLanPlayService as IV2HarvestProbe)?.PendingV2Answer(stream.Url));
                 logger.LogWarning("[StreamResolver] Deferring {Channel}: {Error}", stream.Channel, enriched.ErrorMessage);
                 return new ResolveOutcome(enriched, []);
             }
