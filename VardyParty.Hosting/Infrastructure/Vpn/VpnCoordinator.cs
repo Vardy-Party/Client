@@ -1360,7 +1360,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
-            // Say why, name the failed hop, and wait out the retry pause. Use VPN stays on; traffic stays
+            // Say why and wait out the retry pause. Use VPN stays on; traffic stays
             // blocked. (BecomeExit already tears down on the claim race, and stops its tunnel and blocks on an
             // attach failure; what can still throw here fails before any route is installed.)
             _state.NextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
@@ -1375,7 +1375,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 _state.LastError = ex.Message;
             }
 
-            ScheduleSelfTestDiagnostics();
+            // Client#489: with no exit left to check, local-service's answer would only cover the reason.
+            if (_state.HasAdoptedExit)
+            {
+                ScheduleSelfTestDiagnostics();
+            }
 
             return;
         }

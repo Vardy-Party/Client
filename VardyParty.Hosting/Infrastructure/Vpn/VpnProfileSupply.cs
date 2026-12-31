@@ -579,7 +579,6 @@ internal sealed class VpnProfileSupply
             _state.LastError = ex.Message;
             _logger.LogWarning(ex, "WireGuard VPN startup failed");
             _status.SetStatus(ex.Message);
-            _status.ScheduleSelfTestDiagnostics();
         }
         finally
         {
@@ -650,7 +649,6 @@ internal sealed class VpnProfileSupply
         _state.LastError = notApplied + " The previous one did not restart; traffic stays blocked, retrying.";
         _state.NextAutoStartUtc = _time.GetUtcNow() + VpnCoordinator.AutoStartRetry;
         _status.SetStatus(_state.LastError);
-        _status.ScheduleSelfTestDiagnostics();
     }
 
     internal const string ServerCarriedNothingStatus =
