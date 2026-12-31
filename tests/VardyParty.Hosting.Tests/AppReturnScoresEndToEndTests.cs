@@ -41,7 +41,15 @@ public sealed class AppReturnScoresEndToEndTests
         api.Setup(a => a.GetAllGamesAsync(It.IsAny<bool>()))
             .ReturnsAsync(() => new Dictionary<string, List<Game>>
             {
-                ["League Alpha"] = [new Game { Home = "Alpha Rovers", Away = "Beta Town", Start = DateTime.UtcNow.AddHours(-1) }]
+                ["League Alpha"] =
+                [
+                    _fixture.Build<Game>()
+                        .OmitAutoProperties()
+                        .With(g => g.Home, "Alpha Rovers")
+                        .With(g => g.Away, "Beta Town")
+                        .With(g => g.Start, DateTime.UtcNow.AddHours(-1))
+                        .Create()
+                ]
             });
         using var games = new EnrichedGameService(
             api.Object,
@@ -61,18 +69,17 @@ public sealed class AppReturnScoresEndToEndTests
         var sut = new AppForegroundRefresh(_fixture.GetMock<ILocalLanServiceAvailabilityMonitor>().Object, games);
         games.StartBackgroundPolling();
         await Until(() => bbcPages.Held > 0);
-        var heldBeforeLeaving = bbcPages.Held;
 
         // Act
         sut.SetForeground(false);
         bbcPages.Answer(Page(homeScore: 2, minute: 70));
         sut.SetForeground(true);
         await Until(() => Volatile.Read(ref shown)?.HomeScore == 2);
-        bbcPages.ReleaseHeld(Page(homeScore: 1, minute: 10));
+        // Further on than the new answer, so only its age can keep it off the board.
+        bbcPages.ReleaseHeld(Page(homeScore: 3, minute: 80));
         await Task.Delay(300);
 
         // Assert
-        Assert.True(heldBeforeLeaving > 0);
         Assert.Equal(2, Volatile.Read(ref shown)!.HomeScore);
         Assert.Equal(70, Volatile.Read(ref shown)!.Minute);
     }

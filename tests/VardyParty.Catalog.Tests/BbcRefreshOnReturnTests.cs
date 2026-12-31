@@ -41,9 +41,10 @@ public sealed class BbcRefreshOnReturnTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task BusinessRule_AfterAReturn_TheScoresShownAreNeverFromBeforeIt(bool earlierAnswersFirst)
+    [InlineData(true, 10)]
+    // Further on than the newer answer, so only its age can keep it off the board.
+    [InlineData(false, 80)]
+    public async Task BusinessRule_AnOlderAnswerNeverReplacesANewerOne(bool earlierAnswersFirst, int earlierMinute)
     {
         // Arrange
         using var sut = Service();
@@ -53,14 +54,14 @@ public sealed class BbcRefreshOnReturnTests
         await Until(() => _calls.Count == 2);
         var earlier = _calls.First();
         var later = _calls.Last();
-        List<BbcFixture> old = [Reading(10)];
-        List<BbcFixture> fresh = [Reading(70)];
+        List<BbcFixture> old = [Reading(earlierMinute, homeScore: 3)];
+        List<BbcFixture> fresh = [Reading(70, homeScore: 2)];
 
         // Act
         if (earlierAnswersFirst)
         {
             earlier.SetResult(old);
-            await Until(() => _matched?.SingleOrDefault()?.Minute == 10);
+            await Until(() => _matched?.SingleOrDefault()?.Minute == earlierMinute);
             later.SetResult(fresh);
         }
         else
@@ -74,6 +75,7 @@ public sealed class BbcRefreshOnReturnTests
 
         // Assert
         Assert.Equal(70, _matched!.Single().Minute);
+        Assert.Equal(2, _matched!.Single().HomeScore);
     }
 
     [Fact]
@@ -90,6 +92,7 @@ public sealed class BbcRefreshOnReturnTests
         // An answer from before the return that reads further on than the newer one.
         _calls.First().SetResult([Reading(80)]);
         await Task.Delay(100);
+        var minuteAfterTheOldAnswer = _matched!.Single().Minute;
 
         // Act
         sut.RefreshOnReturn();
@@ -98,6 +101,7 @@ public sealed class BbcRefreshOnReturnTests
 
         // Assert
         await Until(() => _matched?.SingleOrDefault()?.Minute == 75);
+        Assert.Equal(70, minuteAfterTheOldAnswer);
     }
 
     [Fact]
@@ -121,7 +125,47 @@ public sealed class BbcRefreshOnReturnTests
         Assert.Equal(0, boardsBeforeTheAnswer);
     }
 
-    private EnrichedGameService Service()
+    [Fact]
+    public async Task TheReturnsFailure_ReleasesTheHeldBoard_WhileAnEarlierFetchIsStillUnanswered()
+    {
+        // Arrange
+        using var sut = Service();
+        sut.StartBackgroundPolling();
+        await Until(() => _calls.Count == 1);
+        sut.RefreshOnReturn();
+        await Until(() => _calls.Count == 2);
+
+        // Act
+        _calls.Last().SetException(new BbcFixturesUnavailableException(2));
+
+        // Assert
+        await Until(() => Volatile.Read(ref _boards) > 0);
+        Assert.False(_calls.First().Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task TimerPolling_ResumesOnlyOnceBothOverlappingFetchesHaveFinished()
+    {
+        // Arrange
+        using var sut = Service(bbcRefreshSeconds: 1);
+        sut.StartBackgroundPolling();
+        await Until(() => _calls.Count == 1);
+        sut.RefreshOnReturn();
+        await Until(() => _calls.Count == 2);
+        var earlier = _calls.First();
+        _calls.Last().SetResult([Reading(70)]);
+        await Task.Delay(1300);
+        var callsWhileOneIsUnanswered = _calls.Count;
+
+        // Act
+        earlier.SetResult([Reading(10)]);
+
+        // Assert
+        await Until(() => _calls.Count == 3);
+        Assert.Equal(2, callsWhileOneIsUnanswered);
+    }
+
+    private EnrichedGameService Service(int bbcRefreshSeconds = 3600)
     {
         var api = _fixture.GetMock<IGamesCatalogApi>();
         api.Setup(a => a.GetAllGamesAsync(It.IsAny<bool>()))
@@ -141,7 +185,7 @@ public sealed class BbcRefreshOnReturnTests
             api.Object,
             bbc.Object,
             matcher.Object,
-            Options.Create(new BbcFixturesSettings { RefreshSchedule = 3600, CallTimeoutSeconds = 5, MaxRetries = 0 }),
+            Options.Create(new BbcFixturesSettings { RefreshSchedule = bbcRefreshSeconds, CallTimeoutSeconds = 5, MaxRetries = 0 }),
             Options.Create(new GamesApiSettings
             {
                 RefreshSchedule = 3600,
@@ -157,7 +201,7 @@ public sealed class BbcRefreshOnReturnTests
         return sut;
     }
 
-    private BbcFixture Reading(int minute) => _fixture.Create<BbcFixture>() with
+    private BbcFixture Reading(int minute, int homeScore = 1) => _fixture.Create<BbcFixture>() with
     {
         Home = "Alpha Rovers",
         Away = "Beta Town",
@@ -167,6 +211,8 @@ public sealed class BbcRefreshOnReturnTests
         IsInProgress = true,
         IsHalfTime = false,
         Minute = minute,
+        HomeScore = homeScore,
+        AwayScore = 0,
         PenaltyHomeScore = null,
         PenaltyAwayScore = null,
         PenaltyWinnerGoals = null
