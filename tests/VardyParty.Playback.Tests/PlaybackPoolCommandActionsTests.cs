@@ -221,6 +221,25 @@ public class PlaybackPoolCommandActionsTests
     }
 
     [Fact]
+    public async Task AutoAdvanceOffTheLastNumber_AttachesChannelOne()
+    {
+        // Arrange
+        var oakLane = CreateOakLane("http://oak-lane.m3u8");
+        var (pool, actions, attaches, _, _, _) = CreateSut(oakLane);
+        pool.AddHealthyStream(CreateOakLane("http://mill-road.m3u8", "mill-road"));
+        pool.AddHealthyStream(CreateOakLane("http://ash-grove.m3u8", "ash-grove"));
+        pool.SwitchToStream(2);
+
+        // Act
+        actions.RemoveCurrentFromPool();
+        await actions.AttachCurrentFromPoolAsync();
+
+        // Assert
+        Assert.Same(oakLane, pool.GetCurrentStream());
+        Assert.Single(attaches);
+    }
+
+    [Fact]
     public void PlaybackPoolCommandActions_LivesInPlaybackAssembly()
     {
         // Arrange
@@ -625,11 +644,11 @@ public class PlaybackPoolCommandActionsTests
         return session;
     }
 
-    private EnrichedStream CreateOakLane(string? resolvedUrl)
+    private EnrichedStream CreateOakLane(string? resolvedUrl, string lane = "oak-lane")
         => _fixture.Build<EnrichedStream>()
             .With(stream => stream.Stream, _fixture.Build<Stream>()
-                .With(s => s.Channel, "oak-lane-channel")
-                .With(s => s.Url, "http://northgate.test/oak-lane")
+                .With(s => s.Channel, $"{lane}-channel")
+                .With(s => s.Url, $"http://northgate.test/{lane}")
                 .Create())
             .With(stream => stream.ResolvedM3U8Url, resolvedUrl)
             .With(stream => stream.UnusedResolvedUrl, false)

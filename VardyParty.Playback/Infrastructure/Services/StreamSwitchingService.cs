@@ -1109,6 +1109,62 @@ public class StreamSwitchingService(
         }
     }
 
+    /// <inheritdoc />
+    public bool RemoveRow(EnrichedStream row)
+    {
+        try
+        {
+            return RemoveRowCore(row);
+        }
+        finally
+        {
+            // Subscribers run after the pool lock is released (see Publish).
+            DrainPublished();
+        }
+    }
+
+    private bool RemoveRowCore(EnrichedStream row)
+    {
+        lock (_healthyStreams)
+        {
+            var index = _healthyStreams.FindIndex(held => ReferenceEquals(held, row));
+            if (index < 0)
+                return false;
+            if (index == _currentStreamIndex)
+                return RemoveCurrentStreamCore();
+
+            // Another row is current: it stays current, and the index is not published (hosts attach on it).
+            if (ReferenceEquals(row, _playingRow))
+            {
+                _playingRow = null;
+            }
+
+            if (!TryReplaceWithFallback(index, out _))
+            {
+                _healthyStreams.RemoveAt(index);
+                if (index < _currentStreamIndex)
+                    _currentStreamIndex--;
+            }
+
+            PublishEntryReplaced();
+            return true;
+        }
+    }
+
+    /// <summary>Swaps the best merged duplicate of the entry at <paramref name="index"/> in under the same number.</summary>
+    private bool TryReplaceWithFallback(int index, out EnrichedStream promoted)
+    {
+        var failed = _healthyStreams[index];
+        if (!TryTakeFallback(failed, out promoted))
+            return false;
+
+        _healthyStreams[index] = promoted;
+        // The promoted row is now the one the viewer knows by this number.
+        if (failed.Stream is { } replaced)
+            _listedOrder.Note([.. RowsOfChannel(promoted), replaced]);
+        return true;
+    }
+
     public bool RemoveCurrentStream()
     {
         try
@@ -1135,13 +1191,8 @@ public class StreamSwitchingService(
                 _playingRow = null;
             }
 
-            var failed = _healthyStreams[_currentStreamIndex];
-            if (TryTakeFallback(failed, out var promoted))
+            if (TryReplaceWithFallback(_currentStreamIndex, out var promoted))
             {
-                _healthyStreams[_currentStreamIndex] = promoted;
-                // The promoted row is now the one the viewer knows by this number.
-                if (failed.Stream is { } replaced)
-                    _listedOrder.Note([.. RowsOfChannel(promoted), replaced]);
                 Publish(_currentIndexSubject, _currentStreamIndex);
                 Publish(_currentStreamSubject, promoted);
                 Publish(_healthyStreamsSubject, SnapshotHealthy());
@@ -1163,8 +1214,8 @@ public class StreamSwitchingService(
             }
             else
             {
-                // clamp index
-                if (_currentStreamIndex >= _healthyStreams.Count) _currentStreamIndex = _healthyStreams.Count - 1;
+                // Past the last number: on to channel 1, as Next does.
+                if (_currentStreamIndex >= _healthyStreams.Count) _currentStreamIndex = 0;
                 Publish(_currentIndexSubject, _currentStreamIndex);
                 Publish(_currentStreamSubject, _healthyStreams[_currentStreamIndex]);
             }

@@ -35,23 +35,41 @@ public class ChannelOrderPoolMoveTests
     // ---- unit ----
 
     [Fact]
-    public void RemoveFromPool_MovesToTheRowItselfBeforeRemoving()
+    public void RemoveFromPool_RemovesTheRowWithoutSelectingIt()
     {
         // Arrange
-        var (current, failed) = (Row("one"), Row("two"));
+        var failed = Row("two");
         var switching = _fixture.GetMock<IStreamSwitchingService>();
-        switching.Setup(s => s.GetCurrentStream()).Returns(current);
-        switching.Setup(s => s.GetHealthyStreams()).Returns([current, failed]);
-        switching.Setup(s => s.SwitchToRow(failed)).Returns(true);
         var sut = _fixture.Create<StreamResolutionOrchestrator>();
 
         // Act
         sut.RemoveFromPool(failed);
 
         // Assert
-        switching.Verify(s => s.SwitchToRow(failed), Times.Once);
+        switching.Verify(s => s.RemoveRow(failed), Times.Once);
+        switching.Verify(s => s.SwitchToRow(It.IsAny<EnrichedStream>()), Times.Never);
         switching.Verify(s => s.SwitchToStream(It.IsAny<int>()), Times.Never);
-        switching.Verify(s => s.RemoveCurrentStream(), Times.Once);
+    }
+
+    [Fact]
+    public void RemoveFromPool_OfAChannelThatIsNotCurrent_DoesNotMoveTheViewer()
+    {
+        // Arrange
+        var (one, two) = (Add("one"), Add("two"));
+        Add("three");
+        _fixture.Inject<IStreamSwitchingService>(_pool);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        var attachedOn = new List<int>();
+        using var indexes = _pool.CurrentStreamIndexChanged.Subscribe(attachedOn.Add);
+        attachedOn.Clear();
+
+        // Act
+        sut.RemoveFromPool(two);
+
+        // Assert
+        Assert.Equal(["one", "three"], Channels());
+        Assert.Same(one, _pool.GetCurrentStream());
+        Assert.Empty(attachedOn);
     }
 
     // ---- business rules ----
@@ -99,6 +117,42 @@ public class ChannelOrderPoolMoveTests
 
         // Assert
         Assert.Equal(["late", "one"], Channels());
+    }
+
+    [Fact]
+    public async Task ADeadPlayerSessionOnTheLastNumber_PlaysChannelOneNext()
+    {
+        // Arrange — the viewer's row is the last one, and its session ends without playing.
+        var one = Add("one");
+        Add("two");
+        var three = Add("three");
+        _pool.SwitchToStream(2);
+        _fixture.GetMock<IApiService>().Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((M3U8Response?)null);
+        _fixture.Inject<IStreamSwitchingService>(_pool);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        var opened = new List<string>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .ReturnsAsync((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                opened.Add(url);
+                return new PlaybackResult
+                {
+                    Message = url == three.ResolvedM3U8Url ? "Playback failed" : PlaybackCloseReasons.UserClosed,
+                };
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+
+        // Act
+        await sut.RunPlaybackChainAsync(_game, three, player.Object, () => { }, new object(), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(one.ResolvedM3U8Url, opened[^1]);
+        Assert.Same(one, _pool.GetCurrentStream());
     }
 
     [Fact]
@@ -167,7 +221,11 @@ public class ChannelOrderPoolMoveTests
             arrival.Now();
             return ((IStreamSwitchingService)_pool).SwitchToRow(row);
         });
-        switching.Setup(s => s.RemoveCurrentStream()).Returns(() => _pool.RemoveCurrentStream());
+        switching.Setup(s => s.RemoveRow(It.IsAny<EnrichedStream>())).Returns((EnrichedStream row) =>
+        {
+            arrival.Now();
+            return _pool.RemoveRow(row);
+        });
         switching.Setup(s => s.GetNextHealthyStream()).Returns(() =>
         {
             var next = _pool.GetNextHealthyStream();
