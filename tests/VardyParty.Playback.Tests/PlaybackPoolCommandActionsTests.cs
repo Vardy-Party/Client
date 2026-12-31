@@ -552,6 +552,41 @@ public class PlaybackPoolCommandActionsTests
         Assert.False(pool.IsSkippedInCycle(rows[0]));
     }
 
+    [Theory]
+    [InlineData("passedOver")] // the row on the index already failed this cycle
+    [InlineData("removed")] // the row on screen is removed and the next one attached
+    [InlineData("sameRow")] // the stream on screen is attached again
+    public async Task AttachCurrentFromPoolAsync_ForAnotherRow_DropsTheMeasuredPictureFirst(string how)
+    {
+        // Arrange — the player has measured the stream on screen; moving on publishes no index change.
+        var now = DateTimeOffset.UtcNow;
+        var settler = new DecodedPictureSizeSettler(() => now);
+        var (first, second) = (OldExitRow("oak-lane"), OldExitRow("northgate"));
+        var pool = Pool(new LocalServiceConnection(), first, second);
+        pool.ConfirmPlaying(first);
+        settler.Observe(1920, 1080);
+        now += DecodedPictureSizeSettler.Settle;
+        settler.Tick();
+        if (how == "passedOver")
+            pool.MarkTriedInCycle(first, null, "failed");
+        if (how == "removed")
+            pool.RemoveCurrentStream();
+        var sizeAtAttach = new List<(int Width, int Height)?>();
+        var actions = new PlaybackPoolCommandActions(
+            Session(pool),
+            pool,
+            (_, _) => Task.FromResult<string?>("https://cdn.example.test/new.m3u8"),
+            attachViaSession: (_, _, _) => sizeAtAttach.Add(settler.Published),
+            applyCommand: _ => { },
+            clearMeasuredPicture: settler.Reset);
+
+        // Act
+        await actions.AttachCurrentFromPoolAsync();
+
+        // Assert
+        Assert.Equal(how == "sameRow" ? (1920, 1080) : null, Assert.Single(sizeAtAttach));
+    }
+
     private sealed class Hears<T>(Action<T> next) : IObserver<T>
     {
         public void OnNext(T value) => next(value);

@@ -19,7 +19,8 @@ public sealed class PlaybackPoolCommandActions(
     IStreamSwitchingService switching,
     ResolveFreshPlaybackUrlAsync? resolveFresh,
     Action<string, bool, bool> attachViaSession,
-    Action<PlaybackCommand> applyCommand)
+    Action<PlaybackCommand> applyCommand,
+    Action? clearMeasuredPicture = null)
 {
     // Every host builds one of these per session. Wiring the live pool count here
     // means no host can hand the controller a stale count again (Android synced
@@ -175,6 +176,9 @@ public sealed class PlaybackPoolCommandActions(
     private void AttachAndConsume(EnrichedStream row, string url, bool usedCachedUrl, bool force)
     {
         MarkResolvedUrlConsumed(row);
+        // A measured size belongs to the row that was on screen: it must not be shown or stored for another.
+        if (!ReferenceEquals(row, switching.RowOnScreen))
+            clearMeasuredPicture?.Invoke();
         attachViaSession(url, usedCachedUrl, force);
     }
 

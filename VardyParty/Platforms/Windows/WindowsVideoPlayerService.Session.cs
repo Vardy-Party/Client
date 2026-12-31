@@ -286,7 +286,12 @@ namespace VardyParty.Platforms.Windows
                         switchingService,
                         _host._resolveFresh,
                         (url, usedCached, force) => MainThread.BeginInvokeOnMainThread(() => AttachViaSession(url, usedCached, force)),
-                        cmd => MainThread.BeginInvokeOnMainThread(() => ApplyPlaybackCommand(cmd)));
+                        cmd => MainThread.BeginInvokeOnMainThread(() => ApplyPlaybackCommand(cmd)),
+                        () => MainThread.BeginInvokeOnMainThread(() =>
+                        {
+                            pictureSizeSettler.Reset();
+                            measuredPictureConfirmed = false;
+                        }));
                     engine.MetricsHandler = () => _host.GetCurrentMetrics();
 
 

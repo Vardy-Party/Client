@@ -174,7 +174,8 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             _switching,
             resolveFresh,
             AttachPoolUrl,
-            ApplyPlaybackCommand);
+            ApplyPlaybackCommand,
+            ClearMeasuredPicture);
         _initSlot = new LibVlcInitSlot<VlcSession>(CreateInitGate, vlc => vlc.Abandoned);
         _engine.EngineEvent += (_, engineEvent) => DispatchEngine(engineEvent);
         _engine.MetricsHandler = GetCurrentMetrics;
@@ -350,13 +351,18 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     private void TrySwitchToCurrentStream(bool force = false)
         => _ = TrySwitchToCurrentStreamAsync(force);
 
+    private void ClearMeasuredPicture()
+    {
+        _pictureFormatGenerationAtSwitch = _current?.FrameSink?.FormatGeneration ?? 0;
+        _playerResolutionTrusted = false;
+        _pictureSizeSettler.Reset();
+    }
+
     private void SetStreamSwitchInProgress(bool value)
     {
         if (value)
         {
-            _pictureFormatGenerationAtSwitch = _current?.FrameSink?.FormatGeneration ?? 0;
-            _playerResolutionTrusted = false;
-            _pictureSizeSettler.Reset();
+            ClearMeasuredPicture();
         }
         if (StreamSwitchInProgress == value)
             return;
