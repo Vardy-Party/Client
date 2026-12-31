@@ -8,8 +8,8 @@ namespace VardyParty.Streaming;
 /// reference. An entry is unplayed and therefore unburned; it is consumed once by
 /// <see cref="TryTake"/>. Only responses with a readable token expiry are stored
 /// (<see cref="M3u8TokenExpiry"/>), so a warm hit is never older than its token allows.
-/// An entry resolved under the other VPN route is dropped as if it were not there
-/// (<see cref="PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(bool?, bool?)"/>).
+/// An entry resolved under the other VPN route or an earlier exit is dropped as if it were not there
+/// (<see cref="PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(bool?, bool?, int?, int?)"/>).
 /// </summary>
 public sealed class WarmPlaybackUrlCache(LocalServiceConnection? connection = null)
 {
@@ -107,7 +107,9 @@ public sealed class WarmPlaybackUrlCache(LocalServiceConnection? connection = nu
     {
         if (!_entries.TryGetValue(stream, out var entry))
             return null;
-        if (!PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(entry.Response.ResolvedUnderVpn, connection?.WantsVpn))
+        if (!PlaybackUrlReusePolicy.ResolvedUnderOtherRoute(
+                entry.Response.ResolvedUnderVpn, connection?.WantsVpn,
+                entry.Response.ResolvedUnderExit, connection?.ExitGeneration))
             return entry;
         _entries.Remove(stream);
         return null;

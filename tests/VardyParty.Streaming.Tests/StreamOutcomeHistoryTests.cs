@@ -144,4 +144,24 @@ public class StreamOutcomeHistoryTests
             File.Delete(path);
         }
     }
+
+    [Fact]
+    public void ForgetRecent_DropsWhatTheLastExitSaid_AndKeepsTheLongerHistory()
+    {
+        // Arrange
+        var sut = NewSut();
+        const string dead = "https://deadpages.example/match";
+        const string good = "https://goodpages.example/match";
+        sut.Record(Match, dead, null, "failed");
+        sut.Record(Match, dead + "?2", null, "failed");
+        sut.Record(Match, good, null, "working");
+
+        // Act
+        sut.ForgetRecent();
+
+        // Assert
+        Assert.False(sut.IsHostDemoted(dead));
+        Assert.False(sut.WorkedHereRecently(Match, good, null));
+        Assert.True(sut.HostWorkedBefore(good));
+    }
 }

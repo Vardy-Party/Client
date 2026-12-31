@@ -84,6 +84,23 @@ public class WarmPlaybackUrlCacheTests
     }
 
     [Fact]
+    public void Exit_AnEntryAskedForThroughAnEarlierExit_IsAsIfItWereNotThere()
+    {
+        // Arrange
+        var connection = new LocalServiceConnection();
+        var cache = new WarmPlaybackUrlCache(connection);
+        var row = SoakRow("oak-lane");
+        cache.Put(row, new M3U8Response { Url = UzhiUrl, ResolvedUnderExit = 0 }, Now);
+
+        // Act
+        connection.NoteExitChanged();
+
+        // Assert
+        Assert.False(cache.IsWarmOrInFlight(row));
+        Assert.False(cache.TryTake(row, Now, out _));
+    }
+
+    [Fact]
     public void TryTake_ConsumesOnce()
     {
         // Arrange

@@ -240,6 +240,9 @@ public sealed class V2HarvestSession
     /// </summary>
     public bool WantsVpn { get; init; } = true;
 
+    /// <summary>The exit the harvest was asked through; its links can be tied to it (Client#456).</summary>
+    public int ExitGeneration { get; init; }
+
     /// <summary>True once <see cref="Retire"/> has dropped this harvest for a VPN route change.</summary>
     public bool IsRetired => _retired;
 

@@ -63,7 +63,8 @@ public static class SwitchBackCommands
             LastHeight: height,
             RequestHeaders: row.RequestHeaders,
             Referer: row.Referer,
-            ResolvedUnderVpn: row.ResolvedUnderVpn);
+            ResolvedUnderVpn: row.ResolvedUnderVpn,
+            ResolvedUnderExit: row.ResolvedUnderExit);
     }
 
     /// <summary>
@@ -91,6 +92,7 @@ public static class SwitchBackCommands
 
             row.ResolvedM3U8Url = candidate.PlaylistUrl;
             row.ResolvedUnderVpn = candidate.ResolvedUnderVpn; // the route this URL was minted under
+            row.ResolvedUnderExit = candidate.ResolvedUnderExit;
             row.UnusedResolvedUrl = true;
             return switching.SwitchToStream(i);
         }
