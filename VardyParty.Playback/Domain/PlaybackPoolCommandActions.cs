@@ -195,8 +195,7 @@ public sealed class PlaybackPoolCommandActions(
         // replayed (docs "No loops"): move to the next untried row, or stop.
         if (switching.IsSkippedInCycle(current))
         {
-            if (!switching.SwitchToNextStream() || (current = switching.GetCurrentStream()) == null
-                || switching.IsSkippedInCycle(current))
+            if ((current = MoveToNextUntried(current)) == null)
             {
                 applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
                 return;
@@ -223,6 +222,12 @@ public sealed class PlaybackPoolCommandActions(
             return;
         }
 
+        // The answer is for this row and this attach: not for one the viewer or the session has left.
+        var generation = session.Snapshot.AttachGeneration;
+        bool Left() => session.Snapshot.State == PlaybackSessionState.Closed
+            || session.Snapshot.AttachGeneration != generation
+            || !ReferenceEquals(switching.GetCurrentStream(), current);
+
         string? url = null;
         var usedCachedUrl = false;
         if (current.Stream != null && resolveFresh != null)
@@ -230,6 +235,8 @@ public sealed class PlaybackPoolCommandActions(
             try
             {
                 url = await resolveFresh(current, CancellationToken.None);
+                if (Left())
+                    return;
                 // PlaybackUrlResolver.Apply sets UnusedResolvedUrl; mocks may only return a URL.
                 if (!string.IsNullOrWhiteSpace(url))
                 {
@@ -240,7 +247,8 @@ public sealed class PlaybackPoolCommandActions(
             catch (InfrastructureUnavailableException ex) when (otherRoute)
             {
                 // No verdict on the row, and no link that may be attached: the next row needs the same service.
-                applyCommand(PlaybackCommand.FromEffects(session.NotifyFreshResolveInfrastructureUnavailable(
+                if (!Left())
+                    applyCommand(PlaybackCommand.FromEffects(session.NotifyFreshResolveInfrastructureUnavailable(
                     $"{PlaybackCloseReasons.For(ex)}: {ex.Message}")));
                 return;
             }
@@ -249,6 +257,9 @@ public sealed class PlaybackPoolCommandActions(
                 // Fall through to cached URL below.
             }
         }
+
+        if (Left())
+            return;
 
         if (string.IsNullOrWhiteSpace(url) && !otherRoute)
         {
@@ -277,14 +288,31 @@ public sealed class PlaybackPoolCommandActions(
     private async Task AttachNextAfterAsync(EnrichedStream row)
     {
         switching.MarkTriedInCycle(row, null, "Couldn't get a link");
-        if (!switching.SwitchToNextStream() || switching.GetCurrentStream() is not { } next
-            || ReferenceEquals(next, row) || switching.IsSkippedInCycle(next))
+        if (MoveToNextUntried(row) is null)
         {
             applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
             return;
         }
 
         await AttachCurrentFromPoolAsync();
+    }
+
+    /// <summary>
+    /// Moves the index to the next untried row in channel order, without the index publication hosts attach on:
+    /// the caller attaches it. Null when there is none.
+    /// </summary>
+    private EnrichedStream? MoveToNextUntried(EnrichedStream from)
+    {
+        var rows = switching.GetHealthyStreams().ToList();
+        var start = rows.FindIndex(row => ReferenceEquals(row, from));
+        for (var step = 1; step <= rows.Count; step++)
+        {
+            var row = rows[(start + step) % rows.Count];
+            if (!ReferenceEquals(row, from) && !switching.IsSkippedInCycle(row) && switching.ReturnIndexTo(row))
+                return row;
+        }
+
+        return null;
     }
 
     /// <summary>Rule 3 on the auto-advance path: a URL whose feed failed this cycle is skipped, inheriting that failure.</summary>

@@ -6155,8 +6155,35 @@ public sealed class VpnCoordinatorTests
         sut.Dispose();
     }
 
+    [Theory]
+    [InlineData("zz-bbb-wg-002", true)] // the owner moved while this device was away
+    [InlineData("zz-aaa-wg-001", false)]
+    public async Task SetForeground_WhenAWatcherReturns_TheOwnersNewServerIsANewExit(string onReturn, bool moved)
+    {
+        // Arrange — the same proxy host, port and certificate throughout (Client#456).
+        var connection = new LocalServiceConnection();
+        var (sut, _, directory, _) = NewAdoptedWatcher(OnPrefs(), connection);
+        var snapshot = new VpnSnapshot(true, true, true, "Blue Heron", "192.0.2.10:51820", "192.0.2.20", 48732, "tunnel-token", ExitCertSha256: TestPin);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(snapshot with { ServerLabel = "zz-aaa-wg-001" });
+        await sut.RefreshAsync();
+        var before = connection.ExitGeneration;
+        await sut.SetForegroundAsync(false);
+        directory.Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(snapshot with { ServerLabel = onReturn });
+
+        // Act
+        await sut.SetForegroundAsync(true);
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(moved ? before + 1 : before, connection.ExitGeneration);
+        sut.Dispose();
+    }
+
     private static (VpnCoordinator Sut, VpnClientTransport Transport, Mock<IVpnDirectory> Directory, Mock<IVpnCarrierHost> Carrier) NewAdoptedWatcher(
-        IVpnUsePreferencesStore? usePreferences = null)
+        IVpnUsePreferencesStore? usePreferences = null,
+        LocalServiceConnection? connection = null)
     {
         var fixture = AutoMoqFixture.Create();
         var directory = fixture.GetMock<IVpnDirectory>();
@@ -6172,7 +6199,7 @@ public sealed class VpnCoordinatorTests
             .Returns(Task.CompletedTask);
         carrier.SetupGet(c => c.IsConnected).Returns(() => opened > 0);
         carrier.Setup(c => c.Serves("192.0.2.20", 48732, It.IsAny<string>())).Returns(() => opened > 0);
-        var transport = new VpnClientTransport();
+        var transport = new VpnClientTransport(connection);
         var sut = new VpnCoordinator(
             directory.Object,
             fixture.GetMock<IVpnExitHost>().Object,

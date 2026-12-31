@@ -585,6 +585,10 @@ Links and cookies can be tied to the address they were asked from.
    never attached, not even when the fresh resolve fails: that row is marked tried this cycle
    (nothing is reported or removed) and the next untried row is used, or the session says there is
    none. It ends for infrastructure reasons when the service cannot be asked.
+   Moving on does not publish an index change (hosts attach on it), so the next row is resolved and
+   attached once. An answer that arrives after the viewer has moved to another row is dropped.
+   A watching device remembers the server it last watched through, so the same proxy leading to another
+   server after a spell in the background counts as a new exit.
 3. **The Find.** With no player open it is stopped and run again, and recent working and failed marks
    for hosts and pages are forgotten. A chain of starts, one row after another, counts as playing, so
    a move does not happen between a failed start and the next row.

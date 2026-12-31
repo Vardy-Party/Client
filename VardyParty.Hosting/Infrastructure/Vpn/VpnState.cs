@@ -53,7 +53,7 @@ internal sealed class VpnState
         {
             Role = VpnRole.Watcher;
             // The poll that led here read the server before there was anything to watch.
-            _watchedServer = string.IsNullOrEmpty(LastSnapshot?.ServerLabel) ? _watchedServer : LastSnapshot.ServerLabel;
+            NoteWatchedServer(LastSnapshot?.ServerLabel);
         }
     }
 
@@ -70,7 +70,7 @@ internal sealed class VpnState
     public void ResetExit()
     {
         Role = VpnRole.None;
-        _watchedServer = null;
+        // The watched server is kept: the same proxy may lead elsewhere by the time it is watched again.
         AttachedToLocalService = false;
         ReattachPending = false;
         DisarmReattachDeadline();
@@ -274,18 +274,26 @@ internal sealed class VpnState
         set
         {
             _lastSnapshot = value;
-            // Client#456: a watcher's route stays as it is while the owner moves to another server.
-            if (Role != VpnRole.Watcher || string.IsNullOrWhiteSpace(value?.ServerLabel))
+            if (Role == VpnRole.Watcher)
             {
-                return;
+                NoteWatchedServer(value?.ServerLabel);
             }
+        }
+    }
 
-            var previous = _watchedServer;
-            _watchedServer = value.ServerLabel;
-            if (previous is not null && !string.Equals(previous, _watchedServer, StringComparison.OrdinalIgnoreCase))
-            {
-                WatchedServerChanged?.Invoke();
-            }
+    /// <summary>Client#456: a watcher's route stays as it is while the owner moves to another server.</summary>
+    private void NoteWatchedServer(string? server)
+    {
+        if (string.IsNullOrWhiteSpace(server))
+        {
+            return;
+        }
+
+        var previous = _watchedServer;
+        _watchedServer = server;
+        if (previous is not null && !string.Equals(previous, server, StringComparison.OrdinalIgnoreCase))
+        {
+            WatchedServerChanged?.Invoke();
         }
     }
 
