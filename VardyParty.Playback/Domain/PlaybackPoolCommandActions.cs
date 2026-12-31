@@ -195,7 +195,7 @@ public sealed class PlaybackPoolCommandActions(
         if (current == null)
             return;
 
-        // A promoted fallback / clamped row that already failed this cycle is never
+        // A promoted fallback / following row that already failed this cycle is never
         // replayed (docs "No loops"): move to the next untried row, or stop.
         if (switching.IsSkippedInCycle(current))
         {

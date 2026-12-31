@@ -120,9 +120,18 @@ public interface IStreamSwitchingService
     void Cleanup();
 
     /// <summary>
-    /// Removes the current stream from the healthy list (used when playback fails)
+    /// Removes the current stream from the healthy list (used when playback fails). The row that
+    /// took its number becomes current; past the last number that is channel 1.
     /// </summary>
     bool RemoveCurrentStream();
+
+    /// <summary>
+    /// Removes <paramref name="row"/>. When it is not the current row, the current row stays current
+    /// and <see cref="CurrentStreamIndexChanged"/> is not published, so hosts attach nothing
+    /// (Client#509). The current row is removed as by <see cref="RemoveCurrentStream"/>. False when
+    /// the row is not in the pool.
+    /// </summary>
+    bool RemoveRow(EnrichedStream row);
 
     // ---- Tried-this-cycle marks (docs/STREAM_PLAYBACK_RULES.md "No loops") ----
     // A row that failed for a stream reason (including "No video (audio only)") is

@@ -2118,8 +2118,8 @@ public class StreamResolutionOrchestrator(
             EnrichedStream? next;
             lock (playbackLock)
             {
-                // RemoveCurrentStream leaves the index on the row that took the failed
-                // row's place (a merged fallback, or the following row). Play that one:
+                // Removing the current row leaves the index on the row that took its
+                // place (a merged fallback, or the following row, with wrap). Play that one:
                 // the old TryNextHealthyStreamAsync took GetNextHealthyStream() here,
                 // which skipped a row, left the pool index on a row that was not playing,
                 // and dropped the result of the next play.
@@ -2642,12 +2642,9 @@ public class StreamResolutionOrchestrator(
     internal bool SelectInPool(EnrichedStream row) =>
         ReferenceEquals(streamSwitchingService.GetCurrentStream(), row) || streamSwitchingService.SwitchToRow(row);
 
-    internal void RemoveFromPool(EnrichedStream failed)
-    {
-        // False when it is already gone (the native session removed it): nothing to do.
-        if (SelectInPool(failed))
-            streamSwitchingService.RemoveCurrentStream();
-    }
+    // Never selects the row first: hosts attach on a selection (Client#509). A row that is already
+    // gone (the native session removed it) is left alone.
+    internal void RemoveFromPool(EnrichedStream failed) => streamSwitchingService.RemoveRow(failed);
 
     /// <summary>Whether a <see cref="PlayStreamAsync"/> call got as far as opening the player.</summary>
     internal sealed class PlayAttempt
