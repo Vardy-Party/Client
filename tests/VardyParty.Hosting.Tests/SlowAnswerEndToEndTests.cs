@@ -168,8 +168,44 @@ public class SlowAnswerEndToEndTests
         // starts waiting for it (the sweep's first log line is written there).
         var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ILocalLanPlayService? client = null;
-        _fixture.Inject<ILogger<StreamResolutionOrchestrator>>(new OnLog("Local-service sweep started", () =>
+        _fixture.Inject<ILogger<StreamResolutionOrchestrator>>(new OnLog<StreamResolutionOrchestrator>("Local-service sweep started", () =>
         {
+            var probe = (IV2HarvestProbe)client!;
+            answer.TrySetResult();
+            SpinWait.SpinUntil(
+                () => probe.PendingV2Answer("https://pages.example.test/match") is null, TimeSpan.FromSeconds(30));
+        }));
+        var (game, sut, time) = Search(answer.Task, out _);
+        client = _fixture.Create<ILocalLanPlayService>();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+
+        // Act: each ask runs out the Client's own wait.
+        while (!run.IsCompleted && !cancel.IsCancellationRequested)
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
+
+        var outcome = await run;
+
+        // Assert
+        Assert.True(outcome.NoWorkingStreams);
+        Assert.False(outcome.LocalServiceSlow);
+    }
+
+    [Fact]
+    public async Task AnAnswerThatLandsBetweenTheResolversVerdictAndTheSearchReadingIt_IsStillReadAsNoStreams()
+    {
+        // Arrange: the service answers as the resolver gives up on the last ask (its log line is
+        // written there), before the search has seen that row.
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ILocalLanPlayService? client = null;
+        var verdicts = 0;
+        _fixture.Inject<ILogger<StreamResolver>>(new OnLog<StreamResolver>("[StreamResolver] Deferring", () =>
+        {
+            if (Interlocked.Increment(ref verdicts) != 1 + StreamResolutionOrchestrator.DeferredRequeueDelays.Length)
+                return;
             var probe = (IV2HarvestProbe)client!;
             answer.TrySetResult();
             SpinWait.SpinUntil(
@@ -226,7 +262,7 @@ public class SlowAnswerEndToEndTests
             .Create();
         var asksOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _fixture.Inject<ILogger<StreamResolutionOrchestrator>>(
-            new OnLog("Local-service sweep stopped", () => asksOver.TrySetResult()));
+            new OnLog<StreamResolutionOrchestrator>("Local-service sweep stopped", () => asksOver.TrySetResult()));
         var (game, sut, time) = Search(async (request, token) =>
         {
             if (request.RequestUri!.AbsolutePath.StartsWith("/play/", StringComparison.Ordinal))
@@ -254,7 +290,148 @@ public class SlowAnswerEndToEndTests
         await abandoned.Task.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
-    private sealed class OnLog(string line, Action reached) : ILogger<StreamResolutionOrchestrator>
+    [Fact]
+    public async Task APlayedStreamAndAnotherBothWaitingForTheirCdn_ShareOneStatusLine()
+    {
+        // Arrange: one page plays; the service cannot reach the other's CDN.
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var opened = false;
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Callback(() => opened = true)
+            .Returns(viewer.Task);
+        var healthy = _fixture.Build<StreamHealth>().With(h => h.Status, StreamHealthStatus.Healthy).Create();
+        var checker = _fixture.GetMock<IStreamHealthChecker>();
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<StreamHealthProbe?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        StreamModel Page(string url, string channel) => _fixture.Build<StreamModel>()
+            .With(s => s.Url, url)
+            .With(s => s.Channel, channel)
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.PlayerStreams, [])
+            .With(s => s.StreamStatus, string.Empty)
+            .Create();
+        var (game, sut, _) = Search(
+            (request, _) => Task.FromResult(request.RequestUri!.ToString().Contains("blocked", StringComparison.Ordinal)
+                ? Body("""{"error":"Navigation timed out"}""", "application/json", HttpStatusCode.GatewayTimeout)
+                : Body("""{"url":"https://cdn.example.test/a.m3u8"}""", "application/json")),
+            Page("https://pages.example.test/blocked", "Channel South"),
+            Page("https://pages.example.test/playing", "Channel North"));
+        sut.UtcNow = () => game.Start.AddMinutes(1);
+        var waits = 0;
+        sut.CdnRecheckDelayAsync = (_, ct) =>
+        {
+            Interlocked.Increment(ref waits);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        var overlay = new Overlay();
+        sut.ProgressUpdated.Subscribe(overlay);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await UntilAsync(() => opened && Volatile.Read(ref waits) == 1);
+
+        // Act
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        await UntilAsync(() => Volatile.Read(ref waits) == 2);
+        string last;
+        lock (overlay.Statuses)
+            last = overlay.Statuses[^1];
+        await cancel.CancelAsync();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.Equal(2, waits);
+        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: 2 stream(s), next check in 30s", last);
+    }
+
+    [Fact]
+    public async Task ALinePublishedWhileACdnRoundRuns_CountsEveryRowOnce()
+    {
+        // Arrange: one page plays and two cannot reach their CDN; on the recheck one of those
+        // answers and the other's request stays open, so the round does not end.
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var opened = false;
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Callback(() => opened = true)
+            .Returns(viewer.Task);
+        var healthy = _fixture.Build<StreamHealth>().With(h => h.Status, StreamHealthStatus.Healthy).Create();
+        var checker = _fixture.GetMock<IStreamHealthChecker>();
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<StreamHealthProbe?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        StreamModel Page(string url, string channel) => _fixture.Build<StreamModel>()
+            .With(s => s.Url, url)
+            .With(s => s.Channel, channel)
+            .With(s => s.Source, "fb")
+            .With(s => s.ResolutionStrategy, "v1")
+            .With(s => s.PlayerStream, string.Empty)
+            .With(s => s.PlayerStreams, [])
+            .With(s => s.StreamStatus, string.Empty)
+            .Create();
+        var deferrals = 0;
+        _fixture.Inject<ILogger<StreamResolver>>(new OnLog<StreamResolver>(
+            "[StreamResolver] Deferring", () => Interlocked.Increment(ref deferrals)));
+        var rechecking = false;
+        var (game, sut, _) = Search(
+            async (request, token) =>
+            {
+                var asked = request.RequestUri!.ToString();
+                if (Volatile.Read(ref rechecking) && asked.Contains("stuck", StringComparison.Ordinal))
+                    await Task.Delay(Timeout.Infinite, token);
+                return asked.Contains("playing", StringComparison.Ordinal)
+                    ? Body("""{"url":"https://cdn.example.test/a.m3u8"}""", "application/json")
+                    : Body("""{"error":"Navigation timed out"}""", "application/json", HttpStatusCode.GatewayTimeout);
+            },
+            Page("https://pages.example.test/blocked", "Channel South"),
+            Page("https://pages.example.test/playing", "Channel North"),
+            Page("https://pages.example.test/stuck", "Channel East"));
+        sut.UtcNow = () => game.Start.AddMinutes(1);
+        var cdnWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waits = 0;
+        sut.CdnRecheckDelayAsync = (_, ct) => Interlocked.Increment(ref waits) == 1
+            ? cdnWait.Task.WaitAsync(ct)
+            : Task.Delay(Timeout.Infinite, ct);
+        var overlay = new Overlay();
+        sut.ProgressUpdated.Subscribe(overlay);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await UntilAsync(() => opened && Volatile.Read(ref waits) == 1);
+        var before = Volatile.Read(ref deferrals);
+        Volatile.Write(ref rechecking, true);
+        cdnWait.SetResult();
+        await UntilAsync(() => Volatile.Read(ref deferrals) > before);
+        // The resolver's line comes just before the search takes the row.
+        await Task.Delay(200);
+
+        // Act
+        viewer.SetResult(PlaybackResult.Completed(PlaybackCloseReasons.CdnUnreachable, true));
+        await UntilAsync(() => Volatile.Read(ref waits) == 2);
+        string last;
+        lock (overlay.Statuses)
+            last = overlay.Statuses[^1];
+        await cancel.CancelAsync();
+        await Record.ExceptionAsync(() => run);
+
+        // Assert
+        Assert.Equal(2, waits);
+        Assert.Equal($"{CdnReachabilityPolicy.RecheckingMessage}: 3 stream(s), next check in 2 min", last);
+    }
+
+    private sealed class OnLog<T>(string line, Action reached) : ILogger<T>
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -297,13 +474,15 @@ public class SlowAnswerEndToEndTests
 
     private (Game Game, StreamResolutionOrchestrator Sut, FakeTimeProvider Time) Search(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> post,
-        StreamModel? another = null)
+        StreamModel? another = null,
+        StreamModel? first = null,
+        StreamModel? third = null)
     {
         var game = _fixture.Build<Game>()
             .With(g => g.Start, new DateTime(2026, 11, 27, 21, 0, 0, DateTimeKind.Utc))
             .With(g => g.IsFinished, false)
             .Create();
-        var page = _fixture.Build<StreamModel>()
+        var page = first ?? _fixture.Build<StreamModel>()
             .With(s => s.Url, "https://pages.example.test/match")
             .With(s => s.Channel, "Channel North")
             .With(s => s.Source, "mp")
@@ -314,7 +493,7 @@ public class SlowAnswerEndToEndTests
             .Create();
         _fixture.GetMock<IStreamSelectionCoordinator>()
             .Setup(c => c.GetOrderedCandidates())
-            .Returns(new[] { page, another }
+            .Returns(new[] { page, another, third }
                 .OfType<StreamModel>()
                 .Select(row => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, row).Create())
                 .ToList());
