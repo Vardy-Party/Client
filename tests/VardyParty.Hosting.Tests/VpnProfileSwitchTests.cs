@@ -531,6 +531,7 @@ public sealed partial class VpnProfileSwitchTests
             ownRouteDialerFactory: _ => new RunningServerDialer(() => rig!),
             startServer: startServer);
         rig = new Rig(sut, service, transport, profiles);
+        carrier.SetupGet(c => c.IsConnected).Returns(true);
         tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .Returns((string conf, int _, CancellationToken _) =>
             {
@@ -614,9 +615,20 @@ public sealed partial class VpnProfileSwitchTests
 
         public Task SelfTestGate { get; set; } = Task.CompletedTask;
 
+        /// <summary>Client#485: the self-test answers from the service's own state, as the real one does.</summary>
+        public bool SelfTestReportsState { get; set; }
+
+        /// <summary>Holds <c>/vpn/enable</c>: the profile is stored (VPN off) and the exit not yet attached.</summary>
+        public Task EnableGate { get; set; } = Task.CompletedTask;
+
+        public int EnablesAsked { get; private set; }
+
         public int SelfTests { get; private set; }
 
         public void DropReady() => ExitReady = false;
+
+        /// <summary>The service turns its VPN off (its profile stays).</summary>
+        public void TurnOff() => (Enabled, ExitReady, Token) = (false, false, null);
 
         /// <summary>The service already holds a profile, as a household's does before this device starts.</summary>
         public void HoldProfile(string conf) => StoredConf = conf;
@@ -643,7 +655,25 @@ public sealed partial class VpnProfileSwitchTests
             {
                 SelfTests++;
                 await SelfTestGate.WaitAsync(cancellationToken);
+                if (SelfTestReportsState && !Enabled)
+                {
+                    return Reply(HttpStatusCode.OK, new
+                    {
+                        ok = false,
+                        viaVpn = false,
+                        failedHop = "vpn.enabled",
+                        error = "vpn is off",
+                        hops = new[] { new { id = "vpn.enabled", ok = false, detail = "vpn is off" } },
+                    });
+                }
+
                 return Reply(HttpStatusCode.OK, new { ok = true, viaVpn = true, ip = "192.0.2.200", city = SelfTestPlace?.Invoke() ?? "Gothenburg", hops = Array.Empty<object>() });
+            }
+
+            if (request.Method == HttpMethod.Post && path == "/vpn/enable")
+            {
+                EnablesAsked++;
+                await EnableGate.WaitAsync(cancellationToken);
             }
 
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
