@@ -33,36 +33,21 @@ public class VpnCarrierRelayCountsTests
         using var stopExit = new CancellationTokenSource();
         var exitLoop = RunFakeExitAsync(exit, refuseHost: "liveverse.example", stopExit.Token);
 
-        using var wsListener = new HttpListener();
-        int wsPort;
-        using (var probe = new TcpListener(IPAddress.Loopback, 0))
-        {
-            probe.Start();
-            wsPort = ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
-
-        wsListener.Prefixes.Add($"http://127.0.0.1:{wsPort}/vpn/tunnel/");
-        wsListener.Start();
-        var serverSocketTcs = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _ = Task.Run(async () =>
-        {
-            var ctx = await wsListener.GetContextAsync();
-            var wsCtx = await ctx.AcceptWebSocketAsync(null);
-            serverSocketTcs.TrySetResult(wsCtx.WebSocket);
-        });
+        using var wsListener = new LoopbackTunnelServer();
+        var accepted = wsListener.AcceptAsync();
 
         var logger = new ListLogger();
         var carrier = new VpnTunnelCarrier(logger);
         await carrier.StartAsync(
             new VpnCarrierRequest(
-                new Uri($"ws://127.0.0.1:{wsPort}/vpn/tunnel/"),
+                wsListener.TunnelUri,
                 "",
                 "conn-1",
                 "127.0.0.1",
                 exitPort,
                 ""),
             CancellationToken.None);
-        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var serverSocket = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Act: two pages on a good host (one on a non-standard port), one on the refused host.
         var opens = new[] { (1, "good.example", 443), (2, "good.example", 8443), (3, "liveverse.example", 443) };
