@@ -267,6 +267,7 @@ internal sealed class VpnProfileSupply
             }
 
             _state.LastError = null;
+            _state.StartFailure = null;
 
             // What to put back if this goes wrong: never a server that has carried nothing.
             // It changes only where the running profile does: a refused pick leaves the move as it was.
