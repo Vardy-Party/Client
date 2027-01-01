@@ -23,7 +23,7 @@ public class StallSwitchBusinessRulesTests
         var session = Attached(backups: 1);
 
         // Act
-        var effects = TickFor(session, PlaybackPolicy.StallSwitchLimit);
+        var effects = TickFor(session, PlaybackPolicy.FirstLoadLimit);
 
         // Assert
         Assert.Contains(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
@@ -36,7 +36,88 @@ public class StallSwitchBusinessRulesTests
         var session = Attached(backups: 1);
 
         // Act
-        var effects = TickFor(session, PlaybackPolicy.StallSwitchLimit - TimeSpan.FromSeconds(1));
+        var effects = TickFor(session, PlaybackPolicy.FirstLoadLimit - TimeSpan.FromSeconds(1));
+
+        // Assert
+        Assert.DoesNotContain(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
+    }
+
+    [Fact]
+    public void AFirstLoadIsGivenLongerThanAStallDuringPlay()
+    {
+        // Arrange: a server that is slow to connect to, through a VPN exit.
+        var session = Attached(backups: 1);
+
+        // Act
+        var effects = TickFor(session, PlaybackPolicy.StallSwitchLimit + TimeSpan.FromSeconds(4));
+
+        // Assert
+        Assert.DoesNotContain(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
+    }
+
+    [Fact]
+    public void ASlowFirstLoadIsNotCountedAgainstThePictureThatFollows()
+    {
+        // Arrange
+        var session = Attached(backups: 1);
+        var effects = TickFor(session, PlaybackPolicy.FirstLoadLimit - TimeSpan.FromSeconds(1));
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+
+        // Act
+        effects.AddRange(TickFor(session, TimeSpan.FromSeconds(2)));
+
+        // Assert
+        Assert.DoesNotContain(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
+    }
+
+    [Fact]
+    public void AStallAfterASlowFirstLoadStillGetsOnlyTheStallLimit()
+    {
+        // Arrange
+        var session = Attached(backups: 1);
+        TickFor(session, PlaybackPolicy.StallSwitchLimit + TimeSpan.FromSeconds(4));
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+
+        // Act
+        var effects = TickFor(session, PlaybackPolicy.StallSwitchLimit);
+
+        // Assert
+        Assert.Contains(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReadyWithNoPictureYetIsStillAFirstLoad(bool pictureShown)
+    {
+        // Arrange: an engine that says Ready before it has drawn anything, then buffers.
+        var session = new PlaybackSessionController(() => _now);
+        session.EnableVideoConfirmation();
+        session.SetHealthyStreamCount(2);
+        session.BeginAttach(_fixture.Create<Uri>().ToString());
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        if (pictureShown)
+            session.Handle(MediaEngineEvent.VideoProbe(session.Snapshot.AttachGeneration, true));
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+
+        // Act
+        var effects = TickFor(session, PlaybackPolicy.StallSwitchLimit);
+
+        // Assert
+        Assert.Equal(pictureShown, effects.Any(e => e.Kind == PlaybackEffectKind.AdvanceToNext));
+    }
+
+    [Fact]
+    public void TheNextStreamGetsItsOwnFirstLoadLimit()
+    {
+        // Arrange
+        var session = Playing(backups: 2);
+        session.BeginAttach(_fixture.Create<Uri>().ToString());
+
+        // Act
+        var effects = TickFor(session, PlaybackPolicy.StallSwitchLimit);
 
         // Assert
         Assert.DoesNotContain(effects, e => e.Kind == PlaybackEffectKind.AdvanceToNext);
@@ -101,7 +182,7 @@ public class StallSwitchBusinessRulesTests
     {
         // Arrange
         var session = Attached(backups: 0);
-        var alone = TickFor(session, PlaybackPolicy.StallSwitchLimit * 2);
+        var alone = TickFor(session, PlaybackPolicy.FirstLoadLimit * 2);
         session.SetHealthyStreamCount(2);
 
         // Act
@@ -202,7 +283,7 @@ public class StallSwitchBusinessRulesTests
         // Arrange: a switch target loads for nine seconds, then fails for good.
         var session = Playing(backups: 1);
         session.BeginAttach(_fixture.Create<Uri>().ToString());
-        TickFor(session, PlaybackPolicy.StallSwitchLimit - TimeSpan.FromSeconds(1));
+        TickFor(session, PlaybackPolicy.FirstLoadLimit - TimeSpan.FromSeconds(1));
         SameStreamRetryDriver.FailUntilSwitch(session, "Response code: 403");
         session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
 

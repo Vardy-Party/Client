@@ -465,6 +465,80 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Contains(effects, effect => effect.Kind == PlaybackEffectKind.Attach);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStreamThatIsSlowToStart_IsKeptOnlyWhileStillAFirstLoad(bool outOfTime)
+    {
+        // Arrange: a real search lists two channels; the first is attached on a server that is slow to connect to.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page, clock: () => now);
+        var wait = outOfTime
+            ? PlaybackPolicy.FirstLoadLimit
+            : PlaybackPolicy.StallSwitchLimit + TimeSpan.FromSeconds(4);
+        var left = false;
+
+        // Act
+        for (var second = 0; second <= (int)wait.TotalSeconds; second++)
+        {
+            left |= match.Session.Handle(MediaEngineEvent.StallCheck(match.Session.Snapshot.AttachGeneration))
+                .Any(effect => effect.Kind == PlaybackEffectKind.AdvanceToNext);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Assert
+        Assert.Equal(outOfTime, left);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AChannelLeftAsTooSlow_IsVisitedByTheViewersNext(bool linkAnswered)
+    {
+        // Arrange: a real search lists two channels; the first never starts and is left for the second.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page, clock: () => now);
+        var first = match.Pool.GetHealthyStreams()[0];
+        var second = match.Pool.GetHealthyStreams()[1];
+        for (var tick = 0; tick <= (int)PlaybackPolicy.FirstLoadLimit.TotalSeconds; tick++)
+        {
+            var command = PlaybackCommand.FromEffects(
+                match.Session.Handle(MediaEngineEvent.StallCheck(match.Session.Snapshot.AttachGeneration)));
+            if (command.SwitchPoolToNext)
+            {
+                match.Actions.ClearCurrentResolvedUrl();
+                match.Pool.SwitchToNextStream();
+            }
+
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        await match.Settled();
+        var onSecond = ReferenceEquals(match.Pool.GetCurrentStream(), second);
+        match.ShowPicture(second);
+        match.Attaches.Clear();
+
+        // The player holds the search's own Next, which asks for a new link for a row with none.
+        var pressNext = (Func<Task>)_fixture.GetMock<INativeVideoPlayerService>().Invocations
+            .First(call => call.Method.Name == nameof(INativeVideoPlayerService.PlayVideoAsync))
+            .Arguments[3];
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.ResolveM3U8ForPlaybackAsync(It.IsAny<StreamModel>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(linkAnswered ? "https://cdn.example.test/new-link/index.m3u8" : null);
+
+        // Act: the viewer presses Next, as the Android remote does.
+        var effects = match.Session.Handle(MediaEngineEvent.UserNext());
+        await pressNext();
+        await match.Settled();
+
+        // Assert
+        Assert.True(onSecond);
+        Assert.Contains(effects, effect => effect.Kind == PlaybackEffectKind.AdvanceToNext);
+        Assert.Equal(linkAnswered ? [first] : [], match.Attaches);
+        // With no link to be had it is skipped, so the next press goes past it.
+        Assert.Equal(!linkAnswered, match.Pool.IsSkippedInCycle(first));
+    }
+
     [Fact]
     public async Task AStreamLeftForSlownessInAnOutage_IsNotReloadedOnceTheSwitchIsGivenUp()
     {

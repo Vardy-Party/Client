@@ -155,6 +155,12 @@ public interface IStreamSwitchingService
     /// </summary>
     bool HasUntriedNewerAnswerForCurrent() => false;
 
+    /// <summary>
+    /// The viewer pressed Next (or Previous): a channel left only for being too slow is one they
+    /// can go to, though automatic switching still skips it. Call before moving.
+    /// </summary>
+    void NoteViewerNavigation(bool next) { }
+
     /// <summary>Marks <paramref name="row"/> as tried-and-failed this cycle; when <paramref name="feedUrl"/> is set its feed (m3u8 identity) is marked failed too.</summary>
     void MarkTriedInCycle(EnrichedStream? row, string? feedUrl, string reason) { }
 

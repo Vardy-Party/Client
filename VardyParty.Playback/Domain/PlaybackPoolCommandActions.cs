@@ -50,6 +50,7 @@ public sealed class PlaybackPoolCommandActions(
                 SwitchBackCommands.NoteShowingVideo(session.SwitchBack, row, url);
             },
             untriedStreamAvailable: switching.HasUntriedOther);
+        session.ConfigureViewerNavigation(switching.NoteViewerNavigation);
         session.NewerAnswerProvider = switching.HasUntriedNewerAnswerForCurrent;
         session.UntriedAfterRemovalProvider = switching.HasUntriedAfterRemovingCurrent;
         session.ConfigureStrainReport(switching.NotePlaybackStrain, switching.NotePlaybackHealthy);
@@ -227,7 +228,10 @@ public sealed class PlaybackPoolCommandActions(
     /// go through <see cref="MediaEngineEvent.UserNext"/>.
     /// </summary>
     public void NotifyViewerNavigation(bool next)
-        => session.SwitchBack.Cancel(next ? "User next" : "User previous");
+    {
+        session.SwitchBack.Cancel(next ? "User next" : "User previous");
+        switching.NoteViewerNavigation(next);
+    }
 
     public async Task AttachCurrentFromPoolAsync()
     {
