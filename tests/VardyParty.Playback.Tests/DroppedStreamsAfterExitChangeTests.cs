@@ -294,7 +294,8 @@ public class DroppedStreamsAfterExitChangeTests
     {
         // Arrange: the switch-back may be cancelled while the link is asked for, and the row picked.
         var row = Row(1);
-        var pool = Pool(row, Row(2));
+        var backup = Row(2);
+        var pool = Pool(row, backup);
         var candidate = SwitchBackCommands.FromRow(row)!;
         var old = row.ResolvedM3U8Url;
         _connection.NoteExitChanged();
@@ -313,6 +314,7 @@ public class DroppedStreamsAfterExitChangeTests
         // Act
         var result = await sut.ProbeAsync(candidate, CancellationToken.None);
         var before = (row.ResolvedM3U8Url, row.RequestHeaders);
+        pool.SwitchToRow(backup); // a channel still on screen is left as it is (Client#521)
         SwitchBackCommands.RestoreAndSwitchTo(pool, result.Renewed!);
 
         // Assert

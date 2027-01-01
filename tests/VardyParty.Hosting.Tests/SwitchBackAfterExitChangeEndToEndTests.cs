@@ -128,6 +128,9 @@ public class SwitchBackAfterExitChangeEndToEndTests
         var now = _fixture.Create<DateTimeOffset>();
         var controller = new PlaybackSessionController();
         var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The loop runs on its own thread: its clock stays still until the viewer is on the backup, as it
+        // is before any switch-back on the UI thread.
+        var movedToBackup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var runner = SwitchBackRunner.Create(
             controller,
             pool,
@@ -139,12 +142,12 @@ public class SwitchBackAfterExitChangeEndToEndTests
                 returned.TrySetResult();
                 return Task.CompletedTask;
             },
-            delay: (wait, _) =>
+            delay: async (wait, token) =>
             {
+                await movedToBackup.Task.WaitAsync(token);
                 now += wait;
                 if (connection.ExitGeneration == 0 && controller.SwitchBack.ConsecutiveGood >= 2)
                     connection.NoteExitChanged();
-                return Task.CompletedTask;
             },
             clock: () => now);
 
@@ -154,6 +157,7 @@ public class SwitchBackAfterExitChangeEndToEndTests
         ]));
         pool.SwitchToRow(backup);
         runner.NoteBackupHeight(1080);
+        movedToBackup.SetResult();
         await returned.Task.WaitAsync(TimeSpan.FromSeconds(20));
         runner.Stop();
 
