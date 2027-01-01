@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using AutoFixture;
 using VardyParty.Kernel;
@@ -125,6 +126,54 @@ public class MovingOnReachesARowBusinessRulesTests
         var effect = Assert.Single(effects);
         Assert.Equal(PlaybackEffectKind.None, effect.Kind);
         Assert.Equal(PlaybackPolicy.NoOtherWorkingStreamText, effect.Reason);
+    }
+
+    /// <summary>The player cannot reach the current attach's CDN until the session moves on, as a host runs it.</summary>
+    private async Task CannotReachTheCdnAsync(PlaybackPoolCommandActions actions)
+    {
+        actions.DelayAsync = _ => Task.CompletedTask;
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            var command = PlaybackCommand.FromEffects(
+                _session.Handle(MediaEngineEvent.Error(_session.Snapshot.AttachGeneration, PlaybackCloseReasons.CdnUnreachable)));
+            if (command.RetryFreshResolve)
+                await actions.RetryFreshResolveAsync();
+            if (!command.SwitchPoolToNext)
+                continue;
+            actions.ClearCurrentResolvedUrl();
+            _pool.SwitchToNextStream();
+            return;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedSwitchAfterAnUnreachableFirstStream_AsksItAgain_AndAttachesOrCloses(bool stillNothing)
+    {
+        // Arrange: north, the first stream, never showed video and was left as CDN unreachable; the
+        // only other channel's switch finds nothing.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        var actions = Actions();
+        _session.BeginAttach(north.ResolvedM3U8Url!);
+        _answers[north] = Playlist("north-live");
+        south.ResolvedM3U8Url = null;
+        await CannotReachTheCdnAsync(actions);
+        _attaches.Clear();
+
+        // Act: the failed switch moves on, and the host switches to the row it lands on.
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+        if (stillNothing)
+            _answers[north] = null;
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.Same(north, _pool.GetCurrentStream());
+        Assert.Equal(stillNothing ? [] : [Playlist("north-live")], _attaches);
+        Assert.Equal(stillNothing, _commands.Any(command => command.CloseSession));
     }
 
     [Theory]

@@ -68,6 +68,9 @@ public sealed class PlaybackSessionController
     // instead of cycling through blocked rows forever.
     private int _cdnUnreachableSkips;
 
+    // The attach last moved on from with no verdict on it (CDN unreachable).
+    private string? _abandonedUrl;
+
     public PlaybackSessionController(Func<DateTimeOffset>? clock = null)
     {
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
@@ -252,6 +255,7 @@ public sealed class PlaybackSessionController
         }
 
         _leftForSlownessAt = null;
+        _abandonedUrl = null;
         _playlistReload = null;
         _isPreparing = true;
         _isBuffering = false;
@@ -700,6 +704,16 @@ public sealed class PlaybackSessionController
 
     /// <summary>The session has asked to switch away from a slow stream and nothing has attached yet.</summary>
     public bool IsLeavingSlowStream => _leftForSlownessAt is not null;
+
+    /// <summary>
+    /// Whether the session has moved on from <paramref name="url"/> with nothing of it left in the
+    /// player (CDN unreachable, unmarked). A stream left for slowness stays attached until the next
+    /// one is ready, so it does not count.
+    /// </summary>
+    public bool HasAbandoned(string? url)
+        => !IsLeavingSlowStream
+           && !string.IsNullOrWhiteSpace(url)
+           && string.Equals(_abandonedUrl, url, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The host's playlist reload facts for the current attach, so a stream left during a reload
@@ -1365,6 +1379,7 @@ public sealed class PlaybackSessionController
                     _clock());
             }
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: message));
+            _abandonedUrl = _currentUrl;
             return effects;
         }
 

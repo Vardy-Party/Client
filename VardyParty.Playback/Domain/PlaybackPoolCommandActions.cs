@@ -75,7 +75,8 @@ public sealed class PlaybackPoolCommandActions(
     }
 
     private EnrichedStream? ChannelHandedToPlayer(string playingUrl)
-        => _handed.Row is { } row && string.Equals(_handed.Url, playingUrl, StringComparison.OrdinalIgnoreCase)
+        => !session.HasAbandoned(playingUrl)
+           && _handed.Row is { } row && string.Equals(_handed.Url, playingUrl, StringComparison.OrdinalIgnoreCase)
             ? switching.ChannelOf(row)
             : null;
 
@@ -170,6 +171,13 @@ public sealed class PlaybackPoolCommandActions(
         }
 
         showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchFailedText(channel));
+        if (playing is null && session.HasAbandoned(playingUrl))
+        {
+            // Nothing is in the player and nothing is left to try: never rest on a stopped picture.
+            applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
+            return;
+        }
+
         if (playing is null)
         {
             if (!string.IsNullOrWhiteSpace(playingUrl) || string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
@@ -436,7 +444,8 @@ public sealed class PlaybackPoolCommandActions(
             return false;
         }
 
-        if (!force && string.Equals(playingUrl, fresh, StringComparison.OrdinalIgnoreCase))
+        // An address the session has moved on from is not playing, so the same answer is attached.
+        if (!force && !session.HasAbandoned(playingUrl) && string.Equals(playingUrl, fresh, StringComparison.OrdinalIgnoreCase))
         {
             MarkResolvedUrlConsumed(target);
             return false;
