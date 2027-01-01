@@ -394,7 +394,7 @@ public sealed class PlaybackPoolCommandActions(
         {
             var cached = plan.Url ?? target.ResolvedM3U8Url;
             if (string.IsNullOrWhiteSpace(cached)
-                || (!force && string.Equals(playingUrl, cached, StringComparison.OrdinalIgnoreCase)))
+                || (!force && !session.HasAbandoned(playingUrl) && string.Equals(playingUrl, cached, StringComparison.OrdinalIgnoreCase)))
             {
                 // Orchestrator already opened this URL (or same attach) — do not re-/play.
                 MarkResolvedUrlConsumed(target);
@@ -464,7 +464,8 @@ public sealed class PlaybackPoolCommandActions(
     /// <summary>Pool row whose resolved URL is the one the session is playing.</summary>
     internal EnrichedStream? FindPlayingRow(string? playingUrl, EnrichedStream? exclude)
     {
-        if (string.IsNullOrWhiteSpace(playingUrl))
+        // No row is playing an address the session has moved on from, even one warmed with it again.
+        if (string.IsNullOrWhiteSpace(playingUrl) || session.HasAbandoned(playingUrl))
             return null;
         foreach (var row in switching.GetHealthyStreams())
         {
