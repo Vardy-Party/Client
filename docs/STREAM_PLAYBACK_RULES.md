@@ -626,7 +626,8 @@ Links and cookies can be tied to the address they were asked from.
    probe. The old link is not probed. With none to be had the stream counts as not answering and the
    schedule goes on. Good probes of the old link no longer count, also when the exit changes while the
    dwell runs out. A probe during which the exit changed counts as not answering too, so a 401/403/404/410
-   from it does not cancel the return. Cancelling the watch (Next or a chip) cancels the link request. The pool row takes the new link only when the viewer is switched back. Known limit:
+   from it does not cancel the return. Cancelling the watch (Next or a chip) cancels the link request. The pool
+   row takes the new link only when the viewer is switched back. Known limit:
    played segments are remembered by host and path, so a new link on another host (or with its token in
    the path) is not trimmed against what was watched before the switch.
 

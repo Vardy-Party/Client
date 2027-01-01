@@ -45,6 +45,10 @@ public class StreamResolutionOrchestrator(
     /// <summary>Test seam for the CDN-unreachable recheck waits (2 min, 5 min, then 10 min).</summary>
     internal Func<TimeSpan, CancellationToken, Task> CdnRecheckDelayAsync { get; set; } = Task.Delay;
 
+    /// <summary>Test seam: holds back the cancel for a viewer who left, which otherwise arrives from the pool.</summary>
+    internal Func<Task<PlaybackResult?>, CancellationTokenSource, Task> WatchViewerLeaves { get; set; } =
+        CancelEnumerationWhenViewerLeaves;
+
     /// <summary>
     /// Test seam for the quiet gap between local-service sweeps: the scan floor
     /// while fewer than two streams work (<see cref="LivePageRefreshPolicy.ScanFloor"/>),
@@ -335,7 +339,7 @@ public class StreamResolutionOrchestrator(
                 cancellationToken,
                 firstPlayDiag,
                 startHold);
-            _ = CancelEnumerationWhenViewerLeaves(playbackTask, enumerationCts);
+            _ = WatchViewerLeaves(playbackTask, enumerationCts);
             Signal();
         }
 
@@ -1032,6 +1036,9 @@ public class StreamResolutionOrchestrator(
                         if (recheck is null && unreachable > 0 && cdnRecheck.IsCompletedSuccessfully
                             && CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()))
                         {
+                            // Client#544: the cancel for a viewer who left comes from the pool and may not be here yet.
+                            if (await ViewerLeftAsync().ConfigureAwait(false))
+                                return true;
                             recheck = RunRecheckAsync(
                                 cdnDeferred,
                                 cdnInFlight,

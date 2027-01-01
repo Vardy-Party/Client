@@ -60,7 +60,11 @@ public class SwitchBackAfterExitChangeEndToEndTests
         var api = _fixture.GetMock<IApiService>();
         api.Setup(a => a.GetM3U8UrlAsync(left.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => new M3U8Response { Url = NewLink, ResolvedUnderExit = connection.ExitGeneration });
+            .ReturnsAsync(() => _fixture.Build<M3U8Response>()
+                .OmitAutoProperties()
+                .With(r => r.Url, NewLink)
+                .With(r => r.ResolvedUnderExit, connection.ExitGeneration)
+                .Create());
         var probe = new ExitAwareSwitchBackProbe(
             new HttpSwitchBackProbe(client), pool, PlaybackUrlResolver.Bind(api.Object));
         using var done = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -116,7 +120,11 @@ public class SwitchBackAfterExitChangeEndToEndTests
         var api = _fixture.GetMock<IApiService>();
         api.Setup(a => a.GetM3U8UrlAsync(left.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => new M3U8Response { Url = NewLink, ResolvedUnderExit = connection.ExitGeneration });
+            .ReturnsAsync(() => _fixture.Build<M3U8Response>()
+                .OmitAutoProperties()
+                .With(r => r.Url, NewLink)
+                .With(r => r.ResolvedUnderExit, connection.ExitGeneration)
+                .Create());
         var now = _fixture.Create<DateTimeOffset>();
         var controller = new PlaybackSessionController();
         var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -187,7 +195,11 @@ public class SwitchBackAfterExitChangeEndToEndTests
         var api = _fixture.GetMock<IApiService>();
         api.Setup(a => a.GetM3U8UrlAsync(left.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => new M3U8Response { Url = NewLink, ResolvedUnderExit = connection.ExitGeneration });
+            .ReturnsAsync(() => _fixture.Build<M3U8Response>()
+                .OmitAutoProperties()
+                .With(r => r.Url, NewLink)
+                .With(r => r.ResolvedUnderExit, connection.ExitGeneration)
+                .Create());
         var probe = new ExitAwareSwitchBackProbe(
             new HttpSwitchBackProbe(client), pool, PlaybackUrlResolver.Bind(api.Object));
         using var done = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -269,8 +281,15 @@ public class SwitchBackAfterExitChangeEndToEndTests
         ]));
 
         // Assert
-        await abandoned.Task.WaitAsync(TimeSpan.FromSeconds(20));
-        runner.Stop();
+        try
+        {
+            await abandoned.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        finally
+        {
+            // Also on a failed assert, or the loop spins on the instant delay.
+            runner.Stop();
+        }
     }
 
     [Fact]
