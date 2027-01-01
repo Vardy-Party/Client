@@ -1458,6 +1458,25 @@ public sealed class VpnCoordinatorTests
         Assert.Equal(2, StartCount(tunnel));
     }
 
+    [Fact]
+    public async Task Refresh_WhenASavedOnStartFailed_KeepsTheReasonThroughTheRetryPause()
+    {
+        // Arrange
+        var (sut, tunnel, _, _, _) = SupplierWithAStoredProfile(savedChoice: true);
+        using var coordinator = sut;
+        var reason = _fixture.Create<string>();
+        tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException(reason));
+        await sut.RefreshAsync();
+
+        // Act
+        await sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(reason, sut.Status);
+        Assert.Equal(1, StartCount(tunnel));
+    }
+
     private static int StartCount(Mock<IVpnTunnelProgram> tunnel) =>
         tunnel.Invocations.Count(i => i.Method.Name == nameof(IVpnTunnelProgram.StartAsync));
 

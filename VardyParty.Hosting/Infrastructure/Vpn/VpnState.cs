@@ -271,6 +271,12 @@ internal sealed class VpnState
 
     public string? LastError { get; set; }
 
+    /// <summary>
+    /// Client#529: why the last start of this device's exit failed, said again on the polls that wait out the
+    /// retry pause. A new start, or a profile picked or switched on, forgets it.
+    /// </summary>
+    public string? StartFailure { get; set; }
+
     /// <summary>Next time a standalone device may retry a deferred exit attach (60s backoff).</summary>
     public DateTimeOffset NextDeferredAttachUtc { get; set; } = DateTimeOffset.MinValue;
 

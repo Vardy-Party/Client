@@ -1372,6 +1372,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
                 "VPN saved On: this device's exit could not start ({Cause}); Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
                 VpnLogText.Clean(ex.Message),
                 (int)AutoStartRetry.TotalSeconds);
+            _state.StartFailure = ex.Message;
             SetEnabledState(false, ex.Message);
             if (ex.Message == WireProxyHost.CouldNotBeStarted)
             {

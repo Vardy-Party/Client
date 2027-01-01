@@ -395,7 +395,7 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
 - A cold start with a saved On, no live exit, no other device's live claim, a profile on LocalService,
   and the exit role not suspended (not in the background) starts this device's exit like the toggle
   does. It stays fail-closed until traffic is proven through the route. A failed start keeps Use VPN on,
-  shows "VPN is on, but this device's exit could not start. Retrying." and retries on the 30 s
+  says why on the status line, also while it waits out the retry pause (Client#529), and retries on the 30 s
   `AutoStartRetry` pause. Nothing new is saved. Traffic stays blocked through the failed start and its
   pause (Client#293).
 - A saved On with its own stored profile does not need LocalService (Client#294): after two polls in which
