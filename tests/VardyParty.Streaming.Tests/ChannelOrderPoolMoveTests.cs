@@ -155,6 +155,49 @@ public class ChannelOrderPoolMoveTests
         Assert.Same(one, _pool.GetCurrentStream());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADeadPlayerSessionOnTheLastNumber_NeverReopensATriedChannel(bool anotherUntried)
+    {
+        // Arrange: channel one was tried, and the viewer's row is the last one.
+        var one = Add("one");
+        var two = Add("two");
+        var three = Add("three");
+        _pool.SwitchToStream(2);
+        _pool.MarkTriedInCycle(one, null, "Couldn't switch");
+        if (!anotherUntried)
+            _pool.MarkTriedInCycle(two, null, "Couldn't switch");
+        _fixture.GetMock<IApiService>().Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((M3U8Response?)null);
+        _fixture.Inject<IStreamSwitchingService>(_pool);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        var opened = new List<string>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .ReturnsAsync((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                opened.Add(url);
+                return new PlaybackResult
+                {
+                    Message = url == three.ResolvedM3U8Url ? "Playback failed" : PlaybackCloseReasons.UserClosed,
+                };
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        var parked = false;
+
+        // Act
+        await sut.RunPlaybackChainAsync(_game, three, player.Object, () => parked = true, new object(), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.DoesNotContain(one.ResolvedM3U8Url!, opened);
+        Assert.Equal(anotherUntried, opened.Contains(two.ResolvedM3U8Url!));
+        Assert.Equal(!anotherUntried, parked);
+    }
+
     [Fact]
     public async Task NextOpensThePreparedRow_WhenAChannelIsNumberedAheadOfItAsItIsPicked()
     {

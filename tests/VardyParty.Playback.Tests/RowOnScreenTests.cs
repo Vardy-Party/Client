@@ -49,12 +49,11 @@ public class RowOnScreenTests
     }
 
     [Theory]
-    [InlineData(false, false, 1)]
-    [InlineData(true, false, 1)]
-    [InlineData(false, true, 0)]
-    [InlineData(true, true, 0)]
-    public void ASkippedTarget_ReturnsToTheRowOnScreenOnlyWithNothingUntried(
-        bool duplicate, bool untriedOther, int returns)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ASkippedTarget_ReturnsToTheRowOnScreenBeforeMovingOnOrStaying(bool duplicate, bool untriedOther)
     {
         // Arrange: no row holds the address the player was given.
         var onScreen = Row("moved");
@@ -74,7 +73,31 @@ public class RowOnScreenTests
             actions.SkipFailedSwitchTarget(target, playing, null, action => action());
 
         // Assert
-        switching.Verify(s => s.ReturnIndexTo(onScreen), Times.Exactly(returns));
+        switching.Verify(s => s.ReturnIndexTo(onScreen), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void WithNoRowHoldingThePlayingAddress_OnlyAnotherRowDuplicatesTheRowOnScreen(
+        bool targetIsOnScreen, bool expectedDuplicate)
+    {
+        // Arrange: the row on screen no longer holds the address the player was given.
+        var onScreen = Row("moved");
+        var target = targetIsOnScreen ? onScreen : Row("target");
+        var switching = _fixture.GetMock<IStreamSwitchingService>();
+        switching.Setup(s => s.GetHealthyStreams()).Returns([onScreen, target]);
+        switching.Setup(s => s.RowOnScreen).Returns(onScreen);
+        switching.Setup(s => s.FailedFeedReason(It.IsAny<string?>())).Returns((string?)null);
+        var actions = new PlaybackPoolCommandActions(
+            new PlaybackSessionController(), switching.Object, resolveFresh: null, (_, _, _) => { }, _ => { });
+        const string playing = "https://cdn.example.test/first/index.m3u8";
+
+        // Act
+        var why = actions.DuplicateFeedReason(target, playing + "?session=2", playing);
+
+        // Assert
+        Assert.Equal(expectedDuplicate ? "Same feed as the playing stream" : null, why);
     }
 
     [Fact]
