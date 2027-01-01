@@ -954,8 +954,7 @@ namespace VardyParty.Platforms.Android
             // FB soak tokens are one-shot — never hand ExoPlayer the find-phase URL.
             // Row already on screen (e.g. index put back after a failed switch):
             // never re-/play the stream being left.
-            if (!string.IsNullOrWhiteSpace(current.ResolvedM3U8Url)
-                && string.Equals(_m3u8Url, current.ResolvedM3U8Url, StringComparison.OrdinalIgnoreCase))
+            if (_session.IsInPlayer(_m3u8Url, current.ResolvedM3U8Url))
                 return;
 
             BeginStreamSwitchOverlayScrub();
@@ -993,7 +992,7 @@ namespace VardyParty.Platforms.Android
                     return;
                 }
 
-                if (string.Equals(_m3u8Url, url, StringComparison.OrdinalIgnoreCase))
+                if (_session.IsInPlayer(_m3u8Url, url))
                 {
                     EndStreamSwitchOverlayScrub();
                     return;
@@ -1103,7 +1102,7 @@ namespace VardyParty.Platforms.Android
                     return;
                 }
 
-                if (string.Equals(_m3u8Url, url, StringComparison.OrdinalIgnoreCase))
+                if (_session.IsInPlayer(_m3u8Url, url))
                 {
                     EndIfOwned();
                     return;

@@ -357,6 +357,35 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(stillNothing, match.Commands.Any(command => command.CloseSession));
     }
 
+    [Fact]
+    public async Task AHeadWithItsOwnSwitch_AttachesTheAbandonedStreamAgain()
+    {
+        // Arrange: a real search lists two channels; the first is attached, never shows video and is left
+        // as CDN unreachable.
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
+        var address = match.Session.Snapshot.CurrentUrl!;
+        var left = false;
+        for (var attempt = 0; attempt < 10 && !left; attempt++)
+        {
+            var command = PlaybackCommand.FromEffects(
+                match.Session.Handle(MediaEngineEvent.Error(match.Session.Snapshot.AttachGeneration, PlaybackCloseReasons.CdnUnreachable)));
+            if (command.RetryFreshResolve)
+                await match.Actions.RetryFreshResolveAsync();
+            left = command.SwitchPoolToNext;
+            if (!left)
+                address = match.Session.Snapshot.CurrentUrl!;
+        }
+
+        // Act: Android asks the shared decision, then attaches without force.
+        var inPlayer = match.Session.IsInPlayer(address, address);
+        var effects = match.Session.BeginAttach(address);
+
+        // Assert
+        Assert.True(left);
+        Assert.False(inPlayer);
+        Assert.Contains(effects, effect => effect.Kind == PlaybackEffectKind.Attach);
+    }
+
     private sealed record Match(
         StreamSwitchingService Pool,
         List<EnrichedStream> Attaches,
