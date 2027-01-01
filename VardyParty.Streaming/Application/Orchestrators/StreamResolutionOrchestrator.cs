@@ -366,9 +366,10 @@ public class StreamResolutionOrchestrator(
                 {
                     // Every earlier row failed and the pool ran dry: play the row
                     // that now holds the pool index (the one just added, unless it
-                    // merged into an existing entry as a fallback).
-                    awaitingPlayableRow = false;
-                    startOn = streamSwitchingService.GetCurrentStream() ?? readyStream;
+                    // merged into an existing entry as a fallback), never one already
+                    // tried this cycle.
+                    startOn = streamSwitchingService.GetCurrentStream() is null ? readyStream : UntriedCurrentRow();
+                    awaitingPlayableRow = startOn is null;
                 }
             }
 
@@ -2055,7 +2056,7 @@ public class StreamResolutionOrchestrator(
                     EnrichedStream? afterRace;
                     lock (playbackLock)
                     {
-                        afterRace = streamSwitchingService.GetCurrentStream();
+                        afterRace = UntriedCurrentRow();
                         if (afterRace == null)
                             onPoolEmpty();
                     }
@@ -2123,7 +2124,7 @@ public class StreamResolutionOrchestrator(
                 // the old TryNextHealthyStreamAsync took GetNextHealthyStream() here,
                 // which skipped a row, left the pool index on a row that was not playing,
                 // and dropped the result of the next play.
-                next = streamSwitchingService.GetCurrentStream();
+                next = UntriedCurrentRow();
                 if (next == null)
                     onPoolEmpty();
             }
@@ -2636,6 +2637,18 @@ public class StreamResolutionOrchestrator(
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// The row the chain plays next: the one under the pool index, moved on when that one was tried
+    /// this cycle (Client#514). Null when the pool has nothing untried.
+    /// </summary>
+    private EnrichedStream? UntriedCurrentRow()
+    {
+        var current = streamSwitchingService.GetCurrentStream();
+        if (current is null || !streamSwitchingService.IsSkippedInCycle(current))
+            return current;
+        return streamSwitchingService.SwitchToNextStream() ? streamSwitchingService.GetCurrentStream() : null;
     }
 
     /// <summary>Moves the pool index onto <paramref name="row"/>. False when it is no longer in the pool.</summary>

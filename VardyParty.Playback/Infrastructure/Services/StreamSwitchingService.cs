@@ -1206,45 +1206,44 @@ public class StreamSwitchingService(
                 _playingRow = null;
             }
 
-            if (TryReplaceWithFallback(_currentStreamIndex, out var promoted))
+            if (!TryReplaceWithFallback(_currentStreamIndex, out _))
             {
-                Publish(_currentIndexSubject, _currentStreamIndex);
-                Publish(_currentStreamSubject, promoted);
-                Publish(_healthyStreamsSubject, SnapshotHealthy());
-                Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
-                    promoted,
-                    GetCurrentStreamIndex(),
-                    _healthyStreams.Count));
-                return true;
-            }
-
-            _healthyStreams.RemoveAt(_currentStreamIndex);
-
-            // Adjust current index
-            if (_healthyStreams.Count == 0)
-            {
-                _currentStreamIndex = -1;
-                Publish(_currentIndexSubject, -1);
-                Publish(_currentStreamSubject, null);
-            }
-            else
-            {
+                _healthyStreams.RemoveAt(_currentStreamIndex);
                 // Past the last number: on to channel 1, as Next does.
-                if (_currentStreamIndex >= _healthyStreams.Count) _currentStreamIndex = 0;
-                Publish(_currentIndexSubject, _currentStreamIndex);
-                Publish(_currentStreamSubject, _healthyStreams[_currentStreamIndex]);
+                if (_currentStreamIndex >= _healthyStreams.Count)
+                    _currentStreamIndex = _healthyStreams.Count == 0 ? -1 : 0;
             }
 
-            Publish(_healthyStreamsSubject, SnapshotHealthy());
-
-            // Publish updated overlay info
-            Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
-                GetCurrentStream(),
-                GetCurrentStreamIndex(),
-                _healthyStreams.Count));
-
+            PublishMoveAfterRemoval();
             return true;
         }
+    }
+
+    /// <summary>
+    /// Publishes where a removal of the current channel leaves the viewer. A channel tried this cycle
+    /// is passed over for the next untried one. With none untried the index is not published: hosts
+    /// attach on it, and a tried channel is never opened again (Client#514).
+    /// </summary>
+    private void PublishMoveAfterRemoval()
+    {
+        var attach = true;
+        if (_currentStreamIndex >= 0 && IsRowSkipped(_healthyStreams[_currentStreamIndex]))
+        {
+            var untried = FindUntried(+1);
+            attach = untried >= 0;
+            if (attach)
+                _currentStreamIndex = untried;
+        }
+
+        var current = GetCurrentStream();
+        if (attach)
+            Publish(_currentIndexSubject, _currentStreamIndex);
+        Publish(_currentStreamSubject, current);
+        Publish(_healthyStreamsSubject, SnapshotHealthy());
+        Publish(_overlayInfoSubject, PlayerOverlayFormatter.BuildOverlayInfo(
+            current,
+            GetCurrentStreamIndex(),
+            _healthyStreams.Count));
     }
 
     // Next, Previous, auto-advance and the prewarmer all use channel order

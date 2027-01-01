@@ -347,6 +347,72 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(stillNothing, match.Commands.Any(command => command.CloseSession));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AChannelDroppedUnderTheViewer_NeverBringsBackATriedOne(bool anotherUntried)
+    {
+        // Arrange: a real search lists three channels; the first has been tried and the viewer is on the
+        // last one.
+        await using var match = await ListAsync(pages: 3, channels: 3, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        await match.SwitchToAsync(2);
+        match.ShowPicture(rows[2]);
+        match.Pool.MarkTriedInCycle(rows[0], null, "Couldn't switch");
+        if (!anotherUntried)
+            match.Pool.MarkTriedInCycle(rows[1], null, "Couldn't switch");
+        match.Attaches.Clear();
+
+        // Act
+        match.Pool.RemoveRow(rows[2]);
+        await match.Settled();
+
+        // Assert
+        Assert.Equal(anotherUntried ? [rows[1]] : [], match.Attaches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADeadPlayerSessionOnTheLastChannel_NeverReopensATriedChannel(bool anotherUntried)
+    {
+        // Arrange: a real search lists three channels; the first has been tried and the session is on the
+        // last one.
+        await using var match = await ListAsync(pages: 3, channels: 3, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        var tried = rows[0].ResolvedM3U8Url!;
+        var untried = rows[1].ResolvedM3U8Url!;
+        match.Pool.SwitchToStream(2);
+        await match.Settled();
+        match.Pool.MarkTriedInCycle(rows[0], null, "Couldn't switch");
+        if (!anotherUntried)
+            match.Pool.MarkTriedInCycle(rows[1], null, "Couldn't switch");
+        var opened = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                opened.Enqueue(url);
+                return Task.FromResult(PlaybackResult.Completed("User closed"));
+            });
+
+        // Act
+        match.EndSession(PlaybackResult.Completed("Playback failed"));
+        var dropped = await UntilAsync(() => match.Pool.GetHealthyStreams().Count == 2);
+        var played = await UntilAsync(() => opened.Contains(untried) || !anotherUntried);
+        await Task.Delay(200);
+
+        // Assert
+        Assert.True(dropped);
+        Assert.True(played);
+        Assert.DoesNotContain(tried, opened);
+        Assert.Equal(anotherUntried, opened.Contains(untried));
+    }
+
     private sealed record Match(
         StreamSwitchingService Pool,
         List<EnrichedStream> Attaches,
@@ -358,7 +424,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Func<ValueTask> Close,
         PlaybackSessionController Session,
         PlaybackPoolCommandActions Actions,
-        Func<Task> Settled) : IAsyncDisposable
+        Func<Task> Settled,
+        Action<PlaybackResult> EndSession) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Close();
     }
@@ -491,7 +558,12 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
             },
             session,
             actions,
-            () => switched);
+            () => switched,
+            result =>
+            {
+                host.Dispose();
+                viewer.TrySetResult(result);
+            });
     }
 
     private M3U8Response Answer(string url) => _fixture.Build<M3U8Response>()
