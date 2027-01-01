@@ -198,6 +198,9 @@ public sealed record VpnExitProxyLimits(
 {
     public static VpnExitProxyLimits Default { get; } = new();
 
+    /// <summary>Clock for <see cref="PreAuthTimeout"/>.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     internal TimeSpan HandshakeTimeout => PreAuthTimeout ?? TimeSpan.FromSeconds(10);
 }
 
@@ -221,6 +224,7 @@ public sealed class VpnExitProxy : IAsyncDisposable
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(1);
 
     private long _drainedBytes;
+    private int _handshakes;
     private Exception? _lastDrainFailure;
 
     /// <summary>Bytes read and discarded by <see cref="CloseGracefullyAsync"/> so far (a test hook: proves the drain reads).</summary>
@@ -228,6 +232,9 @@ public sealed class VpnExitProxy : IAsyncDisposable
 
     /// <summary>The last failure the drain swallowed, or null (a test hook; this class has no logger).</summary>
     internal Exception? LastDrainFailure => Volatile.Read(ref _lastDrainFailure);
+
+    /// <summary>TLS handshakes completed so far (a test hook: says the proxy is now reading a header).</summary>
+    internal int Handshakes => Volatile.Read(ref _handshakes);
 
     private readonly TcpListener _listener;
     private readonly IVpnDialer _dialer;
@@ -379,10 +386,11 @@ public sealed class VpnExitProxy : IAsyncDisposable
                 try
                 {
                     // One short budget covers the handshake and the request header.
-                    using var preAuth = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                    preAuth.CancelAfter(_limits.HandshakeTimeout);
+                    using var budget = new CancellationTokenSource(_limits.HandshakeTimeout, _limits.Clock);
+                    using var preAuth = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, budget.Token);
                     await ssl.AuthenticateAsServerAsync(VpnExitTls.ServerOptions(_certificate), preAuth.Token)
                         .ConfigureAwait(false);
+                    Interlocked.Increment(ref _handshakes);
                     (header, headerTooLarge) = await ReadHeaderAsync(ssl, preAuth.Token).ConfigureAwait(false);
                 }
                 catch (Exception)

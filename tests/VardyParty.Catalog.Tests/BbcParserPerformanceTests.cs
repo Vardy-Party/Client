@@ -18,7 +18,8 @@ namespace VardyParty.Catalog.Tests;
 /// </summary>
 public class BbcParserPerformanceTests(ITestOutputHelper output)
 {
-    // Desktop median is typically under 100ms; CI/shared runners get headroom.
+    // Desktop parse is typically under 100ms. The budget is for the fastest of the samples: other work on the
+    // machine only ever makes a sample slower, and a slower parser makes every sample slower.
     private const int FixtureBudgetMs = 500;
 
     // Baseline 1: large match day from old page structure (pre-season 2026-08-01)
@@ -81,8 +82,8 @@ public class BbcParserPerformanceTests(ITestOutputHelper output)
         Assert.True(withScores >= BaselineMinWithScores, $"Expected >= {BaselineMinWithScores} scored fixtures, got {withScores}");
         Assert.True(withKickoffs >= BaselineMinWithKickoffs, $"Expected >= {BaselineMinWithKickoffs} kickoffs, got {withKickoffs}");
         Assert.Contains(fixtures, f => !string.IsNullOrWhiteSpace(f.Home) && !string.IsNullOrWhiteSpace(f.Away));
-        Assert.True(medianMs < FixtureBudgetMs,
-            $"Baseline median parse {medianMs}ms exceeded budget {FixtureBudgetMs}ms (samples: {string.Join(",", samples)})");
+        Assert.True(samples[0] < FixtureBudgetMs,
+            $"Baseline fastest parse {samples[0]}ms exceeded budget {FixtureBudgetMs}ms (samples: {string.Join(",", samples)})");
     }
 
     [Fact]
@@ -131,8 +132,8 @@ public class BbcParserPerformanceTests(ITestOutputHelper output)
         Assert.Contains(fixtures, f => !string.IsNullOrWhiteSpace(f.League) && f.League != "1st Round");
         Assert.True(withKickoffs >= Baseline2MinWithKickoffs,
             $"Expected >= {Baseline2MinWithKickoffs} kickoffs, got {withKickoffs}");
-        Assert.True(medianMs < FixtureBudgetMs,
-            $"Baseline2 median parse {medianMs}ms exceeded budget {FixtureBudgetMs}ms");
+        Assert.True(samples[0] < FixtureBudgetMs,
+            $"Baseline2 fastest parse {samples[0]}ms exceeded budget {FixtureBudgetMs}ms (samples: {string.Join(",", samples)})");
     }
 
     [Fact]
@@ -165,17 +166,23 @@ public class BbcParserPerformanceTests(ITestOutputHelper output)
             new XunitLogger<BbcHtmlParser>(output),
             new BbcJsonParser(new XunitLogger<BbcJsonParser>(output)));
 
-        // Act
-        var sw = Stopwatch.StartNew();
+        // Act — the first parse also pays for the JIT, so it is not timed.
         var fixtures = htmlParser.ParseHtml(html);
-        sw.Stop();
+        var fastestMs = long.MaxValue;
+        for (var i = 0; i < 5; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            fixtures = htmlParser.ParseHtml(html);
+            sw.Stop();
+            fastestMs = Math.Min(fastestMs, sw.ElapsedMilliseconds);
+        }
 
         // Assert
-        output.WriteLine($"Live parse: {fixtures.Count} fixtures in {sw.ElapsedMilliseconds} ms");
+        output.WriteLine($"Live parse: {fixtures.Count} fixtures, fastest {fastestMs} ms");
         Assert.NotNull(fixtures);
         if (fixtures.Count > 0)
-            Assert.True(sw.ElapsedMilliseconds < FixtureBudgetMs,
-                $"Live parse took too long: {sw.ElapsedMilliseconds}ms");
+            Assert.True(fastestMs < FixtureBudgetMs,
+                $"Live parse took too long: {fastestMs}ms");
     }
 
     private static string LoadBaselineHtml() => LoadHtml(BaselineFileName);
