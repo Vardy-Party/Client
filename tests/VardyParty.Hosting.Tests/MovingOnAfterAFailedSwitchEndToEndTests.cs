@@ -407,7 +407,9 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
                 IReadOnlyDictionary<string, string>? _) =>
             {
                 opened.Enqueue(url);
-                return Task.FromResult(PlaybackResult.Completed("User closed"));
+                // The last channel keeps failing, on a fresh link too.
+                return Task.FromResult(PlaybackResult.Completed(
+                    url.Contains("/feed-3/", StringComparison.Ordinal) ? "Playback failed" : "User closed"));
             });
 
         // Act
