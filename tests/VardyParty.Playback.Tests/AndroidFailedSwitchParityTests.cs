@@ -51,6 +51,27 @@ public class AndroidFailedSwitchParityTests
         Assert.True(shared, "Android reverts a row with no cached address by address only");
     }
 
+    [Fact]
+    public void WhetherAnAddressIsAlreadyInThePlayer_IsTheSharedDecision()
+    {
+        // Arrange
+        var source = File.ReadAllText(Path.Combine(
+            RepoRoot(), "VardyParty", "Platforms", "Android", "NativeVideoActivity.cs"));
+        var start = source.IndexOf("private void TrySwitchToCurrentStream()", StringComparison.Ordinal);
+        var end = source.IndexOf("Task AttachOneShotFreshAsync(", StringComparison.Ordinal);
+        var switching = source[start..];
+
+        // Act
+        var ownComparisons = Regex.Matches(switching, @"string\.Equals\(_m3u8Url,");
+        var shared = Regex.Matches(source[start..end], @"_session\.IsInPlayer\(_m3u8Url,").Count;
+        var sharedFresh = Regex.Matches(source[end..], @"_session\.IsInPlayer\(_m3u8Url,").Count;
+
+        // Assert
+        Assert.Empty(ownComparisons);
+        Assert.Equal(2, shared);
+        Assert.Equal(1, sharedFresh);
+    }
+
     private static string RepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

@@ -27,6 +27,8 @@ public sealed class PlaybackPoolCommandActions(
     // only on user navigation, and an established error closed the whole session).
     private readonly bool _healthyCountWired = WireHealthyCount(session, switching);
 
+    private readonly HandedToPlayer _handed = TrackHandedToPlayer(session, switching);
+
     /// <summary>Test seam: delay before a same-stream fresh /play retry.</summary>
     internal Func<TimeSpan, Task> DelayAsync { get; set; } = static d => d > TimeSpan.Zero ? Task.Delay(d) : Task.CompletedTask;
 
@@ -45,12 +47,38 @@ public sealed class PlaybackPoolCommandActions(
                 var row = FindRowByUrl(switching, url) ?? switching.GetCurrentStream();
                 switching.ClearTriedInCycle(row, url);
                 switching.ConfirmPlaying(row);
+                SwitchBackCommands.NoteShowingVideo(session.SwitchBack, row, url);
             },
             untriedStreamAvailable: switching.HasUntriedOther);
         session.NewerAnswerProvider = switching.HasUntriedNewerAnswerForCurrent;
+        session.UntriedAfterRemovalProvider = switching.HasUntriedAfterRemovingCurrent;
         session.ConfigureStrainReport(switching.NotePlaybackStrain, switching.NotePlaybackHealthy);
         return true;
     }
+
+    // The row whose address was last handed to the player, whether or not it has shown video.
+    private sealed class HandedToPlayer
+    {
+        public EnrichedStream? Row;
+        public string? Url;
+    }
+
+    private static HandedToPlayer TrackHandedToPlayer(PlaybackSessionController session, IStreamSwitchingService switching)
+    {
+        var handed = new HandedToPlayer();
+        session.ConfigureAttachReport(url =>
+        {
+            handed.Row = FindRowByUrl(switching, url) ?? switching.GetCurrentStream();
+            handed.Url = url;
+        });
+        return handed;
+    }
+
+    private EnrichedStream? ChannelHandedToPlayer(string playingUrl)
+        => !session.HasAbandoned(playingUrl)
+           && _handed.Row is { } row && string.Equals(_handed.Url, playingUrl, StringComparison.OrdinalIgnoreCase)
+            ? switching.ChannelOf(row)
+            : null;
 
     private static EnrichedStream? FindRowByUrl(IStreamSwitchingService switching, string? url)
     {
@@ -79,8 +107,11 @@ public sealed class PlaybackPoolCommandActions(
         if (force || string.IsNullOrWhiteSpace(playingUrl))
             return null;
         var targetKey = StreamUrlNormalizer.M3u8IdentityKey(targetUrl);
+        // The row on screen can have lost the address the player was given (Client#516).
+        var playing = FindPlayingRow(playingUrl, target) ?? switching.RowOnScreen;
         return targetKey.Length > 0
-               && FindPlayingRow(playingUrl, target) is not null
+               && playing is not null
+               && !ReferenceEquals(playing, target)
                && string.Equals(targetKey, StreamUrlNormalizer.M3u8IdentityKey(playingUrl), StringComparison.OrdinalIgnoreCase)
             ? "Same feed as the playing stream"
             : null;
@@ -100,8 +131,7 @@ public sealed class PlaybackPoolCommandActions(
     {
         switching.MarkTriedInCycle(target, null, why);
         var playing = FindPlayingRow(playingUrl, target);
-        if (playing != null)
-            RevertIndexTo(playing, runWithIndexSwitchSuppressed);
+        ReturnToStreamOnScreen(playingUrl, playing, runWithIndexSwitchSuppressed);
         if (switching.HasUntriedOther())
         {
             applyCommand(PlaybackCommand.FromEffects([new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: why)]));
@@ -110,10 +140,7 @@ public sealed class PlaybackPoolCommandActions(
 
         showStatus?.Invoke(PlaybackPolicy.NoOtherWorkingStreamText);
         if (playing is null)
-        {
-            ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
             applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
-        }
     }
 
     /// <summary>
@@ -135,8 +162,7 @@ public sealed class PlaybackPoolCommandActions(
         var channel = target.Stream?.Channel;
         switching.MarkTriedInCycle(target, null, "Couldn't switch");
         var playing = FindPlayingRow(playingUrl, target);
-        if (playing != null)
-            RevertIndexTo(playing, runWithIndexSwitchSuppressed);
+        ReturnToStreamOnScreen(playingUrl, playing, runWithIndexSwitchSuppressed);
         if (switching.HasUntriedOther())
         {
             showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchFailedMovingOnText(channel));
@@ -145,9 +171,15 @@ public sealed class PlaybackPoolCommandActions(
         }
 
         showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchFailedText(channel));
+        if (playing is null && session.HasAbandoned(playingUrl))
+        {
+            // Nothing is in the player and nothing is left to try: never rest on a stopped picture.
+            applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
+            return;
+        }
+
         if (playing is null)
         {
-            ReturnToRowOnScreen(playingUrl, runWithIndexSwitchSuppressed);
             if (!string.IsNullOrWhiteSpace(playingUrl) || string.IsNullOrWhiteSpace(target.ResolvedM3U8Url))
                 return;
             if (IsFromOtherRoute(target))
@@ -188,6 +220,14 @@ public sealed class PlaybackPoolCommandActions(
         => session.SetHealthyStreamCount(switching.GetHealthyStreams().Count);
 
     public void SwitchPoolToPrevious() => switching.SwitchToPreviousStream();
+
+    /// <summary>
+    /// The viewer pressed Next or Previous (not an automatic advance): they have chosen where to
+    /// watch, so there is no return to the stream left behind. For heads whose Next/Previous does not
+    /// go through <see cref="MediaEngineEvent.UserNext"/>.
+    /// </summary>
+    public void NotifyViewerNavigation(bool next)
+        => session.SwitchBack.Cancel(next ? "User next" : "User previous");
 
     public async Task AttachCurrentFromPoolAsync()
     {
@@ -329,6 +369,22 @@ public sealed class PlaybackPoolCommandActions(
     }
 
     /// <summary>
+    /// How to switch onto <paramref name="target"/>. A row with no link is left alone while a stream
+    /// is in the player. Once the session has moved on from that one there is nothing to leave alone,
+    /// so the row is asked for a link instead of leaving a stopped picture.
+    /// </summary>
+    public PlaybackSwitchPlan PlanSwitch(EnrichedStream? target)
+    {
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
+        return plan.Kind == PlaybackSwitchKind.None
+               && target?.Stream is not null
+               && resolveFresh is not null
+               && session.HasAbandoned(session.Snapshot.CurrentUrl)
+            ? new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "nothing in the player and no link")
+            : plan;
+    }
+
+    /// <summary>
     /// Make-before-break index-driven switch (Next / Previous / chip) onto the pool's
     /// current row. Reusable URLs (<see cref="PlaybackUrlReusePolicy.PlanSwitch"/>) attach
     /// straight away with one fresh retry on a failed start. Otherwise the stream that is
@@ -346,18 +402,15 @@ public sealed class PlaybackPoolCommandActions(
         ArgumentNullException.ThrowIfNull(runWithIndexSwitchSuppressed);
         var target = switching.GetCurrentStream();
         var playingUrl = session.Snapshot.CurrentUrl;
-        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
+        var plan = PlanSwitch(target);
         if (plan.Kind == PlaybackSwitchKind.None || target is null)
             return false;
-
-        // An index-driven switch (Next, Prev, chip) replaces any same-stream retry.
-        session.CancelSameStreamRecovery();
 
         if (plan.Kind == PlaybackSwitchKind.AttachCached || resolveFresh is null)
         {
             var cached = plan.Url ?? target.ResolvedM3U8Url;
             if (string.IsNullOrWhiteSpace(cached)
-                || (!force && string.Equals(playingUrl, cached, StringComparison.OrdinalIgnoreCase)))
+                || (!force && session.IsInPlayer(playingUrl, cached)))
             {
                 // Orchestrator already opened this URL (or same attach) — do not re-/play.
                 MarkResolvedUrlConsumed(target);
@@ -370,10 +423,15 @@ public sealed class PlaybackPoolCommandActions(
                 return false;
             }
 
+            // Only a link that is attached replaces a pending same-stream retry: a refused one
+            // leaves the retry to bring the picture back.
+            session.CancelSameStreamRecovery();
             AttachAndConsume(target, cached, true, true);
             return true;
         }
 
+        // The index is off the playing row while /play runs, so a pending retry would ask for the target.
+        session.CancelSameStreamRecovery();
         var playing = FindPlayingRow(playingUrl, target);
         var channel = target.Stream?.Channel;
         showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchPendingText(channel));
@@ -402,7 +460,7 @@ public sealed class PlaybackPoolCommandActions(
             return false;
         }
 
-        if (!force && string.Equals(playingUrl, fresh, StringComparison.OrdinalIgnoreCase))
+        if (!force && session.IsInPlayer(playingUrl, fresh))
         {
             MarkResolvedUrlConsumed(target);
             return false;
@@ -421,7 +479,8 @@ public sealed class PlaybackPoolCommandActions(
     /// <summary>Pool row whose resolved URL is the one the session is playing.</summary>
     internal EnrichedStream? FindPlayingRow(string? playingUrl, EnrichedStream? exclude)
     {
-        if (string.IsNullOrWhiteSpace(playingUrl))
+        // No row is playing an address the session has moved on from, even one warmed with it again.
+        if (string.IsNullOrWhiteSpace(playingUrl) || session.HasAbandoned(playingUrl))
             return null;
         foreach (var row in switching.GetHealthyStreams())
         {
@@ -456,14 +515,22 @@ public sealed class PlaybackPoolCommandActions(
         => runWithIndexSwitchSuppressed(() => switching.ReturnIndexTo(playing));
 
     /// <summary>
-    /// The playing row's address can move (cleared after a failure, or answered again) so that no row
-    /// holds what the player was given. With nothing to move on to, the index must still not rest on
-    /// the failed target: a newer answer would take that number and be shown without being attached.
+    /// Puts the index back on the stream on screen before moving on from a skipped target. Its row's
+    /// address can move (cleared after a failure, or answered again) so that no row holds what the
+    /// player was given; the channel of the row handed to the player is then the one, even before it
+    /// shows video (Client#517), else the row on screen. Moving on starts after it, so it is never
+    /// attached again (Client#483), and with nothing to move on to the index does not rest on the
+    /// failed target, where a newer answer would be shown without being attached (Client#471).
     /// </summary>
-    private void ReturnToRowOnScreen(string? playingUrl, Action<Action> runWithIndexSwitchSuppressed)
+    private void ReturnToStreamOnScreen(
+        string? playingUrl,
+        EnrichedStream? playing,
+        Action<Action> runWithIndexSwitchSuppressed)
     {
-        if (!string.IsNullOrWhiteSpace(playingUrl) && switching.RowOnScreen is { } onScreen)
-            RevertIndexTo(onScreen, runWithIndexSwitchSuppressed);
+        if (playing is null && !string.IsNullOrWhiteSpace(playingUrl))
+            playing = ChannelHandedToPlayer(playingUrl) ?? switching.RowOnScreen;
+        if (playing is not null)
+            RevertIndexTo(playing, runWithIndexSwitchSuppressed);
     }
 
     public async Task RetryFreshResolveAsync()
