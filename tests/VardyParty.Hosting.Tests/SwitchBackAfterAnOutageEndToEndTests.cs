@@ -56,6 +56,48 @@ public class SwitchBackAfterAnOutageEndToEndTests
         Assert.DoesNotContain(first, match.Attaches);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ALapBackToTheLeftChannel_IsNeverAttachedOverByItsOldLink(bool shownVideoAgain)
+    {
+        // Arrange: the first channel is left in an outage, the second plays and then fails, and the
+        // pool comes back round to the first on a fresh link.
+        await using var match = await ListAsync(channels: 2);
+        var (first, second) = (match.Rows[0], match.Rows[1]);
+        var outage = PlaybackCommand.FromEffects(
+            match.Session.Handle(MediaEngineEvent.Error(match.Session.Snapshot.AttachGeneration, Refused)));
+        SwitchBackCommands.Apply(
+            match.Session.SwitchBack, match.Session.SwitchBackEnabled, outage,
+            SwitchBackCommands.FromRow(first), DateTimeOffset.UtcNow);
+        match.Actions.ClearCurrentResolvedUrl();
+        first.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
+        await match.NextAsync();
+        match.Session.Handle(MediaEngineEvent.Ready(match.Session.Snapshot.AttachGeneration));
+        match.Session.Handle(
+            MediaEngineEvent.Error(match.Session.Snapshot.AttachGeneration, "java.net.UnknownHostException"));
+        match.Pool.RemoveCurrentStream();
+        await match.SettledAsync();
+        if (shownVideoAgain)
+            match.Session.Handle(MediaEngineEvent.Ready(match.Session.Snapshot.AttachGeneration));
+        var fresh = first.ResolvedM3U8Url;
+
+        // Act: the left playlist answers twice and the host returns if it is still asked to.
+        var back = match.Session.SwitchBack;
+        var later = DateTimeOffset.UtcNow + PlaybackPolicy.SwitchBackMinBackupDwell;
+        back.NoteProbe(playable: true, statusCode: 200, later);
+        back.NoteProbe(playable: true, statusCode: 200, later);
+        var decision = back.Next(later);
+        if (decision.Action == SwitchBackAction.SwitchBack)
+            SwitchBackCommands.RestoreAndSwitchTo(match.Pool, decision.Candidate!);
+        await match.SettledAsync();
+
+        // Assert
+        Assert.Equal([second, first], match.Attaches);
+        Assert.Equal(fresh, first.ResolvedM3U8Url);
+        Assert.Equal(shownVideoAgain ? SwitchBackAction.Stop : SwitchBackAction.SwitchBack, decision.Action);
+    }
+
     [Fact]
     public async Task NextOntoTheSameFeed_WithNothingElseToTry_StillBringsThePictureBackByRetrying()
     {
@@ -87,6 +129,7 @@ public class SwitchBackAfterAnOutageEndToEndTests
         PlaybackPoolCommandActions Actions,
         List<EnrichedStream> Attaches,
         Func<Task> NextAsync,
+        Func<Task> SettledAsync,
         Func<ValueTask> Close) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Close();
@@ -158,7 +201,9 @@ public class SwitchBackAfterAnOutageEndToEndTests
             async (row, _) =>
             {
                 await (linkAnswered ?? Task.CompletedTask);
-                return $"https://cdn.example.test/again/{row.Stream!.Channel}.m3u8";
+                // As the real resolver does, the row holds the link it was just given.
+                row.ResolvedM3U8Url = $"https://cdn.example.test/again/{row.Stream!.Channel}.m3u8";
+                return row.ResolvedM3U8Url;
             },
             (url, cached, force) =>
             {
@@ -197,6 +242,7 @@ public class SwitchBackAfterAnOutageEndToEndTests
                 await next!();
                 await switched;
             },
+            () => switched,
             async () =>
             {
                 host.Dispose();
