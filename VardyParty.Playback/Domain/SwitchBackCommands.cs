@@ -84,6 +84,13 @@ public static class SwitchBackCommands
         if (row is null)
             return false;
 
+        if (candidate.NewLink is { } link)
+        {
+            row.RequestHeaders = link.RequestHeaders;
+            row.Referer = link.Referer;
+            row.RewrittenSegments = link.RewrittenSegments;
+        }
+
         row.ResolvedM3U8Url = candidate.PlaylistUrl;
         row.ResolvedUnderVpn = candidate.ResolvedUnderVpn; // the route this URL was minted under
         row.ResolvedUnderExit = candidate.ResolvedUnderExit;

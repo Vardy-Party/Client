@@ -1,3 +1,5 @@
+using VardyParty.Kernel;
+
 namespace VardyParty.Playback;
 
 /// <summary>
@@ -13,7 +15,14 @@ public sealed record SwitchBackCandidate(
     string? Referer,
     bool? ResolvedUnderVpn = null,
     int? ResolvedUnderExit = null,
-    string? CatalogKey = null);
+    string? CatalogKey = null)
+{
+    /// <summary>
+    /// The link asked for again after an exit change, on a copy of the row. The pool row takes it only when
+    /// the viewer is switched back (Client#493).
+    /// </summary>
+    public EnrichedStream? NewLink { get; init; }
+}
 
 public enum SwitchBackAction
 {
@@ -150,6 +159,19 @@ public sealed class SwitchBackSession
                 return;
             _backupHeight = height;
             _backupAttachedAt ??= now;
+        }
+    }
+
+    /// <summary>The good probes of <paramref name="armId"/> no longer count: the next probe is due now.</summary>
+    public void ProbeAgain(long armId, DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            if (armId != _armId)
+                return;
+            _consecutiveGood = 0;
+            _lastGoodProgress = null;
+            _nextProbeAt = now;
         }
     }
 

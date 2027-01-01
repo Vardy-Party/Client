@@ -26,6 +26,7 @@ public sealed class SwitchBackRunner
     private readonly Func<TimeSpan, CancellationToken, Task>? _delay;
     private readonly Func<DateTimeOffset> _clock;
     private readonly Action<string>? _log;
+    private readonly Func<SwitchBackCandidate, bool>? _outdated;
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
     private Task? _loop;
@@ -37,8 +38,10 @@ public sealed class SwitchBackRunner
         Func<SwitchBackCandidate, string, CancellationToken, Task> switchBack,
         Action<string>? log = null,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        Func<SwitchBackCandidate, bool>? outdated = null)
     {
+        _outdated = outdated;
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _current = current ?? throw new ArgumentNullException(nameof(current));
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
@@ -85,7 +88,8 @@ public sealed class SwitchBackRunner
             }),
             log,
             delay,
-            clock);
+            clock,
+            effectiveProbe is ExitAwareSwitchBackProbe exitAware ? exitAware.IsOutdated : null);
     }
 
     /// <summary>
@@ -167,7 +171,8 @@ public sealed class SwitchBackRunner
                 _delay,
                 _clock,
                 log,
-                token), token);
+                token,
+                _outdated), token);
             _loop.ContinueWith(
                 t => log?.Invoke($"[switch-back] loop faulted ({t.Exception?.GetBaseException().GetType().Name})"),
                 CancellationToken.None,

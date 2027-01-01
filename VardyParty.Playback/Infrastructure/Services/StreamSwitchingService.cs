@@ -29,8 +29,11 @@ public class StreamSwitchingService
     private readonly LocalServiceConnection? connection;
     private readonly IPlaybackStrainSink? strain;
 
-    // Client#493: rows dropped from the pool, with the exit their link was asked under.
+    // Client#493: rows dropped from the pool, with the exit their link was asked (or last tested) under.
     private readonly List<(EnrichedStream Row, int Exit, string Feed)> _dropped = new();
+
+    // Every feed a row's failures marked, which can differ from the one its entry is listed under.
+    private readonly Dictionary<EnrichedStream, HashSet<string>> _feedsMarkedBy = new(ReferenceEqualityComparer.Instance);
 
     /// <inheritdoc />
     public event Action? DroppedStreamsChanged;
@@ -59,14 +62,27 @@ public class StreamSwitchingService
             var exit = connection?.ExitGeneration ?? 0;
             for (var i = 0; i < _dropped.Count; i++)
             {
-                var (row, droppedExit, feed) = _dropped[i];
-                if (droppedExit == exit)
+                var (row, testedExit, feed) = _dropped[i];
+                if (testedExit == exit)
                     continue;
-                _dropped.RemoveAt(i--);
                 // What failed through the earlier exit is not held against it now.
                 _triedRows.Remove(row);
                 _failedFeeds.Remove(feed);
-                if (row.Stream is { } stream && IndexOfCatalogRow(stream) < 0 && !taken.Contains(stream))
+                if (_feedsMarkedBy.Remove(row, out var marked))
+                {
+                    foreach (var key in marked)
+                        _failedFeeds.Remove(key);
+                }
+
+                if (row.Stream is not { } stream || IndexOfCatalogRow(stream) >= 0)
+                {
+                    _dropped.RemoveAt(i--);
+                    continue;
+                }
+
+                // It is tested under this exit now: one that stays out is given again at the next change.
+                _dropped[i] = (row, exit, feed);
+                if (!taken.Contains(stream))
                     taken.Add(stream);
             }
 
@@ -80,6 +96,7 @@ public class StreamSwitchingService
         if (connection is null)
             return;
         _identityKeys.TryGetValue(row, out var feed);
+        _dropped.RemoveAll(held => CatalogRowIdentity.Same(held.Row.Stream, row.Stream));
         _dropped.Add((row, row.ResolvedUnderExit ?? connection.ExitGeneration, feed ?? string.Empty));
     }
 
@@ -393,6 +410,7 @@ public class StreamSwitchingService
             _playingRow = null;
             _newerAnswers.Clear();
             _dropped.Clear();
+            _feedsMarkedBy.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -1156,6 +1174,7 @@ public class StreamSwitchingService
             _playingRow = null;
             _newerAnswers.Clear();
             _dropped.Clear();
+            _feedsMarkedBy.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -1327,6 +1346,13 @@ public class StreamSwitchingService
             if (feedKey.Length > 0)
             {
                 _failedFeeds[feedKey] = (now, reason);
+                if (row is not null)
+                {
+                    if (!_feedsMarkedBy.TryGetValue(row, out var marked))
+                        _feedsMarkedBy[row] = marked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    marked.Add(feedKey);
+                }
+
                 if (row is not null && _identityKeys.TryGetValue(row, out var rowKey) && rowKey.Length > 0)
                 {
                     _failedFeeds[rowKey] = (now, reason);

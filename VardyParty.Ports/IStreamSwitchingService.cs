@@ -85,8 +85,8 @@ public interface IStreamSwitchingService
 
     /// <summary>
     /// Client#493: the catalog rows dropped from the pool whose link was asked under an earlier exit, to be
-    /// tested again. Each is given once, and the marks that dropped it no longer count. Rows the pool holds
-    /// again are left out.
+    /// tested again. Each is given once per exit: one that stays out of the pool is given again at the next
+    /// change. The marks that dropped it no longer count. Rows the pool holds again are left out.
     /// </summary>
     IReadOnlyList<Kernel.Stream> TakeDroppedUnderEarlierExit();
 

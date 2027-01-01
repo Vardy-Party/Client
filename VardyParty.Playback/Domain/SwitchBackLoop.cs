@@ -21,7 +21,8 @@ public static class SwitchBackLoop
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<DateTimeOffset>? clock = null,
         Action<string>? log = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<SwitchBackCandidate, bool>? outdated = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(probe);
@@ -77,6 +78,14 @@ public static class SwitchBackLoop
             }
 
             var target = decision.Candidate!;
+            // The exit can change while the dwell runs out: the good probes are then of a link not to be used.
+            if (outdated?.Invoke(target) == true)
+            {
+                log?.Invoke("[switch-back] exit changed since the last probe: probing again");
+                session.ProbeAgain(decision.ArmId, clock());
+                continue;
+            }
+
             var why = decision.Reason ?? "recovered";
             log?.Invoke($"[switch-back] returning to row=\"{target.RowName ?? "(unknown)"}\" ({why})");
             try

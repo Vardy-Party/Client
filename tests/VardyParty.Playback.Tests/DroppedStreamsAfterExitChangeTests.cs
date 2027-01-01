@@ -127,6 +127,59 @@ public class DroppedStreamsAfterExitChangeTests
         Assert.Equal(2, said);
     }
 
+    [Fact]
+    public void ARowTestedUnderAnExit_IsGivenAgainAtTheNextOne()
+    {
+        // Arrange
+        var rows = new[] { Row(1), Row(2) };
+        var pool = Pool(rows);
+        pool.RemoveCurrentStream();
+        _connection.NoteExitChanged();
+        pool.TakeDroppedUnderEarlierExit();
+
+        // Act
+        _connection.NoteExitChanged();
+
+        // Assert
+        Assert.Equal([rows[0].Stream], pool.TakeDroppedUnderEarlierExit());
+    }
+
+    [Fact]
+    public void TheMarkOnAnAddressTheEntryWasNotListedUnder_NoLongerCountsEither()
+    {
+        // Arrange: a fresh link failed at another address than the one the row joined with.
+        var rows = new[] { Row(1), Row(2) };
+        var pool = Pool(rows);
+        pool.MarkTriedInCycle(rows[0], Fresh(1), "no picture");
+        pool.RemoveCurrentStream();
+        _connection.NoteExitChanged();
+
+        // Act
+        pool.TakeDroppedUnderEarlierExit();
+
+        // Assert
+        Assert.Null(pool.FailedFeedReason(Fresh(1)));
+    }
+
+    [Fact]
+    public void Rule_ARetestedRow_TakesItsListedPlaceWhenTheGameIsFollowingAnOrder()
+    {
+        // Arrange: the game was searched again after an exit change, so it follows the listed order.
+        var pool = Pool(Row(1), Row(2));
+        _connection.NoteExitChanged();
+        pool.Initialize("Fictional League", "Home United", "Away City");
+        var first = Row(1);
+        pool.AddHealthyStream(first);
+        pool.AddHealthyStream(Row(2));
+        pool.RemoveRow(first);
+
+        // Act
+        pool.AddHealthyStream(first);
+
+        // Assert
+        Assert.Same(first, pool.GetHealthyStreams()[0]);
+    }
+
     // ---- unit: the switch-back probe ----
 
     [Fact]
@@ -236,6 +289,87 @@ public class DroppedStreamsAfterExitChangeTests
         Assert.Equal(Fresh(1), result.Renewed!.PlaylistUrl);
     }
 
+    [Fact]
+    public async Task AnAnswerForANewLink_LeavesThePoolRowAlone_UntilTheSwitchBack()
+    {
+        // Arrange: the switch-back may be cancelled while the link is asked for, and the row picked.
+        var row = Row(1);
+        var pool = Pool(row, Row(2));
+        var candidate = SwitchBackCommands.FromRow(row)!;
+        var old = row.ResolvedM3U8Url;
+        _connection.NoteExitChanged();
+        var headers = _fixture.Create<Dictionary<string, string>>();
+        var segments = _fixture.Create<List<string>>();
+        var sut = new ExitAwareSwitchBackProbe(Inner(_ => new SwitchBackProbeResult(true, 200)), pool,
+            (asked, _) =>
+            {
+                asked.ResolvedM3U8Url = Fresh(1);
+                asked.ResolvedUnderExit = _connection.ExitGeneration;
+                asked.RequestHeaders = headers;
+                asked.RewrittenSegments = segments;
+                return Task.FromResult<string?>(Fresh(1));
+            });
+
+        // Act
+        var result = await sut.ProbeAsync(candidate, CancellationToken.None);
+        var before = (row.ResolvedM3U8Url, row.RequestHeaders);
+        SwitchBackCommands.RestoreAndSwitchTo(pool, result.Renewed!);
+
+        // Assert
+        Assert.Equal((old, null), before);
+        Assert.Equal(Fresh(1), row.ResolvedM3U8Url);
+        Assert.Same(headers, row.RequestHeaders);
+        Assert.Same(segments, row.RewrittenSegments);
+    }
+
+    [Fact]
+    public async Task Rule_AnExitChangeDuringTheDwell_AsksForANewLinkBeforeReturning()
+    {
+        // Arrange: two good probes of the old link, then the exit changes while the dwell runs out.
+        var row = Row(1);
+        var pool = Pool(row, Row(2));
+        var session = new SwitchBackSession();
+        var now = _fixture.Create<DateTimeOffset>();
+        session.Arm(SwitchBackCommands.FromRow(row, 720)!, now);
+        session.NoteBackupHeight(1080, now);
+        var probed = new List<string>();
+        var sut = new ExitAwareSwitchBackProbe(
+            Inner(c =>
+            {
+                probed.Add(c.PlaylistUrl);
+                return new SwitchBackProbeResult(true, 200);
+            }),
+            pool,
+            Resolves(Fresh(1)));
+        using var done = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var returned = new List<string>();
+
+        // Act
+        await SwitchBackLoop.RunAsync(
+            session,
+            sut.ProbeAsync,
+            (candidate, _, _) =>
+            {
+                returned.Add(candidate.PlaylistUrl);
+                done.Cancel();
+                return Task.CompletedTask;
+            },
+            delay: (wait, _) =>
+            {
+                now += wait;
+                if (session.ConsecutiveGood >= SwitchBackSession.ConsecutiveGoodRequired && probed.Count == 2)
+                    _connection.NoteExitChanged();
+                return Task.CompletedTask;
+            },
+            clock: () => now,
+            cancellationToken: done.Token,
+            outdated: sut.IsOutdated);
+
+        // Assert
+        Assert.Equal([Fresh(1)], returned);
+        Assert.Equal([Fresh(1), Fresh(1)], probed.Skip(2));
+    }
+
     // ---- business rule: what an earlier exit showed does not count ----
 
     [Fact]
@@ -259,16 +393,16 @@ public class DroppedStreamsAfterExitChangeTests
         Assert.Equal(Fresh(1), session.Candidate!.PlaylistUrl);
     }
 
-    private EnrichedStream Row(int channel) => new()
-    {
-        Stream = _fixture.Build<StreamModel>()
+    private EnrichedStream Row(int channel) => _fixture.Build<EnrichedStream>()
+        .OmitAutoProperties()
+        .With(e => e.Stream, _fixture.Build<StreamModel>()
             .With(s => s.Url, $"https://streams.example.test/{channel}")
             .With(s => s.Channel, $"channel {channel}")
-            .Create(),
-        Status = StreamResolutionStatus.Healthy,
-        ResolvedM3U8Url = $"https://cdn.example.test/{channel}/old.m3u8",
-        ResolvedUnderExit = _connection.ExitGeneration,
-    };
+            .Create())
+        .With(e => e.Status, StreamResolutionStatus.Healthy)
+        .With(e => e.ResolvedM3U8Url, $"https://cdn.example.test/{channel}/old.m3u8")
+        .With(e => e.ResolvedUnderExit, _connection.ExitGeneration)
+        .Create();
 
     private static string Fresh(int channel) => $"https://cdn.example.test/{channel}/new.m3u8";
 

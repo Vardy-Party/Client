@@ -213,7 +213,8 @@ public static class VardyPartyHttpClientServiceCollectionExtensions
         {
             var probe = sp.GetRequiredService<HttpSwitchBackProbe>();
             return sp.GetService<IStreamSwitchingService>() is { } switching
-                ? new ExitAwareSwitchBackProbe(probe, switching, sp.GetRequiredService<ResolveFreshPlaybackUrlAsync>())
+                // No race hold and no warm take: this link is not about to be attached, so finding does not yield to it.
+                ? new ExitAwareSwitchBackProbe(probe, switching, PlaybackUrlResolver.Bind(sp.GetRequiredService<IApiService>()))
                 : probe;
         });
 

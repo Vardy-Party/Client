@@ -5,7 +5,10 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
+using Microsoft.Extensions.DependencyInjection;
 using Moq;
+using VardyParty.Auth;
+using VardyParty.Hosting;
 using VardyParty.Kernel;
 using VardyParty.Playback;
 using VardyParty.Ports;
@@ -88,16 +91,98 @@ public class SwitchBackAfterExitChangeEndToEndTests
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    private EnrichedStream Row(string name, string link) => new()
+    [Fact]
+    public async Task AnExitChangeDuringTheDwell_ThroughThePlayersRunner_ReturnsOnlyOnANewLink()
     {
-        Stream = _fixture.Build<StreamModel>()
+        // Arrange: the runner has seen the old link answer twice and is waiting out the dwell.
+        var connection = new LocalServiceConnection();
+        var left = Row("north", OldLink);
+        var backup = Row("south", "https://cdn.example.test/south/live.m3u8");
+        var pool = new StreamSwitchingService(connection: connection);
+        pool.Initialize("Fictional League", "Home United", "Away City");
+        pool.AddHealthyStream(left);
+        pool.AddHealthyStream(backup);
+        var fetched = new List<string>();
+        var segment = 0;
+        using var client = new HttpClient(new Scripted(request =>
+        {
+            lock (fetched)
+                fetched.Add(request.RequestUri!.AbsoluteUri);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{++segment}\n#EXTINF:6,\n{segment}.ts\n"),
+            };
+        }));
+        var api = _fixture.GetMock<IApiService>();
+        api.Setup(a => a.GetM3U8UrlAsync(left.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new M3U8Response { Url = NewLink, ResolvedUnderExit = connection.ExitGeneration });
+        var now = _fixture.Create<DateTimeOffset>();
+        var controller = new PlaybackSessionController();
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runner = SwitchBackRunner.Create(
+            controller,
+            pool,
+            new ExitAwareSwitchBackProbe(new HttpSwitchBackProbe(client), pool, PlaybackUrlResolver.Bind(api.Object)),
+            settledHeight: () => 720,
+            runOnUi: action =>
+            {
+                action();
+                returned.TrySetResult();
+                return Task.CompletedTask;
+            },
+            delay: (wait, _) =>
+            {
+                now += wait;
+                if (connection.ExitGeneration == 0 && controller.SwitchBack.ConsecutiveGood >= 2)
+                    connection.NoteExitChanged();
+                return Task.CompletedTask;
+            },
+            clock: () => now);
+
+        // Act
+        runner.Consider(PlaybackCommand.FromEffects([
+            new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: $"{PlaybackCloseReasons.CdnUnreachable}: network connection failed")
+        ]));
+        pool.SwitchToRow(backup);
+        runner.NoteBackupHeight(1080);
+        await returned.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        runner.Stop();
+
+        // Assert
+        Assert.Equal([OldLink, OldLink, NewLink, NewLink], fetched);
+        Assert.Same(left, pool.GetCurrentStream());
+        Assert.Equal(NewLink, left.ResolvedM3U8Url);
+    }
+
+    [Fact]
+    public void TheAppContainer_RegistersTheExitAwareSwitchBackProbe()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddVardyParty();
+        services.AddVardyPartyHttpClients();
+        services.AddSingleton(_fixture.GetMock<IAuthTokenProvider>().Object); // each head registers its own
+        using var provider = services.BuildServiceProvider();
+
+        // Act
+        var probe = provider.GetRequiredService<ISwitchBackProbe>();
+
+        // Assert
+        Assert.IsType<ExitAwareSwitchBackProbe>(probe);
+    }
+
+    private EnrichedStream Row(string name, string link) => _fixture.Build<EnrichedStream>()
+        .OmitAutoProperties()
+        .With(e => e.Stream, _fixture.Build<StreamModel>()
             .With(s => s.Url, $"https://streams.example.test/{name}")
             .With(s => s.Channel, $"channel {name}")
-            .Create(),
-        Status = StreamResolutionStatus.Healthy,
-        ResolvedM3U8Url = link,
-        ResolvedUnderExit = 0,
-    };
+            .Create())
+        .With(e => e.Status, StreamResolutionStatus.Healthy)
+        .With(e => e.ResolvedM3U8Url, link)
+        .With(e => e.ResolvedUnderExit, 0)
+        .Create();
 
     private sealed class Scripted(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
     {
