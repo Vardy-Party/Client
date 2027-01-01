@@ -66,6 +66,24 @@ public sealed class BestVpnServerApiTests
         Assert.Null(server);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.OK, """{ "server": "zz-bbb-wg-002" }""", false)]
+    [InlineData(HttpStatusCode.NotFound, "", false)] // none is set
+    [InlineData(HttpStatusCode.OK, "not json", true)]
+    [InlineData(HttpStatusCode.OK, """{ "server": 7 }""", true)]
+    [InlineData(HttpStatusCode.InternalServerError, "", true)]
+    public async Task Get_TellsAFailedReadFromAnAnswer(HttpStatusCode status, string body, bool unread)
+    {
+        // Arrange
+        var sut = Sut(_ => Reply(status, body));
+
+        // Act
+        var answer = await sut.GetAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(unread, answer.Unread);
+    }
+
     private static HttpResponseMessage Reply(HttpStatusCode status, string body) =>
         new(status) { Content = new StringContent(body) };
 
