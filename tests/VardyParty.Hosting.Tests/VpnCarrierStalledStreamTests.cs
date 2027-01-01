@@ -127,7 +127,7 @@ public sealed class VpnCarrierStalledStreamTests
     }
 
     /// <summary>A carrier connected to a stand-in local-service, with the exit dialled directly.</summary>
-    private sealed class Relay(HttpListener listener, VpnTunnelCarrier carrier, WebSocket server) : IAsyncDisposable
+    private sealed class Relay(LoopbackTunnelServer listener, VpnTunnelCarrier carrier, WebSocket server) : IAsyncDisposable
     {
         private readonly byte[] _buffer = new byte[4096];
 
@@ -142,25 +142,12 @@ public sealed class VpnCarrierStalledStreamTests
                     .ReturnsAsync(exit);
             }
 
-            int port;
-            using (var probe = new TcpListener(IPAddress.Loopback, 0))
-            {
-                probe.Start();
-                port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            }
-
-            var listener = new HttpListener();
-            listener.Prefixes.Add($"http://127.0.0.1:{port}/vpn/tunnel/");
-            listener.Start();
-            var accepted = Task.Run(async () =>
-            {
-                var context = await listener.GetContextAsync();
-                return (await context.AcceptWebSocketAsync(null)).WebSocket;
-            });
+            var listener = new LoopbackTunnelServer();
+            var accepted = listener.AcceptAsync();
             var carrier = new VpnTunnelCarrier();
             await carrier.StartAsync(
                 new VpnCarrierRequest(
-                    new Uri($"ws://127.0.0.1:{port}/vpn/tunnel/"), "", "conn-1", "127.0.0.1", 1, "",
+                    listener.TunnelUri, "", "conn-1", "127.0.0.1", 1, "",
                     LocalExit: dialer.Object),
                 CancellationToken.None);
             return new Relay(listener, carrier, await accepted.WaitAsync(TimeSpan.FromSeconds(5)));
@@ -197,7 +184,7 @@ public sealed class VpnCarrierStalledStreamTests
         {
             await carrier.StopAsync();
             server.Dispose();
-            listener.Close();
+            listener.Dispose();
         }
     }
 }

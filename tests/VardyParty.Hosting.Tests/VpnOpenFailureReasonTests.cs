@@ -176,28 +176,13 @@ public sealed class VpnOpenFailureReasonTests
         string bearer = "",
         string exitCertSha256 = "")
     {
-        int wsPort;
-        using (var probe = new TcpListener(IPAddress.Loopback, 0))
-        {
-            probe.Start();
-            wsPort = ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
-
-        using var wsListener = new HttpListener();
-        wsListener.Prefixes.Add($"http://127.0.0.1:{wsPort}/vpn/tunnel/");
-        wsListener.Start();
-        var serverSocketTcs = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _ = Task.Run(async () =>
-        {
-            var ctx = await wsListener.GetContextAsync();
-            var wsCtx = await ctx.AcceptWebSocketAsync(null);
-            serverSocketTcs.TrySetResult(wsCtx.WebSocket);
-        });
+        using var wsListener = new LoopbackTunnelServer();
+        var accepted = wsListener.AcceptAsync();
 
         var carrier = new VpnTunnelCarrier();
         await carrier.StartAsync(
             new VpnCarrierRequest(
-                new Uri($"ws://127.0.0.1:{wsPort}/vpn/tunnel/"),
+                wsListener.TunnelUri,
                 bearer,
                 "conn-1",
                 "127.0.0.1",
@@ -206,7 +191,7 @@ public sealed class VpnOpenFailureReasonTests
                 ExitCertSha256: exitCertSha256,
                 LocalExit: localExit),
             CancellationToken.None);
-        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var serverSocket = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
 
         var open = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "open", id = 7, host = Host, port = 443 }));
         await serverSocket.SendAsync(open, WebSocketMessageType.Text, true, CancellationToken.None);
