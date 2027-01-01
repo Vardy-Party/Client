@@ -309,4 +309,30 @@ public sealed class VpnCarrierLifecycleTests
         Assert.True(coordinator.Enabled);
         _fixture.GetMock<IVpnTunnelProgram>().Verify(t => t.StopAsync(), Times.AtLeastOnce);
     }
+
+    [Fact]
+    public async Task RefreshAsync_WhenBecomingTheExitOfAReleasedClaimFails_KeepsTheReason_AndRunsNoSelfTest()
+    {
+        // Arrange — Use VPN is on, and local-service no longer holds a claim.
+        var (coordinator, sut) = NewSut(canSupply: true);
+        using var _ = coordinator;
+        var failure = _fixture.Create<string>();
+        coordinator.State.UseVpn = true;
+        coordinator.State.UseVpnChoice = true;
+        coordinator.State.Conf = _fixture.Create<string>();
+        coordinator.SetEnabledFlag(true, "on");
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(EmptySnapshot());
+        _fixture.GetMock<IVpnTunnelProgram>()
+            .Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException(failure));
+
+        // Act
+        await sut.RefreshAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(failure, coordinator.Status);
+        _fixture.GetMock<IVpnDirectory>().Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
 }

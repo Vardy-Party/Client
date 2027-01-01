@@ -426,7 +426,11 @@ internal sealed class VpnCarrierLifecycle
                     {
                         _logger.LogInformation(ex, "VPN become-exit after released claim failed");
                         _status.SetEnabledState(false, ex.Message);
-                        _status.ScheduleSelfTestDiagnostics();
+                        // Client#502: with no exit left to check, local-service's answer would only cover the reason.
+                        if (_state.HasAdoptedExit)
+                        {
+                            _status.ScheduleSelfTestDiagnostics();
+                        }
                     }
 
                     return;
