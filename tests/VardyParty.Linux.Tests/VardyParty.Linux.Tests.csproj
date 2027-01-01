@@ -29,6 +29,7 @@
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxSurfacePolicy.cs" Link="LinuxSurfacePolicy.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxHlsPlaylistRewriter.cs" Link="LinuxHlsPlaylistRewriter.cs" />
     <Compile Include="..\..\VardyParty.Linux\Services\LinuxHlsLocalProxy.cs" Link="LinuxHlsLocalProxy.cs" />
+    <Compile Include="..\..\VardyParty.Linux\Services\LinuxIndexSwitch.cs" Link="LinuxIndexSwitch.cs" />
     <!-- Test-only TIKTIKPX PNG writer shared with Streaming.Tests. -->
     <Compile Include="..\VardyParty.Streaming.Tests\WrappedPngBuilder.cs" Link="WrappedPngBuilder.cs" />
   </ItemGroup>
