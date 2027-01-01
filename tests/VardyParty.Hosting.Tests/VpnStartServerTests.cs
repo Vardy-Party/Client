@@ -140,6 +140,23 @@ public sealed class VpnStartServerTests
     }
 
     [Fact]
+    public async Task AnAnswerOlderThanOneSeenLongAgo_IsPicked()
+    {
+        // Arrange
+        var versions = new ChangeVersions(_time);
+        versions.Report(new Dictionary<string, long> { [ChangeVersions.VpnBestServer] = 7 });
+        var sut = Sut(ThereName, versions: versions);
+        _time.Advance(VpnServerFollower.OlderAnswerIgnoredFor);
+
+        // Act
+        var pick = await sut.PickAsync(Conf(), CancellationToken.None);
+        pick?.Hold.Dispose();
+
+        // Assert
+        Assert.Equal(Moved, pick?.Conf);
+    }
+
+    [Fact]
     public async Task WhileSomethingPlays_NothingIsPicked()
     {
         // Arrange
@@ -193,7 +210,7 @@ public sealed class VpnStartServerTests
         Assert.False(asked.IsCancellationRequested);
     }
 
-    private VpnStartServer Sut(string? recommended, long version = 0)
+    private VpnStartServer Sut(string? recommended, long version = 0, ChangeVersions? versions = null)
     {
         _fixture.GetMock<IBestVpnServerApi>()
             .Setup(a => a.GetAsync(It.IsAny<CancellationToken>()))
@@ -206,7 +223,7 @@ public sealed class VpnStartServerTests
             _preferences,
             _activity,
             _tries,
-            _versions,
+            versions ?? _versions,
             NullLogger<VpnStartServer>.Instance,
             time: _time);
     }
