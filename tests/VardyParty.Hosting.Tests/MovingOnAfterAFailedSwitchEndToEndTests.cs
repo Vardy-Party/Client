@@ -309,9 +309,11 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFailedSwitchAfterAnUnreachableFirstStream_DoesNotLeaveAStoppedPicture(bool stillNothing)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task AFailedSwitchAfterAnUnreachableFirstStream_DoesNotLeaveAStoppedPicture(
+        bool stillNothing, bool warmedBack)
     {
         // Arrange: a real search lists two channels; the first is attached, never shows video and is left
         // as CDN unreachable, and the second one's switch finds nothing.
@@ -331,7 +333,15 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
             left = command.SwitchPoolToNext;
         }
 
+        var address = match.Session.Snapshot.CurrentUrl;
         match.Actions.ClearCurrentResolvedUrl();
+        if (warmedBack)
+        {
+            // Warmed again at the address it had.
+            first.ResolvedM3U8Url = address;
+            first.UnusedResolvedUrl = true;
+        }
+
         if (stillNothing)
             match.Fails.Add(first);
         match.Attaches.Clear();

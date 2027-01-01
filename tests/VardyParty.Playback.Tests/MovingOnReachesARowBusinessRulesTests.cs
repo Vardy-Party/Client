@@ -146,6 +146,33 @@ public class MovingOnReachesARowBusinessRulesTests
         }
     }
 
+    [Fact]
+    public async Task AnUnreachableStreamHoldingTheSameKeptLinkAgain_IsAttached()
+    {
+        // Arrange: north was left as CDN unreachable, then warmed again at the address it had, and the
+        // only other channel's switch finds nothing.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        var actions = Actions();
+        _session.BeginAttach(north.ResolvedM3U8Url!);
+        _answers[north] = Playlist("north-live");
+        south.ResolvedM3U8Url = null;
+        await CannotReachTheCdnAsync(actions);
+        _attaches.Clear();
+        north.ResolvedM3U8Url = Playlist("north-live");
+        north.UnusedResolvedUrl = true;
+
+        // Act
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.Same(north, _pool.GetCurrentStream());
+        Assert.Equal([Playlist("north-live")], _attaches);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
