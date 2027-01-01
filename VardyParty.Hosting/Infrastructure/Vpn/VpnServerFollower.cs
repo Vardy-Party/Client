@@ -59,6 +59,12 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
     public static readonly TimeSpan RetryAfter = TimeSpan.FromHours(1);
 
     /// <summary>
+    /// How long after a version is first seen an older answer, or one without a version, is ignored
+    /// (Client#466): the API's 5 minute override window, and 2 minutes for KV to propagate.
+    /// </summary>
+    public static readonly TimeSpan OlderAnswerIgnoredFor = TimeSpan.FromMinutes(7);
+
+    /// <summary>
     /// How often a held-back move is looked at again (Client#457): nothing announces that a
     /// local-service stopped using the exit.
     /// </summary>
@@ -117,7 +123,7 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
         _logger = logger;
         _library = library;
         _time = time ?? TimeProvider.System;
-        _versions = versions ?? new ChangeVersions();
+        _versions = versions ?? new ChangeVersions(_time);
         _tries = tries ?? new VpnServerMemory();
     }
 
@@ -322,11 +328,13 @@ public sealed class VpnServerFollower : IVpnServerChoice, IDisposable
 
     /// <summary>
     /// An answer older than one already used, or with no version once one is known, may be stale
-    /// (API#139): the previous answer stands.
+    /// (API#139): the previous answer stands, for <see cref="OlderAnswerIgnoredFor"/>. A request that got
+    /// no answer never replaces an answer that carried a version.
     /// </summary>
     private void Keep(BestVpnServerAnswer answer)
     {
-        if (answer.Version < _versions.Reported(ChangeVersions.VpnBestServer))
+        if ((answer.Unread && _versions.Reported(ChangeVersions.VpnBestServer) > 0)
+            || _versions.IsOlderThanRecent(ChangeVersions.VpnBestServer, answer.Version, OlderAnswerIgnoredFor))
         {
             return;
         }

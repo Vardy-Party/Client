@@ -445,8 +445,12 @@ After that it asks every 5 minutes, and at once when the presence socket announc
 server (Client#455, see "Announced changes" in `ARCHITECTURE.md`). The
 announcement changes only when it asks: the conditions below are the same. An
 answer older than one already used (by `X-Change-Version`, a missing one
-included) is ignored, and while an announced server is still being asked for,
-nothing moves.
+included) is ignored for 7 minutes after that version was first seen (the API's
+5 minute override window and KV propagation). After that it applies, so a header
+that stops coming does not keep the old recommendation until a restart
+(Client#466); with the 5 minute poll that is within 10 minutes. A request that
+gets no answer never replaces an answer that carried a version. While an
+announced server is still being asked for, nothing moves.
 
 It moves as soon as it is told (Client#456), when all of these hold:
 
