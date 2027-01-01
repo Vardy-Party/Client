@@ -21,7 +21,9 @@ namespace VardyParty.Hosting.Tests;
 
 /// <summary>
 /// Real resolver, orchestrator and pool: moving on after a failed switch never attaches the stream
-/// already on screen, even when its row's address has been answered again (Client#483).
+/// already on screen, even when its row's address has been answered again (Client#483); it is only
+/// announced when there is a channel to move to, and starts after the one handed to the player
+/// (Client#517).
 /// </summary>
 public class MovingOnAfterAFailedSwitchEndToEndTests
 {
@@ -259,6 +261,193 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Same(third ?? onScreen, current);
         Assert.DoesNotContain(commands, command => command.CloseSession);
     }
+    [Fact]
+    public async Task AChannelWithAHiddenDuplicate_AndNoOtherLeft_StaysAndSaysSo()
+    {
+        // Arrange: three pages are listed, the third answering with the first one's feed, so the first
+        // channel hides it. The first one's picture is up and the second one's switch finds nothing.
+        await using var match = await ListAsync(pages: 3, channels: 2, feedOf: page => page == 3 ? 1 : page);
+        var (onScreen, target) = (match.Pool.GetHealthyStreams()[0], match.Pool.GetHealthyStreams()[1]);
+        match.ShowPicture(onScreen);
+        target.ResolvedM3U8Url = null;
+        target.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
+        match.Fails.Add(target);
+
+        // Act
+        await match.SwitchToAsync(1);
+
+        // Assert
+        Assert.Equal(PlaybackUrlReusePolicy.SwitchFailedText(target.Stream!.Channel), match.Statuses[^1]);
+        Assert.DoesNotContain(match.Commands, command => command.SwitchPoolToNext);
+        Assert.Same(onScreen, match.Pool.GetCurrentStream());
+        Assert.Empty(match.Attaches);
+    }
+
+    [Fact]
+    public async Task AFailedSwitch_MovesOnFromTheChannelStillLoading()
+    {
+        // Arrange: the first channel's picture is up, the second is attached and has shown no video, and
+        // its address then moves while the switch to the third finds nothing.
+        await using var match = await ListAsync(pages: 4, channels: 4, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        match.ShowPicture(rows[0]);
+        foreach (var row in rows)
+            row.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
+        rows[1].ResolvedM3U8Url = null;
+        await match.SwitchToAsync(1);
+        rows[1].ResolvedM3U8Url = "https://cdn.example.test/moved/index.m3u8";
+        rows[2].ResolvedM3U8Url = null;
+        match.Fails.Add(rows[2]);
+
+        // Act
+        await match.SwitchToAsync(2);
+
+        // Assert
+        Assert.Equal([rows[1], rows[3]], match.Attaches);
+        Assert.Same(rows[3], match.Pool.GetCurrentStream());
+    }
+
+    private sealed record Match(
+        StreamSwitchingService Pool,
+        List<EnrichedStream> Attaches,
+        List<string> Statuses,
+        List<PlaybackCommand> Commands,
+        HashSet<EnrichedStream> Fails,
+        Action<EnrichedStream> ShowPicture,
+        Func<int, Task> SwitchToAsync,
+        Func<ValueTask> Close) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => Close();
+    }
+
+    /// <summary>A real search lists the pages; a host then attaches on each index change.</summary>
+    private async Task<Match> ListAsync(int pages, int channels, Func<int, int> feedOf)
+    {
+        var game = _fixture.Build<Game>()
+            .With(g => g.Start, new DateTime(2030, 1, 2, 3, 0, 0, DateTimeKind.Utc))
+            .With(g => g.IsFinished, false)
+            .Create();
+        var candidates = Enumerable.Range(1, pages)
+            .Select(number => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, Page(number)).Create())
+            .ToList();
+        _fixture.GetMock<IStreamSelectionCoordinator>()
+            .Setup(c => c.GetOrderedCandidates())
+            .Returns(candidates);
+        var pool = new StreamSwitchingService();
+        _fixture.Inject<IStreamSwitchingService>(pool);
+        var play = _fixture.GetMock<ILocalLanPlayService>();
+        play.Setup(x => x.IsAvailableAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        play.SetupGet(x => x.UsesRemoteCompute).Returns(false);
+        play.SetupGet(x => x.LastRemoteComputeError).Returns((string?)null);
+        var asked = 0;
+        play.Setup(x => x.ResolveM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string url, string? _, string? _, string? _, CancellationToken _) =>
+            {
+                Interlocked.Increment(ref asked);
+                var page = Enumerable.Range(1, pages).Single(number => url == $"https://pages-{number}.example.test/match");
+                return Answer($"https://cdn.example.test/feed-{feedOf(page)}/index.m3u8");
+            });
+        var healthy = _fixture.Build<StreamHealth>().With(h => h.Status, StreamHealthStatus.Healthy)
+            .Without(h => h.MirrorEvidence)
+            .Create();
+        var checker = _fixture.GetMock<IStreamHealthChecker>();
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        checker.Setup(c => c.CheckStreamHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<StreamHealthProbe?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(healthy);
+        _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
+        _fixture.Inject<IStreamResolver>(_fixture.Create<StreamResolver>());
+        var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(viewer.Task);
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.ResolveM3U8ForPlaybackAsync(It.IsAny<StreamModel>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.UtcNow = () => game.Start.AddMinutes(1);
+        sut.DelayAsync = (_, _) => Task.CompletedTask;
+        sut.LiveRefreshDelayAsync = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        var cancel = new CancellationTokenSource();
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        Assert.True(await UntilAsync(() => pool.GetHealthyStreams().Count == channels && Volatile.Read(ref asked) >= pages));
+        // A duplicate takes no number, so wait for it to be merged as well.
+        Assert.True(await UntilAsync(() => pages == channels || pool.HasUntriedAfterRemovingCurrent()
+            && pool.GetMergedFallbacks(pool.GetHealthyStreams()[0]).Count == pages - channels));
+
+        var attaches = new List<EnrichedStream>();
+        var statuses = new List<string>();
+        var commands = new List<PlaybackCommand>();
+        var fails = new HashSet<EnrichedStream>(ReferenceEqualityComparer.Instance);
+        var session = new PlaybackSessionController();
+        var suppressed = false;
+        void Suppressed(Action action)
+        {
+            suppressed = true;
+            try { action(); }
+            finally { suppressed = false; }
+        }
+
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            pool,
+            (row, _) => Task.FromResult(fails.Contains(row)
+                ? null
+                : row.ResolvedM3U8Url = $"https://cdn.example.test/again/{row.Stream!.Channel}.m3u8"),
+            (url, cached, force) =>
+            {
+                attaches.Add(pool.GetCurrentStream()!);
+                session.BeginAttach(url, cached, force);
+            },
+            command =>
+            {
+                commands.Add(command);
+                if (command.SwitchPoolToNext)
+                    pool.SwitchToNextStream();
+            });
+        var switched = Task.CompletedTask;
+        var host = pool.CurrentStreamIndexChanged.Subscribe(new Indexes(() =>
+        {
+            if (!suppressed)
+                switched = actions.SwitchToCurrentAsync(force: false, statuses.Add, Suppressed);
+        }));
+        // The subscription replays the current index; only later changes are switches.
+        await switched;
+        attaches.Clear();
+        statuses.Clear();
+
+        return new Match(
+            pool,
+            attaches,
+            statuses,
+            commands,
+            fails,
+            row =>
+            {
+                session.BeginAttach(row.ResolvedM3U8Url!, usedCachedUrl: false);
+                session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+                pool.ConfirmPlaying(row);
+            },
+            async index =>
+            {
+                pool.SwitchToStream(index);
+                await switched;
+            },
+            async () =>
+            {
+                host.Dispose();
+                cancel.Cancel();
+                viewer.TrySetResult(PlaybackResult.Completed("User closed"));
+                await Record.ExceptionAsync(() => run);
+                cancel.Dispose();
+            });
+    }
+
     private M3U8Response Answer(string url) => _fixture.Build<M3U8Response>()
         .With(r => r.Url, url)
         .With(r => r.SelectedStream, (string?)null)
