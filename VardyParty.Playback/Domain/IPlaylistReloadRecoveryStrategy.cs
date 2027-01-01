@@ -103,10 +103,16 @@ public sealed class PlaylistReloadSession
     /// </summary>
     public PlayedSegmentMemory? PlayedSegments { get; init; }
 
+    /// <summary>
+    /// The stream this attach plays (<see cref="PlaylistReloadRowName.KeyForUrl"/>), so a segment
+    /// already watched is recognised on a newly asked link (Client#523).
+    /// </summary>
+    public string? StreamKey { get; init; }
+
     private int _attachTrimDone;
 
     /// <summary>Records a fetched media segment in <see cref="PlayedSegments"/>.</summary>
-    public void NoteSegmentFetched(string? url) => PlayedSegments?.NoteSegment(url);
+    public void NoteSegmentFetched(string? url) => PlayedSegments?.NoteSegment(url, StreamKey);
 
     /// <summary>
     /// No-replay rule (all platforms): the first media playlist served for this attach,
@@ -134,7 +140,7 @@ public sealed class PlaylistReloadSession
         if (!firstMediaPlaylist && !armed)
             return body;
 
-        var trimmed = UnplayedPlaylist.TrimPlayedPrefix(text, memory.WasPlayed, playlistUrl);
+        var trimmed = UnplayedPlaylist.TrimPlayedPrefix(text, url => memory.WasPlayed(url, StreamKey), playlistUrl);
         if (trimmed.Dropped <= 0)
             return body;
 
