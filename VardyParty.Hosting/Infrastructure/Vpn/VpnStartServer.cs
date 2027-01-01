@@ -106,7 +106,8 @@ public sealed class VpnStartServer(
             var (answer, relays) = await ReadAsync(cancellationToken).ConfigureAwait(false);
             var server = answer.Server;
             if (preferences.LoadServerPickedByHand()
-                || answer.Version < versions.Reported(ChangeVersions.VpnBestServer))
+                || versions.IsOlderThanRecent(
+                    ChangeVersions.VpnBestServer, answer.Version, VpnServerFollower.OlderAnswerIgnoredFor))
             {
                 return null;
             }
