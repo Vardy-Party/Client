@@ -121,6 +121,18 @@ public sealed class PlaybackSessionController
     public Func<bool>? UntriedStreamAvailableProvider { get; private set; }
 
     /// <summary>
+    /// The same question for a failure that removes the current row, when a duplicate or newer answer
+    /// hidden behind it takes its number. Null falls back to <see cref="UntriedStreamAvailableProvider"/>.
+    /// </summary>
+    public Func<bool>? UntriedAfterRemovalProvider { get; set; }
+
+    /// <summary>Told each address the session hands to the player.</summary>
+    public Action<string>? AttachStarted { get; private set; }
+
+    /// <summary>Wires <see cref="AttachStarted"/> (a method, so property-filling fixtures leave it null).</summary>
+    public void ConfigureAttachReport(Action<string>? started) => AttachStarted = started;
+
+    /// <summary>
     /// Wires the cycle sinks (a method, not setters, so property-filling fixtures leave them null).
     /// <see cref="PlaybackPoolCommandActions"/> calls it with the pool.
     /// </summary>
@@ -250,6 +262,7 @@ public sealed class PlaybackSessionController
         _videoSeen = false;
         _readyAt = null;
         // Cache retry flag is sticky for the stream attempt until established or failed start completes.
+        AttachStarted?.Invoke(url);
 
         if (isRecoveryAttach && _recovering)
         {
@@ -411,7 +424,7 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.RemoveCurrentFromPool, Reason: reason)
         };
         _healthyStreamCount = CountAfterRemovingCurrent();
-        if (_healthyStreamCount >= 1 && HasUntriedStream())
+        if (_healthyStreamCount >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
             return effects;
@@ -678,7 +691,8 @@ public sealed class PlaybackSessionController
         else
             ReportHealthy();
 
-        if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1 || !HasUntriedStream())
+        if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1
+            || !(HasUntriedStream() || (_playlistReload?.FirstUnresolvedFailureAt is not null && HasNewerAnswer())))
             return [new PlaybackEffect(PlaybackEffectKind.None)];
 
         return LeaveSlowStream();
@@ -871,7 +885,7 @@ public sealed class PlaybackSessionController
             RefreshHealthyStreamCount();
             if (PlaybackPolicy.IsMalformedPlaylistBody(reason)
                 && _healthyStreamCount > 1
-                && HasUntriedStream())
+                && (HasUntriedStream() || HasNewerAnswer()))
             {
                 return KeepUnresolvedPlayAndMoveOn(reason);
             }
@@ -997,7 +1011,7 @@ public sealed class PlaybackSessionController
         var remaining = CountAfterRemovingCurrent();
         _healthyStreamCount = remaining;
 
-        if (remaining >= 1 && HasUntriedStream())
+        if (remaining >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: message));
         }
@@ -1168,7 +1182,7 @@ public sealed class PlaybackSessionController
             // Only a last good that showed video and has not failed this cycle.
             effects.Add(RevertToLastGoodEffect($"Switch failed — reverted to last good. ({reason})"));
         }
-        else if (_healthyStreamCount >= 1 && HasUntriedStream())
+        else if (_healthyStreamCount >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
         }
@@ -1258,11 +1272,15 @@ public sealed class PlaybackSessionController
     private bool CanSwitchAwayFromCdnUnreachable()
         => _healthyStreamCount > 1
            && _cdnUnreachableSkips + 1 < _healthyStreamCount
-           && HasUntriedStream();
+           && (HasUntriedStream() || HasNewerAnswer());
 
-    private bool HasUntriedStream()
+    private bool HasUntriedStream() => AskUntried(UntriedStreamAvailableProvider);
+
+    private bool HasUntriedReplacement() => AskUntried(UntriedAfterRemovalProvider ?? UntriedStreamAvailableProvider);
+
+    private static bool AskUntried(Func<bool>? provider)
     {
-        if (UntriedStreamAvailableProvider is not { } provider)
+        if (provider is null)
             return true;
         try
         {
@@ -1404,7 +1422,7 @@ public sealed class PlaybackSessionController
         _healthyStreamCount = CountAfterRemovingCurrent();
         _isPreparing = false;
 
-        if (_healthyStreamCount >= 1 && HasUntriedStream())
+        if (_healthyStreamCount >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
             // Host will BeginAttach the next URL → Switching/Starting.
@@ -1448,7 +1466,7 @@ public sealed class PlaybackSessionController
         _isPreparing = false;
         _hasEstablishedPlayback = false;
 
-        if (PlaybackPolicy.ShouldAdvanceAfterFailedStart(Snapshot, _healthyStreamCount) && HasUntriedStream())
+        if (PlaybackPolicy.ShouldAdvanceAfterFailedStart(Snapshot, _healthyStreamCount) && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
         }

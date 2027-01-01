@@ -27,6 +27,8 @@ public sealed class PlaybackPoolCommandActions(
     // only on user navigation, and an established error closed the whole session).
     private readonly bool _healthyCountWired = WireHealthyCount(session, switching);
 
+    private readonly HandedToPlayer _handed = TrackHandedToPlayer(session, switching);
+
     /// <summary>Test seam: delay before a same-stream fresh /play retry.</summary>
     internal Func<TimeSpan, Task> DelayAsync { get; set; } = static d => d > TimeSpan.Zero ? Task.Delay(d) : Task.CompletedTask;
 
@@ -48,9 +50,33 @@ public sealed class PlaybackPoolCommandActions(
             },
             untriedStreamAvailable: switching.HasUntriedOther);
         session.NewerAnswerProvider = switching.HasUntriedNewerAnswerForCurrent;
+        session.UntriedAfterRemovalProvider = switching.HasUntriedAfterRemovingCurrent;
         session.ConfigureStrainReport(switching.NotePlaybackStrain, switching.NotePlaybackHealthy);
         return true;
     }
+
+    // The row whose address was last handed to the player, whether or not it has shown video.
+    private sealed class HandedToPlayer
+    {
+        public EnrichedStream? Row;
+        public string? Url;
+    }
+
+    private static HandedToPlayer TrackHandedToPlayer(PlaybackSessionController session, IStreamSwitchingService switching)
+    {
+        var handed = new HandedToPlayer();
+        session.ConfigureAttachReport(url =>
+        {
+            handed.Row = FindRowByUrl(switching, url) ?? switching.GetCurrentStream();
+            handed.Url = url;
+        });
+        return handed;
+    }
+
+    private EnrichedStream? ChannelHandedToPlayer(string playingUrl)
+        => _handed.Row is { } row && string.Equals(_handed.Url, playingUrl, StringComparison.OrdinalIgnoreCase)
+            ? switching.ChannelOf(row)
+            : null;
 
     private static EnrichedStream? FindRowByUrl(IStreamSwitchingService switching, string? url)
     {
@@ -465,7 +491,8 @@ public sealed class PlaybackPoolCommandActions(
     /// <summary>
     /// Puts the index back on the stream on screen before moving on from a skipped target. Its row's
     /// address can move (cleared after a failure, or answered again) so that no row holds what the
-    /// player was given; the row on screen is then the one. Moving on starts after it, so it is never
+    /// player was given; the channel of the row handed to the player is then the one, even before it
+    /// shows video (Client#517), else the row on screen. Moving on starts after it, so it is never
     /// attached again (Client#483), and with nothing to move on to the index does not rest on the
     /// failed target, where a newer answer would be shown without being attached (Client#471).
     /// </summary>
@@ -475,7 +502,7 @@ public sealed class PlaybackPoolCommandActions(
         Action<Action> runWithIndexSwitchSuppressed)
     {
         if (playing is null && !string.IsNullOrWhiteSpace(playingUrl))
-            playing = switching.RowOnScreen;
+            playing = ChannelHandedToPlayer(playingUrl) ?? switching.RowOnScreen;
         if (playing is not null)
             RevertIndexTo(playing, runWithIndexSwitchSuppressed);
     }

@@ -29,7 +29,7 @@ public class StreamSwitchingService(
     IPlaybackStrainSink? strain = null)
     : IStreamSwitchingService, IDisposable
 {
-    public void NotePlaybackStrain() => strain?.NotePlaybackStrain(HasUntriedOther());
+    public void NotePlaybackStrain() => strain?.NotePlaybackStrain(HasUntriedAfterRemovingCurrent());
 
     public void NotePlaybackHealthy() => strain?.NotePlaybackHealthy();
 
@@ -571,6 +571,21 @@ public class StreamSwitchingService(
     }
 
     private static Uri? ToUri(string? url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri : null;
+
+    /// <inheritdoc />
+    public EnrichedStream? ChannelOf(EnrichedStream row)
+    {
+        lock (_healthyStreams)
+        {
+            if (_healthyStreams.Any(held => ReferenceEquals(held, row)))
+            {
+                return row;
+            }
+
+            var index = IndexOfCatalogRow(row.Stream);
+            return index < 0 ? null : _healthyStreams[index];
+        }
+    }
 
     /// <summary>The visible entry that is, or hides, this catalog page and chip; -1 when none.</summary>
     private int IndexOfCatalogRow(Kernel.Stream? row)
@@ -1351,12 +1366,18 @@ public class StreamSwitchingService(
     {
         lock (_healthyStreams)
         {
-            for (var i = 0; i < _healthyStreams.Count; i++)
+            return FindUntried(+1) >= 0;
+        }
+    }
+
+    /// <inheritdoc />
+    public bool HasUntriedAfterRemovingCurrent()
+    {
+        lock (_healthyStreams)
+        {
+            if (HasUntriedOther())
             {
-                if (i != _currentStreamIndex && !IsRowSkipped(_healthyStreams[i]))
-                {
-                    return true;
-                }
+                return true;
             }
 
             // Hidden fallbacks for the current entry (promoted in place on removal) are
