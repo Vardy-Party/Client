@@ -156,6 +156,124 @@ public class SwitchBackAfterExitChangeEndToEndTests
     }
 
     [Fact]
+    public async Task ARefusalOfTheOldLinkAsTheExitChanges_DoesNotCancelTheReturn()
+    {
+        // Arrange: the exit changes while the old link is being fetched, and the CDN refuses it.
+        var connection = new LocalServiceConnection();
+        var left = Row("north", OldLink);
+        var backup = Row("south", "https://cdn.example.test/south/live.m3u8");
+        var pool = new StreamSwitchingService(connection: connection);
+        pool.Initialize("Fictional League", "Home United", "Away City");
+        pool.AddHealthyStream(left);
+        pool.AddHealthyStream(backup);
+        var session = new SwitchBackSession();
+        var now = _fixture.Create<DateTimeOffset>();
+        session.Arm(SwitchBackCommands.FromRow(left, 1080)!, now);
+        pool.SwitchToRow(backup);
+        var segment = 0;
+        using var client = new HttpClient(new Scripted(request =>
+        {
+            if (request.RequestUri!.AbsoluteUri == OldLink)
+            {
+                connection.NoteExitChanged();
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{++segment}\n#EXTINF:6,\n{segment}.ts\n"),
+            };
+        }));
+        var api = _fixture.GetMock<IApiService>();
+        api.Setup(a => a.GetM3U8UrlAsync(left.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new M3U8Response { Url = NewLink, ResolvedUnderExit = connection.ExitGeneration });
+        var probe = new ExitAwareSwitchBackProbe(
+            new HttpSwitchBackProbe(client), pool, PlaybackUrlResolver.Bind(api.Object));
+        using var done = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        // Act
+        await SwitchBackLoop.RunAsync(
+            session,
+            probe.ProbeAsync,
+            (candidate, _, _) =>
+            {
+                SwitchBackCommands.RestoreAndSwitchTo(pool, candidate);
+                done.Cancel();
+                return Task.CompletedTask;
+            },
+            delay: (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            },
+            clock: () => now,
+            cancellationToken: done.Token);
+
+        // Assert
+        Assert.Same(left, pool.GetCurrentStream());
+        Assert.Equal(NewLink, left.ResolvedM3U8Url);
+    }
+
+    [Fact]
+    public async Task PressingNextWhileTheNewLinkIsAskedFor_CancelsTheRequest()
+    {
+        // Arrange: LocalService has not answered the switch-back's request for a new link.
+        var connection = new LocalServiceConnection();
+        var left = Row("north", OldLink);
+        var backup = Row("south", "https://cdn.example.test/south/live.m3u8");
+        var pool = new StreamSwitchingService(connection: connection);
+        pool.Initialize("Fictional League", "Home United", "Away City");
+        pool.AddHealthyStream(left);
+        pool.AddHealthyStream(backup);
+        using var client = new HttpClient(new Scripted(_ => new HttpResponseMessage(HttpStatusCode.OK)));
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var abandoned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var api = _fixture.GetMock<IApiService>();
+        api.Setup(a => a.GetM3U8UrlAsync(left.Stream.Url, It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(async (string _, string? _, string? _, string? _, CancellationToken token) =>
+            {
+                token.Register(() => abandoned.TrySetResult());
+                asked.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                return null;
+            });
+        var now = _fixture.Create<DateTimeOffset>();
+        var runner = SwitchBackRunner.Create(
+            new PlaybackSessionController(),
+            pool,
+            new ExitAwareSwitchBackProbe(new HttpSwitchBackProbe(client), pool, PlaybackUrlResolver.Bind(api.Object)),
+            settledHeight: () => 720,
+            runOnUi: action =>
+            {
+                action();
+                return Task.CompletedTask;
+            },
+            delay: (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            },
+            clock: () => now);
+        connection.NoteExitChanged();
+        runner.Consider(PlaybackCommand.FromEffects([
+            new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: $"{PlaybackCloseReasons.CdnUnreachable}: network connection failed")
+        ]));
+        pool.SwitchToRow(backup);
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Act
+        runner.Consider(PlaybackCommand.FromEffects([
+            new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: "User next")
+        ]));
+
+        // Assert
+        await abandoned.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        runner.Stop();
+    }
+
+    [Fact]
     public void TheAppContainer_RegistersTheExitAwareSwitchBackProbe()
     {
         // Arrange

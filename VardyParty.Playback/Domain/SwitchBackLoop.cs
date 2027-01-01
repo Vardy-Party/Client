@@ -51,16 +51,24 @@ public static class SwitchBackLoop
                     continue;
 
                 case SwitchBackAction.Probe:
+                {
                     var candidate = decision.Candidate!;
                     log?.Invoke($"[switch-back] probing row=\"{candidate.RowName ?? "(unknown)"}\"");
                     SwitchBackProbeResult result;
+                    using var watch = CancellationTokenSource.CreateLinkedTokenSource(
+                        cancellationToken, session.ArmToken(decision.ArmId));
                     try
                     {
-                        result = await probe(candidate, cancellationToken).ConfigureAwait(false);
+                        result = await probe(candidate, watch.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         return;
+                    }
+                    catch (OperationCanceledException) when (watch.IsCancellationRequested)
+                    {
+                        // This arm was cancelled or replaced: ask what there is to do now.
+                        continue;
                     }
                     catch (Exception ex)
                     {
@@ -72,6 +80,7 @@ public static class SwitchBackLoop
                     if (decision.Action != SwitchBackAction.SwitchBack)
                         continue;
                     break;
+                }
 
                 case SwitchBackAction.SwitchBack:
                     break;

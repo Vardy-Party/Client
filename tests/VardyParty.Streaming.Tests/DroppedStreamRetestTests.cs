@@ -31,6 +31,9 @@ public class DroppedStreamRetestTests
     private readonly List<string?> _statuses = [];
     private TaskCompletionSource? _holdAnswers;
     private Task _sweepEnds = new TaskCompletionSource().Task;
+    private Task _recheckAfter = Task.CompletedTask;
+    private int _recheckWaits;
+    private Func<int, StreamDeferReason>? _reasonOf;
     private int _holdFrom;
     private int _answered;
     private int _plays;
@@ -220,6 +223,96 @@ public class DroppedStreamRetestTests
         Assert.Equal(streams.Length, pool.GetHealthyStreams().Count);
     }
 
+    [Theory]
+    [InlineData(true)] // the next round is refused for the VPN
+    [InlineData(false)] // the next round faults
+    public async Task Rule_ADroppedStreamWaitingForTheCdn_IsStillRechecked_WhenTheNextRoundIsCutShort(bool refused)
+    {
+        // Arrange: the first retest answers CDN unreachable, and its recheck is waiting.
+        var recheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _recheckAfter = recheck.Task;
+        _reasonOf = ask => ask == 2 ? StreamDeferReason.CdnUnreachable : StreamDeferReason.VpnRefused;
+        var (streams, pool, search) = await Watching(ask => ask switch
+        {
+            2 => StreamResolutionStatus.Deferred,
+            3 when refused => StreamResolutionStatus.Deferred,
+            3 => throw new InvalidOperationException("the service answered nonsense"),
+            _ => StreamResolutionStatus.Healthy,
+        });
+        var dropped = pool.GetCurrentStream()!.Stream!;
+        pool.RemoveCurrentStream();
+        _connection.NoteExitChanged();
+        await Until(() => _recheckWaits == 1);
+
+        // Act
+        _connection.NoteExitChanged();
+        await Until(() => _asked.Count == 3);
+        await Task.Delay(300);
+        recheck.SetResult();
+        await Until(() => pool.GetHealthyStreams().Count == streams.Length);
+        _close.SetResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+        var outcome = await search.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal([dropped.Url], _asked[3]);
+        Assert.Equal(0, outcome.DeferredStreamCount);
+        Assert.Equal(1, _plays);
+    }
+
+    [Fact]
+    public async Task Rule_ADroppedStreamGivenAVerdictByTheNextRound_LeavesTheCdnRecheck()
+    {
+        // Arrange: the first retest answers CDN unreachable, the next one proves the stream dead.
+        var recheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _recheckAfter = recheck.Task;
+        var (streams, pool, search) = await Watching(ask => ask switch
+        {
+            2 => StreamResolutionStatus.Deferred,
+            3 => StreamResolutionStatus.Failed,
+            _ => StreamResolutionStatus.Healthy,
+        }, StreamDeferReason.CdnUnreachable);
+        pool.RemoveCurrentStream();
+        _connection.NoteExitChanged();
+        await Until(() => _recheckWaits == 1);
+
+        // Act
+        _connection.NoteExitChanged();
+        await Until(() => _answered == streams.Length + 2);
+        recheck.SetResult();
+        await Task.Delay(300);
+        _close.SetResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+        await search.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.DoesNotContain(_asked.Skip(3), rows => rows.Count > 0);
+        Assert.Equal(streams.Length - 1, pool.GetHealthyStreams().Count);
+    }
+
+    [Fact]
+    public async Task Rule_TheSearchDoesNotEndWhileARecheckStartedByARetestIsStillProbing()
+    {
+        // Arrange: the recheck's ask is still out when the viewer closes the player.
+        var (_, pool, search) = await Watching(ask => ask == 2
+            ? StreamResolutionStatus.Deferred
+            : StreamResolutionStatus.Healthy, StreamDeferReason.CdnUnreachable);
+        _holdAnswers = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _holdFrom = 3;
+        pool.RemoveCurrentStream();
+        _connection.NoteExitChanged();
+        await Until(() => _asked.Count == 3);
+
+        // Act
+        _close.SetResult(new PlaybackResult { Message = PlaybackCloseReasons.UserClosed });
+        await Task.Delay(500);
+        var endedWhileProbing = search.IsCompleted;
+        _holdAnswers.SetResult();
+        var outcome = await search.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.False(endedWhileProbing);
+        Assert.True(outcome.UserClosed);
+    }
+
     private TaskCompletionSource<PlaybackResult> NewPlay()
     {
         var play = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -274,7 +367,7 @@ public class DroppedStreamRetestTests
                 {
                     _asked.Add(all.Select(s => s.Url).ToList());
                     var ask = _asked.Count;
-                    return Answers(all.ToList(), verdict(ask), reason,
+                    return Answers(all.ToList(), verdict(ask), _reasonOf?.Invoke(ask) ?? reason,
                         _holdAnswers is { } hold && ask >= _holdFrom ? hold.Task : Task.CompletedTask);
                 }
             });
@@ -297,7 +390,11 @@ public class DroppedStreamRetestTests
                 await Task.WhenAny(_sweepEnds, Task.Delay(Timeout.Infinite, ct));
         };
         _ = inner.ProgressUpdated.Subscribe(new Statuses(_statuses));
-        inner.CdnRecheckDelayAsync = (_, _) => Task.CompletedTask;
+        inner.CdnRecheckDelayAsync = (_, ct) =>
+        {
+            Interlocked.Increment(ref _recheckWaits);
+            return _recheckAfter.WaitAsync(ct);
+        };
         var game = _fixture.Build<Game>().With(g => g.IsFinished, false).With(g => g.Start, DateTime.UtcNow.AddHours(-1)).Create();
         var sut = new ViewingAwareStreamResolutionOrchestrator(inner, new ViewingActivity(), _connection);
         return (pool, sut.StartAsync(game, player.Object));

@@ -618,13 +618,15 @@ Links and cookies can be tied to the address they were asked from.
    that works rejoins the pool as a new number at the end, or in its listed place when the game is
    following an order (point 4), and nothing is attached or reloaded. One with no verdict is asked again
    as in the first pass, or rechecked while the CDN is unreachable. One that stays out is tested again at
-   the next change. A VPN refusal stops the round without a status line. With no player open the Find is
+   the next change. A VPN refusal stops the round without a status line; a row that was waiting for a
+   CDN recheck and got no verdict keeps that recheck (also after a fault). With no player open the Find is
    run again instead (point 3).
 7. **Switch-back asks for a new link** (Client#493). This is the one time option 2 asks LocalService
    for a link: when the watched stream's link is from an earlier exit, one is asked for before the next
    probe. The old link is not probed. With none to be had the stream counts as not answering and the
    schedule goes on. Good probes of the old link no longer count, also when the exit changes while the
-   dwell runs out. The pool row takes the new link only when the viewer is switched back. Known limit:
+   dwell runs out. A probe during which the exit changed counts as not answering too, so a 401/403/404/410
+   from it does not cancel the return. Cancelling the watch (Next or a chip) cancels the link request. The pool row takes the new link only when the viewer is switched back. Known limit:
    played segments are remembered by host and path, so a new link on another host (or with its token in
    the path) is not trimmed against what was watched before the switch.
 

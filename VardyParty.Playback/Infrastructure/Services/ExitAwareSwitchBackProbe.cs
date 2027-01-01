@@ -21,7 +21,7 @@ public sealed class ExitAwareSwitchBackProbe(
     {
         ArgumentNullException.ThrowIfNull(candidate);
         if (!IsFromEarlierExit(candidate))
-            return await inner.ProbeAsync(candidate, cancellationToken).ConfigureAwait(false);
+            return Judge(candidate, await inner.ProbeAsync(candidate, cancellationToken).ConfigureAwait(false));
 
         var row = SwitchBackCommands.FindRow(switching, candidate);
         if (row is null)
@@ -53,7 +53,7 @@ public sealed class ExitAwareSwitchBackProbe(
         try
         {
             var result = await inner.ProbeAsync(renewed, cancellationToken).ConfigureAwait(false);
-            return result with { Renewed = renewed };
+            return Judge(renewed, result with { Renewed = renewed });
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -61,6 +61,13 @@ public sealed class ExitAwareSwitchBackProbe(
             return SwitchBackProbeResult.Unreachable with { Renewed = renewed };
         }
     }
+
+    /// <summary>
+    /// The exit can change while the probe is out. Its answer, a refusal too, is then about a link no
+    /// longer to be used, and counts as no answer: the next check asks for a new link.
+    /// </summary>
+    private SwitchBackProbeResult Judge(SwitchBackCandidate probed, SwitchBackProbeResult result) =>
+        IsFromEarlierExit(probed) ? SwitchBackProbeResult.Unreachable : result;
 
     private static EnrichedStream CopyOf(EnrichedStream row) => new()
     {

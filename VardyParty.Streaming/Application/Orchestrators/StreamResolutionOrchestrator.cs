@@ -1067,6 +1067,9 @@ public class StreamResolutionOrchestrator(
                 finally
                 {
                     streamSwitchingService.DroppedStreamsChanged -= Wake;
+                    // A recheck started here is awaited however the watch ends: it probes under probeGate.
+                    if (recheck is not null)
+                        await Task.WhenAny(recheck).ConfigureAwait(false);
                     DoneRetesting();
                 }
             }
@@ -1081,8 +1084,38 @@ public class StreamResolutionOrchestrator(
                 // Whatever still held them from an earlier round is asked here instead.
                 lock (deferred)
                     deferred.RemoveAll(rows.Contains);
+                // Rows the CDN recheck was waiting for go back to it unless this round gives them a verdict.
+                List<StreamModel> unreachable;
                 lock (cdnDeferred)
+                {
+                    unreachable = cdnDeferred.Where(rows.Contains).ToList();
                     cdnDeferred.RemoveAll(rows.Contains);
+                }
+
+                try
+                {
+                    return await AskDroppedAsync(rows, unreachable).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReturnToCdnRecheck(unreachable);
+                }
+            }
+
+            void ReturnToCdnRecheck(List<StreamModel> rows)
+            {
+                if (rows.Count == 0)
+                    return;
+                lock (deferred)
+                    deferred.RemoveAll(rows.Contains);
+                lock (cdnDeferred)
+                    cdnDeferred.AddRange(rows.Where(row => !cdnDeferred.Contains(row)).ToList());
+                Signal();
+            }
+
+            // The asks of one round. A row leaves <unreachable> once it has a verdict.
+            async Task<bool> AskDroppedAsync(List<StreamModel> rows, List<StreamModel> unreachable)
+            {
                 for (var pass = 0; rows.Count > 0; pass++)
                 {
                     var noVerdict = new List<StreamModel>();
@@ -1099,6 +1132,8 @@ public class StreamResolutionOrchestrator(
                         if (answer.Status == StreamResolutionStatus.Deferred
                             && answer.DeferReason != StreamDeferReason.CdnUnreachable)
                             noVerdict.Add(answer.Stream);
+                        else
+                            unreachable.Remove(answer.Stream);
                     }
 
                     // The service gave no verdict: ask again as the first pass does.

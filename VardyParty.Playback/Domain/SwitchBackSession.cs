@@ -76,6 +76,7 @@ public sealed class SwitchBackSession
     private readonly object _gate = new();
     private SwitchBackCandidate? _candidate;
     private long _armId;
+    private CancellationTokenSource _arm = new();
     private bool _cancelled;
     private string? _cancelReason;
     private DateTimeOffset? _abandonedAt;
@@ -110,6 +111,8 @@ public sealed class SwitchBackSession
 
         lock (_gate)
         {
+            EndArmRequests();
+            _arm = new CancellationTokenSource();
             _armId++;
             _candidate = candidate;
             _cancelled = false;
@@ -284,7 +287,20 @@ public sealed class SwitchBackSession
             return;
         _cancelled = true;
         _cancelReason = reason;
+        EndArmRequests();
     }
+
+    /// <summary>
+    /// Cancelled once <paramref name="armId"/> is cancelled or replaced, so nothing asked for it goes on.
+    /// </summary>
+    public CancellationToken ArmToken(long armId)
+    {
+        lock (_gate)
+            return armId == _armId ? _arm.Token : new CancellationToken(canceled: true);
+    }
+
+    // CancelAsync: what waits on the token must not run on the caller (the UI thread) or inside the lock.
+    private void EndArmRequests() => _ = _arm.CancelAsync();
 
     private bool IsBetterHeightThanBackupLocked()
         => _candidate?.LastHeight is { } left
