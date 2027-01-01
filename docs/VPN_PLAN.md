@@ -397,7 +397,8 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
   does. It stays fail-closed until traffic is proven through the route. A failed start keeps Use VPN on,
   says why on the status line, also while it waits out the retry pause (Client#529), and retries on the 30 s
   `AutoStartRetry` pause. Nothing new is saved. Traffic stays blocked through the failed start and its
-  pause (Client#293).
+  pause (Client#293). A start that fails because another device's claim was released waits the same pause
+  (Client#532); it does not hold back using another device's exit.
 - A saved On with its own stored profile does not need LocalService (Client#294): after two polls in which
   nothing answers, or its certificate is refused, this device starts its own tunnel (standalone) and attaches
   when the service is back. A restart also takes back its own unready claim at once, without the 30 s grace.

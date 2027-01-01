@@ -429,6 +429,8 @@ internal sealed class VpnCarrierLifecycle
                     catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
                     {
                         _logger.LogInformation(ex, "VPN become-exit after released claim failed");
+                        // Client#532: a failed start waits out the retry pause, as a saved On's does.
+                        _state.NextAutoStartUtc = _time.GetUtcNow() + VpnCoordinator.AutoStartRetry;
                         _state.StartFailure = ex.Message;
                         _status.SetEnabledState(false, ex.Message);
                         // Client#502: with no exit left to check, local-service's answer would only cover the reason.
