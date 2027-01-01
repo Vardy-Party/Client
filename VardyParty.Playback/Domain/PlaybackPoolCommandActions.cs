@@ -45,6 +45,7 @@ public sealed class PlaybackPoolCommandActions(
                 var row = FindRowByUrl(switching, url) ?? switching.GetCurrentStream();
                 switching.ClearTriedInCycle(row, url);
                 switching.ConfirmPlaying(row);
+                SwitchBackCommands.NoteShowingVideo(session.SwitchBack, row, url);
             },
             untriedStreamAvailable: switching.HasUntriedOther);
         session.NewerAnswerProvider = switching.HasUntriedNewerAnswerForCurrent;

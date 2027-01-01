@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using AutoFixture;
 using VardyParty.Kernel;
@@ -117,6 +118,46 @@ public class SwitchBackReturnBusinessRulesTests
         // Assert
         Assert.Same(north, _pool.GetCurrentStream());
         Assert.Equal(["https://cdn.example.test/north/fresh.m3u8"], attaches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ALapBackToTheLeftChannel_IsNeverAttachedOverByItsOldLink(bool shownVideoAgain)
+    {
+        // Arrange: north is left in an outage, south plays and then fails, and the advance comes back
+        // round to north on a fresh link.
+        var north = Row("north");
+        var (actions, session, attaches) = PictureUp(north, Row("south"));
+        var outage = PlaybackCommand.FromEffects(session.Handle(MediaEngineEvent.Error(
+            session.Snapshot.AttachGeneration,
+            "Source error [network connection failed] ConnectException: Connection refused")));
+        SwitchBackCommands.Apply(
+            session.SwitchBack, session.SwitchBackEnabled, outage, SwitchBackCommands.FromRow(north), _now);
+        actions.ClearCurrentResolvedUrl();
+        _pool.SwitchToNextStream();
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, move => move());
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        session.Handle(MediaEngineEvent.Error(session.Snapshot.AttachGeneration, "java.net.UnknownHostException"));
+        _pool.RemoveCurrentStream();
+        await actions.AttachCurrentFromPoolAsync();
+        if (shownVideoAgain)
+            session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        var played = attaches.ToList();
+
+        // Act: the left playlist answers twice and the host returns if it is still asked to.
+        _now += PlaybackPolicy.SwitchBackMinBackupDwell;
+        session.SwitchBack.NoteProbe(playable: true, statusCode: 200, _now);
+        session.SwitchBack.NoteProbe(playable: true, statusCode: 200, _now);
+        var decision = session.SwitchBack.Next(_now);
+        if (decision.Action == SwitchBackAction.SwitchBack)
+            SwitchBackCommands.RestoreAndSwitchTo(_pool, decision.Candidate!);
+
+        // Assert
+        Assert.Equal("https://cdn.example.test/north/fresh.m3u8", played[^1]);
+        Assert.Equal("https://cdn.example.test/north/fresh.m3u8", north.ResolvedM3U8Url);
+        Assert.Equal(shownVideoAgain ? SwitchBackAction.Stop : SwitchBackAction.SwitchBack, decision.Action);
+        Assert.Equal(played, attaches);
     }
 
     [Fact]
