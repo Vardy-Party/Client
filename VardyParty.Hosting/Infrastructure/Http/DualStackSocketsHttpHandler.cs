@@ -80,7 +80,8 @@ public static class DualStackSocketsHttpHandler
         ILocalServiceTrust? localServiceTrust = null,
         CookieContainer? cookieContainer = null,
         ILogger? connectLogger = null,
-        TimeSpan? slowConnect = null)
+        TimeSpan? slowConnect = null,
+        TimeProvider? connectTime = null)
     {
         var resolver = hostNameResolver ?? SystemDnsHostNameResolver.Instance;
         var handler = new SocketsHttpHandler
@@ -90,7 +91,8 @@ public static class DualStackSocketsHttpHandler
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             UseCookies = useCookies,
             ConnectCallback = (context, cancellationToken) =>
-                ConnectViaDnsAsync(context, resolver, vpnTransport, connectLogger, slowConnect ?? SlowConnect, cancellationToken)
+                ConnectViaDnsAsync(
+                    context, resolver, vpnTransport, connectLogger, slowConnect ?? SlowConnect, connectTime, cancellationToken)
         };
 
         if (connectLogger is not null)
@@ -183,6 +185,7 @@ public static class DualStackSocketsHttpHandler
         IVpnClientTransport? vpnTransport,
         ILogger? logger,
         TimeSpan slowConnect,
+        TimeProvider? time,
         CancellationToken cancellationToken)
     {
         var host = context.DnsEndPoint.Host;
@@ -190,7 +193,7 @@ public static class DualStackSocketsHttpHandler
         if (logger is null)
             return await OpenAsync(host, port, hostNameResolver, vpnTransport, null, cancellationToken).ConfigureAwait(false);
 
-        var trace = new ConnectTrace(logger, host, port, slowConnect);
+        var trace = new ConnectTrace(logger, host, port, slowConnect, time);
         context.InitialRequestMessage.Options.Set(TraceKey, trace);
         try
         {

@@ -23,6 +23,8 @@ public class ConnectTraceTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly LineLogger _log = new();
+    // The slow line is written when a test says so: after the stage it is about has been reached.
+    private readonly HandTime _time = new();
 
     [Fact]
     public void AQuickConnection_SaysNothing()
@@ -61,7 +63,7 @@ public class ConnectTraceTests
     public void RacingAddresses_AreEachTimedAndGivenTheirOwnOutcome()
     {
         // Arrange
-        var trace = new ConnectTrace(_log, "segments.fictional-lane.test", 443, TimeSpan.FromSeconds(30));
+        var trace = new ConnectTrace(_log, "segments.fictional-lane.test", 443, TimeSpan.FromSeconds(30), _time);
         var six = IPAddress.Parse("2001:db8::1");
         var four = IPAddress.Parse("192.0.2.9");
 
@@ -70,14 +72,14 @@ public class ConnectTraceTests
         trace.Attempt(six);
         trace.Attempt(four);
         trace.AttemptEnded(four, new SocketException((int)SocketError.ConnectionRefused));
-        Thread.Sleep(120);
+        _time.Advance(TimeSpan.FromMilliseconds(120));
         trace.AttemptEnded(six, null);
         trace.Failed(new IOException());
 
         // Assert
         var line = Assert.Single(_log.Lines);
-        Assert.Matches(@"tcp:192\.0\.2\.9=\d{1,2}ms\(SocketException\)", line);
-        Assert.Matches(@"tcp:2001:db8::1=\d{3,}ms\(connected\)", line);
+        Assert.Matches(@"tcp:192\.0\.2\.9=0ms\(SocketException\)", line);
+        Assert.Matches(@"tcp:2001:db8::1=120ms\(connected\)", line);
     }
 
     [Theory]
@@ -96,7 +98,7 @@ public class ConnectTraceTests
             await Task.Delay(200);
         });
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        using var client = Client(Loopback(), TimeSpan.FromSeconds(30));
+        using var client = Client(Loopback());
 
         // Act
         await Assert.ThrowsAnyAsync<HttpRequestException>(
@@ -114,16 +116,23 @@ public class ConnectTraceTests
     {
         // Arrange: the resolver does not answer until released.
         var release = new TaskCompletionSource<IPAddress[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resolver = _fixture.GetMock<IHostNameResolver>();
         resolver.Setup(r => r.ResolveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .Returns(release.Task);
+            .Returns(() =>
+            {
+                asked.TrySetResult();
+                return release.Task;
+            });
         using var client = Client(resolver.Object);
-        using var giveUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        using var giveUp = new CancellationTokenSource();
 
         // Act
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => client.GetAsync("http://segments.fictional-lane.test/a.ts?token=secret", giveUp.Token));
-        await Until(() => _log.Lines.Count > 0);
+        var request = client.GetAsync("http://segments.fictional-lane.test/a.ts?token=secret", giveUp.Token);
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        giveUp.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        _time.FireTimers();
 
         // Assert
         var line = Assert.Single(_log.Lines);
@@ -141,19 +150,21 @@ public class ConnectTraceTests
         var accepted = listener.AcceptTcpClientAsync();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         using var client = Client(Loopback());
-        using var giveUp = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var giveUp = new CancellationTokenSource();
 
         // Act
         var request = client.GetAsync($"https://segments.fictional-lane.test:{port}/a.ts", giveUp.Token);
-        await Until(() => _log.Lines.Count > 0);
-        var line = _log.Lines.FirstOrDefault() ?? "";
+        using var server = await accepted.WaitAsync(TimeSpan.FromSeconds(20));
+        // The client's hello has arrived, so the handshake is under way.
+        await server.GetStream().ReadExactlyAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+        _time.FireTimers();
+        var line = Assert.Single(_log.Lines);
         giveUp.Cancel();
         await Assert.ThrowsAnyAsync<Exception>(() => request);
 
         // Assert
         Assert.Contains("last stage tls", line);
         Assert.Contains("tcp:127.0.0.1=", line);
-        (await accepted).Dispose();
     }
 
     [Fact]
@@ -171,23 +182,23 @@ public class ConnectTraceTests
             await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
         });
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        using var client = Client(Loopback(), TimeSpan.FromMilliseconds(500));
+        using var client = Client(Loopback());
 
         // Act
         var body = await client.GetStringAsync($"http://segments.fictional-lane.test:{port}/a.ts");
         await served;
-        await Task.Delay(700);
+        _time.FireTimers();
 
         // Assert
         Assert.Equal("ok", body);
         Assert.Empty(_log.Lines);
     }
 
-    private HttpClient Client(IHostNameResolver resolver, TimeSpan? slow = null) =>
+    private HttpClient Client(IHostNameResolver resolver) =>
         new(DualStackSocketsHttpHandler.Create(
             hostNameResolver: resolver,
             connectLogger: _log,
-            slowConnect: slow ?? TimeSpan.FromMilliseconds(300)));
+            connectTime: _time));
 
     private IHostNameResolver Loopback()
     {
@@ -197,10 +208,56 @@ public class ConnectTraceTests
         return resolver.Object;
     }
 
-    private static async Task Until(Func<bool> done)
+    /// <summary>A clock that moves, and timers that fire, only when the test says.</summary>
+    private sealed class HandTime : TimeProvider
     {
-        for (var i = 0; i < 500 && !done(); i++)
-            await Task.Delay(10);
+        private readonly List<HandTimer> _timers = [];
+        private long _now;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _now);
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _now, by.Ticks);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new HandTimer(callback, state);
+            lock (_timers)
+                _timers.Add(timer);
+            return timer;
+        }
+
+        public void FireTimers()
+        {
+            List<HandTimer> timers;
+            lock (_timers)
+                timers = _timers.ToList();
+            Assert.NotEmpty(timers);
+            foreach (var timer in timers)
+                timer.Fire();
+        }
+
+        private sealed class HandTimer(TimerCallback callback, object? state) : ITimer
+        {
+            private bool _disposed;
+
+            public void Fire()
+            {
+                if (!Volatile.Read(ref _disposed))
+                    callback(state);
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => !_disposed;
+
+            public void Dispose() => Volatile.Write(ref _disposed, true);
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private sealed class LineLogger : ILogger
