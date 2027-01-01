@@ -79,7 +79,7 @@ public class NextOntoClearedOneShotRowTests
 
         // Act
         var start = source.IndexOf("public async Task SwitchAsync()", StringComparison.Ordinal);
-        var plan = source.IndexOf("PlaybackUrlReusePolicy.PlanSwitch(", start, StringComparison.Ordinal);
+        var plan = source.IndexOf("pool.PlanSwitch(", start, StringComparison.Ordinal);
         var beforePlan = source[start..plan];
 
         // Assert

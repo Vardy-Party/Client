@@ -26,11 +26,14 @@ public class MovingOnReachesARowBusinessRulesTests
 
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly StreamSwitchingService _pool = new();
-    private readonly PlaybackSessionController _session = new();
+    private DateTimeOffset _now = new(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+    private readonly PlaybackSessionController _session;
     private readonly List<string> _attaches = [];
     private readonly List<string> _statuses = [];
     private readonly List<PlaybackCommand> _commands = [];
     private readonly Dictionary<EnrichedStream, string?> _answers = new(ReferenceEqualityComparer.Instance);
+
+    public MovingOnReachesARowBusinessRulesTests() => _session = new PlaybackSessionController(() => _now);
 
     private EnrichedStream Row(string chip, string playlist, string page = PageOne) => _fixture.Build<EnrichedStream>()
         .With(e => e.Stream, _fixture.Build<StreamModel>()
@@ -72,6 +75,43 @@ public class MovingOnReachesARowBusinessRulesTests
         _session.BeginAttach(row.ResolvedM3U8Url!, usedCachedUrl: false);
         _session.Handle(MediaEngineEvent.Ready(_session.Snapshot.AttachGeneration));
         _pool.ConfirmPlaying(row);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AChannelWithNoLinkAndNoHeaders_IsAskedForOneOnlyWhenNothingIsInThePlayer(bool nothingInThePlayer)
+    {
+        // Arrange: north is attached and either left as unreachable or showing its picture; south then
+        // holds no link, and no playback headers that would make its link single-use.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        var actions = Actions();
+        if (nothingInThePlayer)
+        {
+            _session.BeginAttach(north.ResolvedM3U8Url!, usedCachedUrl: false);
+            await CannotReachTheCdnAsync(actions);
+        }
+        else
+        {
+            ShowPicture(north);
+            _pool.SwitchToStream(1);
+        }
+
+        south.RequestHeaders = null;
+        south.ResolvedM3U8Url = null;
+        _answers[south] = Playlist("south-2");
+        _attaches.Clear();
+
+        // Act
+        var attached = await actions.SwitchToCurrentAsync(force: false, _statuses.Add, action => action());
+
+        // Assert
+        Assert.Same(south, _pool.GetCurrentStream());
+        Assert.Equal(nothingInThePlayer, attached);
+        Assert.Equal(nothingInThePlayer ? [Playlist("south-2")] : [], _attaches);
     }
 
     [Theory]
@@ -144,6 +184,39 @@ public class MovingOnReachesARowBusinessRulesTests
             _pool.SwitchToNextStream();
             return;
         }
+    }
+
+    [Fact]
+    public async Task AStreamLeftForSlownessInAnOutage_IsNotReloadedOnceTheSwitchIsGivenUp()
+    {
+        // Arrange: north's playlist is failing to reload, it is left for slowness, and nothing has been
+        // attached by the time the session times it again.
+        var north = Row(North, Playlist("north"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(Row(South, Playlist("south")));
+        var actions = Actions();
+        ShowPicture(north);
+        var reload = new PlaylistReloadSession();
+        reload.NoteFailure(_now);
+        _session.TrackPlaylistReload(reload);
+        _session.Handle(MediaEngineEvent.Buffering(_session.Snapshot.AttachGeneration, true));
+        var left = false;
+        var wait = (int)(PlaybackPolicy.StallSwitchLimit + PlaybackPolicy.SlowSwitchRearmDelay).TotalSeconds + 1;
+        for (var second = 0; second <= wait; second++)
+        {
+            left |= _session.Handle(MediaEngineEvent.StallCheck(_session.Snapshot.AttachGeneration))
+                .Any(effect => effect.Kind == PlaybackEffectKind.AdvanceToNext);
+            _now += TimeSpan.FromSeconds(1);
+        }
+
+        // Act: a switch back onto the row holding the same link.
+        north.UnusedResolvedUrl = true;
+        var attached = await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.True(left);
+        Assert.False(attached);
+        Assert.Empty(_attaches);
     }
 
     [Theory]

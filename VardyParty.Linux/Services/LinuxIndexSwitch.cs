@@ -33,7 +33,7 @@ internal sealed class LinuxIndexSwitch(
     public async Task SwitchAsync()
     {
         var current = switching.GetCurrentStream();
-        var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
+        var plan = pool.PlanSwitch(current);
         if (plan.Kind == PlaybackSwitchKind.None)
         {
             return;

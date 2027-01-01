@@ -125,6 +125,7 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         }));
         armed = true;
         pool.SwitchToStream(1);
+        Deliver(pool);
         armed = false;
         var current = pool.GetCurrentStream();
         var third = pool.GetHealthyStreams().ElementAtOrDefault(2);
@@ -248,6 +249,7 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         }));
         armed = true;
         pool.SwitchToStream(1);
+        Deliver(pool);
         armed = false;
         var current = pool.GetCurrentStream();
         var third = pool.GetHealthyStreams().ElementAtOrDefault(2);
@@ -309,18 +311,22 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
     public async Task AFailedSwitchAfterAnUnreachableFirstStream_DoesNotLeaveAStoppedPicture(
-        bool stillNothing, bool warmedBack)
+        bool stillNothing, bool warmedBack, bool soakHeaders)
     {
         // Arrange: a real search lists two channels; the first is attached, never shows video and is left
         // as CDN unreachable, and the second one's switch finds nothing.
         await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
         var (first, second) = (match.Pool.GetHealthyStreams()[0], match.Pool.GetHealthyStreams()[1]);
+        // A link with playback headers is single-use; one without them is normally only reused.
         foreach (var row in new[] { first, second })
-            row.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
+            row.RequestHeaders = soakHeaders ? new Dictionary<string, string> { ["Cookie"] = "fb=1" } : null;
         second.ResolvedM3U8Url = null;
         match.Fails.Add(second);
         var left = false;
@@ -459,6 +465,41 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Contains(effects, effect => effect.Kind == PlaybackEffectKind.Attach);
     }
 
+    [Fact]
+    public async Task AStreamLeftForSlownessInAnOutage_IsNotReloadedOnceTheSwitchIsGivenUp()
+    {
+        // Arrange: a real search lists two channels; the first one's picture is up, its playlist fails to
+        // reload, it is left for slowness and nothing is attached in its place.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page, clock: () => now);
+        var first = match.Pool.GetHealthyStreams()[0];
+        var address = match.Session.Snapshot.CurrentUrl!;
+        match.Session.Handle(MediaEngineEvent.Ready(match.Session.Snapshot.AttachGeneration));
+        var reload = new PlaylistReloadSession();
+        reload.NoteFailure(now);
+        match.Session.TrackPlaylistReload(reload);
+        match.Session.Handle(MediaEngineEvent.Buffering(match.Session.Snapshot.AttachGeneration, true));
+        var left = false;
+        var wait = (int)(PlaybackPolicy.StallSwitchLimit + PlaybackPolicy.SlowSwitchRearmDelay).TotalSeconds + 1;
+        for (var second = 0; second <= wait; second++)
+        {
+            left |= match.Session.Handle(MediaEngineEvent.StallCheck(match.Session.Snapshot.AttachGeneration))
+                .Any(effect => effect.Kind == PlaybackEffectKind.AdvanceToNext);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Act: a switch back onto the row holding the same link.
+        first.ResolvedM3U8Url = address;
+        first.UnusedResolvedUrl = true;
+        match.Attaches.Clear();
+        var attached = await match.Actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.True(left);
+        Assert.False(attached);
+        Assert.Empty(match.Attaches);
+    }
+
     private sealed record Match(
         StreamSwitchingService Pool,
         List<EnrichedStream> Attaches,
@@ -477,7 +518,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     /// <summary>A real search lists the pages; a host then attaches on each index change.</summary>
-    private async Task<Match> ListAsync(int pages, int channels, Func<int, int> feedOf)
+    private async Task<Match> ListAsync(
+        int pages, int channels, Func<int, int> feedOf, Func<DateTimeOffset>? clock = null)
     {
         var game = _fixture.Build<Game>()
             .With(g => g.Start, new DateTime(2030, 1, 2, 3, 0, 0, DateTimeKind.Utc))
@@ -516,15 +558,26 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         _fixture.Inject<IDiscoveredChipNormalizer>(new V2PlaybackTransportPlugin());
         _fixture.Inject<IStreamResolver>(_fixture.Create<StreamResolver>());
         var viewer = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _fixture.GetMock<INativeVideoPlayerService>()
             .Setup(p => p.PlayVideoAsync(
                 It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
                 It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<IReadOnlyDictionary<string, string>?>()))
-            .Returns(viewer.Task);
+            .Returns(() =>
+            {
+                opened.TrySetResult();
+                return viewer.Task;
+            });
         _fixture.GetMock<IApiService>()
             .Setup(a => a.ResolveM3U8ForPlaybackAsync(It.IsAny<StreamModel>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string?)null);
+        // The first pick also asks the API for links. Unset, it would get made-up headers.
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string url, string? _, string? _, string? _, CancellationToken _) => Answer(
+                $"https://cdn.example.test/feed-{feedOf(Enumerable.Range(1, pages).Single(number => url == $"https://pages-{number}.example.test/match"))}/index.m3u8"));
         var sut = _fixture.Create<StreamResolutionOrchestrator>();
         sut.UtcNow = () => game.Start.AddMinutes(1);
         sut.DelayAsync = (_, _) => Task.CompletedTask;
@@ -536,11 +589,14 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.True(await UntilAsync(() => pages == channels || pool.HasUntriedAfterRemovingCurrent()
             && pool.GetMergedFallbacks(pool.GetHealthyStreams()[0]).Count == pages - channels));
 
+        // The first pick writes the row it opens: a test arranges rows only once the player has it.
+        await opened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
         var attaches = new List<EnrichedStream>();
         var statuses = new List<string>();
         var commands = new List<PlaybackCommand>();
         var fails = new HashSet<EnrichedStream>(ReferenceEqualityComparer.Instance);
-        var session = new PlaybackSessionController();
+        var session = new PlaybackSessionController(clock);
         var suppressed = false;
         void Suppressed(Action action)
         {
@@ -567,6 +623,18 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
                     pool.SwitchToNextStream();
             });
         var switched = Task.CompletedTask;
+        async Task Settled()
+        {
+            Task last;
+            do
+            {
+                last = switched;
+                Deliver(pool);
+                await last;
+            }
+            while (!ReferenceEquals(last, switched));
+        }
+
         var host = pool.CurrentStreamIndexChanged.Subscribe(new Indexes(() =>
         {
             if (!suppressed)
@@ -592,7 +660,7 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
             async index =>
             {
                 pool.SwitchToStream(index);
-                await switched;
+                await Settled();
             },
             async () =>
             {
@@ -604,13 +672,20 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
             },
             session,
             actions,
-            () => switched,
+            Settled,
             result =>
             {
                 host.Dispose();
                 viewer.TrySetResult(result);
             });
     }
+
+    /// <summary>
+    /// The search can be delivering the pool's notifications on its own thread, and a switch a subscriber
+    /// makes then runs there after the call that caused it has returned. Notifications keep their order,
+    /// so this returns once that switch has run.
+    /// </summary>
+    private static void Deliver(StreamSwitchingService pool) => pool.ReturnIndexTo(pool.GetCurrentStream()!);
 
     private M3U8Response Answer(string url) => _fixture.Build<M3U8Response>()
         .With(r => r.Url, url)

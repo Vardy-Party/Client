@@ -369,6 +369,22 @@ public sealed class PlaybackPoolCommandActions(
     }
 
     /// <summary>
+    /// How to switch onto <paramref name="target"/>. A row with no link is left alone while a stream
+    /// is in the player. Once the session has moved on from that one there is nothing to leave alone,
+    /// so the row is asked for a link instead of leaving a stopped picture.
+    /// </summary>
+    public PlaybackSwitchPlan PlanSwitch(EnrichedStream? target)
+    {
+        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
+        return plan.Kind == PlaybackSwitchKind.None
+               && target?.Stream is not null
+               && resolveFresh is not null
+               && session.HasAbandoned(session.Snapshot.CurrentUrl)
+            ? new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "nothing in the player and no link")
+            : plan;
+    }
+
+    /// <summary>
     /// Make-before-break index-driven switch (Next / Previous / chip) onto the pool's
     /// current row. Reusable URLs (<see cref="PlaybackUrlReusePolicy.PlanSwitch"/>) attach
     /// straight away with one fresh retry on a failed start. Otherwise the stream that is
@@ -386,7 +402,7 @@ public sealed class PlaybackPoolCommandActions(
         ArgumentNullException.ThrowIfNull(runWithIndexSwitchSuppressed);
         var target = switching.GetCurrentStream();
         var playingUrl = session.Snapshot.CurrentUrl;
-        var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
+        var plan = PlanSwitch(target);
         if (plan.Kind == PlaybackSwitchKind.None || target is null)
             return false;
 

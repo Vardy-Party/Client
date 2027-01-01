@@ -713,8 +713,7 @@ public sealed class PlaybackSessionController
     /// one is ready, so it does not count.
     /// </summary>
     public bool HasAbandoned(string? url)
-        => !IsLeavingSlowStream
-           && !string.IsNullOrWhiteSpace(url)
+        => !string.IsNullOrWhiteSpace(url)
            && string.Equals(_abandonedUrl, url, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -774,7 +773,10 @@ public sealed class PlaybackSessionController
         // Its playlist is failing to reload: this is an outage, so arrange to come back.
         if (_playlistReload?.FirstUnresolvedFailureAt is not null && CanSwitchAwayFromCdnUnreachable())
         {
+            // The slow stream stays in the player until another is ready: leaving it abandons nothing.
+            var abandoned = _abandonedUrl;
             var outage = KeepCdnUnreachableAndMoveOn(reason);
+            _abandonedUrl = abandoned;
             _leftForSlownessAt = _clock();
             _isBuffering = true;
             return outage;
