@@ -1,7 +1,5 @@
 using System;
 using System.IO;
-using System.Net;
-using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
@@ -89,24 +87,15 @@ public sealed class VpnBestServerCompositionTests
     public async Task ARelayTheCarrierOpenedForLocalService_CountsAsFetching_ForAShortWhile()
     {
         // Arrange
-        using var listener = new HttpListener();
-        int port;
-        using (var probe = new TcpListener(IPAddress.Loopback, 0))
-        {
-            probe.Start();
-            port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
-
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/vpn/tunnel/");
-        listener.Start();
-        var accepted = Task.Run(async () => (await (await listener.GetContextAsync()).AcceptWebSocketAsync(null)).WebSocket);
+        using var tunnel = new LoopbackTunnelServer();
+        var accepted = tunnel.AcceptAsync();
         var time = new FakeTimeProvider();
         var exit = _fixture.GetMock<IVpnDialer>();
         exit.Setup(d => d.DialAsync("good.example", 443, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => new MemoryStream());
         var sut = new VpnTunnelCarrier { Clock = time };
         await sut.StartAsync(
-            new VpnCarrierRequest(new Uri($"ws://127.0.0.1:{port}/vpn/tunnel/"), "", "conn-1", "127.0.0.1", port, "", LocalExit: exit.Object),
+            new VpnCarrierRequest(tunnel.TunnelUri, "", "conn-1", "127.0.0.1", tunnel.Port, "", LocalExit: exit.Object),
             CancellationToken.None);
         var service = await accepted.WaitAsync(TimeSpan.FromSeconds(10));
         var idleAtFirst = sut.RelayedRecently;
