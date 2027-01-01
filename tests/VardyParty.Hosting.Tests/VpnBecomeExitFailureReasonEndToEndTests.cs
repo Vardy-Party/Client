@@ -31,9 +31,9 @@ public sealed partial class VpnProfileSwitchTests
     }
 
     /// <summary>This device has Use VPN on and its own profile, and is routed through another device's exit.</summary>
-    private async Task<Rig> RigOnAnotherDevicesExit()
+    private async Task<Rig> RigOnAnotherDevicesExit(TimeProvider? time = null)
     {
-        var rig = NewRig();
+        var rig = NewRig(time);
         rig.Carries = _ => true;
         rig.Service.SelfTestReportsState = true;
         rig.Service.HoldProfile(RelayConf("192.0.2.71"));

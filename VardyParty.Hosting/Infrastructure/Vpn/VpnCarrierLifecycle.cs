@@ -1400,6 +1400,13 @@ internal sealed class VpnCarrierLifecycle
         // The pick holds Finds: everything from here on has to reach the settle below.
         try
         {
+            // Client#528: what follows drops the route in use. While VPN is to stay on, block instead, so a start
+            // that fails (or is slow) never leaves traffic direct.
+            if (_state.KeepsVpnOn)
+            {
+                _route.HoldRouteBlock();
+            }
+
             await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
             _state.ResetExit();
             _route.ClearRemoteTransport();

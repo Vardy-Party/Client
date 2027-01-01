@@ -335,4 +335,41 @@ public sealed class VpnCarrierLifecycleTests
         Assert.Equal(failure, coordinator.Status);
         _fixture.GetMock<IVpnDirectory>().Verify(d => d.RunSelfTestAsync(It.IsAny<CancellationToken>()), Times.Never);
     }
+
+    [Fact]
+    public async Task BecomeExitWhileHoldingGateAsync_WithUseVpnSavedOn_NeverLeavesTrafficDirect()
+    {
+        // Arrange — routed through another device's exit, and this device's tunnel will not start.
+        var transport = new VpnClientTransport();
+        using var coordinator = new VpnCoordinator(
+            _fixture.GetMock<IVpnDirectory>().Object,
+            _fixture.GetMock<IVpnExitHost>().Object,
+            _fixture.GetMock<IVpnCarrierHost>().Object,
+            _fixture.GetMock<IVpnTunnelProgram>().Object,
+            transport,
+            new FixedVpnSupplyGate(true, canPromptForProfile: false),
+            NullLogger<VpnCoordinator>.Instance,
+            ownRouteDialerFactory: TestOwnRoute.Refusing);
+        var sut = coordinator.CreateCarrierLifecycle();
+        coordinator.State.UseVpn = true;
+        coordinator.State.UseVpnChoice = true;
+        coordinator.State.Conf = _fixture.Create<string>();
+        coordinator.UseRoute(_fixture.Create<IVpnDialer>());
+        IVpnDialer? whileStarting = null;
+        _fixture.GetMock<IVpnTunnelProgram>()
+            .Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                whileStarting = transport.CurrentDialer;
+                return Task.FromException(new InvalidOperationException(_fixture.Create<string>()));
+            });
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => sut.BecomeExitWhileHoldingGateAsync(CancellationToken.None));
+
+        // Assert
+        Assert.IsType<InvalidOperationException>(failure);
+        Assert.IsType<FailClosedDialer>(whileStarting);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
+    }
 }
