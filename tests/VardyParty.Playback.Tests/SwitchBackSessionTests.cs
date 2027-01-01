@@ -462,6 +462,8 @@ public class SwitchBackSessionTests
         // Act
         runner.Consider(moveOn);
         var armedHeight = controller.SwitchBack.Candidate?.LastHeight;
+        // The advance has moved the pool onto the backup by the time the left stream recovers.
+        switching.Setup(s => s.GetCurrentStream()).Returns(Row("https://cdn.example.com/channel-backup.m3u8", probedHeight: null));
         runner.NoteBackupHeight(648);
         await WaitUntilAsync(() => !dispatched.IsEmpty);
         var switchedBeforeDispatch = switching.Invocations.Count(i => i.Method.Name == nameof(IStreamSwitchingService.SwitchToRow));

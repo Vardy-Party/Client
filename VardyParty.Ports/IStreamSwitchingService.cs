@@ -131,7 +131,8 @@ public interface IStreamSwitchingService
 
     /// <summary>
     /// Removes the current stream from the healthy list (used when playback fails). The row that
-    /// took its number becomes current; past the last number that is channel 1.
+    /// took its number becomes current; past the last number that is channel 1. A row tried this cycle
+    /// is passed over for the next untried one; with none untried no index is published.
     /// </summary>
     bool RemoveCurrentStream();
 
@@ -210,8 +211,20 @@ public interface IStreamSwitchingService
     /// <summary>The reason <paramref name="feedUrl"/>'s feed failed this cycle, or null.</summary>
     string? FailedFeedReason(string? feedUrl) => null;
 
-    /// <summary>True when Next has somewhere untried to go (another unskipped row, or untried fallbacks for the current one).</summary>
+    /// <summary>
+    /// True when Next has somewhere untried to go: another unskipped row. A duplicate or newer answer
+    /// hidden behind the current row is not one: Next cannot reach it.
+    /// </summary>
     bool HasUntriedOther() => true;
+
+    /// <summary>
+    /// True when something untried is left once the current row is removed: another unskipped row, or
+    /// a duplicate or newer answer that takes the current row's number.
+    /// </summary>
+    bool HasUntriedAfterRemovingCurrent() => HasUntriedOther();
+
+    /// <summary>The channel that is, or now stands for, <paramref name="row"/>; null when it has left the pool.</summary>
+    EnrichedStream? ChannelOf(EnrichedStream row) => GetHealthyStreams().FirstOrDefault(held => ReferenceEquals(held, row));
 
     /// <summary>
     /// The VPN route LocalService calls go out under right now (<c>true</c> through the VPN,

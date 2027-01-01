@@ -72,7 +72,9 @@ public static class SwitchBackCommands
     /// Puts the abandoned playlist back on its pool row and switches to it. Must run
     /// on the UI thread (it drives <see cref="IStreamSwitchingService"/> and the
     /// attach); <see cref="SwitchBackRunner.Create"/> always dispatches it there.
-    /// Returns false when the row is no longer in the pool.
+    /// Returns false when the row is no longer in the pool. A channel that is already current again
+    /// (an advance came back round to it) is left as it is: attaching its old playlist over the link
+    /// it has now would replay footage.
     /// </summary>
     public static bool RestoreAndSwitchTo(IStreamSwitchingService? switching, SwitchBackCandidate candidate)
     {
@@ -83,6 +85,8 @@ public static class SwitchBackCommands
         var row = FindRow(switching, candidate);
         if (row is null)
             return false;
+        if (ReferenceEquals(row, switching.GetCurrentStream()))
+            return true;
 
         if (candidate.NewLink is { } link)
         {
@@ -108,6 +112,20 @@ public static class SwitchBackCommands
         return rows.FirstOrDefault(held =>
                    string.Equals(held.ResolvedM3U8Url, candidate.PlaylistUrl, StringComparison.OrdinalIgnoreCase))
                ?? rows.FirstOrDefault(held => IsSameCatalogRow(held, candidate));
+    }
+
+    /// <summary>
+    /// The channel that was left is showing video again on a newer link: there is nothing to return to.
+    /// </summary>
+    internal static void NoteShowingVideo(SwitchBackSession session, EnrichedStream? row, string? url)
+    {
+        if (row is not null
+            && session.Candidate is { } left
+            && !string.Equals(url, left.PlaylistUrl, StringComparison.OrdinalIgnoreCase)
+            && IsSameCatalogRow(row, left))
+        {
+            session.Cancel("left channel on screen again");
+        }
     }
 
     private static bool IsSameCatalogRow(EnrichedStream row, SwitchBackCandidate candidate) =>

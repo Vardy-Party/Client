@@ -386,6 +386,7 @@ public class RemoteComputeControllerTests
     [Fact]
     public async Task Refresh_WhenLocalServiceAppearsLater_ClearsTheFailure()
     {
+        // Arrange
         var calls = 0;
         var lan = new Mock<ILocalLanPlayService>();
         lan.Setup(service => service.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>()))
@@ -416,15 +417,14 @@ public class RemoteComputeControllerTests
             tokens: new StaticTokens(Jwt("""{"https://jonbreen.uk/roles":["relay-user"]}""")),
             lan: lan.Object);
 
+        // Act
         await sut.RefreshAccessAsync();
+        var first = sut.Status;
+        // The watch passes through "Connecting..." on its own thread: wait for the status it ends on.
+        await StatusContainingAsync(sut, "Sharing your local-service");
 
-        Assert.Contains("No local service", sut.Status, StringComparison.Ordinal);
-
-        for (var attempt = 0; attempt < 300 && sut.Status.Contains("No local service", StringComparison.Ordinal); attempt++)
-        {
-            await Task.Delay(100);
-        }
-
+        // Assert
+        Assert.Contains("No local service", first, StringComparison.Ordinal);
         Assert.Contains("Sharing your local-service", sut.Status, StringComparison.Ordinal);
         Assert.Equal("HOST2345", sut.InviteCode);
         Assert.True(sut.ShareEnabled);
@@ -433,6 +433,7 @@ public class RemoteComputeControllerTests
     [Fact]
     public async Task Share_WhenTheInviteIsUsed_StopsDisplayingTheCode()
     {
+        // Arrange
         var handler = new ScriptedHandler(request =>
         {
             var path = request.RequestUri?.AbsolutePath ?? "";
@@ -450,13 +451,11 @@ public class RemoteComputeControllerTests
         });
         var sut = Create(handler, lanBase: "http://127.0.0.1:9");
 
+        // Act — the code is cleared before the status that says so.
         await sut.SetShareEnabledAsync(true);
+        await StatusContainingAsync(sut, RemoteComputeController.InviteUsedStatus);
 
-        for (var attempt = 0; attempt < 20 && sut.InviteCode.Length > 0; attempt++)
-        {
-            await Task.Delay(50);
-        }
-
+        // Assert
         Assert.Equal("", sut.InviteCode);
         Assert.Contains(RemoteComputeController.InviteUsedStatus, sut.Status, StringComparison.Ordinal);
     }
@@ -573,6 +572,22 @@ public class RemoteComputeControllerTests
         Assert.True(RelayWire.TryDecode(encoded, out var id, out var payload));
         Assert.Equal(7, id);
         Assert.Equal("ping", Encoding.ASCII.GetString(payload));
+    }
+
+    /// <summary>Returns when the status contains <paramref name="text"/>; the limit only stops a hung test.</summary>
+    private static async Task StatusContainingAsync(RemoteComputeController sut, string text)
+    {
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Check()
+        {
+            if (sut.Status.Contains(text, StringComparison.Ordinal))
+                reached.TrySetResult();
+        }
+
+        sut.Changed += Check;
+        Check();
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        sut.Changed -= Check;
     }
 
     private static RemoteComputeController Create(
