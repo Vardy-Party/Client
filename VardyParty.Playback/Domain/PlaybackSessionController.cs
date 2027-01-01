@@ -482,14 +482,11 @@ public sealed class PlaybackSessionController
     }
 
     /// <summary>
-    /// An index-driven switch (chip, Next, Prev) that started outside the engine
-    /// event path replaces any same-stream retry in flight.
+    /// An index-driven switch that started outside the engine event path replaces any same-stream
+    /// retry in flight. It says nothing about the switch-back: an automatic advance takes this path
+    /// too (Client#521). The viewer's Next/Previous cancels that.
     /// </summary>
-    public void CancelSameStreamRecovery()
-    {
-        SwitchBack.Cancel("user picked another stream");
-        ResetSameStreamRecovery(clearBudget: true);
-    }
+    public void CancelSameStreamRecovery() => ResetSameStreamRecovery(clearBudget: true);
 
     /// <summary>
     /// A successful segment/manifest download resets the consecutive-failure counter.

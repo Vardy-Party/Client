@@ -139,8 +139,37 @@ public class LinuxIndexSwitchTests
         var wired = source.Contains("await _indexSwitch.SwitchAsync()", StringComparison.Ordinal)
             && source.Contains("_indexSwitch.BeforeAttach();", StringComparison.Ordinal)
             && !source.Contains("PlaybackUrlReusePolicy.PlanSwitch", StringComparison.Ordinal);
+        // Nothing ahead of the step may compare addresses and skip it.
+        var start = source.IndexOf("private async Task TrySwitchToCurrentStreamAsync()", StringComparison.Ordinal);
+        var toStep = source[start..source.IndexOf("await _indexSwitch.SwitchAsync()", start, StringComparison.Ordinal)];
+        var unguarded = !toStep.Contains("ResolvedM3U8Url", StringComparison.Ordinal)
+            && !toStep.Contains("CurrentUrl", StringComparison.Ordinal);
 
         // Assert
         Assert.True(wired);
+        Assert.True(unguarded);
+    }
+
+    [Theory]
+    [InlineData("public async Task RequestNextStreamAsync()", "_pool.NotifyViewerNavigation(next: true);", "await _onNextStreamRequested();")]
+    [InlineData("public void RequestPreviousStream()", "_pool.NotifyViewerNavigation(next: false);", "_pool.SwitchPoolToPrevious();")]
+    public void TheLinuxPlayersNextAndPrevious_SayTheViewerPressedThem(string method, string tells, string moves)
+    {
+        // Arrange
+        var folder = new DirectoryInfo(AppContext.BaseDirectory);
+        while (folder is not null && !File.Exists(Path.Combine(folder.FullName, "global.json")))
+        {
+            folder = folder.Parent;
+        }
+
+        var source = File.ReadAllText(Path.Combine(folder!.FullName, "VardyParty.Linux", "Services", "LinuxVideoPlayerService.cs"));
+
+        // Act
+        var body = source[source.IndexOf(method, StringComparison.Ordinal)..];
+        var told = body.IndexOf(tells, StringComparison.Ordinal);
+        var moved = body.IndexOf(moves, StringComparison.Ordinal);
+
+        // Assert
+        Assert.InRange(told, 0, moved);
     }
 }

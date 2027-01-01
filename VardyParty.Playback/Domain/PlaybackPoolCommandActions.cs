@@ -186,6 +186,14 @@ public sealed class PlaybackPoolCommandActions(
 
     public void SwitchPoolToPrevious() => switching.SwitchToPreviousStream();
 
+    /// <summary>
+    /// The viewer pressed Next or Previous (not an automatic advance): they have chosen where to
+    /// watch, so there is no return to the stream left behind. For heads whose Next/Previous does not
+    /// go through <see cref="MediaEngineEvent.UserNext"/>.
+    /// </summary>
+    public void NotifyViewerNavigation(bool next)
+        => session.SwitchBack.Cancel(next ? "User next" : "User previous");
+
     public async Task AttachCurrentFromPoolAsync()
     {
         var current = switching.GetCurrentStream();
@@ -347,9 +355,6 @@ public sealed class PlaybackPoolCommandActions(
         if (plan.Kind == PlaybackSwitchKind.None || target is null)
             return false;
 
-        // An index-driven switch (Next, Prev, chip) replaces any same-stream retry.
-        session.CancelSameStreamRecovery();
-
         if (plan.Kind == PlaybackSwitchKind.AttachCached || resolveFresh is null)
         {
             var cached = plan.Url ?? target.ResolvedM3U8Url;
@@ -367,10 +372,15 @@ public sealed class PlaybackPoolCommandActions(
                 return false;
             }
 
+            // Only a link that is attached replaces a pending same-stream retry: a refused one
+            // leaves the retry to bring the picture back.
+            session.CancelSameStreamRecovery();
             AttachAndConsume(target, cached, true, true);
             return true;
         }
 
+        // The index is off the playing row while /play runs, so a pending retry would ask for the target.
+        session.CancelSameStreamRecovery();
         var playing = FindPlayingRow(playingUrl, target);
         var channel = target.Stream?.Channel;
         showStatus?.Invoke(PlaybackUrlReusePolicy.SwitchPendingText(channel));

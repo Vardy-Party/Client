@@ -738,7 +738,7 @@ When option 1 gives up, it is right to switch so video keeps playing. The left r
 
 - Default combination: `GamesApi:PlaylistReloadStrategy` = `RetrySameUrlThenSwitchBack`. Set `RetrySameUrl` for option 1 only. Fetch-layer `Decide()` is always option 1.
 - Probe schedule: 5s, 15s, then 30s / 60s / 120s backoff. After **2** consecutive `#EXTM3U` 200s, switch back automatically if this was the user-chosen / previous stream. Always switch immediately when its last known height is higher than the backup's; otherwise wait out a **30s** dwell on the backup (flap guard).
-- Cancel auto-return if the user presses Next / Previous or picks another stream (`User next` / `User previous` / index-driven chip switch).
+- Cancel auto-return if the user presses Next / Previous or picks another stream (`User next` / `User previous`). An automatic advance does not cancel it, whether the next channel's link is kept or asked for (Client#521): heads tell the shared code when the viewer pressed (`NotifyViewerNavigation`, or `MediaEngineEvent.UserNext`/`UserPrevious`). A kept link that is refused also leaves a pending same-stream retry running.
 - Logs: `[switch-back] watching row="Match Wawes" after CDN unreachable`, `[switch-back] probing ...`, `[switch-back] returning to row="..." (better height 1080p>648p)`, `[switch-back] cancelled (User next)`.
 - Tests: `SwitchBackSessionTests` (200→fail→switch→recover→switch back; flap/dwell guard; user Next cancels; loop attach).
 

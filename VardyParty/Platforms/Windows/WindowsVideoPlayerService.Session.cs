@@ -957,6 +957,7 @@ namespace VardyParty.Platforms.Windows
                         {
                             // SwitchToNextStream inside the callback publishes CurrentStreamIndexChanged,
                             // which triggers TrySwitchToCurrentStreamAsync — do not call it again here.
+                            pool.NotifyViewerNavigation(next: true);
                             await chrome.RequestNextStreamAsync();
                         }
                         catch (Exception ex)

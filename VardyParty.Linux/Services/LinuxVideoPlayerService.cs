@@ -338,6 +338,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         _isNextStreamRequestInProgress = true;
         try
         {
+            _pool.NotifyViewerNavigation(next: true);
             await _onNextStreamRequested();
         }
         finally
@@ -354,6 +355,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             return;
         }
 
+        _pool.NotifyViewerNavigation(next: false);
         _pool.SwitchPoolToPrevious();
     }
 
