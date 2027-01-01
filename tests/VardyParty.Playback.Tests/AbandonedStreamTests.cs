@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using AutoFixture;
 using VardyParty.Kernel;
 using VardyParty.Playback;
@@ -48,6 +49,37 @@ public class AbandonedStreamTests
 
         // Assert
         Assert.Equal(abandoned ? PlaybackEffectKind.Attach : PlaybackEffectKind.None, effect.Kind);
+    }
+
+    [Fact]
+    public void AStreamLeftForSlownessInAnOutage_StaysInThePlayerPastTheRearmDelay()
+    {
+        // Arrange: its playlist is failing to reload, and nothing is attached after it is left.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        var url = $"https://cdn.example.test/{_fixture.Create<string>()}/index.m3u8";
+        var session = new PlaybackSessionController(() => now) { HealthyStreamCountProvider = () => 2 };
+        session.SetHealthyStreamCount(2);
+        session.BeginAttach(url);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        var reload = new PlaylistReloadSession();
+        reload.NoteFailure(now);
+        session.TrackPlaylistReload(reload);
+        session.Handle(MediaEngineEvent.Buffering(session.Snapshot.AttachGeneration, true));
+        var left = false;
+
+        // Act
+        var wait = (int)(PlaybackPolicy.StallSwitchLimit + PlaybackPolicy.SlowSwitchRearmDelay).TotalSeconds + 1;
+        for (var second = 0; second <= wait; second++)
+        {
+            left |= session.Handle(MediaEngineEvent.StallCheck(session.Snapshot.AttachGeneration))
+                .Any(effect => effect.Kind == PlaybackEffectKind.AdvanceToNext);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Assert
+        Assert.True(left);
+        Assert.False(session.HasAbandoned(url));
+        Assert.True(session.IsInPlayer(url, url));
     }
 
     [Fact]
