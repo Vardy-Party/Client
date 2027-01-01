@@ -71,7 +71,7 @@ public class SameCatalogRowFailureBusinessRulesTests
         _pool.MarkTriedInCycle(first, first.ResolvedM3U8Url, "failed");
 
         // Act
-        var untried = _pool.HasUntriedOther();
+        var untried = _pool.HasUntriedAfterRemovingCurrent();
         _pool.RemoveCurrentStream();
 
         // Assert

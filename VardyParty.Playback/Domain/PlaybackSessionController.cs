@@ -68,6 +68,9 @@ public sealed class PlaybackSessionController
     // instead of cycling through blocked rows forever.
     private int _cdnUnreachableSkips;
 
+    // The attach last moved on from with no verdict on it (CDN unreachable).
+    private string? _abandonedUrl;
+
     public PlaybackSessionController(Func<DateTimeOffset>? clock = null)
     {
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
@@ -119,6 +122,18 @@ public sealed class PlaybackSessionController
     /// the session stops instead of looping. Null means "assume yes" (old behaviour).
     /// </summary>
     public Func<bool>? UntriedStreamAvailableProvider { get; private set; }
+
+    /// <summary>
+    /// The same question for a failure that removes the current row, when a duplicate or newer answer
+    /// hidden behind it takes its number. Null falls back to <see cref="UntriedStreamAvailableProvider"/>.
+    /// </summary>
+    public Func<bool>? UntriedAfterRemovalProvider { get; set; }
+
+    /// <summary>Told each address the session hands to the player.</summary>
+    public Action<string>? AttachStarted { get; private set; }
+
+    /// <summary>Wires <see cref="AttachStarted"/> (a method, so property-filling fixtures leave it null).</summary>
+    public void ConfigureAttachReport(Action<string>? started) => AttachStarted = started;
 
     /// <summary>
     /// Wires the cycle sinks (a method, not setters, so property-filling fixtures leave them null).
@@ -220,7 +235,9 @@ public sealed class PlaybackSessionController
         if (_state == PlaybackSessionState.Closed)
             return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Session closed")];
 
-        if (!force && !PlaybackPolicy.CanAttach(_currentUrl, url, _isPreparing))
+        // An address the session has moved on from is attached again, forced or not.
+        var held = HasAbandoned(_currentUrl) ? null : _currentUrl;
+        if (!force && !PlaybackPolicy.CanAttach(held, url, _isPreparing))
             return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Attach rejected")];
 
         var isRecoveryAttach = _recoveryAttachPending;
@@ -240,6 +257,7 @@ public sealed class PlaybackSessionController
         }
 
         _leftForSlownessAt = null;
+        _abandonedUrl = null;
         _playlistReload = null;
         _isPreparing = true;
         _isBuffering = false;
@@ -250,6 +268,7 @@ public sealed class PlaybackSessionController
         _videoSeen = false;
         _readyAt = null;
         // Cache retry flag is sticky for the stream attempt until established or failed start completes.
+        AttachStarted?.Invoke(url);
 
         if (isRecoveryAttach && _recovering)
         {
@@ -411,7 +430,7 @@ public sealed class PlaybackSessionController
             new(PlaybackEffectKind.RemoveCurrentFromPool, Reason: reason)
         };
         _healthyStreamCount = CountAfterRemovingCurrent();
-        if (_healthyStreamCount >= 1 && HasUntriedStream())
+        if (_healthyStreamCount >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
             return effects;
@@ -482,14 +501,11 @@ public sealed class PlaybackSessionController
     }
 
     /// <summary>
-    /// An index-driven switch (chip, Next, Prev) that started outside the engine
-    /// event path replaces any same-stream retry in flight.
+    /// An index-driven switch that started outside the engine event path replaces any same-stream
+    /// retry in flight. It says nothing about the switch-back: an automatic advance takes this path
+    /// too (Client#521). The viewer's Next/Previous cancels that.
     /// </summary>
-    public void CancelSameStreamRecovery()
-    {
-        SwitchBack.Cancel("user picked another stream");
-        ResetSameStreamRecovery(clearBudget: true);
-    }
+    public void CancelSameStreamRecovery() => ResetSameStreamRecovery(clearBudget: true);
 
     /// <summary>
     /// A successful segment/manifest download resets the consecutive-failure counter.
@@ -681,7 +697,8 @@ public sealed class PlaybackSessionController
         else
             ReportHealthy();
 
-        if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1 || !HasUntriedStream())
+        if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1
+            || !(HasUntriedStream() || (_playlistReload?.FirstUnresolvedFailureAt is not null && HasNewerAnswer())))
             return [new PlaybackEffect(PlaybackEffectKind.None)];
 
         return LeaveSlowStream();
@@ -689,6 +706,25 @@ public sealed class PlaybackSessionController
 
     /// <summary>The session has asked to switch away from a slow stream and nothing has attached yet.</summary>
     public bool IsLeavingSlowStream => _leftForSlownessAt is not null;
+
+    /// <summary>
+    /// Whether the session has moved on from <paramref name="url"/> with nothing of it left in the
+    /// player (CDN unreachable, unmarked). A stream left for slowness stays attached until the next
+    /// one is ready, so it does not count.
+    /// </summary>
+    public bool HasAbandoned(string? url)
+        => !string.IsNullOrWhiteSpace(url)
+           && string.Equals(_abandonedUrl, url, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The one answer, for every head, to whether the player already has <paramref name="url"/> when
+    /// it is playing <paramref name="playingUrl"/>, so that switching to it does nothing. An address
+    /// the session has moved on from is not in the player.
+    /// </summary>
+    public bool IsInPlayer(string? playingUrl, string? url)
+        => !HasAbandoned(playingUrl)
+           && !string.IsNullOrWhiteSpace(url)
+           && string.Equals(playingUrl, url, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The host's playlist reload facts for the current attach, so a stream left during a reload
@@ -737,7 +773,10 @@ public sealed class PlaybackSessionController
         // Its playlist is failing to reload: this is an outage, so arrange to come back.
         if (_playlistReload?.FirstUnresolvedFailureAt is not null && CanSwitchAwayFromCdnUnreachable())
         {
+            // The slow stream stays in the player until another is ready: leaving it abandons nothing.
+            var abandoned = _abandonedUrl;
             var outage = KeepCdnUnreachableAndMoveOn(reason);
+            _abandonedUrl = abandoned;
             _leftForSlownessAt = _clock();
             _isBuffering = true;
             return outage;
@@ -874,7 +913,7 @@ public sealed class PlaybackSessionController
             RefreshHealthyStreamCount();
             if (PlaybackPolicy.IsMalformedPlaylistBody(reason)
                 && _healthyStreamCount > 1
-                && HasUntriedStream())
+                && (HasUntriedStream() || HasNewerAnswer()))
             {
                 return KeepUnresolvedPlayAndMoveOn(reason);
             }
@@ -1000,7 +1039,7 @@ public sealed class PlaybackSessionController
         var remaining = CountAfterRemovingCurrent();
         _healthyStreamCount = remaining;
 
-        if (remaining >= 1 && HasUntriedStream())
+        if (remaining >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: message));
         }
@@ -1171,7 +1210,7 @@ public sealed class PlaybackSessionController
             // Only a last good that showed video and has not failed this cycle.
             effects.Add(RevertToLastGoodEffect($"Switch failed — reverted to last good. ({reason})"));
         }
-        else if (_healthyStreamCount >= 1 && HasUntriedStream())
+        else if (_healthyStreamCount >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
         }
@@ -1261,11 +1300,15 @@ public sealed class PlaybackSessionController
     private bool CanSwitchAwayFromCdnUnreachable()
         => _healthyStreamCount > 1
            && _cdnUnreachableSkips + 1 < _healthyStreamCount
-           && HasUntriedStream();
+           && (HasUntriedStream() || HasNewerAnswer());
 
-    private bool HasUntriedStream()
+    private bool HasUntriedStream() => AskUntried(UntriedStreamAvailableProvider);
+
+    private bool HasUntriedReplacement() => AskUntried(UntriedAfterRemovalProvider ?? UntriedStreamAvailableProvider);
+
+    private static bool AskUntried(Func<bool>? provider)
     {
-        if (UntriedStreamAvailableProvider is not { } provider)
+        if (provider is null)
             return true;
         try
         {
@@ -1350,6 +1393,7 @@ public sealed class PlaybackSessionController
                     _clock());
             }
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: message));
+            _abandonedUrl = _currentUrl;
             return effects;
         }
 
@@ -1407,7 +1451,7 @@ public sealed class PlaybackSessionController
         _healthyStreamCount = CountAfterRemovingCurrent();
         _isPreparing = false;
 
-        if (_healthyStreamCount >= 1 && HasUntriedStream())
+        if (_healthyStreamCount >= 1 && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
             // Host will BeginAttach the next URL → Switching/Starting.
@@ -1451,7 +1495,7 @@ public sealed class PlaybackSessionController
         _isPreparing = false;
         _hasEstablishedPlayback = false;
 
-        if (PlaybackPolicy.ShouldAdvanceAfterFailedStart(Snapshot, _healthyStreamCount) && HasUntriedStream())
+        if (PlaybackPolicy.ShouldAdvanceAfterFailedStart(Snapshot, _healthyStreamCount) && HasUntriedReplacement())
         {
             effects.Add(new PlaybackEffect(PlaybackEffectKind.AdvanceToNext, Reason: reason));
         }
