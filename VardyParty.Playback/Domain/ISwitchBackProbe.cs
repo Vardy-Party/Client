@@ -3,9 +3,10 @@ using System.Text;
 namespace VardyParty.Playback;
 
 /// <summary>
-/// Option 2 playlist probe (a playlist-only GET; never LocalService <c>/play</c>).
-/// One shared implementation (<see cref="HttpSwitchBackProbe"/>) is registered in DI
-/// so every platform probes the same way; tests substitute a fake.
+/// Option 2 playlist probe. What DI registers, so every platform probes the same way, is
+/// <see cref="ExitAwareSwitchBackProbe"/> around <see cref="HttpSwitchBackProbe"/> (a playlist-only GET).
+/// The one case that asks LocalService for a link (<c>/play</c>) is a watched link from an earlier exit
+/// (docs/STREAM_PLAYBACK_RULES.md "Exit changes"). Tests substitute a fake.
 /// </summary>
 public interface ISwitchBackProbe
 {

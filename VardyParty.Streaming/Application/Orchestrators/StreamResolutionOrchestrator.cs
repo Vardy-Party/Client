@@ -45,6 +45,10 @@ public class StreamResolutionOrchestrator(
     /// <summary>Test seam for the CDN-unreachable recheck waits (2 min, 5 min, then 10 min).</summary>
     internal Func<TimeSpan, CancellationToken, Task> CdnRecheckDelayAsync { get; set; } = Task.Delay;
 
+    /// <summary>Test seam: holds back the cancel for a viewer who left, which otherwise arrives from the pool.</summary>
+    internal Func<Task<PlaybackResult?>, CancellationTokenSource, Task> WatchViewerLeaves { get; set; } =
+        CancelEnumerationWhenViewerLeaves;
+
     /// <summary>
     /// Test seam for the quiet gap between local-service sweeps: the scan floor
     /// while fewer than two streams work (<see cref="LivePageRefreshPolicy.ScanFloor"/>),
@@ -335,7 +339,7 @@ public class StreamResolutionOrchestrator(
                 cancellationToken,
                 firstPlayDiag,
                 startHold);
-            _ = CancelEnumerationWhenViewerLeaves(playbackTask, enumerationCts);
+            _ = WatchViewerLeaves(playbackTask, enumerationCts);
             Signal();
         }
 
@@ -907,10 +911,14 @@ public class StreamResolutionOrchestrator(
             DateTime? cdnNextCheck = null;
             DateTime? poolNextCheck = null;
 
+            // Incomplete while dropped rows are tested or rechecked (Client#493): an answer can start playback.
+            TaskCompletionSource? retesting = null;
+
             // The two rechecks run side by side, so neither holds back the other's rows.
             var cdnRows = RecheckCdnRowsAsync();
-            var viewerLeftDuringRechecks = await Task.WhenAll(cdnRows, RecheckAfterGiveUpsAsync(cdnRows))
-                .ConfigureAwait(false);
+            var giveUps = RecheckAfterGiveUpsAsync(cdnRows);
+            var dropped = RetestDroppedAsync(cdnRows, Task.WhenAll(priorityAsk, liveScan, lateAnswers, giveUps));
+            var viewerLeftDuringRechecks = await Task.WhenAll(cdnRows, giveUps, dropped).ConfigureAwait(false);
             if (viewerLeftDuringRechecks.Contains(true))
                 return outcome;
 
@@ -972,6 +980,182 @@ public class StreamResolutionOrchestrator(
                 }
             }
 
+            // Client#493: a row the player dropped was judged through the exit its link was asked under.
+            // After a change of exit it is tested again, without touching the open player, and joins the
+            // pool if it works. With no player open the whole Find is run again instead
+            // (ViewingAwareStreamResolutionOrchestrator). Rows that answer CDN unreachable after the
+            // CDN recheck above has returned are rechecked from here. True when the viewer has left.
+            async Task<bool> RetestDroppedAsync(Task cdnRecheck, Task others)
+            {
+                void Wake() => Signal();
+                streamSwitchingService.DroppedStreamsChanged += Wake;
+                Task<bool>? recheck = null;
+                try
+                {
+                    while (true)
+                    {
+                        var next = Volatile.Read(ref changed).Task;
+                        // Cancelled, or the viewer closed the player: nothing more is asked.
+                        if (enumerationCts.IsCancellationRequested)
+                            return !cancellationToken.IsCancellationRequested && await ViewerLeftAsync();
+
+                        if (recheck is { IsCompleted: true })
+                        {
+                            if (await recheck.ConfigureAwait(false))
+                                return true;
+                            recheck = null;
+                        }
+
+                        // Marked busy before playback is read, so the give-up watcher cannot miss a retest.
+                        if (Volatile.Read(ref retesting) is null)
+                            Volatile.Write(ref retesting, new(TaskCreationOptions.RunContinuationsAsynchronously));
+
+                        var playing = playbackTask;
+                        var open = playing is { IsCompleted: false };
+                        if (open)
+                        {
+                            var rows = streamSwitchingService.TakeDroppedUnderEarlierExit();
+                            if (rows is { Count: > 0 })
+                            {
+                                try
+                                {
+                                    if (await RetestAsync([.. rows]).ConfigureAwait(false))
+                                        return true;
+                                }
+                                catch (Exception ex) when (ex is not OperationCanceledException)
+                                {
+                                    logger.LogWarning(ex, "[StreamResolution] Testing dropped stream(s) again failed");
+                                }
+
+                                continue;
+                            }
+                        }
+
+                        int unreachable;
+                        lock (cdnDeferred)
+                            unreachable = cdnDeferred.Count;
+                        if (recheck is null && unreachable > 0 && cdnRecheck.IsCompletedSuccessfully
+                            && CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()))
+                        {
+                            // Client#544: the cancel for a viewer who left comes from the pool and may not be here yet.
+                            if (await ViewerLeftAsync().ConfigureAwait(false))
+                                return true;
+                            recheck = RunRecheckAsync(
+                                cdnDeferred,
+                                cdnInFlight,
+                                row => Accept(row, requeued: true),
+                                due => cdnNextCheck = due,
+                                noBackup: () => _healthyStreamCount < 2);
+                        }
+
+                        if (recheck is null)
+                        {
+                            DoneRetesting();
+                            if (!open && others.IsCompleted)
+                                return false;
+                        }
+
+                        var wake = new List<Task> { next };
+                        if (open)
+                            wake.Add(playing!);
+                        if (recheck is not null)
+                            wake.Add(recheck);
+                        if (!cdnRecheck.IsCompleted)
+                            wake.Add(cdnRecheck);
+                        if (!others.IsCompleted)
+                            wake.Add(others);
+                        await Task.WhenAny(wake).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // The viewer closed the player, which ends the search.
+                    return await ViewerLeftAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    streamSwitchingService.DroppedStreamsChanged -= Wake;
+                    // A recheck started here is awaited however the watch ends: it probes under probeGate.
+                    if (recheck is not null)
+                        await Task.WhenAny(recheck).ConfigureAwait(false);
+                    DoneRetesting();
+                }
+            }
+
+            void DoneRetesting() => Interlocked.Exchange(ref retesting, null)?.TrySetResult();
+
+            // One round of dropped rows. True when the viewer has left.
+            async Task<bool> RetestAsync(List<StreamModel> rows)
+            {
+                logger.LogInformation(
+                    "[StreamResolution] Exit changed: testing {Count} dropped stream(s) again", rows.Count);
+                // Whatever still held them from an earlier round is asked here instead.
+                lock (deferred)
+                    deferred.RemoveAll(rows.Contains);
+                // Rows the CDN recheck was waiting for go back to it unless this round gives them a verdict.
+                List<StreamModel> unreachable;
+                lock (cdnDeferred)
+                {
+                    unreachable = cdnDeferred.Where(rows.Contains).ToList();
+                    cdnDeferred.RemoveAll(rows.Contains);
+                }
+
+                try
+                {
+                    return await AskDroppedAsync(rows, unreachable).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReturnToCdnRecheck(unreachable);
+                }
+            }
+
+            void ReturnToCdnRecheck(List<StreamModel> rows)
+            {
+                if (rows.Count == 0)
+                    return;
+                lock (deferred)
+                    deferred.RemoveAll(rows.Contains);
+                lock (cdnDeferred)
+                    cdnDeferred.AddRange(rows.Where(row => !cdnDeferred.Contains(row)).ToList());
+                Signal();
+            }
+
+            // The asks of one round. A row leaves <unreachable> once it has a verdict.
+            async Task<bool> AskDroppedAsync(List<StreamModel> rows, List<StreamModel> unreachable)
+            {
+                for (var pass = 0; rows.Count > 0; pass++)
+                {
+                    var noVerdict = new List<StreamModel>();
+                    await foreach (var answer in ResolveExclusive(rows, 2, probeGate, enumerationCts.Token)
+                                       .ConfigureAwait(false))
+                    {
+                        if (await ViewerLeftAsync())
+                            return true;
+                        // A refusal says nothing about a stream, and a picture is playing: stop asking,
+                        // say nothing, and let the next exit change ask.
+                        if (answer is { Status: StreamResolutionStatus.Deferred, DeferReason: StreamDeferReason.VpnRefused })
+                            return false;
+                        Accept(answer, requeued: true, skipPooled: true);
+                        if (answer.Status == StreamResolutionStatus.Deferred
+                            && answer.DeferReason != StreamDeferReason.CdnUnreachable)
+                            noVerdict.Add(answer.Stream);
+                        else
+                            unreachable.Remove(answer.Stream);
+                    }
+
+                    // The service gave no verdict: ask again as the first pass does.
+                    rows = noVerdict;
+                    if (rows.Count == 0 || pass >= DeferredRequeueDelays.Length)
+                        break;
+                    lock (deferred)
+                        deferred.RemoveAll(rows.Contains);
+                    await DelayAsync(DeferredRequeueDelays[pass], enumerationCts.Token).ConfigureAwait(false);
+                }
+
+                return false;
+            }
+
             // The player gave up on its last row(s) as CDN unreachable
             // (PlaybackCloseReasons.CdnUnreachable). Those rows stay in the pool,
             // unreported, and are rechecked in the background on the same back-off.
@@ -1022,10 +1206,14 @@ public class StreamResolutionOrchestrator(
                             due => poolNextCheck = due);
                     }
 
-                    if (recheck is null && !running && nothingElseCanStart)
+                    // Read after playbackTask: a retest marks itself before it reads it.
+                    var retest = Volatile.Read(ref retesting)?.Task;
+                    if (recheck is null && !running && nothingElseCanStart && retest is null)
                         return false;
 
                     var wake = new List<Task> { running ? playing! : next };
+                    if (retest is not null)
+                        wake.Add(retest);
                     if (recheck is not null)
                         wake.Add(recheck);
                     if (!nothingElseCanStart)
