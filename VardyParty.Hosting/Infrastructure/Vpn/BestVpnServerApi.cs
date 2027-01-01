@@ -7,9 +7,13 @@ namespace VardyParty.Hosting;
 
 /// <summary>
 /// One answer: the recommended server name (null when there is none or it cannot be read) and the
-/// change version the answer carried (0 when it carried none, Client#455).
+/// change version the answer carried (0 when it carried none, Client#455). <see cref="Unread"/> marks a
+/// request that got no answer at all, as opposed to one that names no server.
 /// </summary>
-public readonly record struct BestVpnServerAnswer(string? Server, long Version = 0);
+public readonly record struct BestVpnServerAnswer(string? Server, long Version = 0, bool Unread = false)
+{
+    public static BestVpnServerAnswer NotRead => new(null, Unread: true);
+}
 
 public interface IBestVpnServerApi
 {
@@ -33,7 +37,7 @@ public sealed class BestVpnServerApi(IHttpClientFactory factory, ILogger<BestVpn
             using var client = factory.CreateClient(HttpName);
             if (client.BaseAddress is null)
             {
-                return default;
+                return BestVpnServerAnswer.NotRead;
             }
 
             using var response = await client.GetAsync(Path, cancellationToken).ConfigureAwait(false);
@@ -46,7 +50,7 @@ public sealed class BestVpnServerApi(IHttpClientFactory factory, ILogger<BestVpn
                 }
 
                 logger.LogDebug("No recommended VPN server ({Status})", (int)response.StatusCode);
-                return default;
+                return BestVpnServerAnswer.NotRead;
             }
 
             await using var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -55,7 +59,7 @@ public sealed class BestVpnServerApi(IHttpClientFactory factory, ILogger<BestVpn
                 || !json.RootElement.TryGetProperty("server", out var server)
                 || server.ValueKind != JsonValueKind.String)
             {
-                return default;
+                return BestVpnServerAnswer.NotRead;
             }
 
             return new BestVpnServerAnswer(server.GetString(), VersionOf(response));
@@ -64,7 +68,7 @@ public sealed class BestVpnServerApi(IHttpClientFactory factory, ILogger<BestVpn
             && ex is HttpRequestException or IOException or JsonException or OperationCanceledException or InvalidOperationException)
         {
             logger.LogDebug(ex, "The recommended VPN server could not be read");
-            return default;
+            return BestVpnServerAnswer.NotRead;
         }
     }
 
