@@ -75,10 +75,10 @@ public class NextOntoClearedOneShotRowTests
         while (root is not null && !File.Exists(Path.Combine(root.FullName, "global.json")))
             root = root.Parent;
         var source = File.ReadAllText(
-            Path.Combine(root!.FullName, "VardyParty.Linux", "Services", "LinuxVideoPlayerService.cs"));
+            Path.Combine(root!.FullName, "VardyParty.Linux", "Services", "LinuxIndexSwitch.cs"));
 
         // Act
-        var start = source.IndexOf("private async Task TrySwitchToCurrentStreamAsync", StringComparison.Ordinal);
+        var start = source.IndexOf("public async Task SwitchAsync()", StringComparison.Ordinal);
         var plan = source.IndexOf("PlaybackUrlReusePolicy.PlanSwitch(", start, StringComparison.Ordinal);
         var beforePlan = source[start..plan];
 

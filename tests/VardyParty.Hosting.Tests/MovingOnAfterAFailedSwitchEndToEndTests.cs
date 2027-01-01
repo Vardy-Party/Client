@@ -4,10 +4,12 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using VardyParty.Kernel;
 using VardyParty.LocalService.Abstractions;
 using VardyParty.LocalService.V2;
+using VardyParty.Linux.Services;
 using VardyParty.Playback;
 using VardyParty.Ports;
 using VardyParty.Streaming;
@@ -136,11 +138,16 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     [Theory]
-    [InlineData(2, "moved")]
-    [InlineData(3, "moved")]
-    [InlineData(2, null)]
-    [InlineData(3, null)]
-    public async Task ARowAnsweringWithTheFeedOnScreen_IsNeverAttached(int channels, string? newAddress)
+    [InlineData(2, "moved", false)]
+    [InlineData(3, "moved", false)]
+    [InlineData(2, null, false)]
+    [InlineData(3, null, false)]
+    [InlineData(2, "moved", true)]
+    [InlineData(3, "moved", true)]
+    [InlineData(2, null, true)]
+    [InlineData(3, null, true)]
+    public async Task ARowAnsweringWithTheFeedOnScreen_IsNeverAttached(
+        int channels, string? newAddress, bool keptLinkOnLinux)
     {
         // Arrange: a real search lists the channels; the first one's picture is up.
         var game = _fixture.Build<Game>()
@@ -222,7 +229,10 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
         pool.ConfirmPlaying(onScreen);
         onScreen.ResolvedM3U8Url = newAddress is null ? null : $"https://cdn.example.test/{newAddress}/index.m3u8";
-        target.ResolvedM3U8Url = null;
+        // A kept link is switched to by the Linux head; otherwise the row is asked for its link again.
+        target.ResolvedM3U8Url = keptLinkOnLinux ? address + "?session=2" : null;
+        target.UnusedResolvedUrl = keptLinkOnLinux;
+        var linux = new LinuxIndexSwitch(actions, pool, session, _ => { }, Suppressed, NullLogger.Instance);
         target.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
 
         // Act: as a host does, attach on each index change unless it is suppressed.
@@ -230,7 +240,9 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         using var host = pool.CurrentStreamIndexChanged.Subscribe(new Indexes(() =>
         {
             if (armed && !suppressed)
-                _ = actions.SwitchToCurrentAsync(force: false, showStatus: null, Suppressed);
+                _ = keptLinkOnLinux
+                    ? linux.SwitchAsync()
+                    : actions.SwitchToCurrentAsync(force: false, showStatus: null, Suppressed);
         }));
         armed = true;
         pool.SwitchToStream(1);

@@ -74,6 +74,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     private readonly ISwitchBackProbe? _switchBackProbe;
     private readonly DelegatingMediaEngine _engine = new();
     private readonly PlaybackPoolCommandActions _pool;
+    private readonly LinuxIndexSwitch _indexSwitch;
     private readonly IDisposable _indexSubscription;
     private VlcSession? _current;
     private int _nextVlcGeneration;
@@ -176,6 +177,18 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             AttachPoolUrl,
             ApplyPlaybackCommand,
             ClearMeasuredPicture);
+        _indexSwitch = new LinuxIndexSwitch(
+            _pool,
+            _switching,
+            _session,
+            SetStreamSwitchInProgress,
+            revert =>
+            {
+                _suppressIndexDrivenSwitch = true;
+                try { revert(); }
+                finally { _suppressIndexDrivenSwitch = false; }
+            },
+            logger);
         _initSlot = new LibVlcInitSlot<VlcSession>(CreateInitGate, vlc => vlc.Abandoned);
         _engine.EngineEvent += (_, engineEvent) => DispatchEngine(engineEvent);
         _engine.MetricsHandler = GetCurrentMetrics;
@@ -348,8 +361,8 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     /// Index-driven attach after Next/Previous pool rotate (Windows
     /// <c>TrySwitchToCurrentStreamAsync</c> / Android <c>TrySwitchToCurrentStream</c>).
     /// </summary>
-    private void TrySwitchToCurrentStream(bool force = false)
-        => _ = TrySwitchToCurrentStreamAsync(force);
+    private void TrySwitchToCurrentStream()
+        => _ = TrySwitchToCurrentStreamAsync();
 
     private void ClearMeasuredPicture()
     {
@@ -378,7 +391,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
         catch (Exception ex) { _logger.LogDebug(ex, "[LinuxVideoPlayerService] PlaybackLifecycleChanged failed"); }
     }
 
-    private async Task TrySwitchToCurrentStreamAsync(bool force)
+    private async Task TrySwitchToCurrentStreamAsync()
     {
         if (_suppressIndexDrivenSwitch)
         {
@@ -395,71 +408,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
 
         try
         {
-            // Plan before looking at the URL: Next hands a one-shot row over with none, to be
-            // resolved here.
-            var current = _switching.GetCurrentStream();
-            var plan = PlaybackUrlReusePolicy.PlanSwitch(current, DateTimeOffset.UtcNow, _switching.CurrentWantsVpn, _switching.CurrentExit);
-            if (plan.Kind == PlaybackSwitchKind.None)
-            {
-                return;
-            }
-
-            var url = current!.ResolvedM3U8Url;
-            if (plan.Kind == PlaybackSwitchKind.ResolveFresh)
-            {
-                // Make-before-break: LibVLC keeps the current stream while the one-shot
-                // row re-/plays (or takes its warm URL); failure puts the index back.
-                // No in-player overlay on Linux - status goes to the log.
-                _logger.LogInformation(
-                    "[LinuxVideoPlayerService] One-shot switch to {Channel} ({Reason})",
-                    current?.Stream?.Channel ?? "(unknown)",
-                    plan.Reason);
-                SetStreamSwitchInProgress(true);
-                try
-                {
-                    await _pool.SwitchToCurrentAsync(
-                        force: false,
-                        status => _logger.LogInformation("[LinuxVideoPlayerService] {Status}", status),
-                        revert =>
-                        {
-                            _suppressIndexDrivenSwitch = true;
-                            try { revert(); }
-                            finally { _suppressIndexDrivenSwitch = false; }
-                        }).ConfigureAwait(false);
-                }
-                finally
-                {
-                    SetStreamSwitchInProgress(false);
-                }
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(url))
-            {
-                return;
-            }
-
-            if (!force &&
-                string.Equals(_session.Snapshot.CurrentUrl, url, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-
-            // LibVLC often never raises Playing on the vmem/HLS path, so the
-            // session stays IsPreparing and CanAttach rejects the new URL.
-            // Index-driven switches already compared URLs — force the attach.
-            // Keep scrub true until Ready/Error (DispatchEngine) so video-info can
-            // sample Switching; clear immediately when attach was rejected.
-            SetStreamSwitchInProgress(true);
-            _logger.LogInformation(
-                "[LinuxVideoPlayerService] Switching playback source (force={Force}) to {Channel}",
-                true,
-                current?.Stream?.Channel ?? "(unknown)");
-            if (current is not null)
-                ApplyRequestContext(PlaybackRowRequestContext.ForRow(current));
-            AttachViaSession(url, usedCachedUrl: false, force: true);
-            if (!_session.Snapshot.IsPreparing)
-                SetStreamSwitchInProgress(false);
+            await _indexSwitch.SwitchAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -976,6 +925,7 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
     /// </summary>
     private void AttachPoolUrl(string url, bool usedCachedUrl, bool force)
     {
+        _indexSwitch.BeforeAttach();
         ApplyRequestContextForUrl(url);
         AttachViaSession(url, usedCachedUrl, force);
     }
