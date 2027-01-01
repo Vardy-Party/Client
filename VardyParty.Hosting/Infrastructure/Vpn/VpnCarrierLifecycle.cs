@@ -426,7 +426,11 @@ internal sealed class VpnCarrierLifecycle
                     {
                         _logger.LogInformation(ex, "VPN become-exit after released claim failed");
                         _status.SetEnabledState(false, ex.Message);
-                        _status.ScheduleSelfTestDiagnostics();
+                        // Client#502: with no exit left to check, local-service's answer would only cover the reason.
+                        if (_state.HasAdoptedExit)
+                        {
+                            _status.ScheduleSelfTestDiagnostics();
+                        }
                     }
 
                     return;
@@ -1396,6 +1400,13 @@ internal sealed class VpnCarrierLifecycle
         // The pick holds Finds: everything from here on has to reach the settle below.
         try
         {
+            // Client#528: what follows drops the route in use. While VPN is to stay on, block instead, so a start
+            // that fails (or is slow) never leaves traffic direct.
+            if (_state.KeepsVpnOn)
+            {
+                _route.HoldRouteBlock();
+            }
+
             await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
             _state.ResetExit();
             _route.ClearRemoteTransport();
