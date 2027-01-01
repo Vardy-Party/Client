@@ -261,6 +261,7 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Same(third ?? onScreen, current);
         Assert.DoesNotContain(commands, command => command.CloseSession);
     }
+
     [Fact]
     public async Task AChannelWithAHiddenDuplicate_AndNoOtherLeft_StaysAndSaysSo()
     {
@@ -307,6 +308,45 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Same(rows[3], match.Pool.GetCurrentStream());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedSwitchAfterAnUnreachableFirstStream_DoesNotLeaveAStoppedPicture(bool stillNothing)
+    {
+        // Arrange: a real search lists two channels; the first is attached, never shows video and is left
+        // as CDN unreachable, and the second one's switch finds nothing.
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
+        var (first, second) = (match.Pool.GetHealthyStreams()[0], match.Pool.GetHealthyStreams()[1]);
+        foreach (var row in new[] { first, second })
+            row.RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
+        second.ResolvedM3U8Url = null;
+        match.Fails.Add(second);
+        var left = false;
+        for (var attempt = 0; attempt < 10 && !left; attempt++)
+        {
+            var command = PlaybackCommand.FromEffects(
+                match.Session.Handle(MediaEngineEvent.Error(match.Session.Snapshot.AttachGeneration, PlaybackCloseReasons.CdnUnreachable)));
+            if (command.RetryFreshResolve)
+                await match.Actions.RetryFreshResolveAsync();
+            left = command.SwitchPoolToNext;
+        }
+
+        match.Actions.ClearCurrentResolvedUrl();
+        if (stillNothing)
+            match.Fails.Add(first);
+        match.Attaches.Clear();
+
+        // Act: the host switches to the second channel, and moving on brings it back to the first.
+        await match.SwitchToAsync(1);
+        await match.Settled();
+
+        // Assert
+        Assert.True(left);
+        Assert.Same(first, match.Pool.GetCurrentStream());
+        Assert.Equal(stillNothing ? [] : [first], match.Attaches);
+        Assert.Equal(stillNothing, match.Commands.Any(command => command.CloseSession));
+    }
+
     private sealed record Match(
         StreamSwitchingService Pool,
         List<EnrichedStream> Attaches,
@@ -315,7 +355,10 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         HashSet<EnrichedStream> Fails,
         Action<EnrichedStream> ShowPicture,
         Func<int, Task> SwitchToAsync,
-        Func<ValueTask> Close) : IAsyncDisposable
+        Func<ValueTask> Close,
+        PlaybackSessionController Session,
+        PlaybackPoolCommandActions Actions,
+        Func<Task> Settled) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Close();
     }
@@ -445,7 +488,10 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
                 viewer.TrySetResult(PlaybackResult.Completed("User closed"));
                 await Record.ExceptionAsync(() => run);
                 cancel.Dispose();
-            });
+            },
+            session,
+            actions,
+            () => switched);
     }
 
     private M3U8Response Answer(string url) => _fixture.Build<M3U8Response>()
