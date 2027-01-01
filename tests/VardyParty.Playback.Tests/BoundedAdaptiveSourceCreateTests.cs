@@ -149,8 +149,11 @@ public class BoundedAdaptiveSourceCreateTests
     public async Task Run_WhenTheFactoryFailsAfterTheBudget_DoesNotRaiseAnUnobservedException()
     {
         // Arrange
+        // The event is process-wide: only this test's own failure counts, not one another test left behind.
+        var failure = new InvalidOperationException("late failure");
         var unobserved = false;
-        void Handler(object? s, UnobservedTaskExceptionEventArgs e) => unobserved = true;
+        void Handler(object? s, UnobservedTaskExceptionEventArgs e) =>
+            unobserved |= e.Exception.InnerExceptions.Contains(failure);
         TaskScheduler.UnobservedTaskException += Handler;
         var late = new TaskCompletionSource<string>();
 
@@ -158,7 +161,7 @@ public class BoundedAdaptiveSourceCreateTests
         {
             // Act
             var outcome = await Run(_ => late.Task);
-            late.SetException(new InvalidOperationException("late failure"));
+            late.SetException(failure);
             await Task.Delay(50);
             GC.Collect();
             GC.WaitForPendingFinalizers();
@@ -205,7 +208,8 @@ public class BoundedAdaptiveSourceCreateTests
                 await Task.Delay(Timeout.Infinite, token);
                 return "never";
             },
-            cts.Token);
+            cts.Token,
+            budget: Generous);
 
         // Assert
         Assert.Equal(AdaptiveSourceCreateStatus.Cancelled, outcome.Status);

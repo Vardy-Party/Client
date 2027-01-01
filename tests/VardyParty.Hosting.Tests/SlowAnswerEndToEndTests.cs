@@ -181,12 +181,7 @@ public class SlowAnswerEndToEndTests
         var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
 
         // Act: each ask runs out the Client's own wait.
-        while (!run.IsCompleted && !cancel.IsCancellationRequested)
-        {
-            time.Advance(TimeSpan.FromSeconds(1));
-            await Task.Delay(20);
-        }
-
+        await RunClockUntilAnsweredAsync(time, answer.Task, run, cancel.Token);
         var outcome = await run;
 
         // Assert
@@ -217,12 +212,7 @@ public class SlowAnswerEndToEndTests
         var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
 
         // Act: each ask runs out the Client's own wait.
-        while (!run.IsCompleted && !cancel.IsCancellationRequested)
-        {
-            time.Advance(TimeSpan.FromSeconds(1));
-            await Task.Delay(20);
-        }
-
+        await RunClockUntilAnsweredAsync(time, answer.Task, run, cancel.Token);
         var outcome = await run;
 
         // Assert
@@ -449,6 +439,22 @@ public class SlowAnswerEndToEndTests
     {
         for (var i = 0; i < 500 && !condition(); i++)
             await Task.Delay(20);
+    }
+
+    /// <summary>
+    /// Moves the Client's clock only while the service is silent. Once the answer is out, the Client needs
+    /// real time to read it; a clock still running would expire the next wait or the harvest under a loaded
+    /// machine and the answer would be said as slow.
+    /// </summary>
+    private static async Task RunClockUntilAnsweredAsync(
+        FakeTimeProvider time, Task answered, Task run, CancellationToken cancellationToken)
+    {
+        while (!run.IsCompleted && !cancellationToken.IsCancellationRequested)
+        {
+            if (!answered.IsCompleted)
+                time.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
     }
 
     private const string TimeLimitLine =
