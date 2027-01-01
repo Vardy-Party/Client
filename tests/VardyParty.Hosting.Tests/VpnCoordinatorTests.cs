@@ -6289,29 +6289,14 @@ public sealed class VpnCoordinatorTests
         var dialer = new SplitDialer(echoPort, slowGate.Task);
         await using var exitProxy = VpnExitProxy.Start(IPAddress.Loopback, 0, "access-token", dialer);
 
-        using var wsListener = new HttpListener();
-        int wsPort;
-        using (var probe = new TcpListener(IPAddress.Loopback, 0))
-        {
-            probe.Start();
-            wsPort = ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
+        using var wsListener = new LoopbackTunnelServer();
+        var accepted = wsListener.AcceptAsync();
 
-        wsListener.Prefixes.Add($"http://127.0.0.1:{wsPort}/vpn/tunnel/");
-        wsListener.Start();
-
-        var serverSocketTcs = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var acceptTask = Task.Run(async () =>
-        {
-            var ctx = await wsListener.GetContextAsync();
-            var wsCtx = await ctx.AcceptWebSocketAsync(null);
-            serverSocketTcs.TrySetResult(wsCtx.WebSocket);
-        });
 
         var carrier = new VpnTunnelCarrier();
         await carrier.StartAsync(
             new VpnCarrierRequest(
-                new Uri($"ws://127.0.0.1:{wsPort}/vpn/tunnel/"),
+                wsListener.TunnelUri,
                 "access-token",
                 "conn-1",
                 "127.0.0.1",
@@ -6320,7 +6305,7 @@ public sealed class VpnCoordinatorTests
                 ExitCertSha256: exitProxy.CertSha256),
             CancellationToken.None);
 
-        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var serverSocket = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Act: open a stalled host first (id=1), then immediately open a fast host (id=2) and echo data.
         var openSlow = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { t = "open", id = 1, host = "slow.invalid", port = 443 }));
@@ -6362,7 +6347,6 @@ public sealed class VpnCoordinatorTests
 
         slowGate.TrySetResult();
         await carrier.StopAsync();
-        await acceptTask;
         await echoTask;
 
         // Assert
