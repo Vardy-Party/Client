@@ -398,6 +398,13 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         if (!anotherUntried)
             match.Pool.MarkTriedInCycle(rows[1], null, "Couldn't switch");
         var opened = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        // No fresh link for the channel the session opened on, so its one retry ends there; the second
+        // channel answers with its own address.
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string url, string? _, string? _, string? _, CancellationToken _) =>
+                url.Contains("pages-2.", StringComparison.Ordinal) ? Answer(untried) : null);
         _fixture.GetMock<INativeVideoPlayerService>()
             .Setup(p => p.PlayVideoAsync(
                 It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
@@ -407,9 +414,7 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
                 IReadOnlyDictionary<string, string>? _) =>
             {
                 opened.Enqueue(url);
-                // The last channel keeps failing, on a fresh link too.
-                return Task.FromResult(PlaybackResult.Completed(
-                    url.Contains("/feed-3/", StringComparison.Ordinal) ? "Playback failed" : "User closed"));
+                return Task.FromResult(PlaybackResult.Completed("User closed"));
             });
 
         // Act
@@ -423,6 +428,35 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.True(played);
         Assert.DoesNotContain(tried, opened);
         Assert.Equal(anotherUntried, opened.Contains(untried));
+    }
+
+    [Fact]
+    public async Task AHeadWithItsOwnSwitch_AttachesTheAbandonedStreamAgain()
+    {
+        // Arrange: a real search lists two channels; the first is attached, never shows video and is left
+        // as CDN unreachable.
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
+        var address = match.Session.Snapshot.CurrentUrl!;
+        var left = false;
+        for (var attempt = 0; attempt < 10 && !left; attempt++)
+        {
+            var command = PlaybackCommand.FromEffects(
+                match.Session.Handle(MediaEngineEvent.Error(match.Session.Snapshot.AttachGeneration, PlaybackCloseReasons.CdnUnreachable)));
+            if (command.RetryFreshResolve)
+                await match.Actions.RetryFreshResolveAsync();
+            left = command.SwitchPoolToNext;
+            if (!left)
+                address = match.Session.Snapshot.CurrentUrl!;
+        }
+
+        // Act: Android asks the shared decision, then attaches without force.
+        var inPlayer = match.Session.IsInPlayer(address, address);
+        var effects = match.Session.BeginAttach(address);
+
+        // Assert
+        Assert.True(left);
+        Assert.False(inPlayer);
+        Assert.Contains(effects, effect => effect.Kind == PlaybackEffectKind.Attach);
     }
 
     private sealed record Match(

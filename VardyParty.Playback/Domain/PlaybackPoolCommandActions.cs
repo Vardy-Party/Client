@@ -394,7 +394,7 @@ public sealed class PlaybackPoolCommandActions(
         {
             var cached = plan.Url ?? target.ResolvedM3U8Url;
             if (string.IsNullOrWhiteSpace(cached)
-                || (!force && !session.HasAbandoned(playingUrl) && string.Equals(playingUrl, cached, StringComparison.OrdinalIgnoreCase)))
+                || (!force && session.IsInPlayer(playingUrl, cached)))
             {
                 // Orchestrator already opened this URL (or same attach) — do not re-/play.
                 MarkResolvedUrlConsumed(target);
@@ -444,8 +444,7 @@ public sealed class PlaybackPoolCommandActions(
             return false;
         }
 
-        // An address the session has moved on from is not playing, so the same answer is attached.
-        if (!force && !session.HasAbandoned(playingUrl) && string.Equals(playingUrl, fresh, StringComparison.OrdinalIgnoreCase))
+        if (!force && session.IsInPlayer(playingUrl, fresh))
         {
             MarkResolvedUrlConsumed(target);
             return false;

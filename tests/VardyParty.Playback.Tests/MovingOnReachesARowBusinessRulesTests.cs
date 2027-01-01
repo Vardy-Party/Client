@@ -146,6 +146,31 @@ public class MovingOnReachesARowBusinessRulesTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHeadWithItsOwnSwitch_AttachesAHeldAddressOnlyOnceItIsAbandoned(bool abandoned)
+    {
+        // Arrange: a head that asks the shared decision and attaches without force, as Android does.
+        var north = Row(North, Playlist("north"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(Row(South, Playlist("south")));
+        var actions = Actions();
+        _session.BeginAttach(north.ResolvedM3U8Url!);
+        _answers[north] = Playlist("north-live");
+        if (abandoned)
+            await CannotReachTheCdnAsync(actions);
+        else
+            _session.Handle(MediaEngineEvent.Ready(_session.Snapshot.AttachGeneration));
+        var held = _session.Snapshot.CurrentUrl!;
+
+        // Act
+        var effects = _session.IsInPlayer(held, held) ? [] : _session.BeginAttach(held);
+
+        // Assert
+        Assert.Equal(abandoned, effects.Any(effect => effect.Kind == PlaybackEffectKind.Attach));
+    }
+
     [Fact]
     public async Task AnUnreachableStreamHoldingTheSameKeptLinkAgain_IsAttached()
     {

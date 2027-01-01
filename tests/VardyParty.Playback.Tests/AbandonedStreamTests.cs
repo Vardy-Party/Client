@@ -31,6 +31,25 @@ public class AbandonedStreamTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUnforcedAttach_OfTheAddressHeld_IsOnlyTakenOnceItIsAbandoned(bool abandoned)
+    {
+        // Arrange
+        var (session, url) = Attached();
+        if (abandoned)
+            CannotReachTheCdn(session);
+        else
+            session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+
+        // Act
+        var effect = Assert.Single(session.BeginAttach(url));
+
+        // Assert
+        Assert.Equal(abandoned ? PlaybackEffectKind.Attach : PlaybackEffectKind.None, effect.Kind);
+    }
+
     [Fact]
     public void AStreamStillLoading_IsNotAbandoned()
     {

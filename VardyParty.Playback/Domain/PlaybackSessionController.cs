@@ -235,7 +235,9 @@ public sealed class PlaybackSessionController
         if (_state == PlaybackSessionState.Closed)
             return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Session closed")];
 
-        if (!force && !PlaybackPolicy.CanAttach(_currentUrl, url, _isPreparing))
+        // An address the session has moved on from is attached again, forced or not.
+        var held = HasAbandoned(_currentUrl) ? null : _currentUrl;
+        if (!force && !PlaybackPolicy.CanAttach(held, url, _isPreparing))
             return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Attach rejected")];
 
         var isRecoveryAttach = _recoveryAttachPending;
@@ -714,6 +716,16 @@ public sealed class PlaybackSessionController
         => !IsLeavingSlowStream
            && !string.IsNullOrWhiteSpace(url)
            && string.Equals(_abandonedUrl, url, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The one answer, for every head, to whether the player already has <paramref name="url"/> when
+    /// it is playing <paramref name="playingUrl"/>, so that switching to it does nothing. An address
+    /// the session has moved on from is not in the player.
+    /// </summary>
+    public bool IsInPlayer(string? playingUrl, string? url)
+        => !HasAbandoned(playingUrl)
+           && !string.IsNullOrWhiteSpace(url)
+           && string.Equals(playingUrl, url, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The host's playlist reload facts for the current attach, so a stream left during a reload
