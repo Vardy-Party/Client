@@ -1,3 +1,5 @@
+using VardyParty.Kernel;
+
 namespace VardyParty.Playback;
 
 /// <summary>
@@ -13,7 +15,14 @@ public sealed record SwitchBackCandidate(
     string? Referer,
     bool? ResolvedUnderVpn = null,
     int? ResolvedUnderExit = null,
-    string? CatalogKey = null);
+    string? CatalogKey = null)
+{
+    /// <summary>
+    /// The link asked for again after an exit change, on a copy of the row. The pool row takes it only when
+    /// the viewer is switched back (Client#493).
+    /// </summary>
+    public EnrichedStream? NewLink { get; init; }
+}
 
 public enum SwitchBackAction
 {
@@ -42,6 +51,9 @@ public readonly record struct SwitchBackDecision(
 /// </summary>
 public readonly record struct SwitchBackProbeResult(bool Playable, int StatusCode, string? Progress = null)
 {
+    /// <summary>The same stream with a link asked for again, to be watched from now on (Client#493).</summary>
+    public SwitchBackCandidate? Renewed { get; init; }
+
     public static SwitchBackProbeResult Unreachable { get; } = new(false, 0);
 }
 
@@ -64,6 +76,7 @@ public sealed class SwitchBackSession
     private readonly object _gate = new();
     private SwitchBackCandidate? _candidate;
     private long _armId;
+    private CancellationTokenSource _arm = new();
     private bool _cancelled;
     private string? _cancelReason;
     private DateTimeOffset? _abandonedAt;
@@ -98,6 +111,8 @@ public sealed class SwitchBackSession
 
         lock (_gate)
         {
+            EndArmRequests();
+            _arm = new CancellationTokenSource();
             _armId++;
             _candidate = candidate;
             _cancelled = false;
@@ -150,6 +165,19 @@ public sealed class SwitchBackSession
         }
     }
 
+    /// <summary>The good probes of <paramref name="armId"/> no longer count: the next probe is due now.</summary>
+    public void ProbeAgain(long armId, DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            if (armId != _armId)
+                return;
+            _consecutiveGood = 0;
+            _lastGoodProgress = null;
+            _nextProbeAt = now;
+        }
+    }
+
     public SwitchBackDecision Next(DateTimeOffset now)
     {
         lock (_gate)
@@ -196,6 +224,14 @@ public sealed class SwitchBackSession
                 return Decide(SwitchBackAction.Stop, null, "no abandoned stream");
             if (_cancelled)
                 return Decide(SwitchBackAction.Stop, null, _cancelReason ?? "cancelled");
+
+            if (result.Renewed is { } renewed)
+            {
+                // What the earlier link showed was seen through an earlier exit: it no longer counts.
+                _candidate = renewed;
+                _consecutiveGood = 0;
+                _lastGoodProgress = null;
+            }
 
             var statusCode = result.StatusCode;
             if (PlaylistReloadEvaluation.IsAuthRejection(statusCode)
@@ -251,7 +287,20 @@ public sealed class SwitchBackSession
             return;
         _cancelled = true;
         _cancelReason = reason;
+        EndArmRequests();
     }
+
+    /// <summary>
+    /// Cancelled once <paramref name="armId"/> is cancelled or replaced, so nothing asked for it goes on.
+    /// </summary>
+    public CancellationToken ArmToken(long armId)
+    {
+        lock (_gate)
+            return armId == _armId ? _arm.Token : new CancellationToken(canceled: true);
+    }
+
+    // CancelAsync: what waits on the token must not run on the caller (the UI thread) or inside the lock.
+    private void EndArmRequests() => _ = _arm.CancelAsync();
 
     private bool IsBetterHeightThanBackupLocked()
         => _candidate?.LastHeight is { } left

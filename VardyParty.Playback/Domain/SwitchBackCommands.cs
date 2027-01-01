@@ -82,22 +82,36 @@ public static class SwitchBackCommands
         if (switching is null)
             return false;
 
-        // The playlist names the row; the page and chip do when it was cleared. Never the page
-        // alone while the chip is known: another chip of it can be numbered first (Client#505).
-        var rows = switching.GetHealthyStreams();
-        var row = rows.FirstOrDefault(held =>
-                      string.Equals(held.ResolvedM3U8Url, candidate.PlaylistUrl, StringComparison.OrdinalIgnoreCase))
-                  ?? rows.FirstOrDefault(held => IsSameCatalogRow(held, candidate));
+        var row = FindRow(switching, candidate);
         if (row is null)
             return false;
         if (ReferenceEquals(row, switching.GetCurrentStream()))
             return true;
+
+        if (candidate.NewLink is { } link)
+        {
+            row.RequestHeaders = link.RequestHeaders;
+            row.Referer = link.Referer;
+            row.RewrittenSegments = link.RewrittenSegments;
+        }
 
         row.ResolvedM3U8Url = candidate.PlaylistUrl;
         row.ResolvedUnderVpn = candidate.ResolvedUnderVpn; // the route this URL was minted under
         row.ResolvedUnderExit = candidate.ResolvedUnderExit;
         row.UnusedResolvedUrl = true;
         return switching.SwitchToRow(row);
+    }
+
+    /// <summary>
+    /// The candidate's pool row. The playlist names it; the page and chip do when it was cleared or asked for
+    /// again. Never the page alone while the chip is known: another chip of it can be numbered first (Client#505).
+    /// </summary>
+    internal static EnrichedStream? FindRow(IStreamSwitchingService switching, SwitchBackCandidate candidate)
+    {
+        var rows = switching.GetHealthyStreams();
+        return rows.FirstOrDefault(held =>
+                   string.Equals(held.ResolvedM3U8Url, candidate.PlaylistUrl, StringComparison.OrdinalIgnoreCase))
+               ?? rows.FirstOrDefault(held => IsSameCatalogRow(held, candidate));
     }
 
     /// <summary>

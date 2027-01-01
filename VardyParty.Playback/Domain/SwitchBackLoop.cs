@@ -21,7 +21,8 @@ public static class SwitchBackLoop
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<DateTimeOffset>? clock = null,
         Action<string>? log = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<SwitchBackCandidate, bool>? outdated = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(probe);
@@ -50,33 +51,50 @@ public static class SwitchBackLoop
                     continue;
 
                 case SwitchBackAction.Probe:
-                    var candidate = decision.Candidate!;
-                    log?.Invoke($"[switch-back] probing row=\"{candidate.RowName ?? "(unknown)"}\"");
-                    SwitchBackProbeResult result;
-                    try
                     {
-                        result = await probe(candidate, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        log?.Invoke($"[switch-back] probe failed ({ex.GetType().Name})");
-                        result = SwitchBackProbeResult.Unreachable;
-                    }
+                        var candidate = decision.Candidate!;
+                        log?.Invoke($"[switch-back] probing row=\"{candidate.RowName ?? "(unknown)"}\"");
+                        SwitchBackProbeResult result;
+                        using var watch = CancellationTokenSource.CreateLinkedTokenSource(
+                            cancellationToken, session.ArmToken(decision.ArmId));
+                        try
+                        {
+                            result = await probe(candidate, watch.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch (OperationCanceledException) when (watch.IsCancellationRequested)
+                        {
+                            // This arm was cancelled or replaced: ask what there is to do now.
+                            continue;
+                        }
+                        catch (Exception ex)
+                        {
+                            log?.Invoke($"[switch-back] probe failed ({ex.GetType().Name})");
+                            result = SwitchBackProbeResult.Unreachable;
+                        }
 
-                    decision = session.NoteProbe(decision.ArmId, result, clock());
-                    if (decision.Action != SwitchBackAction.SwitchBack)
-                        continue;
-                    break;
+                        decision = session.NoteProbe(decision.ArmId, result, clock());
+                        if (decision.Action != SwitchBackAction.SwitchBack)
+                            continue;
+                        break;
+                    }
 
                 case SwitchBackAction.SwitchBack:
                     break;
             }
 
             var target = decision.Candidate!;
+            // The exit can change while the dwell runs out: the good probes are then of a link not to be used.
+            if (outdated?.Invoke(target) == true)
+            {
+                log?.Invoke("[switch-back] exit changed since the last probe: probing again");
+                session.ProbeAgain(decision.ArmId, clock());
+                continue;
+            }
+
             var why = decision.Reason ?? "recovered";
             log?.Invoke($"[switch-back] returning to row=\"{target.RowName ?? "(unknown)"}\" ({why})");
             try
