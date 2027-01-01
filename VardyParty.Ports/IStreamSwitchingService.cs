@@ -121,7 +121,8 @@ public interface IStreamSwitchingService
 
     /// <summary>
     /// Removes the current stream from the healthy list (used when playback fails). The row that
-    /// took its number becomes current; past the last number that is channel 1.
+    /// took its number becomes current; past the last number that is channel 1. A row tried this cycle
+    /// is passed over for the next untried one; with none untried no index is published.
     /// </summary>
     bool RemoveCurrentStream();
 
