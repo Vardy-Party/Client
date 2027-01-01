@@ -79,8 +79,11 @@ public sealed class PlaybackPoolCommandActions(
         if (force || string.IsNullOrWhiteSpace(playingUrl))
             return null;
         var targetKey = StreamUrlNormalizer.M3u8IdentityKey(targetUrl);
+        // The row on screen can have lost the address the player was given (Client#516).
+        var playing = FindPlayingRow(playingUrl, target) ?? switching.RowOnScreen;
         return targetKey.Length > 0
-               && FindPlayingRow(playingUrl, target) is not null
+               && playing is not null
+               && !ReferenceEquals(playing, target)
                && string.Equals(targetKey, StreamUrlNormalizer.M3u8IdentityKey(playingUrl), StringComparison.OrdinalIgnoreCase)
             ? "Same feed as the playing stream"
             : null;

@@ -76,6 +76,30 @@ public class RowOnScreenTests
         switching.Verify(s => s.ReturnIndexTo(onScreen), Times.Once);
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void WithNoRowHoldingThePlayingAddress_OnlyAnotherRowDuplicatesTheRowOnScreen(
+        bool targetIsOnScreen, bool expectedDuplicate)
+    {
+        // Arrange: the row on screen no longer holds the address the player was given.
+        var onScreen = Row("moved");
+        var target = targetIsOnScreen ? onScreen : Row("target");
+        var switching = _fixture.GetMock<IStreamSwitchingService>();
+        switching.Setup(s => s.GetHealthyStreams()).Returns([onScreen, target]);
+        switching.Setup(s => s.RowOnScreen).Returns(onScreen);
+        switching.Setup(s => s.FailedFeedReason(It.IsAny<string?>())).Returns((string?)null);
+        var actions = new PlaybackPoolCommandActions(
+            new PlaybackSessionController(), switching.Object, resolveFresh: null, (_, _, _) => { }, _ => { });
+        const string playing = "https://cdn.example.test/first/index.m3u8";
+
+        // Act
+        var why = actions.DuplicateFeedReason(target, playing + "?session=2", playing);
+
+        // Assert
+        Assert.Equal(expectedDuplicate ? "Same feed as the playing stream" : null, why);
+    }
+
     [Fact]
     public void ReturnIndexTo_MovesTheIndexWithoutPublishingIt()
     {

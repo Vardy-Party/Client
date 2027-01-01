@@ -203,6 +203,61 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         Assert.Same(anotherRow ? east : north, _pool.GetCurrentStream());
     }
 
+    [Theory]
+    [InlineData("north-moved", false, false)]
+    [InlineData(null, false, false)]
+    [InlineData("north-moved", true, false)]
+    [InlineData(null, true, false)]
+    [InlineData("north-moved", false, true)]
+    [InlineData(null, true, true)]
+    public async Task ARowResolvingToTheFeedOnScreen_IsNeverAttached(
+        string? newAddress, bool anotherRow, bool cached)
+    {
+        // Arrange: north's picture is up and its row no longer holds the address the player was given;
+        // south answers with that feed under another token.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        var east = Row(East, Playlist("east"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        if (anotherRow)
+            _pool.AddHealthyStream(east);
+        var sameFeed = Playlist("north") + "?session=2";
+        var attaches = new List<string>();
+        var commands = new List<PlaybackCommand>();
+        var session = new PlaybackSessionController();
+        PlaybackPoolCommandActions actions = null!;
+        actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            cached ? null : (row, _) => Task.FromResult<string?>(ReferenceEquals(row, south) ? sameFeed : Playlist("east")),
+            (url, _, _) => attaches.Add(url),
+            command =>
+            {
+                // As a host does: move the index, then attach what it now rests on.
+                commands.Add(command);
+                if (command.SwitchPoolToNext && _pool.SwitchToNextStream())
+                    _ = actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+            });
+        session.BeginAttach(Playlist("north"), usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        _pool.ConfirmPlaying(north);
+        north.ResolvedM3U8Url = newAddress is null ? null : Playlist(newAddress);
+        south.ResolvedM3U8Url = cached ? sameFeed : null;
+        if (cached)
+            south.RequestHeaders = null;
+        east.RequestHeaders = null;
+        _pool.SwitchToRow(south);
+
+        // Act
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.Equal(anotherRow ? [Playlist("east")] : [], attaches);
+        Assert.Same(anotherRow ? east : north, _pool.GetCurrentStream());
+        Assert.DoesNotContain(commands, command => command.CloseSession);
+    }
+
     [Fact]
     public async Task WithAnotherUntriedRow_TheFailedSwitchStillMovesOn()
     {
