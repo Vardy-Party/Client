@@ -9,7 +9,7 @@ namespace VardyParty.Kernel;
 /// kinds are its own, so one table serves both. Versions only rise within a kind and are never
 /// compared across kinds.
 /// </summary>
-public sealed class ChangeVersions
+public sealed class ChangeVersions(TimeProvider? time = null)
 {
     public const string HeaderName = "X-Change-Version";
 
@@ -28,7 +28,8 @@ public sealed class ChangeVersions
     public static readonly IReadOnlyList<TimeSpan> RetryDelays =
         [TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(12)];
 
-    private readonly ConcurrentDictionary<string, long> _reported = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (long Version, long FirstSeen)> _reported = new(StringComparer.Ordinal);
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
 
     /// <summary>
     /// The header's versions by kind. Empty without one (nothing saved yet, or the API could not
@@ -59,12 +60,23 @@ public sealed class ChangeVersions
     /// <summary>Records the versions of an answer the app has used.</summary>
     public void Report(IReadOnlyDictionary<string, long> seen)
     {
+        var now = _time.GetTimestamp();
         foreach (var (kind, version) in seen)
         {
-            _reported.AddOrUpdate(kind, version, (_, known) => Math.Max(known, version));
+            _reported.AddOrUpdate(
+                kind, (version, now), (_, known) => version > known.Version ? (version, now) : known);
         }
     }
 
     /// <summary>0 while the kind has never been reported.</summary>
-    public long Reported(string kind) => _reported.GetValueOrDefault(kind);
+    public long Reported(string kind) => _reported.GetValueOrDefault(kind).Version;
+
+    /// <summary>
+    /// <paramref name="version"/> is below the newest one reported (none counts as 0), and that one was
+    /// first reported less than <paramref name="window"/> ago (Client#466).
+    /// </summary>
+    public bool IsOlderThanRecent(string kind, long version, TimeSpan window) =>
+        _reported.TryGetValue(kind, out var newest)
+        && version < newest.Version
+        && _time.GetElapsedTime(newest.FirstSeen) < window;
 }
