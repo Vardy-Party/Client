@@ -1033,7 +1033,7 @@ public sealed class VpnTunnelExitTests
             });
         rig.Tunnel.Setup(t => t.StopAsync()).Returns(() =>
         {
-            program.Dispose();
+            program.ExitButKeepThePort();
             return Task.CompletedTask;
         });
         IVpnDialer? lanExit = null;
@@ -1048,8 +1048,7 @@ public sealed class VpnTunnelExitTests
         await PollAsync(rig, 4);
         var stoppedPort = program.Port;
         // Another program takes the port the stopped tunnel had.
-        var squatter = new TcpListener(IPAddress.Loopback, stoppedPort);
-        squatter.Start();
+        var squatter = program.ExitButKeepThePort()!;
         using var dialCap = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
         // Act
@@ -1059,7 +1058,6 @@ public sealed class VpnTunnelExitTests
         await PollAsync(rig, 1);
         await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
         await using var afterwards = await lanExit!.DialAsync("example.test", 443, dialCap.Token);
-        squatter.Stop();
 
         // Assert
         Assert.IsType<IOException>(whileStopped);
@@ -1966,7 +1964,7 @@ public sealed class VpnTunnelExitTests
             {
                 // Let the route check reach the living program first, so only traffic sent after the exit counts.
                 SpinWait.SpinUntil(() => rig.Sut.IsRouteVerified, Cap);
-                squatter = program.ExitAndLoseThePort();
+                squatter = program.ExitButKeepThePort();
                 rig.Tunnel.Raise(t => t.ExitedUnexpectedly += null);
             }
         };
@@ -1982,7 +1980,6 @@ public sealed class VpnTunnelExitTests
         var reachedTheSquatter = squatter!.Pending();
         restart.SetResult();
         await rig.WaitForConnectionStateAsync(VpnConnectionState.Connected);
-        squatter.Stop();
 
         // Assert
         Assert.IsType<IOException>(fromThisDevice);
@@ -1995,6 +1992,8 @@ public sealed class VpnTunnelExitTests
     private sealed class LoopbackProgram : IDisposable
     {
         private readonly List<TcpListener> _listeners = [];
+        private CancellationTokenSource _running = new();
+        private Task _accepting = Task.CompletedTask;
 
         public int Port { get; private set; }
 
@@ -2004,34 +2003,43 @@ public sealed class VpnTunnelExitTests
             listener.Start();
             _listeners.Add(listener);
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            _ = Task.Run(() => AcceptAsync(listener));
+            var running = _running = new CancellationTokenSource();
+            _accepting = Task.Run(() => AcceptAsync(listener, running.Token));
         }
 
-        /// <summary>Stops listening and hands the same port to another listener.</summary>
-        public TcpListener ExitAndLoseThePort()
+        /// <summary>
+        /// The program stops serving and its port is someone else's: the returned listener never
+        /// answers, and <see cref="TcpListener.Pending"/> tells whether anything reached it. The
+        /// port is never released, so nothing else on this machine can take it first (Client#497).
+        /// </summary>
+        public TcpListener? ExitButKeepThePort()
         {
-            _listeners[^1].Stop();
-            var other = new TcpListener(IPAddress.Loopback, Port);
-            other.Start();
-            return other;
+            _running.Cancel();
+            _accepting.GetAwaiter().GetResult();
+            return _listeners.Count > 0 ? _listeners[^1] : null;
         }
 
-        public void Dispose() => _listeners.ForEach(l => l.Stop());
+        public void Dispose()
+        {
+            _running.Cancel();
+            _listeners.ForEach(l => l.Stop());
+        }
 
-        private static async Task AcceptAsync(TcpListener listener)
+        private static async Task AcceptAsync(TcpListener listener, CancellationToken stopped)
         {
             try
             {
                 while (true)
                 {
-                    using var client = await listener.AcceptTcpClientAsync();
+                    using var client = await listener.AcceptTcpClientAsync(stopped);
                     await using var stream = client.GetStream();
                     var buffer = new byte[1024];
-                    await stream.ReadAtLeastAsync(buffer, 4, throwOnEndOfStream: false);
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n"));
+                    await stream.ReadAtLeastAsync(buffer, 4, throwOnEndOfStream: false, stopped);
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n"), stopped);
                 }
             }
-            catch (Exception ex) when (ex is SocketException or IOException or ObjectDisposedException or InvalidOperationException)
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException or IOException
+                or ObjectDisposedException or InvalidOperationException)
             {
                 // Stopped.
             }
