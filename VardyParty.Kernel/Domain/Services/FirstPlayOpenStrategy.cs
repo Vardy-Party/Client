@@ -98,7 +98,8 @@ public static class FirstPlayOpenStrategy
         DateTimeOffset now,
         Func<EnrichedStream, bool>? isWarmOrInFlight = null,
         bool? currentWantsVpn = null,
-        int? currentExit = null)
+        int? currentExit = null,
+        Func<EnrichedStream, bool>? isSkipped = null)
     {
         ArgumentNullException.ThrowIfNull(recommended);
         ArgumentNullException.ThrowIfNull(healthy);
@@ -130,7 +131,7 @@ public static class FirstPlayOpenStrategy
         }
 
         var partner = PlaybackRacePolicy.PickPartner(
-            healthy, recommended, now, isWarmOrInFlight);
+            healthy, recommended, now, isWarmOrInFlight, isSkipped);
 
         return new StartPlan(
             StartKind.ResolveRecommendedOpenFirst,
