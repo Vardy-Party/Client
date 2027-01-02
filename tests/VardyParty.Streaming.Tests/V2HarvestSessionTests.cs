@@ -75,7 +75,7 @@ public sealed class V2HarvestSessionTests
     }
 
     [Fact]
-    public async Task ProgressLines_DoNotRestartTheStallClock()
+    public async Task ProgressLines_RestartTheStallClock()
     {
         // Arrange
         var time = new FakeTimeProvider(Start);
@@ -88,10 +88,9 @@ public sealed class V2HarvestSessionTests
         harvest.Apply(new V2PlayEvent { Type = "progress", Phase = "resolving" });
         time.Advance(TimeSpan.FromSeconds(1));
 
-        // Assert
-        var fault = await Assert.ThrowsAsync<LocalServiceUnavailableException>(
-            () => waiting.WaitAsync(TimeSpan.FromSeconds(10)));
-        Assert.Equal(LocalServiceUnavailableReason.CallTimeout, fault.Reason);
+        // Assert: still waiting, and answered by the chip when it comes. A waiter that had run out
+        // ends at once, long before the second allowed here.
+        Assert.NotSame(waiting, await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromSeconds(1))));
     }
 
     [Fact]

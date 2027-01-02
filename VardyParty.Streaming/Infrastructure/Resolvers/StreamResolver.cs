@@ -822,6 +822,7 @@ public class StreamResolver(
                     or LocalServiceUnavailableReason.ConnectionFailed
                     or LocalServiceUnavailableReason.EndpointUnknown;
                 enriched.ErrorMessage = $"Local service unavailable ({ex.Reason}): {ex.Message}";
+                enriched.SearchRanOut = ex.SearchRanOut;
                 // Taken with the verdict: an answer landing before the search reads the row is still read.
                 if (ex.Reason == LocalServiceUnavailableReason.CallTimeout)
                     enriched.MarkServiceSlow((localLanPlayService as IV2HarvestProbe)?.PendingV2Answer(stream.Url));
@@ -835,7 +836,7 @@ public class StreamResolver(
             {
                 // Rules 5-6: an unlabeled MP seed answered with the page's chips
                 // (the chip list arrived, a first chip arrived, or the 45s seed
-                // deadline passed, capped at 90s from harvest start). Not a verdict: this row becomes its first chip and
+                // deadline passed, capped at 90s from harvest start unless progress lines hold it open). Not a verdict: this row becomes its first chip and
                 // every listed chip is queued now, not after this row's health check.
                 // The re-queued row reads its chip from the running harvest.
                 V2StreamExpander.ApplySelectedChip(stream, chips.First);

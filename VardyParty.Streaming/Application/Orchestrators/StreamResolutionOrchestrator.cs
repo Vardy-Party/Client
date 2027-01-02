@@ -426,6 +426,9 @@ public class StreamResolutionOrchestrator(
         var unansweredRows = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
         // Each slow row with the answer still open when its verdict was taken, if one was.
         var slowRows = new Dictionary<StreamModel, Task?>(ReferenceEqualityComparer.Instance);
+        // Slow rows whose search already ran its whole limit: counted as slow, never queued again.
+        // Guarded by the deferred lock.
+        var ranOutRows = new HashSet<StreamModel>(ReferenceEqualityComparer.Instance);
         // LocalService refused a row because this Client wants VPN and the service has no live exit.
         var vpnRefusedSeen = false;
         // LocalService is starting (its browser is still installing): rows wait, none is tested or failed.
@@ -511,6 +514,10 @@ public class StreamResolutionOrchestrator(
                         slowRows[enrichedStream.Stream] = enrichedStream.OpenAnswer;
                     else
                         slowRows.Remove(enrichedStream.Stream);
+                    if (enrichedStream.SearchRanOut)
+                        ranOutRows.Add(enrichedStream.Stream);
+                    else
+                        ranOutRows.Remove(enrichedStream.Stream);
                 }
 
                 // A refusal says nothing about the stream, so it is never "tested"; nor is a request
@@ -714,8 +721,8 @@ public class StreamResolutionOrchestrator(
                     List<StreamModel> lateRows;
                     lock (deferred)
                     {
-                        lateRows = deferred.Where(slowRows.ContainsKey).ToList();
-                        deferred.RemoveAll(slowRows.ContainsKey);
+                        lateRows = deferred.Where(row => slowRows.ContainsKey(row) && !ranOutRows.Contains(row)).ToList();
+                        deferred.RemoveAll(lateRows.Contains);
                     }
 
                     if (await AskAgainAsync(lateRows, late: true))
@@ -819,10 +826,10 @@ public class StreamResolutionOrchestrator(
                     }
                 }
 
-                for (var pass = 0; pass < DeferredRequeueDelays.Length && deferred.Count > 0; pass++)
+                for (var pass = 0; pass < DeferredRequeueDelays.Length && deferred.Any(row => !ranOutRows.Contains(row)); pass++)
                 {
-                    var retry = deferred.ToList();
-                    deferred.Clear();
+                    var retry = deferred.Where(row => !ranOutRows.Contains(row)).ToList();
+                    deferred.RemoveAll(retry.Contains);
                     logger.LogInformation(
                         "[StreamResolution] Re-queueing {Count} stream(s) deferred by local-service unavailability (pass {Pass}/{Max}) in {Delay}s",
                         retry.Count, pass + 1, DeferredRequeueDelays.Length, DeferredRequeueDelays[pass].TotalSeconds);
@@ -1139,7 +1146,10 @@ public class StreamResolutionOrchestrator(
                         Accept(answer, requeued: true, skipPooled: true);
                         if (answer.Status == StreamResolutionStatus.Deferred
                             && answer.DeferReason != StreamDeferReason.CdnUnreachable)
-                            noVerdict.Add(answer.Stream);
+                        {
+                            if (!answer.SearchRanOut)
+                                noVerdict.Add(answer.Stream);
+                        }
                         else
                             unreachable.Remove(answer.Stream);
                     }

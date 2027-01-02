@@ -32,8 +32,9 @@ public sealed class V2HarvestSession
     public static readonly TimeSpan DefaultProbeReadyWait = TimeSpan.FromSeconds(45);
 
     /// <summary>
-    /// Hard cap on the unlabeled seed wait, measured from harvest start, even if
-    /// <c>captcha-cleared</c> resets the first-chip clock.
+    /// Cap on the unlabeled seed wait, measured from harvest start, even if
+    /// <c>captcha-cleared</c> resets the first-chip clock. Progress lines hold the wait open past it:
+    /// it is never less than <see cref="ProbeReadyWait"/> from the last one.
     /// </summary>
     public static readonly TimeSpan DefaultHarvestHardCap = TimeSpan.FromSeconds(90);
 
@@ -64,6 +65,7 @@ public sealed class V2HarvestSession
     private Action? _phaseChanged;
     private LocalServiceUnavailableException? _fault;
     private DateTimeOffset _lastProgressAt;
+    private DateTimeOffset? _lastAliveAt;
     private DateTimeOffset? _completedAt;
     private ITimer? _stallTimer;
     private volatile bool _done;
@@ -108,8 +110,8 @@ public sealed class V2HarvestSession
     /// <summary>
     /// Longest a waiter holds out (rule 7): the seed counts from the POST; a chip that
     /// only has a playlist counts from its playlist line; a listed chip LocalService has
-    /// not sent counts from the harvest's last line (chips event or chip), so a harvest
-    /// that makes no progress for this long is treated as stalled (infrastructure).
+    /// not sent counts from the harvest's last line (chips event, chip or progress), so a
+    /// harvest that says nothing for this long is treated as stalled (infrastructure).
     /// </summary>
     public TimeSpan ProbeReadyWait { get; }
 
@@ -176,11 +178,17 @@ public sealed class V2HarvestSession
     }
 
     /// <summary>
-    /// A progress line only says the request is alive: it restarts neither the seed clock nor the
-    /// stall clock (rule 7).
+    /// A progress line says the service is still working on the request, so the seed wait and the
+    /// stall clock both start again, past the harvest's hard cap too (rule 7, Client#553).
     /// </summary>
     private void NotePhase(string? phase)
     {
+        lock (_gate)
+        {
+            _lastAliveAt = _time.GetUtcNow();
+            Progress();
+        }
+
         var next = phase switch
         {
             V2PlayEvent.PhaseQueued => V2PendingPhase.Queued,
@@ -707,6 +715,15 @@ public sealed class V2HarvestSession
         if (_done)
             return;
 
+        bool reported;
+        lock (_gate)
+        {
+            reported = _lastAliveAt is not null;
+        }
+
+        if (reported && fault.Reason == LocalServiceUnavailableReason.CallTimeout)
+            fault = new LocalServiceUnavailableException(fault.Reason, fault.Message, fault) { SearchRanOut = true };
+
         _fault = fault;
         _error = fault.Message;
         _done = true;
@@ -790,7 +807,11 @@ public sealed class V2HarvestSession
     {
         var fault = _fault!;
         return HasPlaylist
-            ? new LocalServiceUnavailableException(fault.Reason, fault.Message, fault) { FromFinishedHarvest = true }
+            ? new LocalServiceUnavailableException(fault.Reason, fault.Message, fault)
+            {
+                FromFinishedHarvest = true,
+                SearchRanOut = fault.SearchRanOut,
+            }
             : fault;
     }
 
@@ -880,13 +901,27 @@ public sealed class V2HarvestSession
     private static bool IsHarvestedMiss(M3U8Response response) =>
         string.IsNullOrWhiteSpace(response.Url);
 
-    /// <summary>Remaining unlabeled seed wait: 45s from the current clock, capped from harvest start.</summary>
+    /// <summary>
+    /// Remaining unlabeled seed wait: 45s from the current clock, capped from harvest start, and never
+    /// less than 45s from the last progress line.
+    /// </summary>
     private TimeSpan SeedWaitRemaining()
     {
         var now = _time.GetUtcNow();
         var clockLeft = ProbeReadyWait - (now - _seedClockAt);
         var capLeft = _harvestHardCap - (now - _startedAt);
-        return clockLeft < capLeft ? clockLeft : capLeft;
+        var left = clockLeft < capLeft ? clockLeft : capLeft;
+        DateTimeOffset? lastAlive;
+        lock (_gate)
+        {
+            lastAlive = _lastAliveAt;
+        }
+
+        if (lastAlive is not { } aliveAt)
+            return left;
+
+        var aliveLeft = ProbeReadyWait - (now - aliveAt);
+        return aliveLeft > left ? aliveLeft : left;
     }
 
     private static bool IsV2PageFailFast(V2PlayEvent ev) =>

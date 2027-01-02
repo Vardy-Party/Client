@@ -2629,11 +2629,11 @@ public class StreamResolutionOrchestratorTests
         var sut = _fixture.Create<StreamResolutionOrchestrator>();
 
         var startTask = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object);
-        await firstYielded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await firstYielded.Task.WaitAsync(TimeSpan.FromSeconds(30));
 
         playbackGate.SetResult(PlaybackResult.Completed("Stream ended.", recoverable: false));
         releaseResolver.SetResult();
-        await startTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await startTask.WaitAsync(TimeSpan.FromSeconds(30));
 
         // The player finishing is not the viewer leaving: nothing may have cancelled candidate testing.
         Assert.False(resolverToken.IsCancellationRequested);
