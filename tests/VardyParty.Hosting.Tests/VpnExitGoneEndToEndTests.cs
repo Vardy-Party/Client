@@ -97,4 +97,27 @@ public sealed partial class VpnProfileSwitchTests
         Assert.True(rig.Transport.IsActive);
     }
 
+
+    [Theory]
+    [InlineData("stopped")]
+    [InlineData("restarting")]
+    [InlineData("reproving")]
+    public async Task ABlockedExitThatPausedAsAnotherDeviceClaimed_RefusesConnectionsAfterReturn(string reset)
+    {
+        // Arrange
+        var rig = await RigAsExitOnByDefault(VpnPlatformProfile.Android);
+        await ResetTheRoute(rig, reset);
+        await rig.Sut.SetForegroundAsync(false);
+        rig.Service.ClaimByAnotherDevice("Famed Toucan");
+
+        // Act
+        await rig.Sut.SetForegroundAsync(true);
+        await rig.Sut.RefreshAsync();
+        var connect = await Record.ExceptionAsync(() => rig.Transport.ConnectAsync("192.0.2.80", 443, CancellationToken.None));
+
+        // Assert
+        Assert.IsType<IOException>(connect);
+        Assert.True(rig.Transport.IsActive);
+    }
+
 }

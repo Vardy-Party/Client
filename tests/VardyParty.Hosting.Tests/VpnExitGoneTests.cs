@@ -1,3 +1,4 @@
+using VardyParty.TestSupport;
 using System;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Time.Testing;
@@ -224,6 +225,53 @@ public sealed partial class VpnProfileSwitchTests
         await rig.Sut.RefreshAsync();
         await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
         return rig;
+    }
+
+
+    [Theory]
+    [InlineData("stopped")]
+    [InlineData("restarting")]
+    [InlineData("reproving")]
+    public async Task AnExitOwnerWhoseRouteWasReset_PausedAsAnotherDeviceClaims_IsStillBlockedAfterReturn(string reset)
+    {
+        // Arrange
+        var rig = await RigAsExitOnByDefault();
+        await ResetTheRoute(rig, reset);
+        await rig.Sut.SetForegroundAsync(false);
+        rig.Service.ClaimByAnotherDevice("Famed Toucan");
+
+        // Act
+        await rig.Sut.SetForegroundAsync(true);
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Transport.IsActive);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    /// <summary>Takes a verified exit's route away: its tunnel stopped, restarting, or back but not proven again.</summary>
+    private async Task ResetTheRoute(Rig rig, string reset)
+    {
+        rig.Carries = _ => false;
+        if (reset == "stopped")
+        {
+            rig.Service.TurnOff();
+            rig.Service.RefuseReady = true;
+            await rig.Sut.RefreshAsync();
+            Assert.True(rig.Sut.State.TunnelStoppedUntilAttached);
+            rig.Service.RefuseReady = false;
+        }
+        else
+        {
+            var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
+            var starts = rig.TunnelStarts.Count;
+            tunnel.Raise(t => t.ExitedUnexpectedly += null);
+            if (reset == "reproving")
+                await Until(() => rig.TunnelStarts.Count > starts && !rig.Sut.IsTunnelRestartRunning);
+        }
+
+        Assert.False(rig.Sut.IsRouteVerified);
     }
 
 }

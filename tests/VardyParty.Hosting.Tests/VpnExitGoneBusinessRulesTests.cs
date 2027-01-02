@@ -199,4 +199,28 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Null(rig.Transport.CurrentDialer);
     }
 
+
+    [Theory]
+    [InlineData("android", "stopped")]
+    [InlineData("android", "restarting")]
+    [InlineData("android-tv", "reproving")]
+    public async Task ABlockedExitThatPaused_NeverGoesDirectOnReturn_AndTurningUseVpnOffStillDoes(string head, string reset)
+    {
+        // Arrange
+        var rig = await RigAsExitOnByDefault(VpnPlatformProfile.FromName(head));
+        await ResetTheRoute(rig, reset);
+        await rig.Sut.SetForegroundAsync(false);
+        rig.Service.ClaimByAnotherDevice("Famed Toucan");
+        await rig.Sut.SetForegroundAsync(true);
+        await rig.Sut.RefreshAsync();
+        var whileHeld = rig.Transport.CurrentDialer;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false);
+
+        // Assert
+        Assert.IsType<FailClosedDialer>(whileHeld);
+        Assert.Null(rig.Transport.CurrentDialer);
+    }
+
 }
