@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using AutoFixture;
 using VardyParty.Kernel;
 using VardyParty.TestSupport;
@@ -139,6 +141,69 @@ public class ViewerNextVisitsSlowRowsBusinessRulesTests
 
         // Assert
         Assert.True(_pool.IsSkippedInCycle(rows[1]));
+    }
+
+    [Fact]
+    public void AChoiceTheViewerHasLeft_IsSkippedByAutomaticSwitchingAgain()
+    {
+        // Arrange: slow channel two is visited, then left without a verdict (an unmarked CDN outage).
+        var rows = Rows("one", "two", "three");
+        Slow(rows[1]);
+        _pool.NoteViewerNavigation(next: true);
+        _pool.SwitchToNextStream();
+
+        // Act
+        _pool.SwitchToNextStream();
+
+        // Assert
+        Assert.True(_pool.IsSkippedInCycle(rows[1]));
+    }
+
+    [Fact]
+    public void AChoiceThatNeverLands_IsDroppedWhenTheStreamOnScreenIsLeft()
+    {
+        // Arrange: the press is not followed by a move; then the stream on screen stalls out.
+        var rows = Rows("one", "two", "three");
+        Slow(rows[1]);
+        _pool.NoteViewerNavigation(next: true);
+        Slow(rows[0]);
+
+        // Act
+        _pool.SwitchToNextStream();
+
+        // Assert
+        Assert.Same(rows[2], _pool.GetCurrentStream());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASwitchOntoARowHoldingNoLink_AsksForOne(bool answered)
+    {
+        // Arrange: a row with no playback headers whose link was cleared when it was left.
+        var rows = Rows("one", "two", "three");
+        var session = new PlaybackSessionController();
+        var attached = new List<string>();
+        var link = $"https://cdn.example.test/{_fixture.Create<string>()}/index.m3u8";
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            (row, _) => Task.FromResult(ReferenceEquals(row, rows[1]) && !answered ? null : row.ResolvedM3U8Url = link),
+            (url, _, _) => attached.Add(url),
+            _ => { });
+        session.BeginAttach(rows[0].ResolvedM3U8Url!);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        Slow(rows[1]);
+        rows[1].ResolvedM3U8Url = null;
+        _pool.NoteViewerNavigation(next: true);
+        _pool.SwitchToNextStream();
+
+        // Act
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.Equal(answered ? [link] : [], attached);
+        Assert.Equal(!answered, _pool.IsSkippedInCycle(rows[1]));
     }
 
     [Theory]

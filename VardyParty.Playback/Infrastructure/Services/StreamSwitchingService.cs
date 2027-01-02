@@ -998,6 +998,7 @@ public class StreamSwitchingService
         {
             if (index < 0 || index >= _healthyStreams.Count)
                 return false;
+            DropViewerChoiceLeftBehind(index);
             _currentStreamIndex = index;
             Publish(_currentIndexSubject, index);
 
@@ -1017,6 +1018,21 @@ public class StreamSwitchingService
         }
     }
 
+    /// <summary>
+    /// The index is moving off the row the viewer chose: whatever became of it, it is skipped again by
+    /// its mark (caller holds the lock, and has not yet moved the index).
+    /// </summary>
+    private void DropViewerChoiceLeftBehind(int to)
+    {
+        if (_viewerChosen is not null
+            && _currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+            && ReferenceEquals(_healthyStreams[_currentStreamIndex], _viewerChosen)
+            && !ReferenceEquals(_healthyStreams[to], _viewerChosen))
+        {
+            _viewerChosen = null;
+        }
+    }
+
     /// <inheritdoc />
     public bool ReturnIndexTo(EnrichedStream row)
     {
@@ -1028,6 +1044,7 @@ public class StreamSwitchingService
                 if (index < 0)
                     return false;
 
+                DropViewerChoiceLeftBehind(index);
                 _currentStreamIndex = index;
                 Publish(_currentStreamSubject, row);
                 PublishEntryReplaced();
@@ -1350,6 +1367,15 @@ public class StreamSwitchingService
     // ---- Tried-this-cycle (docs/STREAM_PLAYBACK_RULES.md "No loops") ----
 
     /// <inheritdoc />
+    public bool IsViewerChoice(EnrichedStream row)
+    {
+        lock (_healthyStreams)
+        {
+            return ReferenceEquals(row, _viewerChosen);
+        }
+    }
+
+    /// <inheritdoc />
     public void NoteViewerNavigation(bool next)
     {
         lock (_healthyStreams)
@@ -1383,7 +1409,11 @@ public class StreamSwitchingService
             if (row is not null)
             {
                 _triedRows[row] = (now, reason);
-                if (ReferenceEquals(row, _viewerChosen))
+                // Also when the session moves on from the stream it is on: a choice that never
+                // landed does not open the slow row to automatic switching.
+                if (ReferenceEquals(row, _viewerChosen)
+                    || (_currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+                        && ReferenceEquals(row, _healthyStreams[_currentStreamIndex])))
                     _viewerChosen = null;
             }
 

@@ -77,6 +77,32 @@ public class MovingOnReachesARowBusinessRulesTests
         _pool.ConfirmPlaying(row);
     }
 
+    [Fact]
+    public async Task ACdnOutageAdvanceOntoARowWhoseLinkFails_MovesOnToTheNextChannel()
+    {
+        // Arrange: north cannot be reached; south holds no link and none can be had.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        var east = Row(East, Playlist("east"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        _pool.AddHealthyStream(east);
+        var actions = Actions();
+        _session.BeginAttach(north.ResolvedM3U8Url!, usedCachedUrl: false);
+        await CannotReachTheCdnAsync(actions);
+        south.RequestHeaders = null;
+        south.ResolvedM3U8Url = null;
+        _attaches.Clear();
+
+        // Act
+        await actions.SwitchToCurrentAsync(force: false, _statuses.Add, action => action());
+        await actions.SwitchToCurrentAsync(force: false, _statuses.Add, action => action());
+
+        // Assert
+        Assert.Same(east, _pool.GetCurrentStream());
+        Assert.Equal([east.ResolvedM3U8Url!], _attaches);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

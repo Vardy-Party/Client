@@ -380,11 +380,22 @@ public sealed class PlaybackPoolCommandActions(
     public PlaybackSwitchPlan PlanSwitch(EnrichedStream? target)
     {
         var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
-        return plan.Kind == PlaybackSwitchKind.None
-               && target?.Stream is not null
-               && resolveFresh is not null
-               && session.HasAbandoned(session.Snapshot.CurrentUrl)
-            ? new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "nothing in the player and no link")
+        if (plan.Kind != PlaybackSwitchKind.None || target?.Stream is null || resolveFresh is null)
+            return plan;
+
+        var playingUrl = session.Snapshot.CurrentUrl;
+        if (session.HasAbandoned(playingUrl))
+            return new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "nothing in the player and no link");
+
+        // The viewer's Next or Previous onto a channel left as too slow: its link was cleared, so ask
+        // for a new one. Never for the channel on screen, which would show watched footage again
+        // (Client#551).
+        return switching.IsViewerChoice(target)
+               && !string.IsNullOrWhiteSpace(playingUrl)
+               && string.IsNullOrWhiteSpace(target.ResolvedM3U8Url)
+               && !ReferenceEquals(target, switching.RowOnScreen)
+               && !ReferenceEquals(target, ChannelHandedToPlayer(playingUrl))
+            ? new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "no link on the row")
             : plan;
     }
 

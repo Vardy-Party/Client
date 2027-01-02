@@ -2016,11 +2016,7 @@ public class StreamResolutionOrchestrator(
                 "[StreamResolution] Next onto warm unused {Channel} (FirstPlayOpenStrategy)",
                 nextStream.Stream.Channel);
         }
-        else if (nextPlan == FirstPlayOpenStrategy.NextPrepareKind.ClearAndResolveFresh
-                 // The player asks for a blank row's link only when the row needs a new one every
-                 // time. Any other blank row (one left as too slow) is asked for here (Client#551).
-                 && (PlaybackUrlReusePolicy.RequiresFreshM3u8ForPlayback(nextStream)
-                     || !string.IsNullOrWhiteSpace(nextStream.ResolvedM3U8Url)))
+        else if (nextPlan == FirstPlayOpenStrategy.NextPrepareKind.ClearAndResolveFresh)
         {
             nextStream.ResolvedM3U8Url = null;
             logger.LogInformation("[StreamResolution] Next onto one-shot {Channel} - player resolves on attach",
@@ -2065,8 +2061,6 @@ public class StreamResolutionOrchestrator(
             {
                 logger.LogWarning("[StreamResolution] Failed to resolve m3u8 for next stream {Channel}",
                     nextStream.Stream.Channel);
-                // Skipped from here on, so the next press goes past it.
-                streamSwitchingService.MarkTriedInCycle(nextStream, null, "Couldn't get a link");
                 _status = "Switch failed - could not resolve stream URL";
                 PublishProgress();
                 return;
