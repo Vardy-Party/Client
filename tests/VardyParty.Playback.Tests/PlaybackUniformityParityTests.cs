@@ -152,6 +152,7 @@ public class PlaybackUniformityParityTests
         var notesSegments = source.Contains("NoteSegmentFetched(", StringComparison.Ordinal);
         var sharesMemory = source.Contains("PlayedSegments", StringComparison.Ordinal);
         var passesPlaylistUrl = source.Contains("playlistUrl:", StringComparison.Ordinal);
+        var namesTheStream = source.Contains("PlaylistReloadRowName.KeyForUrl(", StringComparison.Ordinal);
         var ownCopy = Regex.IsMatch(source, @"class\s+PlayedSegmentMemory\b")
             || source.Contains("TrimPlayedPrefix(", StringComparison.Ordinal);
 
@@ -159,6 +160,7 @@ public class PlaybackUniformityParityTests
         Assert.True(notesSegments, $"{platform} does not record fetched segments via PlaylistReloadSession.NoteSegmentFetched");
         Assert.True(sharesMemory, $"{platform} does not hand PlaybackSessionController.PlayedSegments to its attach session");
         Assert.True(passesPlaylistUrl, $"{platform} does not pass playlistUrl to the shared coordinator");
+        Assert.True(namesTheStream, $"{platform} does not key its attach session to the stream (Client#523)");
         Assert.False(ownCopy, $"{platform} keeps its own played-segment trimming instead of the shared one");
     }
 

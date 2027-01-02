@@ -803,7 +803,8 @@ namespace VardyParty.Platforms.Android
             catch { /* default strategy */ }
             var created = new PlaylistReloadSession(strategy, PlaylistReloadRowName.ForUrl(_switching, m3u8Url))
             {
-                PlayedSegments = _session.PlayedSegments
+                PlayedSegments = _session.PlayedSegments,
+                StreamKey = PlaylistReloadRowName.KeyForUrl(_switching, m3u8Url)
             };
             _playlistReloadSession = created;
             _session.TrackPlaylistReload(created);

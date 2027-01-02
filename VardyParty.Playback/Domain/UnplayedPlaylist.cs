@@ -27,6 +27,26 @@ public static class UnplayedPlaylist
         return uri.Host + uri.AbsolutePath;
     }
 
+    /// <summary>
+    /// Whether every segment in the playlist has its own file name. A name reused from one directory
+    /// to the next (<c>/1001/video1.ts</c>, <c>/1002/video1.ts</c>) does not identify a segment.
+    /// </summary>
+    public static bool NamesTellSegmentsApart(string playlist, string? playlistUrl = null)
+    {
+        ArgumentNullException.ThrowIfNull(playlist);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in playlist.Split('\n', '\r'))
+        {
+            if (!IsUriLine(line))
+                continue;
+            var address = SegmentIdentity(Resolve(line.Trim(), playlistUrl));
+            if (!names.Add(address[(address.LastIndexOf('/') + 1)..]))
+                return false;
+        }
+
+        return true;
+    }
+
     public static Trim TrimPlayedPrefix(string playlist, Func<string, bool> wasPlayed, string? playlistUrl = null)
     {
         ArgumentNullException.ThrowIfNull(playlist);
