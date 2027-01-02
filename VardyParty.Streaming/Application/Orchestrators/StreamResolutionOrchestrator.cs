@@ -2355,7 +2355,8 @@ public class StreamResolutionOrchestrator(
             healthy = streamSwitchingService.GetHealthyStreams();
 
         var plan = FirstPlayOpenStrategy.PlanStart(
-            stream, healthy, now, warmUrls.IsWarmOrInFlight, streamSwitchingService.CurrentWantsVpn, streamSwitchingService.CurrentExit);
+            stream, healthy, now, warmUrls.IsWarmOrInFlight, streamSwitchingService.CurrentWantsVpn, streamSwitchingService.CurrentExit,
+            streamSwitchingService.IsSkippedInCycle);
         if (plan.Kind == FirstPlayOpenStrategy.StartKind.UseExisting)
             return new RaceStart(false, null, null);
 
@@ -2804,7 +2805,7 @@ public class StreamResolutionOrchestrator(
             {
                 if (ReferenceEquals(row, recommended) || ReferenceEquals(row, partner))
                     continue;
-                if (!PlaybackRacePolicy.NeedsFreshPlay(row, now))
+                if (!PlaybackRacePolicy.NeedsFreshPlay(row, now) && !streamSwitchingService.IsSkippedInCycle(row))
                     return row;
             }
         }
