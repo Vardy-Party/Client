@@ -5,7 +5,7 @@ namespace VardyParty.Playback;
 /// part of the identity). A newly asked link for the same stream can name another edge
 /// host or carry its token in the path, so a segment is also remembered by its file name
 /// under the stream it came from (the catalog page and chip, Client#523). Only that stream
-/// matches by name, and only for a file name that numbers its segments. Shared by Android, Windows and Linux: each adapter calls
+/// matches by name, only for a file name with a digit in it, and only in a playlist that gives every segment its own name. Shared by Android, Windows and Linux: each adapter calls
 /// <see cref="NoteSegment"/> from its segment download path. The first media playlist
 /// served after every attach — including a same-URL reattach, a fresh /play of the
 /// same channel and a switch-back — drops the leading segments already fetched
@@ -82,7 +82,8 @@ public sealed class PlayedSegmentMemory
 
     /// <summary>
     /// The stream and the segment's file name; null without a stream, or for a name with no
-    /// digit (one script or fixed name serving every segment would match everything).
+    /// digit (one script serving every segment would match everything). A numbered name reused across
+    /// directories is caught per playlist (<see cref="UnplayedPlaylist.NamesTellSegmentsApart"/>).
     /// </summary>
     private static string? NameIdentity(string? url, string? streamKey)
     {

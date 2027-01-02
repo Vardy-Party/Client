@@ -140,7 +140,9 @@ public sealed class PlaylistReloadSession
         if (!firstMediaPlaylist && !armed)
             return body;
 
-        var trimmed = UnplayedPlaylist.TrimPlayedPrefix(text, url => memory.WasPlayed(url, StreamKey), playlistUrl);
+        // A playlist that gives two segments the same file name cannot be matched by name.
+        var nameKey = UnplayedPlaylist.NamesTellSegmentsApart(text, playlistUrl) ? StreamKey : null;
+        var trimmed = UnplayedPlaylist.TrimPlayedPrefix(text, url => memory.WasPlayed(url, nameKey), playlistUrl);
         if (trimmed.Dropped <= 0)
             return body;
 

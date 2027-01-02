@@ -145,6 +145,30 @@ public class ReplayAcrossRenewedLinkTests
     }
 
     [Fact]
+    public async Task ANameReusedInEveryDirectory_TrimsOnlyWhatWasFetched()
+    {
+        // Arrange: each segment is video1.ts in its own directory.
+        var memory = new PlayedSegmentMemory();
+        _pool.AddHealthyStream(Row("North", OldPlaylist));
+        var playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:1001\n"
+            + string.Concat(Enumerable.Range(1001, 4).Select(number => $"#EXTINF:6.0,\n{number}/video1.ts\n"));
+        Attach(memory, OldPlaylist).NoteSegmentFetched(new Uri(new Uri(OldPlaylist), "1001/video1.ts").ToString());
+
+        // Act
+        var outcome = await PlaylistReloadCoordinator.RunAsync(
+            PlaylistReloadStrategies.Default,
+            PlaylistReloadRequest.MidPlay(isFirstAttach: true, Attach(memory, OldPlaylist), "North", playlistUrl: OldPlaylist),
+            _ => Task.FromResult(PlaylistReloadFetchResult.FromHttp(200, Encoding.UTF8.GetBytes(playlist))),
+            CancellationToken.None);
+        var served = Encoding.UTF8.GetString(outcome.Body);
+
+        // Assert
+        Assert.Contains("#EXT-X-MEDIA-SEQUENCE:1002", served, StringComparison.Ordinal);
+        Assert.Contains("1002/video1.ts", served, StringComparison.Ordinal);
+        Assert.DoesNotContain("1001/video1.ts", served, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void WasPlayed_WithoutAStreamKey_MatchesHostAndPathOnly()
     {
         // Arrange
