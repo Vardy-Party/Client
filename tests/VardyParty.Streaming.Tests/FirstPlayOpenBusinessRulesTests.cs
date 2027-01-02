@@ -551,6 +551,52 @@ public class FirstPlayOpenBusinessRulesTests
         // Assert
         Assert.Null(race.Play);
     }
+    [Fact]
+    public async Task Rule_AStartWithNoLink_NeverAsksOrOpensATriedPartner()
+    {
+        // Arrange: the first channel gets no link; the next one has been tried and holds none.
+        var first = Soak("Channel North");
+        var tried = Soak("Channel South");
+        var untried = Soak("Channel East");
+        var untriedUrl = "https://edge.example.com/channel-east.m3u8";
+        Candidates(first, tried, untried);
+        var askedTried = false;
+        FreshPlay(first, () => Task.FromResult<M3U8Response?>(null));
+        FreshPlay(tried, () =>
+        {
+            askedTried = true;
+            return Task.FromResult<M3U8Response?>(new M3U8Response { Url = "https://edge.example.com/channel-south.m3u8" });
+        });
+        FreshPlay(untried, () => Task.FromResult<M3U8Response?>(new M3U8Response
+        {
+            Url = untriedUrl,
+            RequestHeaders = new Dictionary<string, string> { ["Referer"] = PageUrl },
+        }));
+        _fixture.Inject<IRacePlaylistProbe>(new StubProbe(_ => PlaylistVideoVerdict.Video));
+        ResolverYields(_ => _resolver.Yield(first, tried, untried));
+        var played = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var player = Player((url, _) =>
+        {
+            played.TrySetResult(url);
+            return Task.FromResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));
+        });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+        sut.PartnerLookoutAsync = async ct =>
+        {
+            await _resolver.DrainedAsync(ct);
+            _switching.MarkTriedInCycle(tried, null, "Couldn't switch");
+        };
+
+        // Act
+        var start = sut.StartAsync(_game, player.Object);
+        var url = await played.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await start.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(untriedUrl, url);
+        Assert.False(askedTried);
+    }
+
     private EnrichedStream Soak(string name)
     {
         var stream = _fixture.Build<StreamModel>()

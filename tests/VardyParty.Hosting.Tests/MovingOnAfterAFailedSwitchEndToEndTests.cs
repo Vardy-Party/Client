@@ -436,25 +436,32 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(anotherUntried, opened.Contains(untried));
     }
 
-    [Fact]
-    public async Task AStartWithNoLink_NeverOpensATriedChannelsCachedLink()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AStartWithNoLink_NeverOpensATriedChannel(bool holdsALink)
     {
-        // Arrange: a real search lists three channels; the first has been tried and still holds a link, and the
-        // third will get no link when it is started.
+        // Arrange: a real search lists three channels; the first has been tried, with or without a link on it,
+        // and the third will get no link when it is started.
         await using var match = await ListAsync(pages: 3, channels: 3, feedOf: page => page);
         var rows = match.Pool.GetHealthyStreams().ToList();
         var tried = $"https://cdn.example.test/kept.m3u8?e={DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()}";
-        rows[0].ResolvedM3U8Url = tried;
-        rows[0].UnusedResolvedUrl = true;
+        rows[0].ResolvedM3U8Url = holdsALink ? tried : null;
+        rows[0].UnusedResolvedUrl = holdsALink;
         match.Pool.SwitchToStream(1);
         await match.Settled();
         match.Pool.MarkTriedInCycle(rows[0], null, "Couldn't switch");
         rows[2].ResolvedM3U8Url = null;
         rows[2].UnusedResolvedUrl = false;
+        // The first channel gives nothing when the failed session retries it, and would answer a later ask.
+        var askedOfTried = 0;
         _fixture.GetMock<IApiService>()
             .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync((M3U8Response?)null);
+            .ReturnsAsync((string url, string? _, string? _, string? _, CancellationToken _) =>
+                url.Contains("pages-1.", StringComparison.Ordinal) && Interlocked.Increment(ref askedOfTried) > 1
+                    ? Answer(tried)
+                    : null);
         var opened = new System.Collections.Concurrent.ConcurrentQueue<string>();
         _fixture.GetMock<INativeVideoPlayerService>()
             .Setup(p => p.PlayVideoAsync(
