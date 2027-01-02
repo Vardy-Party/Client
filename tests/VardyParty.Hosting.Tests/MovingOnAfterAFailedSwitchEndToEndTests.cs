@@ -437,6 +437,48 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     [Fact]
+    public async Task AStartWithNoLink_NeverOpensATriedChannelsCachedLink()
+    {
+        // Arrange: a real search lists three channels; the first has been tried and still holds a link, and the
+        // third will get no link when it is started.
+        await using var match = await ListAsync(pages: 3, channels: 3, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        var tried = $"https://cdn.example.test/kept.m3u8?e={DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()}";
+        rows[0].ResolvedM3U8Url = tried;
+        rows[0].UnusedResolvedUrl = true;
+        match.Pool.SwitchToStream(1);
+        await match.Settled();
+        match.Pool.MarkTriedInCycle(rows[0], null, "Couldn't switch");
+        rows[2].ResolvedM3U8Url = null;
+        rows[2].UnusedResolvedUrl = false;
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((M3U8Response?)null);
+        var opened = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                opened.Enqueue(url);
+                return Task.FromResult(PlaybackResult.Completed("User closed"));
+            });
+
+        // Act: the second channel's session fails, and the chain starts the third.
+        match.EndSession(PlaybackResult.Completed("Playback failed"));
+        var handled = await UntilAsync(() => match.Pool.GetHealthyStreams().Count == 1);
+        await Task.Delay(500);
+
+        // Assert
+        Assert.True(handled);
+        Assert.DoesNotContain(tried, opened);
+    }
+
+    [Fact]
     public async Task AHeadWithItsOwnSwitch_AttachesTheAbandonedStreamAgain()
     {
         // Arrange: a real search lists two channels; the first is attached, never shows video and is left

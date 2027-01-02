@@ -2821,7 +2821,7 @@ public class StreamResolutionOrchestrator(
             {
                 if (ReferenceEquals(row, recommended) || ReferenceEquals(row, partner))
                     continue;
-                if (!PlaybackRacePolicy.NeedsFreshPlay(row, now))
+                if (!PlaybackRacePolicy.NeedsFreshPlay(row, now) && !streamSwitchingService.IsSkippedInCycle(row))
                     return row;
             }
         }
