@@ -1685,6 +1685,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             }
 
             _state.ExitRoleSuspended = true;
+            if (!WantsVpn)
+            {
+                // Client#583: VPN is off, so there is nothing to pause, and a block would never be taken away.
+                return;
+            }
+
             if (_state.IsOwner && _state.AttachedToLocalService)
             {
                 try
