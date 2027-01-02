@@ -916,7 +916,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
 
     /// <inheritdoc />
     public string? RunningProfile =>
-        _state.UseVpn && _state.IsOwner && !_state.ExitRoleSuspended ? _state.Conf : null;
+        // The tunnel, not the role: it is up before local-service has attached it.
+        _state.ActiveLocalTunnelPort > 0 && !_state.TunnelStoppedUntilAttached && !_state.ExitRoleSuspended
+            ? _state.Conf
+            : null;
 
     /// <inheritdoc />
     public string? OwnTunnelProfile =>

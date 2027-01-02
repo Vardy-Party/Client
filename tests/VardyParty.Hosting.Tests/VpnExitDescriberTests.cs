@@ -74,6 +74,35 @@ public sealed class VpnExitDescriberTests
     }
 
     [Fact]
+    public async Task ATunnelThatStartsWhileTheSavedProfileIsRead_IsTheOneNamed()
+    {
+        // Arrange
+        string? running = null;
+        var coordinator = _fixture.GetMock<IVpnCoordinator>();
+        coordinator.SetupGet(c => c.Enabled).Returns(true);
+        coordinator.SetupGet(c => c.RemoteProfileInUse).Returns((VpnProfileInUse?)null);
+        coordinator.SetupGet(c => c.RunningProfile).Returns(() => running);
+        _fixture.GetMock<IVpnProfileStore>()
+            .Setup(s => s.LoadAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                running = Conf("192.0.2.50:51820", new string('A', 43) + "=");
+                return Conf();
+            });
+        using var sut = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object,
+            coordinator.Object,
+            _fixture.GetMock<IVpnProfileStore>().Object,
+            NullLogger<VpnExitDescriber>.Instance);
+
+        // Act
+        await sut.EnsureFreshAsync();
+
+        // Assert
+        Assert.Equal("192.0.2.50", sut.Current?.EndpointHost);
+    }
+
+    [Fact]
     public void ConfDiagnostics_ReadTheDeviceNamePeerKeyAndEndpointHost()
     {
         // Arrange
