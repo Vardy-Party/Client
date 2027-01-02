@@ -198,6 +198,46 @@ public class ChannelOrderPoolMoveTests
         Assert.Equal(!anotherUntried, parked);
     }
 
+    [Theory]
+    [InlineData(PlaybackPolicy.NoWorkingStreamReason, true)]
+    [InlineData("Playback failed", false)]
+    public async Task ASessionThatEnds_CostsAnotherChannelOnlyWhenItDidNotDealWithTheFailureItself(string message, bool kept)
+    {
+        // Arrange: channel one was left as unreachable; the session opens channel two, which fails and is
+        // removed, then ends (Client#543).
+        var one = Add("one");
+        var two = Add("two");
+        _pool.SwitchToStream(1);
+        _pool.MarkTriedInCycle(one, null, PlaybackCloseReasons.CdnUnreachable);
+        _fixture.Inject<IStreamSwitchingService>(_pool);
+        _fixture.GetMock<IApiService>().Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((M3U8Response?)null);
+        var reported = new List<StreamHealthReport>();
+        _fixture.GetMock<IStreamHealthService>()
+            .Setup(s => s.ReportHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<StreamHealthReport>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, string, StreamHealthReport, CancellationToken>((_, _, _, r, _) => reported.Add(r))
+            .Returns(Task.CompletedTask);
+        var player = _fixture.GetMock<IPlaybackLauncher>();
+        player.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(() =>
+            {
+                _pool.MarkTriedInCycle(two, null, "Couldn't switch");
+                _pool.RemoveCurrentStream();
+                return Task.FromResult(PlaybackResult.Completed(message, true));
+            });
+        var sut = _fixture.Create<StreamResolutionOrchestrator>();
+
+        // Act
+        await sut.RunPlaybackChainAsync(_game, two, player.Object, () => { }, new object(), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(20));
+
+        // Assert
+        Assert.Equal(kept ? ["one"] : [], Channels());
+        Assert.Equal(kept ? 0 : 1, reported.Count(r => r.Status == "failed" && r.StreamUrl == one.Stream.Url));
+    }
     [Fact]
     public async Task NextOpensThePreparedRow_WhenAChannelIsNumberedAheadOfItAsItIsPicked()
     {

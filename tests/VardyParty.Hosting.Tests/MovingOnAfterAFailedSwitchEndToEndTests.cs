@@ -395,6 +395,43 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(anotherUntried ? [rows[1]] : [], match.Attaches);
     }
 
+    [Fact]
+    public async Task ASessionWithNothingLeftToTry_KeepsTheChannelItLeftAsUnreachable()
+    {
+        // Arrange: a real search lists two channels; the first was left as unreachable, and the session
+        // removed the second when it failed (Client#543).
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        var reported = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _fixture.GetMock<IStreamHealthService>()
+            .Setup(s => s.ReportHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<StreamHealthReport>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, string, StreamHealthReport, CancellationToken>((_, _, _, r, _) =>
+            {
+                if (r.Status == "failed")
+                    reported.Enqueue(r.StreamUrl);
+            })
+            .Returns(Task.CompletedTask);
+        match.Pool.SwitchToStream(1);
+        await match.Settled();
+        match.Pool.MarkTriedInCycle(rows[0], null, PlaybackCloseReasons.CdnUnreachable);
+        match.Pool.MarkTriedInCycle(rows[1], null, "Couldn't switch");
+        match.Pool.RemoveCurrentStream();
+        await match.Settled();
+
+        var searchStatuses = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var progress = match.Progress.Subscribe(new Progresses(update => searchStatuses.Enqueue(update.Status)));
+
+        // Act
+        match.EndSession(PlaybackResult.Completed(PlaybackPolicy.NoWorkingStreamReason, true));
+        var handled = await UntilAsync(() => searchStatuses.Contains("All available streams failed - testing others..."));
+
+        // Assert
+        Assert.True(handled);
+        Assert.Contains(rows[0], match.Pool.GetHealthyStreams());
+        Assert.Empty(reported);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -651,7 +688,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         PlaybackSessionController Session,
         PlaybackPoolCommandActions Actions,
         Func<Task> Settled,
-        Action<PlaybackResult> EndSession) : IAsyncDisposable
+        Action<PlaybackResult> EndSession,
+        IObservable<StreamResolutionProgress> Progress) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Close();
     }
@@ -816,7 +854,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
             {
                 host.Dispose();
                 viewer.TrySetResult(result);
-            });
+            },
+            sut.ProgressUpdated);
     }
 
     /// <summary>
@@ -849,6 +888,19 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         for (var step = 0; step < 500 && !condition(); step++)
             await Task.Delay(20);
         return condition();
+    }
+
+    private sealed class Progresses(Action<StreamResolutionProgress> changed) : IObserver<StreamResolutionProgress>
+    {
+        public void OnNext(StreamResolutionProgress value) => changed(value);
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
     }
 
     private sealed class Indexes(Action changed) : IObserver<int>
