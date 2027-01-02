@@ -8,7 +8,7 @@ namespace VardyParty.Playback;
 /// matches by name, only for a file name with a digit in it, and only in a playlist that gives every segment its own name. Shared by Android, Windows and Linux: each adapter calls
 /// <see cref="NoteSegment"/> from its segment download path. The first media playlist
 /// served after every attach — including a same-URL reattach, a fresh /play of the
-/// same channel and a switch-back — drops the leading segments already fetched
+/// same channel and a switch-back — drops everything up to the last segment already fetched
 /// (<see cref="PlaylistReloadSession.DropPlayedSegments"/>), so playback resumes at or
 /// after the last segment shown and never replays watched video.
 /// Owned by <see cref="PlaybackSessionController.PlayedSegments"/> for the player's life.

@@ -52,6 +52,23 @@ public class UnplayedPlaylistTests
     }
 
     [Fact]
+    public void Trim_PlayedSegmentBehindAnUnfetchedOne_IsDroppedToo()
+    {
+        // Arrange: the middle segment was never fetched; the one before it was not either.
+        var playlist = Playlist(100, Segments);
+        var played = Identities(Segments[1]);
+
+        // Act
+        var trimmed = UnplayedPlaylist.TrimPlayedPrefix(playlist, played, PlaylistUrl);
+
+        // Assert
+        Assert.Equal(2, trimmed.Dropped);
+        Assert.DoesNotContain("bbb~origin", trimmed.Text);
+        Assert.Contains("ccc~origin", trimmed.Text);
+        Assert.Contains("#EXT-X-MEDIA-SEQUENCE:102", trimmed.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Trim_NothingPlayed_ReturnsThePlaylist()
     {
         // Arrange

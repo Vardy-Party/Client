@@ -257,6 +257,35 @@ public class LinuxHlsLocalProxyTests
         Assert.DoesNotContain("decoy", reattach, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Reattach_AfterASkippedSegment_ServesNothingWatchedAgain()
+    {
+        // Arrange: through the real proxy, the first and third segments are fetched and the second
+        // is not (Client#567).
+        var captured = Enumerable.Range(1, 4)
+            .Select(number => $"https://media.fictional-capture.example/clip/c{number}.ts")
+            .ToArray();
+        var handler = new ScriptedHandler();
+        var playedSegments = new VardyParty.Playback.PlayedSegmentMemory();
+        using var upstream = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+        using var proxy = new LinuxHlsLocalProxy(upstream, playedSegments: playedSegments);
+        Assert.True(proxy.TryStart());
+        proxy.SetRewrittenSegments(captured);
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        const string feed = "https://cdn.example/capture-feed.m3u8";
+        var firstAttach = await client.GetStringAsync(proxy.Wrap(feed));
+        var lines = firstAttach.Split('\n').Where(l => l.StartsWith(proxy.Prefix, StringComparison.Ordinal)).ToList();
+        await client.GetByteArrayAsync(lines[0].Trim());
+        await client.GetByteArrayAsync(lines[2].Trim());
+
+        // Act
+        var reattach = await client.GetStringAsync(proxy.Wrap(feed));
+
+        // Assert
+        Assert.Equal(new[] { captured[3] }, SegmentTargets(proxy, reattach));
+        Assert.Contains("#EXT-X-MEDIA-SEQUENCE:13", reattach, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("north", new[] { 12, 13 })]
     [InlineData("south", new[] { 10, 11, 12, 13 })]

@@ -5,8 +5,8 @@ using System.Globalization;
 namespace VardyParty.Playback;
 
 /// <summary>
-/// A live playlist reload repeats the segments still inside the window. Drop the
-/// leading ones this viewing has already fetched so a prepare does not play them again.
+/// A live playlist reload repeats the segments still inside the window. Drop everything up to the last
+/// one this viewing has already fetched so a prepare does not play it again.
 /// The last segment is kept when the whole window was already fetched.
 /// The trimmed playlist stays valid: <c>#EXT-X-MEDIA-SEQUENCE</c> advances by the
 /// segments dropped, <c>#EXT-X-DISCONTINUITY-SEQUENCE</c> by the discontinuities
@@ -64,13 +64,11 @@ public static class UnplayedPlaylist
             return new Trim(playlist, 0);
 
         var firstBlock = BlockStart(lines, uriAt, 0);
-        var keep = 0;
-        for (; keep < uriAt.Count; keep++)
-        {
-            var absolute = Resolve(lines[uriAt[keep]].Trim(), playlistUrl);
-            if (!wasPlayed(absolute))
-                break;
-        }
+        // Past the last watched segment, not just the leading run: a segment never fetched (a failed
+        // one, say) must not bring back what was watched after it (Client#567).
+        var keep = uriAt.Count;
+        while (keep > 0 && !wasPlayed(Resolve(lines[uriAt[keep - 1]].Trim(), playlistUrl)))
+            keep--;
 
         if (keep == uriAt.Count)
             keep = uriAt.Count - 1;
