@@ -300,6 +300,139 @@ public sealed partial class VpnProfileSwitchTests
         Assert.StartsWith(VpnSelfTestStatus.ForPrefix, rig.Sut.Status, StringComparison.Ordinal);
     }
 
+    // ---- business rule (Client#550): while the recommended server is not yet proven, it is the one named ----
+
+    [Fact]
+    public async Task BeforeTheRecommendedServerIsProven_TheMenuNamesIt_NotTheSavedOne()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        var carries = false;
+        app.Rig.Carries = _ => Volatile.Read(ref carries);
+        app.Rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        await app.Rig.Sut.RefreshAsync();
+        using var describer = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object, app.Rig.Sut, app.Rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+
+        // Act
+        await describer.EnsureFreshAsync();
+        var named = describer.Current?.RelayHostname;
+        var saved = await app.Rig.Profiles.LoadAsync(CancellationToken.None);
+        Volatile.Write(ref carries, true);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
+
+        // Assert
+        Assert.Equal(ThereName, named);
+        Assert.Equal(VpnServerFixtures.Conf(), saved);
+    }
+
+    // ---- end to end (Client#550): the menu and the diagnostics line name the same server ----
+
+    [Fact]
+    public async Task BeforeTheRecommendedServerIsProven_TheDiagnosticsLineAndTheMenuAgree()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        var carries = false;
+        app.Rig.Carries = _ => Volatile.Read(ref carries);
+        app.Rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        await app.Rig.Sut.RefreshAsync();
+        using var describer = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object, app.Rig.Sut, app.Rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+
+        // Act
+        await app.Rig.Sut.RunDiagnosticsAsync();
+        await Until(() => app.Rig.Sut.Status.StartsWith(VpnSelfTestStatus.ForPrefix, StringComparison.Ordinal));
+        var line = app.Rig.Sut.Status;
+        await describer.EnsureFreshAsync();
+        var menu = describer.Current?.RelayHostname;
+        Volatile.Write(ref carries, true);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
+
+        // Assert
+        Assert.Contains(ThereName, line, StringComparison.Ordinal);
+        Assert.Equal(ThereName, menu);
+    }
+
+    // ---- Client#550: the tunnel is up before local-service has attached it ----
+
+    [Fact]
+    public async Task WhileTheFirstAttachIsHeld_TheRecommendedServerIsTheRunningProfile_AndTheSavedOneIsNotNamed()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        var enable = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Rig.Service.EnableGate = enable.Task;
+        using var describer = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object, app.Rig.Sut, app.Rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+        var starting = app.Rig.Sut.RefreshAsync();
+        await Until(() => app.Rig.Service.EnablesAsked > 0);
+
+        // Act
+        await describer.EnsureFreshAsync();
+        var named = describer.Current?.RelayHostname;
+        var running = app.Rig.Sut.RunningProfile;
+        enable.SetResult();
+        await starting;
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
+
+        // Assert
+        Assert.Equal(Moved, running);
+        Assert.NotEqual(HereName, named);
+    }
+
+    [Fact]
+    public async Task WhileASwitchedProfilesAttachIsHeld_ItIsTheRunningProfile()
+    {
+        // Arrange
+        NobodyElseUsesTheExit();
+        var rig = NewRig();
+        rig.Carries = _ => true;
+        await rig.Sut.SupplyProfileAsync(VpnServerFixtures.Conf());
+        var enable = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Service.EnableGate = enable.Task;
+        var asked = rig.Service.EnablesAsked;
+        var factory = _fixture.GetMock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(VpnExitDescriber.HttpName))
+            .Returns(() => new HttpClient(new Fixed(HttpStatusCode.OK, RelayListJson)));
+        using var describer = new VpnExitDescriber(factory.Object, rig.Sut, rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+        var switching = rig.Sut.SupplyProfileAsync(Moved);
+        await Until(() => rig.Service.EnablesAsked > asked);
+
+        // Act
+        await describer.EnsureFreshAsync();
+        var named = describer.Current?.RelayHostname;
+        var running = rig.Sut.RunningProfile;
+        enable.SetResult();
+        await switching;
+
+        // Assert
+        Assert.Equal(Moved, running);
+        Assert.Equal(ThereName, named);
+    }
+
+    [Fact]
+    public async Task WhenTheRecommendedServerCannotBeAttached_TheMenuGoesBackToTheSavedOne()
+    {
+        // Arrange: the menu has read the relay list, so it follows every change of the coordinator.
+        var app = await NewStart(savedChoice: true);
+        app.Rig.Service.RefuseReady = true;
+        using var describer = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object, app.Rig.Sut, app.Rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+        var named = new List<string?>();
+        describer.Updated += () => { lock (named) named.Add(describer.Current?.RelayHostname); };
+
+        // Act
+        await Record.ExceptionAsync(() => app.Rig.Sut.RefreshAsync());
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
+        var running = app.Rig.Sut.RunningProfile;
+        await describer.EnsureFreshAsync();
+
+        // Assert
+        Assert.Null(running);
+        Assert.Equal(HereName, describer.Current?.RelayHostname);
+    }
+
     private sealed record Start(
         Rig Rig,
         InMemoryVpnUsePreferencesStore Preferences,

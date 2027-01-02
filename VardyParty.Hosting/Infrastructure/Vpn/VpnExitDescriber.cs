@@ -229,15 +229,22 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
             return;
         }
 
-        string? conf;
-        try
+        // Client#550: the running tunnel is named from what it was started on; the saved profile keeps the
+        // previous server until the new one has carried traffic.
+        var conf = _coordinator.RunningProfile;
+        if (conf is null)
         {
-            conf = await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException)
-        {
-            _logger.LogDebug(ex, "VPN exit describer could not read the profile");
-            return;
+            try
+            {
+                var saved = await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+                // A tunnel that started during the read wins: a later reload may already have named it.
+                conf = _coordinator.RunningProfile ?? saved;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
+            {
+                _logger.LogDebug(ex, "VPN exit describer could not read the profile");
+                return;
+            }
         }
 
         SetIdentity(
