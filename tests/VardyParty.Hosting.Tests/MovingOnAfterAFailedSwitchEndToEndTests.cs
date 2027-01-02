@@ -360,7 +360,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         await match.SwitchToAsync(1);
         await match.Settled();
 
-        // Assert: a stream that showed video is not asked again here; the session closes (Client#538).
+        // Assert: once the first stream has shown video it counts as tried here, so it is not asked again;
+        // the session closes and the search rechecks it, rather than rest on the stopped picture (Client#538).
         var closes = stillNothing || hadShownVideo;
         Assert.True(left);
         Assert.Same(first, match.Pool.GetCurrentStream());

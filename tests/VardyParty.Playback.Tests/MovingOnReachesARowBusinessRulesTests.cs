@@ -321,14 +321,16 @@ public class MovingOnReachesARowBusinessRulesTests
         await CannotReachTheCdnAsync(actions);
         _attaches.Clear();
 
-        // Act: the failed switch moves on, and the host switches to the row it lands on.
+        // Act: the failed switch moves on, and the host switches to the row it lands on, unless the
+        // session has closed by then.
         await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
         if (stillNothing)
             _answers[north] = null;
-        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+        if (!_commands.Any(command => command.CloseSession))
+            await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
 
-        // Assert: a stream that showed video counts as tried, so it is not asked again here; the session
-        // closes as CDN unreachable and the search rechecks it, rather than rest on the stopped picture.
+        // Assert: with nothing to be had, the session closes rather than rest on the stopped picture. Once
+        // north has shown video it counts as tried, so it closes at once, as CDN unreachable (Client#538).
         var closes = stillNothing || hadShownVideo;
         Assert.Same(north, _pool.GetCurrentStream());
         Assert.Equal(closes ? [] : [Playlist("north-live")], _attaches);
