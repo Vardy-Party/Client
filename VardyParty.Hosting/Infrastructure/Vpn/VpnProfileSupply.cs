@@ -438,9 +438,10 @@ internal sealed class VpnProfileSupply
             }
 
             var boundPort = _tunnel.HttpPort > 0 ? _tunnel.HttpPort : VpnCoordinator.WireProxyHttpPort;
+            // Before the port: once there is a port, Conf is what runs on it (Client#550).
+            _state.Conf = conf;
             _state.ActiveLocalTunnelPort = boundPort;
             _status.StartTunnelStageMonitor();
-            _state.Conf = conf;
             // An automatic move is saved by its caller once the new route has carried traffic.
             if (!automatic)
             {
