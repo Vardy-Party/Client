@@ -621,6 +621,64 @@ public class CdnUnreachableBusinessRulesTests
     }
 
     [Fact]
+    public async Task Orchestrator_GameOverWhileWatching_TheSearchStillEnds_AndTheRowIsNeitherDeadNorDropped()
+    {
+        // Arrange — Client#557: the player gives up after the game left the live window, and the last
+        // other wait ends just as the search is about to sleep. The search must end, not wait for ever.
+        var kickOff = new DateTime(2026, 10, 31, 19, 0, 0, DateTimeKind.Utc);
+        var over = false;
+        var playing = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stream = CreateStream();
+        var (sut, reports, recheckDelays, _) = Orchestrator(
+            stream,
+            _ => new EnrichedStream
+            {
+                Stream = stream,
+                Status = StreamResolutionStatus.Healthy,
+                ResolvedM3U8Url = Manifest,
+                Referer = stream.Url
+            },
+            clock: () => Volatile.Read(ref over)
+                ? kickOff + CdnReachabilityPolicy.MaxLiveWindow + TimeSpan.FromMinutes(1)
+                : kickOff.AddMinutes(50),
+            playback: playing.Task);
+        var sweep = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sweeping = new ManualResetEventSlim();
+        sut.LiveRefreshDelayAsync = (_, _) =>
+        {
+            sweeping.Set();
+            return sweep.Task;
+        };
+        var released = false;
+        sut.BeforeDroppedWatchSleeps = others =>
+        {
+            if (!playing.Task.IsCompleted)
+            {
+                sweeping.Wait(TimeSpan.FromSeconds(20));
+                Volatile.Write(ref over, true);
+                playing.TrySetResult(PlaybackResult.Completed($"{PlaybackCloseReasons.CdnUnreachable}: refused"));
+                return;
+            }
+
+            if (released)
+                return;
+            released = true;
+            sweep.TrySetResult();
+            others.Wait(TimeSpan.FromSeconds(20));
+        };
+
+        // Act
+        var outcome = await Task.Run(() => sut.StartAsync(LiveGame(kickOff), _fixture.GetMock<IPlaybackLauncher>().Object))
+            .WaitAsync(TimeSpan.FromSeconds(40));
+
+        // Assert
+        Assert.True(released);
+        Assert.Equal(1, outcome.CdnUnreachableStreamCount);
+        Assert.Empty(recheckDelays);
+        lock (reports) Assert.DoesNotContain(reports, r => r.Status is "failed" or "unknown");
+    }
+
+    [Fact]
     public void PlaybackResult_CdnUnreachableClose_IsNoVerdict()
     {
         var result = PlaybackResult.Completed($"{PlaybackCloseReasons.CdnUnreachable}: ConnectException: Failed to connect");

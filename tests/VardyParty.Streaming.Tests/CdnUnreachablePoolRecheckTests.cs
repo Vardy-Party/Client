@@ -186,24 +186,37 @@ public class CdnUnreachablePoolRecheckTests
         var kickOff = new DateTime(2026, 10, 31, 19, 0, 0, DateTimeKind.Utc);
         var stream = CreateStream();
         var launcher = _fixture.GetMock<IPlaybackLauncher>();
+        var over = false;
         var h = Build(stream, _ => Healthy(stream), new Queue<PlaybackResult>(),
-            clock: () => launcher.Invocations.Count == 0
-                ? kickOff.AddMinutes(50)
-                : kickOff + CdnReachabilityPolicy.MaxLiveWindow + TimeSpan.FromMinutes(1));
+            clock: () => Volatile.Read(ref over)
+                ? kickOff + CdnReachabilityPolicy.MaxLiveWindow + TimeSpan.FromMinutes(1)
+                : kickOff.AddMinutes(50));
         var playing = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         launcher.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
                 It.IsAny<Func<Task>?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<IReadOnlyDictionary<string, string>?>()))
             .Returns(playing.Task);
         var sweep = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        h.Sut.LiveRefreshDelayAsync = (_, _) => sweep.Task;
+        using var sweeping = new ManualResetEventSlim();
+        h.Sut.LiveRefreshDelayAsync = (_, _) =>
+        {
+            sweeping.Set();
+            return sweep.Task;
+        };
         var othersEnded = false;
         h.Sut.BeforeDroppedWatchSleeps = others =>
         {
-            if (playing.TrySetResult(GaveUpCdnUnreachable()) || othersEnded)
+            if (!playing.Task.IsCompleted)
+            {
+                // The sweep is held before the game is over, so only the step below lets it go.
+                sweeping.Wait(TimeSpan.FromSeconds(20));
+                Volatile.Write(ref over, true);
+                playing.TrySetResult(GaveUpCdnUnreachable());
                 return;
-            // The give-up is dealt with first, so nothing is left that would wake the watch again.
-            Thread.Sleep(500);
+            }
+
+            if (othersEnded)
+                return;
             sweep.TrySetResult();
             othersEnded = others.Wait(TimeSpan.FromSeconds(20));
         };
@@ -217,6 +230,7 @@ public class CdnUnreachablePoolRecheckTests
         Assert.True(othersEnded);
         Assert.Equal(1, (await run).CdnUnreachableStreamCount);
     }
+
     [Fact]
     public async Task PlayerGivesUpAfterTheGameLeftTheLiveWindow_RowsAreCounted_NotRechecked()
     {
