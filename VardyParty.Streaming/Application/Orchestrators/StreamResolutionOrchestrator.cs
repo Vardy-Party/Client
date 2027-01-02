@@ -136,15 +136,6 @@ public class StreamResolutionOrchestrator(
     internal const string NothingYetStatus = StreamResolutionProgress.NothingYetStatus;
     private string? _announcedDeadEnd;
 
-    /// <summary>Said while the first ask for a page is still open after the other rows are done.</summary>
-    internal const string WaitingForAnswerStatus = "Still waiting for the local service to answer";
-
-    /// <summary>Shown instead of the searching or waiting line while LocalService says the request is behind another one.</summary>
-    internal const string QueuedAnswerStatus = "Waiting for the local service to finish another search";
-
-    /// <summary>The same, while LocalService says it is working on the page.</summary>
-    internal const string ResolvingAnswerStatus = "The local service is still looking at this page";
-
     /// <summary>The search ended with asks the service (which is up) had not answered.</summary>
     internal const string SlowAnswerStatus = PlaybackCloseReasons.LocalServiceSlow;
 
@@ -304,14 +295,6 @@ public class StreamResolutionOrchestrator(
         // "flag set" without starting playback.
         var playbackLock = new object();
 
-        // LocalService's progress lines change only what PublishProgress shows (ShownStatus).
-        void OnPhaseChanged()
-        {
-            if (_isResolving)
-                PublishProgress();
-        }
-
-        using var phaseWatch = (localLanPlayService as IV2HarvestProbe)?.WatchV2Phase(OnPhaseChanged);
         var awaitingPlayableRow = false;
 
         // First-play delay diagnostics: wall clock from 1st/2nd healthy → race → Exo open.
@@ -349,7 +332,7 @@ public class StreamResolutionOrchestrator(
             lock (playbackLock)
             {
                 // A later ask found one: the "nothing found" message no longer holds.
-                if ((_announcedDeadEnd is not null && _status == _announcedDeadEnd) || _status == WaitingForAnswerStatus)
+                if ((_announcedDeadEnd is not null && _status == _announcedDeadEnd) || _awaitingAnswer)
                     _status = StreamFoundStatus;
                 _announcedDeadEnd = null;
                 var poolBefore = streamSwitchingService.GetHealthyStreams();
@@ -695,7 +678,7 @@ public class StreamResolutionOrchestrator(
                         _awaitingAnswer = true;
                         // "Nothing yet" (the live game's message) already says it.
                         if (_announcedDeadEnd is null && _healthyStreamCount == 0)
-                            _status = WaitingForAnswerStatus;
+                            _status = SearchingStatus();
                     }
 
                     PublishProgress();
@@ -3599,35 +3582,16 @@ public class StreamResolutionOrchestrator(
     private bool StillChecking =>
         _isResolving && _healthyStreamCount == 0 && (_awaitingAnswer || _announcedDeadEnd is not null);
 
-    /// <summary>
-    /// The one place progress lines affect: while nothing plays, the searching and waiting lines say
-    /// whether the open request is queued or being resolved. Every other status is shown as written.
-    /// </summary>
-    private string ShownStatus()
-    {
-        var status = _status;
-        if (!_isResolving || _healthyStreamCount > 0
-            || (status != WaitingForAnswerStatus && status != SearchingStatus()))
-            return status;
-
-        return (localLanPlayService as IV2HarvestProbe)?.CurrentV2Phase() switch
-        {
-            V2PendingPhase.Queued => QueuedAnswerStatus,
-            V2PendingPhase.Resolving => ResolvingAnswerStatus,
-            _ => status,
-        };
-    }
-
     private void PublishProgress()
     {
-        // Published from the search and from LocalService's progress lines: reading the state and
+        // Published from more than one thread: reading the state and
         // handing it out under one lock keeps an older snapshot from landing last.
         lock (_publishLock)
         {
             _progressSubject.OnNext(new StreamResolutionProgress
             {
                 IsResolving = _isResolving,
-                Status = ShownStatus(),
+                Status = _status,
                 TotalStreams = _totalStreams,
                 StreamsTested = _streamsTested,
                 HealthyStreams = _healthyStreamCount,
