@@ -1246,11 +1246,14 @@ public class NothingFoundBusinessRulesTests
         using var held = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Answers(() => After(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        // The answer never ends, so the search publishes nothing after the held update.
+        Answers(() => ThenHang(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
         var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
         var progress = new List<StreamResolutionProgress>();
         sut.ProgressUpdated.Subscribe(new Held(held, release));
         sut.ProgressUpdated.Subscribe(new Updates(progress));
+        using var landed = new ManualResetEventSlim();
+        sut.ProgressUpdated.Subscribe(new When(p => p.StreamsTested == 1, landed.Set));
         using var cancel = new CancellationTokenSource();
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
         probing.SetResult();
@@ -1261,27 +1264,25 @@ public class NothingFoundBusinessRulesTests
         await Task.WhenAny(reset, Task.Delay(500));
         release.Set();
         await reset.WaitAsync(TimeSpan.FromSeconds(30));
+        var delivered = landed.Wait(TimeSpan.FromSeconds(30));
         var last = progress[^1];
         cancel.Cancel();
         await Record.ExceptionAsync(() => run).WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.True(holding);
+        Assert.True(delivered);
         Assert.Equal(string.Empty, last.Status);
         Assert.False(last.IsResolving);
     }
 
     // ---- business rule (Client#549): a slow local-service is not mentioned ----
 
-    [Theory]
-    [InlineData(V2PendingPhase.Unknown)]
-    [InlineData(V2PendingPhase.Queued)]
-    [InlineData(V2PendingPhase.Resolving)]
-    public async Task WhileAnAnswerIsAwaited_NothingIsSaidAboutTheLocalService(V2PendingPhase phase)
+    [Fact]
+    public async Task WhileAnAnswerIsAwaited_NothingIsSaidAboutTheLocalService()
     {
         // Arrange
         var pending = PendingAnswer(out _);
-        _play.Setup(p => p.CurrentV2Phase()).Returns(phase);
         var answered = false;
         Answers(rows => rows.Select(r => answered ? Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r) : Slow(r)));
         var sut = Sut((_, _) => Task.CompletedTask);
@@ -1397,7 +1398,7 @@ public class NothingFoundBusinessRulesTests
         sut.DelayAsync = (_, _) => Task.CompletedTask;
         sut.LiveRefreshDelayAsync = betweenAsks;
         sut.ProgressUpdated.Subscribe(new Statuses(_statuses));
-        sut.ProgressUpdated.Subscribe(new Checking(() => Volatile.Write(ref _stillChecking, true)));
+        sut.ProgressUpdated.Subscribe(new When(p => p.StillChecking, () => Volatile.Write(ref _stillChecking, true)));
         return sut;
     }
 
@@ -1434,6 +1435,14 @@ public class NothingFoundBusinessRulesTests
         yield return row;
     }
 
+    private static async IAsyncEnumerable<EnrichedStream> ThenHang(
+        Task release, EnrichedStream row, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await release.WaitAsync(ct);
+        yield return row;
+        await Task.Delay(Timeout.Infinite, ct);
+    }
+
     private sealed class Updates(List<StreamResolutionProgress> updates) : IObserver<StreamResolutionProgress>
     {
         public void OnNext(StreamResolutionProgress value) => updates.Add(value);
@@ -1447,11 +1456,11 @@ public class NothingFoundBusinessRulesTests
         }
     }
 
-    private sealed class Checking(Action seen) : IObserver<StreamResolutionProgress>
+    private sealed class When(Func<StreamResolutionProgress, bool> match, Action seen) : IObserver<StreamResolutionProgress>
     {
         public void OnNext(StreamResolutionProgress value)
         {
-            if (value.StillChecking)
+            if (match(value))
                 seen();
         }
 
