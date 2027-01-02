@@ -164,6 +164,13 @@ internal sealed class VpnState
     /// </summary>
     public bool HeldThroughMove { get; set; }
 
+    /// <summary>
+    /// Client#531: another device's exit, used by default, went away, or the app was paused while on it. VPN is held
+    /// as a saved On is until this device's own traffic is verified or Use VPN goes off; a server pick or move
+    /// does not end it. Never persisted.
+    /// </summary>
+    public bool HeldAfterLostExit { get; set; }
+
     /// <summary>Client#457: this process has started its own tunnel at least once, so it is past its start.</summary>
     public bool TunnelHasStarted { get; set; }
 
@@ -174,7 +181,7 @@ internal sealed class VpnState
     public bool SettlingStartServer { get; set; }
 
     /// <summary>VPN is to be started again after a failed start: the viewer saved On, or a server move holds it on.</summary>
-    public bool KeepsVpnOn => UseVpnChoice == true || HeldThroughMove;
+    public bool KeepsVpnOn => UseVpnChoice == true || HeldThroughMove || HeldAfterLostExit;
 
     public string? Conf { get; set; }
 
