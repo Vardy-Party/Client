@@ -1,5 +1,7 @@
 using System.Net;
 using System.Text;
+using AutoFixture;
+using VardyParty.TestSupport;
 using VardyParty.Linux.Services;
 using VardyParty.Streaming.Tests;
 using Xunit;
@@ -253,6 +255,51 @@ public class LinuxHlsLocalProxyTests
         Assert.Equal(new[] { captured[2], captured[3] }, SegmentTargets(proxy, reattach));
         Assert.Contains("#EXT-X-MEDIA-SEQUENCE:12", reattach, StringComparison.Ordinal);
         Assert.DoesNotContain("decoy", reattach, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("north", new[] { 12, 13 })]
+    [InlineData("south", new[] { 10, 11, 12, 13 })]
+    public async Task NewLinkOnAnotherHost_DropsWatchedSegmentsOfTheSameStreamOnly(string renewedStream, int[] served)
+    {
+        // Arrange: Client#523, through the real proxy. Two segments watched on one edge host.
+        var fixture = AutoMoqFixture.Create();
+        var prefix = fixture.Create<string>();
+        using var upstream = new HttpClient(new EdgeHandler()) { Timeout = TimeSpan.FromSeconds(5) };
+        using var proxy = new LinuxHlsLocalProxy(upstream);
+        Assert.True(proxy.TryStart());
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        var first = await client.GetStringAsync(
+            proxy.Wrap("https://edge-one.example.test/live/index.m3u8", streamKey: prefix + "north"));
+        foreach (var segment in first.Split('\n').Where(l => l.StartsWith(proxy.Prefix, StringComparison.Ordinal)).Take(2))
+            await client.GetByteArrayAsync(segment.Trim());
+
+        // Act
+        var renewed = await client.GetStringAsync(
+            proxy.Wrap("https://edge-two.example.test/live/index.m3u8", streamKey: prefix + renewedStream));
+
+        // Assert
+        Assert.Equal(
+            served.Select(number => $"https://edge-two.example.test/live/seg{number}.ts"),
+            SegmentTargets(proxy, renewed));
+    }
+
+    private sealed class EdgeHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith(".m3u8", StringComparison.Ordinal))
+            {
+                return Task.FromResult(ScriptedHandler.Text(
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\nseg10.ts\n#EXTINF:2.0,\nseg11.ts\n#EXTINF:2.0,\nseg12.ts\n#EXTINF:2.0,\nseg13.ts\n"));
+            }
+
+            var segment = new ByteArrayContent([0x47, 0x40, 0x11, 0x10]);
+            segment.Headers.TryAddWithoutValidation("Content-Type", "video/MP2T");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = segment });
+        }
     }
 
     private static List<string> SegmentTargets(LinuxHlsLocalProxy proxy, string playlist) =>
