@@ -1687,8 +1687,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             }
 
             _state.ExitRoleSuspended = true;
-            // Client#531: remembered across the pause, which forgets the role: on by default on another device's exit.
-            if (_state is { UseVpnChoice: null, UseVpn: true, IsOwner: false, HasAdoptedExit: true })
+            // Client#531, Client#575: remembered across the pause, which forgets the role: on by default on another
+            // device's exit, or as the exit with traffic verified.
+            if (_state is { UseVpnChoice: null, UseVpn: true, HasAdoptedExit: true }
+                && (!_state.IsOwner || Volatile.Read(ref _routeVerified) == 1))
             {
                 _state.HeldAfterLostExit = true;
             }

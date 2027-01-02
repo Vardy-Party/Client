@@ -110,7 +110,7 @@ internal sealed class VpnState
     public bool HeldThroughMove { get; set; }
 
     /// <summary>
-    /// Client#531: another device's exit, used by default, went away, or the app was paused while on it. VPN is held
+    /// Client#531: another device's exit, used by default, went away, or the app was paused while on an exit. VPN is held
     /// as a saved On is until this device's own traffic is verified or Use VPN goes off; a server pick or move
     /// does not end it. Never persisted.
     /// </summary>

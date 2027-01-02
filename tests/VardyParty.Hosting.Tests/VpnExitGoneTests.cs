@@ -195,4 +195,35 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Contains(StartFailure, rig.Sut.Status, StringComparison.Ordinal);
     }
 
+
+    [Fact]
+    public async Task AnExitOwnerOnByDefault_PausedAsAnotherDeviceClaims_IsStillBlockedAfterReturn()
+    {
+        // Arrange
+        var rig = await RigAsExitOnByDefault();
+        await rig.Sut.SetForegroundAsync(false);
+        rig.Service.ClaimByAnotherDevice("Famed Toucan");
+
+        // Act
+        await rig.Sut.SetForegroundAsync(true);
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Transport.IsActive);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    /// <summary>This device is the exit, on by default with no saved choice, and its tunnel has carried traffic.</summary>
+    private async Task<Rig> RigAsExitOnByDefault(VpnPlatformProfile? platform = null)
+    {
+        var rig = NewRig(platform: platform);
+        rig.Carries = _ => true;
+        rig.Service.HoldProfile(RelayConf("192.0.2.71"));
+        await rig.Profiles.SaveAsync(RelayConf("192.0.2.71"));
+        await rig.Sut.RefreshAsync();
+        await Until(() => rig.Sut.ConnectionState == VpnConnectionState.Connected);
+        return rig;
+    }
+
 }
