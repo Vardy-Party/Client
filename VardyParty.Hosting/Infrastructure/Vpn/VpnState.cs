@@ -105,7 +105,7 @@ internal sealed class VpnState
     /// <summary>
     /// Client#424: this device moved servers while the default had VPN on, and no tunnel has verified traffic
     /// since. A move the viewer did not ask for never sends them direct, so until then VPN is held as a saved On
-    /// is. Never persisted.
+    /// is. Never persisted. Client#531: also set when another device's exit, used by default, goes away.
     /// </summary>
     public bool HeldThroughMove { get; set; }
 

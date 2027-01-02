@@ -297,6 +297,14 @@ internal sealed class VpnCarrierLifecycle
                     _state.UseVpn = true;
                     _directory.SetUseVpn(true);
                 }
+                else if (!autoOn && _state.UseVpn && !_state.HeldThroughMove && _state is { IsOwner: false, HasAdoptedExit: true })
+                {
+                    // Client#531: the exit this device routed through has gone. That is not the viewer asking to go
+                    // direct: VPN stays on, blocked, until this device's own tunnel is up (or an exit is back).
+                    _logger.LogInformation("VPN exit gone while on by default: holding VPN on and traffic blocked until a tunnel is up");
+                    _state.HeldThroughMove = true;
+                    _route.HoldRouteBlock();
+                }
                 else if (!autoOn && _state.UseVpn && !_state.HeldThroughMove)
                 {
                     _logger.LogWarning("VPN default turned off: the exit is no longer available or its traffic is not verified (no saved choice)");
@@ -433,6 +441,11 @@ internal sealed class VpnCarrierLifecycle
                         _state.NextAutoStartUtc = _time.GetUtcNow() + VpnCoordinator.AutoStartRetry;
                         _state.StartFailure = ex.Message;
                         _status.SetEnabledState(false, ex.Message);
+                        if (ex.Message == WireProxyHost.CouldNotBeStarted)
+                        {
+                            _state.LastError = ex.Message;
+                        }
+
                         // Client#502: with no exit left to check, local-service's answer would only cover the reason.
                         if (_state.HasAdoptedExit)
                         {
@@ -441,6 +454,12 @@ internal sealed class VpnCarrierLifecycle
                     }
 
                     return;
+                }
+
+                // Client#531: a device that was on an exit and cannot start its own stays blocked, never direct.
+                if (_state is { KeepsVpnOn: true, UseVpn: true, HasAdoptedExit: true })
+                {
+                    _route.HoldRouteBlock();
                 }
 
                 await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
@@ -537,6 +556,12 @@ internal sealed class VpnCarrierLifecycle
                 if (_state.UseVpn && _supply.CanSupply && !_state.ExitRoleSuspended
                     && (_exits.IsOwnClaim(snapshot) || _exits.ShouldTakeOverStaleClaim()))
                 {
+                    // Client#531: a takeover that failed waits out the retry pause; traffic stays as it was blocked.
+                    if (_time.GetUtcNow() < _state.NextAutoStartUtc)
+                    {
+                        return;
+                    }
+
                     _logger.LogInformation(
                         "VPN poll: stale claim by {ExitDevice}; taking over as exit",
                         snapshot.ExitDevice);
@@ -547,6 +572,11 @@ internal sealed class VpnCarrierLifecycle
                     catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException or VpnExitInUseException)
                     {
                         _logger.LogInformation(ex, "VPN stale-claim takeover failed");
+                        // Another device taking the claim first is expected and not waited out: the next poll adopts it.
+                        if (ex is not VpnExitInUseException)
+                        {
+                            _state.NextAutoStartUtc = _time.GetUtcNow() + VpnCoordinator.AutoStartRetry;
+                        }
                         _route.UseRoute(FailClosedDialer.Instance);
                         _status.SetEnabledState(true, "VPN is on. Exit takeover failed; traffic is blocked.");
                         _status.ScheduleSelfTestDiagnostics();

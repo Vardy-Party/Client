@@ -139,7 +139,9 @@ Fail closed has one rule, stated once:
 
 > Fail closed applies to the **exit owner** and to any device that has **routed through the exit in this process** (an *adopted* device). A device that has never adopted an exit stays direct, does not turn Use VPN on, and shows `VPN exit is not available.` A saved or switched **On** is blocked all the same (see the end of this section).
 
-The code keeps this as one latch, `_hasAdoptedExit` in `VpnCoordinator`. It is set where the route is installed (a watcher installs the remote exit dialer, or an owner finishes supplying) and reset when VPN is turned off, an authoritative `enabled: false` snapshot arrives, or the exit is cleared. A displaced owner (another device became the exit) keeps the latch, so a device that was routing through the VPN exit never silently goes direct.
+The code keeps this as one latch, `_hasAdoptedExit` in `VpnCoordinator`. It is set where the route is installed (a watcher installs the remote exit dialer, or an owner finishes supplying) and reset when VPN is turned off or the exit is cleared. A displaced owner (another device became the exit) keeps the latch, so a device that was routing through the VPN exit never silently goes direct.
+
+**An exit that goes away never sends a device direct (Client#531, owner decision 1 Jan 2027).** With **Use VPN** on, saved or by default, a device on another device's exit that loses it (the exit reports off, or its claim goes stale past the grace) fetches the profile from local-service (`GET /vpn/profile`) if it holds none, starts its own tunnel and becomes the exit; several watchers race and the others use the winner. Traffic is blocked until that tunnel is up. A start that fails, or no profile anywhere, leaves the switch on and traffic blocked, says why, and is retried after the retry pause. A device with no tunnel program (iOS, Mac Catalyst) stays blocked. Turning Use VPN off goes direct at once.
 
 ```mermaid
 stateDiagram-v2
@@ -149,8 +151,10 @@ stateDiagram-v2
     Adopted --> Adopted: transient directory or carrier error (keep the last route)
     Adopted --> Blocked: enabled snapshot without a tunnel token
     Blocked --> Adopted: next complete snapshot restores the route
-    Adopted --> Direct: Use VPN turned off, or an authoritative off snapshot
-    Blocked --> Direct: Use VPN turned off, or an authoritative off snapshot
+    Adopted --> Blocked: authoritative off snapshot, until this device's own tunnel is up
+    Blocked --> Adopted: this device's own tunnel is up
+    Adopted --> Direct: Use VPN turned off
+    Blocked --> Direct: Use VPN turned off
 ```
 
 | Situation | Never-adopted device | Adopted device or exit owner |
@@ -171,7 +175,8 @@ Same rule on every head (Windows, Android and Android TV, Linux, and `Tools/Vard
 - **No choice, profile known to work: on.** While the coordinator has no saved choice it turns **Use VPN** on by itself only when LocalService reports a stored profile **and** the profile is known to work: a live, ready exit exists (adopt it), or this device's own tunnel is already up. A device that `CanSupply` and finds no live exit tries to start the tunnel from the profile, as an explicit On would, and stays on only if its own traffic check verifies (`MarkRouteVerified`, a TCP connect through the tunnel). The poll gives the new tunnel a grace window of `StageMonitorBudget` (45s) from when it was first seen unverified; past it, an unverified tunnel goes back to direct, saves nothing and waits `AutoStartRetry` before the next automatic start. The same check applies when a verified default tunnel later stops carrying traffic. The snapshot is not evidence for a device's own exit (it shows as ready the moment it attaches). A stored but dead profile (revoked key, no handshake) leaves the app direct. The check never applies to an explicit On, which stays on and fails closed.
 - **Otherwise direct.** No profile, no live exit, or a failed start: Use VPN stays off. A failed supplier start goes back to direct and retries after 30s (`AutoStartRetry`).
 - **An explicit choice always wins.** Once the user picks On or Off it is saved and the default is never consulted again.
-- **Auto-on that loses its exit goes back to direct.** The device tears its route down, logs `VPN default turned off`, and does not retry in a loop beyond the 30s supplier retry. An explicit On keeps retrying and fails closed (rules above).
+- **Auto-on whose own tunnel does not carry traffic goes back to direct.** The device tears its route down, logs `VPN default turned off`, and does not retry in a loop beyond the 30s supplier retry. An explicit On keeps retrying and fails closed (rules above).
+- **Auto-on that loses another device's exit does not go direct (Client#531).** VPN is held on, traffic blocked, until this device's own tunnel is up or an exit is back (rules above). Nothing is saved.
 - **`LocalServiceConnection.WantsVpn` follows the saved choice from construction.** A saved On starts `true` (fail-closed from the first call); a saved Off starts `false`. With **no saved choice it starts `false`**: the default turns on only for a profile known to work, so a device claims the VPN only after its first complete snapshot (or its own verified tunnel) says so. Until then play calls go out with `X-Vardy-Vpn: 0`, the same by-design startup window as app HTTP above. Once the default is on, or the user chose On, stream and candidate traffic fails closed. Pinned by `Constructor_WhenNoChoiceWasSaved_DoesNotClaimTheVpnBeforeTheFirstSnapshot` and `Constructor_WhenOnWasSaved_StaysFailClosedFromTheStart`.
 - **One Mullvad key = one live tunnel.** A second device adopts the live exit instead of starting its own (see "Who holds the key"). The Android app releases the exit and stops its tunnel while backgrounded and re-establishes it on return.
 
