@@ -32,14 +32,26 @@ public class CachedLinkRetryBusinessRulesTests
         Referer = $"https://streams.example.test/{name}"
     };
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AFailedSession_AsksItsFirstChannelAgain_OnlyWhileThatChannelIsUntried(bool tried)
+    /// <summary>What the session does before it fails.</summary>
+    public enum Session
     {
-        // Arrange: the session opens north on its cached link, moves to south, then fails.
+        MovedOnFromATriedChannel,
+        MovedOnFromAnUntriedChannel,
+        TriedAndRemovedBoth,
+        TriedAndRemovedTheOnlyOne
+    }
+
+    [Theory]
+    [InlineData(Session.MovedOnFromATriedChannel, false)]
+    [InlineData(Session.MovedOnFromAnUntriedChannel, true)]
+    [InlineData(Session.TriedAndRemovedBoth, false)]
+    [InlineData(Session.TriedAndRemovedTheOnlyOne, true)]
+    public async Task AFailedSession_AsksItsFirstChannelAgain_UnlessItLeftItTried(Session session, bool askedAgain)
+    {
+        // Arrange: the session opens north on its cached link.
         var north = Row("north");
         var south = Row("south");
+        EnrichedStream[] listed = session == Session.TriedAndRemovedTheOnlyOne ? [north] : [north, south];
         var lan = _fixture.GetMock<ILocalLanPlayService>();
         lan.SetupGet(s => s.UsesRemoteCompute).Returns(false);
         lan.SetupGet(s => s.LastRemoteComputeError).Returns((string?)null);
@@ -58,16 +70,15 @@ public class CachedLinkRetryBusinessRulesTests
             .ReturnsAsync(renewed);
         _fixture.GetMock<IStreamSelectionCoordinator>()
             .Setup(c => c.GetOrderedCandidates())
-            .Returns([
-                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, north.Stream).Create(),
-                _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, south.Stream).Create()
-            ]);
+            .Returns(listed
+                .Select(row => _fixture.Build<StreamSelectionCandidate>().With(c => c.Stream, row.Stream).Create())
+                .ToList());
         var pool = new StreamSwitchingService();
         _fixture.Inject<IStreamSwitchingService>(pool);
         _fixture.GetMock<IStreamResolver>()
             .Setup(r => r.ResolveStreamsIncrementallyAsync(It.IsAny<List<StreamModel>>(), It.IsAny<int>(),
                 It.IsAny<CancellationToken>(), It.IsAny<Action<int>?>()))
-            .Returns(() => Yield(north, south));
+            .Returns(() => Yield(listed));
         var first = north.ResolvedM3U8Url;
         var opened = new List<string>();
         _fixture.GetMock<IPlaybackLauncher>()
@@ -81,12 +92,26 @@ public class CachedLinkRetryBusinessRulesTests
                     opened.Add(url);
                 if (url != first || opened.Count > 1)
                     return PlaybackResult.Completed(PlaybackCloseReasons.UserClosed);
-                // Both rows are listed before the session moves.
-                for (var step = 0; step < 500 && pool.GetHealthyStreams().Count < 2; step++)
+                // Every row is listed before the session moves.
+                for (var step = 0; step < 500 && pool.GetHealthyStreams().Count < listed.Length; step++)
                     await Task.Delay(10);
-                pool.SwitchToRow(south);
-                if (tried)
+                if (session != Session.MovedOnFromAnUntriedChannel)
                     pool.MarkTriedInCycle(north, null, "Couldn't switch");
+                if (session is Session.TriedAndRemovedBoth or Session.TriedAndRemovedTheOnlyOne)
+                {
+                    // As the player session removes them.
+                    pool.RemoveCurrentStream();
+                    if (session == Session.TriedAndRemovedBoth)
+                    {
+                        pool.MarkTriedInCycle(south, null, "Couldn't switch");
+                        pool.RemoveCurrentStream();
+                    }
+                }
+                else
+                {
+                    pool.SwitchToRow(south);
+                }
+
                 return PlaybackResult.Completed("Playback failed", true);
             });
         var sut = _fixture.Create<StreamResolutionOrchestrator>();
@@ -102,7 +127,7 @@ public class CachedLinkRetryBusinessRulesTests
         await sut.StartAsync(game, _fixture.GetMock<IPlaybackLauncher>().Object).WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
-        Assert.Equal(!tried, opened.Skip(1).Contains(renewed.Url));
+        Assert.Equal(askedAgain ? 1 : 0, opened.Skip(1).Count(url => url == renewed.Url));
     }
 
     private static async IAsyncEnumerable<EnrichedStream> Yield(params EnrichedStream[] rows)

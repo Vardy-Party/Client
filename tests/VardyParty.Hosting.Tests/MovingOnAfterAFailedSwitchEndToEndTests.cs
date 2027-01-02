@@ -387,6 +387,48 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(anotherUntried ? [rows[1]] : [], match.Attaches);
     }
 
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(1, true)]
+    public async Task ASessionThatRemovedEveryChannel_AsksAgainOnlyWhenItNeverLeftTheFirst(int channels, bool askedAgain)
+    {
+        // Arrange: the session opened the first channel on a cached link, and removed each channel as it
+        // failed, until the pool was empty (Client#541).
+        await using var match = await ListAsync(pages: channels, channels: channels, feedOf: page => page);
+        const string renewed = "https://cdn.example.test/renewed/index.m3u8";
+        var opened = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string url, string? _, string? _, string? _, CancellationToken _) =>
+                url.Contains("pages-1.", StringComparison.Ordinal) ? Answer(renewed) : null);
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                opened.Enqueue(url);
+                return Task.FromResult(PlaybackResult.Completed("User closed"));
+            });
+        foreach (var row in match.Pool.GetHealthyStreams().ToList())
+        {
+            match.Pool.MarkTriedInCycle(row, null, "Couldn't switch");
+            match.Pool.RemoveCurrentStream();
+            await match.Settled();
+        }
+
+        // Act
+        match.EndSession(PlaybackResult.Completed("Playback failed"));
+        var asked = await UntilAsync(() => opened.Contains(renewed) || !askedAgain);
+        await Task.Delay(200);
+
+        // Assert
+        Assert.True(asked);
+        Assert.Equal(askedAgain ? 1 : 0, opened.Count(url => url == renewed));
+    }
     [Fact]
     public async Task AFailedSessionThatMovedOn_NeverReopensTheTriedChannelItOpenedOn()
     {

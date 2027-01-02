@@ -54,4 +54,5 @@ public class StreamCandidateRulesTests
 
         // Assert
         Assert.Equal(retry, result);
-    }}
+    }
+}

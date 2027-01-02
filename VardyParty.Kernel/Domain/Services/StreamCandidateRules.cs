@@ -20,4 +20,5 @@ public static class StreamCandidateRules
     /// Not once the session has moved to another row and this one is tried: that would reopen a
     /// channel already tried (Client#541).
     /// </summary>
-    public static bool ShouldRetryCachedLink(bool sessionMovedOn, bool rowTried) => !(sessionMovedOn && rowTried);}
+    public static bool ShouldRetryCachedLink(bool sessionMovedOn, bool rowTried) => !(sessionMovedOn && rowTried);
+}
