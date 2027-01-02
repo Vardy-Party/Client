@@ -112,6 +112,13 @@ public interface IVpnCoordinator
     VpnProfileInUse? RemoteProfileInUse => null;
 
     /// <summary>
+    /// The profile this device's own tunnel is started on (Client#550). It can differ from the saved one: a
+    /// server not yet proven is running but not saved. Null when this device runs no tunnel. Holds the
+    /// private key: never log it.
+    /// </summary>
+    string? RunningProfile => null;
+
+    /// <summary>
     /// How many other devices are relaying through this device's VPN exit right now. Zero when
     /// this device is not the exit. Raised with <see cref="Changed"/>.
     /// </summary>
