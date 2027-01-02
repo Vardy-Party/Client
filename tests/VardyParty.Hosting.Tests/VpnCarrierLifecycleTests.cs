@@ -337,6 +337,31 @@ public sealed class VpnCarrierLifecycleTests
     }
 
     [Fact]
+    public async Task RefreshAsync_WhenBecomingTheExitOfAReleasedClaimFails_StartsTheRetryPause()
+    {
+        // Arrange — Use VPN is on, and local-service no longer holds a claim.
+        var (coordinator, sut) = NewSut(canSupply: true);
+        using var _ = coordinator;
+        coordinator.State.UseVpn = true;
+        coordinator.State.UseVpnChoice = true;
+        coordinator.State.Conf = _fixture.Create<string>();
+        coordinator.SetEnabledFlag(true, "on");
+        _fixture.GetMock<IVpnDirectory>()
+            .Setup(d => d.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(EmptySnapshot());
+        _fixture.GetMock<IVpnTunnelProgram>()
+            .Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException(_fixture.Create<string>()));
+        var before = DateTimeOffset.UtcNow;
+
+        // Act
+        await sut.RefreshAsync(CancellationToken.None);
+
+        // Assert
+        Assert.True(coordinator.State.NextAutoStartUtc >= before + VpnCoordinator.AutoStartRetry);
+    }
+
+    [Fact]
     public async Task BecomeExitWhileHoldingGateAsync_WithUseVpnSavedOn_NeverLeavesTrafficDirect()
     {
         // Arrange — routed through another device's exit, and this device's tunnel will not start.
