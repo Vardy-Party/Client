@@ -141,6 +141,9 @@ public class StreamSwitchingService
     // A later finding sweep said this pool row is no longer healthy. Unlike the
     // cycle TTL, this lasts until a sweep finds the row healthy again.
     private readonly HashSet<EnrichedStream> _sweepUnhealthy = new(ReferenceEqualityComparer.Instance);
+    // The slow-only row the viewer's Next or Previous is going to: skipped by nothing until another
+    // press chooses elsewhere or the row is marked again (Client#551).
+    private EnrichedStream? _viewerChosen;
     // The row the player last showed video on. While a switch resolves, or after a failure that
     // left the picture up, the player still holds its address although the index or marks moved.
     private EnrichedStream? _playingRow;
@@ -995,6 +998,7 @@ public class StreamSwitchingService
         {
             if (index < 0 || index >= _healthyStreams.Count)
                 return false;
+            DropViewerChoiceLeftBehind(index);
             _currentStreamIndex = index;
             Publish(_currentIndexSubject, index);
 
@@ -1014,6 +1018,21 @@ public class StreamSwitchingService
         }
     }
 
+    /// <summary>
+    /// The index is moving off the row the viewer chose: whatever became of it, it is skipped again by
+    /// its mark (caller holds the lock, and has not yet moved the index).
+    /// </summary>
+    private void DropViewerChoiceLeftBehind(int to)
+    {
+        if (_viewerChosen is not null
+            && _currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+            && ReferenceEquals(_healthyStreams[_currentStreamIndex], _viewerChosen)
+            && !ReferenceEquals(_healthyStreams[to], _viewerChosen))
+        {
+            _viewerChosen = null;
+        }
+    }
+
     /// <inheritdoc />
     public bool ReturnIndexTo(EnrichedStream row)
     {
@@ -1025,6 +1044,7 @@ public class StreamSwitchingService
                 if (index < 0)
                     return false;
 
+                DropViewerChoiceLeftBehind(index);
                 _currentStreamIndex = index;
                 Publish(_currentStreamSubject, row);
                 PublishEntryReplaced();
@@ -1346,6 +1366,42 @@ public class StreamSwitchingService
 
     // ---- Tried-this-cycle (docs/STREAM_PLAYBACK_RULES.md "No loops") ----
 
+    /// <inheritdoc />
+    public bool IsViewerChoice(EnrichedStream row)
+    {
+        lock (_healthyStreams)
+        {
+            return ReferenceEquals(row, _viewerChosen);
+        }
+    }
+
+    /// <inheritdoc />
+    public void NoteViewerNavigation(bool next)
+    {
+        lock (_healthyStreams)
+        {
+            _viewerChosen = null;
+            var count = _healthyStreams.Count;
+            var step = next ? 1 : -1;
+            var start = _currentStreamIndex < 0 ? (next ? -1 : count) : _currentStreamIndex;
+            for (var k = 1; k <= count; k++)
+            {
+                var i = ((start + (step * k)) % count + count) % count;
+                if (i == _currentStreamIndex)
+                    continue;
+
+                var row = _healthyStreams[i];
+                if (_sweepUnhealthy.Contains(row) || (HasFailedMark(row) && !IsSlowOnly(row)))
+                    continue;
+
+                // A blank row counts too: its 2 minute mark may have expired with its link still cleared.
+                if (HasFailedMark(row) || string.IsNullOrWhiteSpace(row.ResolvedM3U8Url))
+                    _viewerChosen = row;
+                return;
+            }
+        }
+    }
+
     public void MarkTriedInCycle(EnrichedStream? row, string? feedUrl, string reason)
     {
         lock (_healthyStreams)
@@ -1354,6 +1410,12 @@ public class StreamSwitchingService
             if (row is not null)
             {
                 _triedRows[row] = (now, reason);
+                // Also when the session moves on from the stream it is on: a choice that never
+                // landed does not open the slow row to automatic switching.
+                if (ReferenceEquals(row, _viewerChosen)
+                    || (_currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+                        && ReferenceEquals(row, _healthyStreams[_currentStreamIndex])))
+                    _viewerChosen = null;
             }
 
             var feedKey = StreamUrlNormalizer.M3u8IdentityKey(feedUrl);
@@ -1537,7 +1599,15 @@ public class StreamSwitchingService
         return -1;
     }
 
-    private bool IsRowSkipped(EnrichedStream row) => _sweepUnhealthy.Contains(row) || HasFailedMark(row);
+    private bool IsRowSkipped(EnrichedStream row)
+        => _sweepUnhealthy.Contains(row)
+           || (HasFailedMark(row) && !(ReferenceEquals(row, _viewerChosen) && IsSlowOnly(row)));
+
+    /// <summary>The row's own mark says it was too slow, and no feed of it has failed.</summary>
+    private bool IsSlowOnly(EnrichedStream row)
+        => _triedRows.TryGetValue(row, out var mark)
+           && mark.Reason == PlaybackPolicy.TooSlowReason
+           && !HasFailedFeed(row);
 
     /// <summary>The row or its feed failed this cycle (a sweep verdict is not a failure).</summary>
     private bool HasFailedMark(EnrichedStream row)
@@ -1552,6 +1622,11 @@ public class StreamSwitchingService
             _triedRows.Remove(row);
         }
 
+        return HasFailedFeed(row);
+    }
+
+    private bool HasFailedFeed(EnrichedStream row)
+    {
         if (_failedFeeds.Count == 0)
         {
             return false;
