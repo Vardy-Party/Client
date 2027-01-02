@@ -20,7 +20,7 @@ public sealed partial class VpnProfileSwitchTests
         // Arrange
         var preferences = new InMemoryVpnUsePreferencesStore();
         var rig = NewRig(preferences: preferences);
-        var starting = HangTheStart();
+        var starting = HangTheStart(rig, _ => true);
         var on = rig.Sut.SupplyProfileAsync(Conf("Famed Toucan"));
         var start = await starting.Task.WaitAsync(Promptly);
 
@@ -35,16 +35,25 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Null(rig.Transport.CurrentDialer);
     }
 
-    /// <summary>Makes the tunnel program never become ready; the result gives the token of its first start.</summary>
-    private TaskCompletionSource<CancellationToken> HangTheStart()
+    /// <summary>
+    /// Records the rig's tunnel starts, and makes those <paramref name="hangs"/> picks by number never become
+    /// ready; the result gives the token of the first that hangs.
+    /// </summary>
+    private TaskCompletionSource<CancellationToken> HangTheStart(Rig rig, Func<int, bool> hangs, Func<int, bool>? fails = null)
     {
         var starting = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         _fixture.GetMock<IVpnTunnelProgram>()
             .Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .Returns(async (string _, int _, CancellationToken token) =>
+            .Returns(async (string conf, int _, CancellationToken token) =>
             {
-                starting.TrySetResult(token);
-                await Task.Delay(Timeout.Infinite, token);
+                rig.TunnelStarts.Add(conf);
+                if (fails?.Invoke(rig.TunnelStarts.Count) == true)
+                    throw new InvalidOperationException("tunnel failed to start");
+                if (hangs(rig.TunnelStarts.Count))
+                {
+                    starting.TrySetResult(token);
+                    await Task.Delay(Timeout.Infinite, token);
+                }
             });
         return starting;
     }

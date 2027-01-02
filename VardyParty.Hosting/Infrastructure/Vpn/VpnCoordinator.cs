@@ -1084,7 +1084,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     }
 
     public Task RefreshAsync(CancellationToken cancellationToken = default) =>
-        _carrierLifecycle.RefreshAsync(cancellationToken);
+        UnlessAbandoned(_carrierLifecycle.RefreshAsync(cancellationToken));
 
     /// <summary>
     /// Menu / failure path: name the broken hop. A sticky CONNECT fault already
@@ -1345,6 +1345,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         try
         {
             await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (TunnelStartAbandonedException)
+        {
+            // Client#559: nobody chose it, so a start given up leaves the default off.
+            _state.UseVpn = false;
+            _directory.SetUseVpn(false);
+            throw;
         }
         catch (Exception ex) when (ex is VpnExitInUseException or InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {

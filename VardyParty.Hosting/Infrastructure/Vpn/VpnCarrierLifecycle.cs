@@ -87,7 +87,8 @@ internal sealed class VpnCarrierLifecycle
         {
             await RefreshCoreAsync(userRequestedOn: true, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is not TunnelStartAbandonedException
+            && (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
         {
             _logger.LogDebug(ex, "VPN probe from a device that cannot supply failed");
             _status.SetStatus("VPN exit is not available.");
@@ -996,7 +997,7 @@ internal sealed class VpnCarrierLifecycle
             {
                 await _tunnel.StartAsync(_state.Conf!, VpnCoordinator.WireProxyHttpPort, token).ConfigureAwait(false);
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not TunnelStartAbandonedException)
             {
                 tunnelFailed = true;
                 throw;
@@ -1026,7 +1027,7 @@ internal sealed class VpnCarrierLifecycle
             _route.ReleaseRouteBlock();
             return null;
         }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not TunnelStartAbandonedException)
         {
             _state.ReattachPending = true;
             var failure = ex.GetType().Name + ": " + ex.Message;
