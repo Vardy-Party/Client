@@ -887,14 +887,35 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     {
         // The viewer acted: a held diagnostics line has been read and must not outlive the switch.
         Volatile.Write(ref _diagnosticHold, null);
-        return _profileSupply.SetEnabledAsync(enabled, cancellationToken);
+        return enabled
+            ? UnlessAbandoned(_profileSupply.SetEnabledAsync(true, cancellationToken))
+            : TurnOffAsync(cancellationToken);
+    }
+
+    // Client#559: a start in progress is not waited for.
+    private async Task TurnOffAsync(CancellationToken cancellationToken)
+    {
+        using var abandoned = _tunnel.AbandonStarts();
+        await _profileSupply.SetEnabledAsync(false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>A start given up by Use VPN going off is not an error for whoever asked for it.</summary>
+    private static async Task UnlessAbandoned(Task work)
+    {
+        try
+        {
+            await work.ConfigureAwait(false);
+        }
+        catch (TunnelStartAbandonedException)
+        {
+        }
     }
 
     public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default)
     {
         // The viewer picked a profile: a held diagnostics line must not cover what happens next.
         Volatile.Write(ref _diagnosticHold, null);
-        return _profileSupply.SupplyProfileAsync(conf, cancellationToken);
+        return UnlessAbandoned(_profileSupply.SupplyProfileAsync(conf, cancellationToken));
     }
 
     public async Task ForgetProfileAsync(string conf, CancellationToken cancellationToken = default)
@@ -953,8 +974,17 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     }
 
     /// <inheritdoc />
-    public Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default) =>
-        _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken);
+    public async Task<bool> SwitchServerAsync(string running, string moved, Func<bool> stillWanted, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await _profileSupply.SwitchServerAsync(running, moved, stillWanted, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TunnelStartAbandonedException)
+        {
+            return false;
+        }
+    }
 
     Task<VpnStartServerPick?> IVpnExitControl.PickStartServerAsync(string conf, CancellationToken cancellationToken) =>
         _startServer is null || _state.TunnelHasStarted
@@ -1061,7 +1091,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     }
 
     public Task RefreshAsync(CancellationToken cancellationToken = default) =>
-        _carrierLifecycle.RefreshAsync(cancellationToken);
+        UnlessAbandoned(_carrierLifecycle.RefreshAsync(cancellationToken));
 
     /// <summary>
     /// Menu / failure path: name the broken hop. A sticky CONNECT fault already
@@ -1322,6 +1352,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         try
         {
             await _carrierLifecycle.BecomeExitWhileHoldingGateAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (TunnelStartAbandonedException)
+        {
+            // Client#559: nobody chose it, so a start given up leaves the default off.
+            _state.UseVpn = false;
+            _directory.SetUseVpn(false);
+            throw;
         }
         catch (Exception ex) when (ex is VpnExitInUseException or InvalidOperationException or IOException or HttpRequestException or WebSocketException)
         {
@@ -1666,6 +1703,13 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     /// session on the same key.
     /// </summary>
     public async Task SetForegroundAsync(bool foreground, CancellationToken cancellationToken = default)
+    {
+        // Client#559: going to the background gives up a start in progress rather than waiting for it.
+        using var abandoned = foreground ? null : _tunnel.AbandonStarts();
+        await UnlessAbandoned(ChangeForegroundAsync(foreground, cancellationToken)).ConfigureAwait(false);
+    }
+
+    private async Task ChangeForegroundAsync(bool foreground, CancellationToken cancellationToken)
     {
         await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try

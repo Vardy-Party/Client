@@ -19,6 +19,8 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
     private int _exits;
     private int _replaced;
     private bool _stopped;
+    private int _abandoning;
+    private CancellationTokenSource _abandon = new();
 
     public TrackedVpnTunnel(IVpnTunnelProgram inner, ILogger? logger = null)
     {
@@ -47,23 +49,72 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
     {
         // Counted before the start: an exit during it belongs to the new run. A failed start replaces nothing.
         int before;
+        CancellationToken abandoned;
         lock (_gate)
         {
             _stopped = false;
             before = _exits;
+            abandoned = _abandon.Token;
         }
 
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, abandoned);
         try
         {
-            await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+            abandoned.ThrowIfCancellationRequested();
+            try
+            {
+                await _inner.StartAsync(conf, httpPort, linked.Token).ConfigureAwait(false);
+            }
+            catch (TunnelNotReadyException) when (!linked.IsCancellationRequested && !IsStopped)
+            {
+                _logger.LogInformation("The WireGuard tunnel program was not ready in time; starting it once more");
+                await _inner.StartAsync(conf, httpPort, linked.Token).ConfigureAwait(false);
+            }
+
+            abandoned.ThrowIfCancellationRequested();
         }
-        catch (TunnelNotReadyException) when (!cancellationToken.IsCancellationRequested && !IsStopped)
+        catch (Exception) when (abandoned.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            _logger.LogInformation("The WireGuard tunnel program was not ready in time; starting it once more");
-            await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+            throw new TunnelStartAbandonedException();
         }
 
         Volatile.Write(ref _replaced, before);
+    }
+
+    /// <summary>
+    /// Client#559: gives up a start in progress, and every start asked for until the result is disposed, with
+    /// <see cref="TunnelStartAbandonedException"/>. So that whoever turns the VPN off is not kept waiting.
+    /// </summary>
+    public IDisposable AbandonStarts()
+    {
+        CancellationTokenSource abandon;
+        lock (_gate)
+        {
+            _abandoning++;
+            abandon = _abandon;
+        }
+
+        // Outside the lock: cancelling runs the start's continuations.
+        abandon.Cancel();
+        return new Abandonment(this);
+    }
+
+    private void EndAbandonment()
+    {
+        lock (_gate)
+        {
+            if (--_abandoning == 0)
+            {
+                _abandon = new CancellationTokenSource();
+            }
+        }
+    }
+
+    private sealed class Abandonment(TrackedVpnTunnel owner) : IDisposable
+    {
+        private TrackedVpnTunnel? _owner = owner;
+
+        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.EndAbandonment();
     }
 
     private bool IsStopped

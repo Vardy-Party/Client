@@ -181,7 +181,15 @@ internal sealed class VpnProfileSupply
         if (!proven && StillOnMoved())
         {
             _logger.LogWarning("The new VPN server carried no traffic; restarting the previous profile");
-            rolledBack = await SupplyAsync(running, moved, () => true, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                rolledBack = await SupplyAsync(running, moved, () => true, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TunnelStartAbandonedException)
+            {
+                // Client#559: not judged, and what was proven is put back below.
+                abandoned = true;
+            }
         }
 
         var saved = false;
@@ -251,6 +259,7 @@ internal sealed class VpnProfileSupply
         string? switchingClaimToken = null;
         // ... and the profile it was running, to put back.
         string? switchingFrom = null;
+        var heldBefore = _state.HeldThroughMove;
         try
         {
             // The viewer may have acted while this waited for the gate.
@@ -513,6 +522,31 @@ internal sealed class VpnProfileSupply
                 _status.ScheduleSelfTestDiagnostics();
             }
         }
+        catch (TunnelStartAbandonedException)
+        {
+            // Client#559: Use VPN is going off, or the app to the background. The claim of the exit this device
+            // was switching is still its own, and only here is its token.
+            await ReleaseSwitchingClaimAsync(switchingClaimToken).ConfigureAwait(false);
+            if (automatic)
+            {
+                // A move that did not happen. A rollback given up leaves the profile to put back to its caller.
+                if (_state.ProvenConf is { } kept && _state.Conf is { } running && SameProfile(running, kept))
+                {
+                    _state.ProvenConf = null;
+                }
+
+                _state.HeldThroughMove = heldBefore;
+            }
+            else
+            {
+                // The viewer picked it: it is the profile, and what starts next.
+                _state.Conf = conf;
+                _state.ProvenConf = null;
+                await _profileStore.SaveAsync(conf, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            throw;
+        }
         catch (VpnExitInUseException ex)
         {
             // Race: another Client claimed the exit after our GET. Stop any
@@ -588,6 +622,23 @@ internal sealed class VpnProfileSupply
         }
 
         return restarted;
+    }
+
+    private async Task ReleaseSwitchingClaimAsync(string? claimToken)
+    {
+        if (claimToken is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _directory.DisableOwnClaimAsync(claimToken, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException)
+        {
+            _logger.LogInformation(ex, "VPN claim release after a switch was given up did not get through");
+        }
     }
 
     /// <summary>

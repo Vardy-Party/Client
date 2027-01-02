@@ -14,6 +14,36 @@ public sealed class TrackedVpnTunnelTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
 
+    [Theory]
+    [InlineData(true)] // the start is already running
+    [InlineData(false)] // the start is asked for while the VPN is being turned off
+    public async Task AnAbandonedStart_IsGivenUp_AndStartsWorkAgainAfterwards(bool running)
+    {
+        // Arrange
+        var inner = _fixture.GetMock<IVpnTunnelProgram>();
+        inner.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, int _, CancellationToken token) => Task.Delay(Timeout.Infinite, token));
+        var sut = new TrackedVpnTunnel(inner.Object);
+        var earlier = running ? sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None) : null;
+
+        // Act
+        Task start;
+        using (sut.AbandonStarts())
+        {
+            start = earlier ?? sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None);
+        }
+
+        var failure = await Record.ExceptionAsync(() => start.WaitAsync(TimeSpan.FromSeconds(5)));
+        inner.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var after = await Record.ExceptionAsync(
+            () => sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None));
+
+        // Assert
+        Assert.IsType<TunnelStartAbandonedException>(failure);
+        Assert.Null(after);
+    }
+
     [Fact]
     public async Task AnExitAfterAStart_IsRememberedAndPassedOn()
     {

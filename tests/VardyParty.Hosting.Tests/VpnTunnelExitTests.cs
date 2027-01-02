@@ -590,9 +590,9 @@ public sealed class VpnTunnelExitTests
     }
 
     /// <summary>An attached exit whose tunnel restarted and could not attach again for long enough to be stopped.</summary>
-    private async Task<(Rig Rig, TunnelRunning Tunnel)> StoppedExitAsync()
+    private async Task<(Rig Rig, TunnelRunning Tunnel)> StoppedExitAsync(VpnCoordinatorScenarioTests.LogCapture? logger = null)
     {
-        var (rig, restart) = await AttachedExitAsync();
+        var (rig, restart) = await AttachedExitAsync(logger: logger);
         var tunnel = new TunnelRunning(rig);
         FollowCarrier(rig);
         FailCarrier(rig);
@@ -835,6 +835,35 @@ public sealed class VpnTunnelExitTests
         Assert.False(rig.Service.Current!.ExitReady);
         Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
         Assert.StartsWith("VPN is on. This device's VPN tunnel would not start", rig.Sut.Status);
+    }
+
+    [Fact]
+    public async Task LeavingTheApp_WhileTheLateAttachStartsTheTunnel_IsNotReportedAsAFailedStart()
+    {
+        // Arrange
+        var logger = new VpnCoordinatorScenarioTests.LogCapture();
+        var (rig, _) = await StoppedExitAsync(logger);
+        using var owned = rig;
+        RestoreCarrier(rig);
+        var starting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Tunnel.Setup(t => t.StartAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string _, int _, CancellationToken token) =>
+            {
+                starting.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            });
+        var poll = PollAsync(rig, 1);
+        await starting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var warned = logger.Warnings.Count;
+
+        // Act
+        await rig.Sut.SetForegroundAsync(false).WaitAsync(TimeSpan.FromSeconds(10));
+        await poll.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        Assert.Equal(warned, logger.Warnings.Count);
+        Assert.Same(FailClosedDialer.Instance, rig.Transport.CurrentDialer);
     }
 
     [Fact]
