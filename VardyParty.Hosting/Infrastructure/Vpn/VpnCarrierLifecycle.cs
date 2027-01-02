@@ -369,6 +369,7 @@ internal sealed class VpnCarrierLifecycle
                 // after the viewer's own Off (_useVpn is then false and the poll returned above),
                 // never from the background, never when a live exit exists (that branch adopts it),
                 // and a failed start backs off instead of spinning.
+                var inRetryPause = false;
                 if (!reclaimReleasedClaim && _state.KeepsVpnOn && _state.UseVpn && !_status.Enabled)
                 {
                     // (A suspended exit role never reaches here: the poll returns at its first line.)
@@ -379,13 +380,16 @@ internal sealed class VpnCarrierLifecycle
                         _route.HoldRouteBlock();
                     }
 
+                    inRetryPause = _supply.CanSupply
+                        && snapshot is { HasProfile: true }
+                        && _time.GetUtcNow() < _state.NextAutoStartUtc;
                     var why = !_supply.CanSupply
                         ? "this device cannot supply a profile"
                         : snapshot is null
                             ? "local-service not found"
                             : !snapshot.HasProfile
                                 ? "local-service holds no profile"
-                                : _time.GetUtcNow() < _state.NextAutoStartUtc
+                                : inRetryPause
                                     ? "waiting out the retry pause after a failed start"
                                     : null;
                     if (why is null)
@@ -425,8 +429,15 @@ internal sealed class VpnCarrierLifecycle
                     catch (Exception ex) when (ex is InvalidOperationException or IOException or HttpRequestException or WebSocketException)
                     {
                         _logger.LogInformation(ex, "VPN become-exit after released claim failed");
+                        // Client#532: a failed start waits out the retry pause, as a saved On's does.
+                        _state.NextAutoStartUtc = _time.GetUtcNow() + VpnCoordinator.AutoStartRetry;
+                        _state.StartFailure = ex.Message;
                         _status.SetEnabledState(false, ex.Message);
-                        _status.ScheduleSelfTestDiagnostics();
+                        // Client#502: with no exit left to check, local-service's answer would only cover the reason.
+                        if (_state.HasAdoptedExit)
+                        {
+                            _status.ScheduleSelfTestDiagnostics();
+                        }
                     }
 
                     return;
@@ -435,7 +446,10 @@ internal sealed class VpnCarrierLifecycle
                 await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
                 _state.ResetExit();
                 _route.ClearRemoteTransport();
-                var noExitStatus = _state.LastError ?? VpnCoordinator.NoExitAvailableStatus(snapshot);
+                // Client#529: a poll that only waits out the retry pause has nothing newer to say than why.
+                var noExitStatus = _state.LastError
+                    ?? (inRetryPause ? _state.StartFailure : null)
+                    ?? VpnCoordinator.NoExitAvailableStatus(snapshot);
                 _status.SetEnabledState(false, noExitStatus);
                 _exits.NoteWantedButNoExit(noExitStatus);
                 return;
@@ -1367,6 +1381,7 @@ internal sealed class VpnCarrierLifecycle
     /// </summary>
     internal async Task BecomeExitWhileHoldingGateAsync(CancellationToken cancellationToken, bool takeover = false)
     {
+        _state.StartFailure = null;
         if (string.IsNullOrWhiteSpace(_state.Conf))
         {
             _state.Conf = await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
@@ -1396,6 +1411,13 @@ internal sealed class VpnCarrierLifecycle
         // The pick holds Finds: everything from here on has to reach the settle below.
         try
         {
+            // Client#528: what follows drops the route in use. While VPN is to stay on, block instead, so a start
+            // that fails (or is slow) never leaves traffic direct.
+            if (_state.KeepsVpnOn)
+            {
+                _route.HoldRouteBlock();
+            }
+
             await _exits.StopLocalTunnelAsync().ConfigureAwait(false);
             _state.ResetExit();
             _route.ClearRemoteTransport();

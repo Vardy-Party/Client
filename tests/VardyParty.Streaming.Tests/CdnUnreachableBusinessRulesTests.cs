@@ -433,8 +433,10 @@ public class CdnUnreachableBusinessRulesTests
         lock (reports) Assert.Empty(reports);
     }
 
-    [Fact]
-    public async Task Orchestrator_CdnUnreachable_NoBackupThenBackupJoins_SwitchesFrom30sToLadder()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the cancel for the viewer leaving has not arrived yet: still no further recheck
+    public async Task Orchestrator_CdnUnreachable_NoBackupThenBackupJoins_SwitchesFrom30sToLadder(bool cancelHeldBack)
     {
         // Arrange — one healthy stream (no backup yet), plus two CDN-deferred streams.
         // Round 1 sees noBackup=true (30s). When one deferred row comes back Healthy,
@@ -488,6 +490,19 @@ public class CdnUnreachableBusinessRulesTests
             .Returns(watching.Task);
         var sut = _fixture.Create<StreamResolutionOrchestrator>();
         var recheckDelays = new List<TimeSpan>();
+        var furtherRecheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (cancelHeldBack)
+        {
+            sut.WatchViewerLeaves = async (playback, cts) =>
+            {
+                await playback;
+                // The live sweep only ends on the cancel, so it is let through in the end.
+                await Task.WhenAny(furtherRecheck.Task, Task.Delay(TimeSpan.FromSeconds(2)));
+                await StreamResolutionOrchestrator.CancelEnumerationWhenViewerLeaves(playback, cts);
+            };
+        }
+
+
         sut.DelayAsync = (_, _) => Task.CompletedTask;
         sut.LiveRefreshDelayAsync = async (_, ct) =>
         {
@@ -499,6 +514,9 @@ public class CdnUnreachableBusinessRulesTests
             lock (recheckDelays)
             {
                 recheckDelays.Add(d);
+                if (recheckDelays.Count > 2)
+                    furtherRecheck.TrySetResult();
+
                 if (recheckDelays.Count >= 2)
                 {
                     watching.TrySetResult(PlaybackResult.Completed(PlaybackCloseReasons.UserClosed));

@@ -46,19 +46,27 @@ public sealed class VpnExitProxyHardeningTests
     [Fact]
     public async Task ExitProxy_WhenTheHeaderStalls_ClosesTheConnectionAfterTheTimeout()
     {
-        // Arrange
+        // Arrange — the proxy's clock stands still until its handshake is done, so a slow machine cannot spend the
+        // pre-auth budget before the header is being read.
+        var clock = new FakeTimeProvider();
+        var budget = TimeSpan.FromSeconds(10);
         await using var proxy = VpnExitProxy.Start(
             IPAddress.Loopback, 0, new FixedVpnProxyAuthenticator("t"), new EchoDialer(),
-            new VpnExitProxyLimits(PreAuthTimeout: TimeSpan.FromMilliseconds(500)));
+            new VpnExitProxyLimits(PreAuthTimeout: budget) { Clock = clock });
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, proxy.LocalEndpoint.Port);
         await using var ssl = new SslStream(client.GetStream());
         await ssl.AuthenticateAsClientAsync(VpnExitTls.ClientOptions(proxy.CertSha256));
         await ssl.WriteAsync(Encoding.ASCII.GetBytes("CONNECT a:443 HTTP/1.1\r\n"));
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (proxy.Handshakes == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+        Assert.Equal(1, proxy.Handshakes);
 
         // Act — the proxy gives up on the stalled header; the client sees the connection end. The pre-auth budget has
         // cancelled the proxy's TLS read, so the TLS stream is not closed cleanly: an end of stream and an IOException
         // are both "closed". (Nothing is left unread on this path; why a reset showed up under load was not established.)
+        clock.Advance(budget);
         var read = await Record.ExceptionAsync(async () =>
         {
             var n = await ssl.ReadAsync(new byte[16]).AsTask().WaitAsync(TimeSpan.FromSeconds(30));
@@ -280,29 +288,14 @@ public sealed class VpnExitProxyHardeningTests
         var dialer = new EchoDialer(((IPEndPoint)echo.LocalEndpoint).Port);
         await using var exitProxy = VpnExitProxy.Start(IPAddress.Loopback, 0, authenticator, dialer);
 
-        using var wsListener = new HttpListener();
-        int wsPort;
-        using (var probe = new TcpListener(IPAddress.Loopback, 0))
-        {
-            probe.Start();
-            wsPort = ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
-
-        wsListener.Prefixes.Add($"http://127.0.0.1:{wsPort}/vpn/tunnel/");
-        wsListener.Start();
-        var serverSocketTcs = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var acceptTask = Task.Run(async () =>
-        {
-            var ctx = await wsListener.GetContextAsync();
-            var wsCtx = await ctx.AcceptWebSocketAsync(null);
-            serverSocketTcs.TrySetResult(wsCtx.WebSocket);
-        });
+        using var wsListener = new LoopbackTunnelServer();
+        var accepted = wsListener.AcceptAsync();
 
         var issued = 0;
         var carrier = new VpnTunnelCarrier();
         await carrier.StartAsync(
             new VpnCarrierRequest(
-                new Uri($"ws://127.0.0.1:{wsPort}/vpn/tunnel/"),
+                wsListener.TunnelUri,
                 "connect-time-token",
                 "conn-1",
                 "127.0.0.1",
@@ -311,7 +304,7 @@ public sealed class VpnExitProxyHardeningTests
                 ExitCertSha256: exitProxy.CertSha256,
                 AccessTokenProvider: _ => Task.FromResult<string?>("relay-token-" + Interlocked.Increment(ref issued))),
             CancellationToken.None);
-        var serverSocket = await serverSocketTcs.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        var serverSocket = await accepted.WaitAsync(TimeSpan.FromSeconds(30));
 
         // Act
         foreach (var id in new[] { 1, 2 })
@@ -334,7 +327,6 @@ public sealed class VpnExitProxyHardeningTests
         }
 
         await carrier.StopAsync();
-        await acceptTask;
 
         // Assert
         Assert.Equal(["relay-token-1", "relay-token-2"], authenticator.Bearers.OrderBy(b => b, StringComparer.Ordinal).ToArray());

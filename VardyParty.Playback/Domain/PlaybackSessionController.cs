@@ -12,6 +12,8 @@ public sealed class PlaybackSessionController
     private readonly Queue<(DateTimeOffset At, TimeSpan Stalled)> _stalls = new();
     private DateTimeOffset? _lastStallCheck;
     private DateTimeOffset? _leftForSlownessAt;
+    /// <summary>When the attached stream first showed a picture; null while it is still a first load.</summary>
+    private DateTimeOffset? _pictureShownAt;
     private PlaylistReloadSession? _playlistReload;
     private PlaybackSessionState _state = PlaybackSessionState.Idle;
     private long _attachGeneration;
@@ -135,6 +137,12 @@ public sealed class PlaybackSessionController
     /// <summary>Wires <see cref="AttachStarted"/> (a method, so property-filling fixtures leave it null).</summary>
     public void ConfigureAttachReport(Action<string>? started) => AttachStarted = started;
 
+    /// <summary>Told, with true for Next, that the viewer is about to move.</summary>
+    public Action<bool>? ViewerNavigating { get; private set; }
+
+    /// <summary>Wires <see cref="ViewerNavigating"/> (a method, so property-filling fixtures leave it null).</summary>
+    public void ConfigureViewerNavigation(Action<bool>? navigating) => ViewerNavigating = navigating;
+
     /// <summary>
     /// Wires the cycle sinks (a method, not setters, so property-filling fixtures leave them null).
     /// <see cref="PlaybackPoolCommandActions"/> calls it with the pool.
@@ -251,6 +259,7 @@ public sealed class PlaybackSessionController
         if (!isRecoveryAttach && !string.Equals(previousUrl, url, StringComparison.OrdinalIgnoreCase))
         {
             ResetStallClock();
+            _pictureShownAt = null;
             // A new stream is loading: what the last one earned does not carry over (rule 16).
             if (previousUrl is not null)
                 ReportStrain();
@@ -536,6 +545,7 @@ public sealed class PlaybackSessionController
         _readyAt = null;
         _failedFeeds.Clear();
         ResetStallClock();
+        _pictureShownAt = null;
         _leftForSlownessAt = null;
         _playlistReload = null;
         ResetSameStreamRecovery(clearBudget: true);
@@ -570,6 +580,7 @@ public sealed class PlaybackSessionController
             // tried-this-cycle marks there and the switch counter/trace
             // (IStreamSwitchingService.PlayingConfirmed) never saw a switch (Windows log
             // 13 Nov 2026 19:41:28: LiveStreams played, from_row stayed techydeals).
+            _pictureShownAt ??= _clock();
             _lastGoodUrl = _currentUrl;
             var key = FeedKey(_currentUrl);
             if (key.Length > 0)
@@ -642,6 +653,7 @@ public sealed class PlaybackSessionController
     private void ConfirmVideo(List<PlaybackEffect> effects)
     {
         _videoConfirmed = true;
+        _pictureShownAt ??= _clock();
         _lastGoodUrl = _currentUrl;
         var key = FeedKey(_currentUrl);
         if (key.Length > 0)
@@ -653,8 +665,9 @@ public sealed class PlaybackSessionController
 
     /// <summary>
     /// Adds up the time the viewer has spent looking at no moving picture: loading, buffering or
-    /// waiting on a retry. Over <see cref="PlaybackPolicy.StallSwitchLimit"/> the session leaves
-    /// the stream, provided there is another one to go to. Without one it keeps trying.
+    /// waiting on a retry. Over <see cref="PlaybackPolicy.StallSwitchLimit"/> (or
+    /// <see cref="PlaybackPolicy.FirstLoadLimit"/> before the first picture) the session leaves the
+    /// stream, provided there is another one to go to. Without one it keeps trying.
     /// </summary>
     private IReadOnlyList<PlaybackEffect> OnStallCheck(MediaEngineEvent e)
     {
@@ -688,16 +701,22 @@ public sealed class PlaybackSessionController
         while (_stalls.Count > 0 && now - _stalls.Peek().At >= PlaybackPolicy.StallWindow)
             _stalls.Dequeue();
 
+        // A first load has its own, longer limit. Once the picture is up, only the stalls since
+        // then count, so a slow start does not leave a brief rebuffer over the limit.
+        var limit = _pictureShownAt is null ? PlaybackPolicy.FirstLoadLimit : PlaybackPolicy.StallSwitchLimit;
         var total = TimeSpan.Zero;
-        foreach (var (_, duration) in _stalls)
-            total += duration;
+        foreach (var (at, duration) in _stalls)
+        {
+            if (_pictureShownAt is null || at > _pictureShownAt)
+                total += duration;
+        }
 
         if (stalled || _stalls.Count > 0)
             ReportStrain();
         else
             ReportHealthy();
 
-        if (!stalled || total < PlaybackPolicy.StallSwitchLimit || _healthyStreamCount <= 1
+        if (!stalled || total < limit || _healthyStreamCount <= 1
             || !(HasUntriedStream() || (_playlistReload?.FirstUnresolvedFailureAt is not null && HasNewerAnswer())))
             return [new PlaybackEffect(PlaybackEffectKind.None)];
 
@@ -990,6 +1009,10 @@ public sealed class PlaybackSessionController
         // Never mark bad on user navigation.
         if (!PlaybackPolicy.CanUserNavigate(Snapshot, _healthyStreamCount))
             return [new PlaybackEffect(PlaybackEffectKind.None, Reason: "Navigate not allowed")];
+
+        // Before asking what is left: the viewer may go to a channel that was only too slow.
+        try { ViewerNavigating?.Invoke(next); }
+        catch { /* the pool mark is advisory */ }
 
         // Every other stream failed this cycle: stay put (Back still closes) instead of
         // cycling back onto a stream that already failed.

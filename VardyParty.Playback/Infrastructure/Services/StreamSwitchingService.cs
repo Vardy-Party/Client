@@ -23,12 +23,83 @@ namespace VardyParty.Playback;
 /// the next rows in the same order. Tiers are for LocalService scheduling only
 /// (docs/PROBE_SCHEDULING_RULES.md rule 1), not for which channel Next opens.
 /// </summary>
-public class StreamSwitchingService(
-    ILogger<StreamSwitchingService>? logger = null,
-    LocalServiceConnection? connection = null,
-    IPlaybackStrainSink? strain = null)
+public class StreamSwitchingService
     : IStreamSwitchingService, IDisposable
 {
+    private readonly LocalServiceConnection? connection;
+    private readonly IPlaybackStrainSink? strain;
+
+    // Client#493: rows dropped from the pool, with the exit their link was asked (or last tested) under.
+    private readonly List<(EnrichedStream Row, int Exit, string Feed)> _dropped = new();
+
+    // Every feed a row's failures marked, which can differ from the one its entry is listed under.
+    private readonly Dictionary<EnrichedStream, HashSet<string>> _feedsMarkedBy = new(ReferenceEqualityComparer.Instance);
+
+    /// <inheritdoc />
+    public event Action? DroppedStreamsChanged;
+
+    public StreamSwitchingService(
+        ILogger<StreamSwitchingService>? logger = null,
+        LocalServiceConnection? connection = null,
+        IPlaybackStrainSink? strain = null)
+    {
+        this.connection = connection;
+        this.strain = strain;
+        _logger = (ILogger?)logger ?? NullLogger.Instance;
+        if (connection is not null)
+            connection.ExitChanged += NoteDroppedStreamsChanged;
+    }
+
+    // Said under the VPN's locks: subscribers only signal.
+    private void NoteDroppedStreamsChanged() => DroppedStreamsChanged?.Invoke();
+
+    /// <inheritdoc />
+    public IReadOnlyList<Kernel.Stream> TakeDroppedUnderEarlierExit()
+    {
+        lock (_healthyStreams)
+        {
+            var taken = new List<Kernel.Stream>();
+            var exit = connection?.ExitGeneration ?? 0;
+            for (var i = 0; i < _dropped.Count; i++)
+            {
+                var (row, testedExit, feed) = _dropped[i];
+                if (testedExit == exit)
+                    continue;
+                // What failed through the earlier exit is not held against it now.
+                _triedRows.Remove(row);
+                _failedFeeds.Remove(feed);
+                if (_feedsMarkedBy.Remove(row, out var marked))
+                {
+                    foreach (var key in marked)
+                        _failedFeeds.Remove(key);
+                }
+
+                if (row.Stream is not { } stream || IndexOfCatalogRow(stream) >= 0)
+                {
+                    _dropped.RemoveAt(i--);
+                    continue;
+                }
+
+                // It is tested under this exit now: one that stays out is given again at the next change.
+                _dropped[i] = (row, exit, feed);
+                if (!taken.Contains(stream))
+                    taken.Add(stream);
+            }
+
+            return taken;
+        }
+    }
+
+    /// <summary>Records a row leaving the pool. Called under the pool lock, before it is removed.</summary>
+    private void NoteDropped(EnrichedStream row)
+    {
+        if (connection is null)
+            return;
+        _identityKeys.TryGetValue(row, out var feed);
+        _dropped.RemoveAll(held => CatalogRowIdentity.Same(held.Row.Stream, row.Stream));
+        _dropped.Add((row, row.ResolvedUnderExit ?? connection.ExitGeneration, feed ?? string.Empty));
+    }
+
     public void NotePlaybackStrain() => strain?.NotePlaybackStrain(HasUntriedAfterRemovingCurrent());
 
     public void NotePlaybackHealthy() => strain?.NotePlaybackHealthy();
@@ -39,7 +110,7 @@ public class StreamSwitchingService(
     /// <inheritdoc />
     public int? CurrentExit => connection?.ExitGeneration;
 
-    private readonly ILogger _logger = (ILogger?)logger ?? NullLogger.Instance;
+    private readonly ILogger _logger;
 
     private readonly List<EnrichedStream> _healthyStreams = new();
     private int _currentStreamIndex = -1;
@@ -70,6 +141,9 @@ public class StreamSwitchingService(
     // A later finding sweep said this pool row is no longer healthy. Unlike the
     // cycle TTL, this lasts until a sweep finds the row healthy again.
     private readonly HashSet<EnrichedStream> _sweepUnhealthy = new(ReferenceEqualityComparer.Instance);
+    // The slow-only row the viewer's Next or Previous is going to: skipped by nothing until another
+    // press chooses elsewhere or the row is marked again (Client#551).
+    private EnrichedStream? _viewerChosen;
     // The row the player last showed video on. While a switch resolves, or after a failure that
     // left the picture up, the player still holds its address although the index or marks moved.
     private EnrichedStream? _playingRow;
@@ -338,6 +412,8 @@ public class StreamSwitchingService(
             _sweepUnhealthy.Clear();
             _playingRow = null;
             _newerAnswers.Clear();
+            _dropped.Clear();
+            _feedsMarkedBy.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -922,6 +998,7 @@ public class StreamSwitchingService(
         {
             if (index < 0 || index >= _healthyStreams.Count)
                 return false;
+            DropViewerChoiceLeftBehind(index);
             _currentStreamIndex = index;
             Publish(_currentIndexSubject, index);
 
@@ -941,6 +1018,21 @@ public class StreamSwitchingService(
         }
     }
 
+    /// <summary>
+    /// The index is moving off the row the viewer chose: whatever became of it, it is skipped again by
+    /// its mark (caller holds the lock, and has not yet moved the index).
+    /// </summary>
+    private void DropViewerChoiceLeftBehind(int to)
+    {
+        if (_viewerChosen is not null
+            && _currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+            && ReferenceEquals(_healthyStreams[_currentStreamIndex], _viewerChosen)
+            && !ReferenceEquals(_healthyStreams[to], _viewerChosen))
+        {
+            _viewerChosen = null;
+        }
+    }
+
     /// <inheritdoc />
     public bool ReturnIndexTo(EnrichedStream row)
     {
@@ -952,6 +1044,7 @@ public class StreamSwitchingService(
                 if (index < 0)
                     return false;
 
+                DropViewerChoiceLeftBehind(index);
                 _currentStreamIndex = index;
                 Publish(_currentStreamSubject, row);
                 PublishEntryReplaced();
@@ -1115,6 +1208,8 @@ public class StreamSwitchingService(
             _sweepUnhealthy.Clear();
             _playingRow = null;
             _newerAnswers.Clear();
+            _dropped.Clear();
+            _feedsMarkedBy.Clear();
             _currentStreamIndex = -1;
             Publish(_healthyStreamsSubject, (IReadOnlyList<EnrichedStream>)Array.Empty<EnrichedStream>());
             Publish(_currentIndexSubject, -1);
@@ -1135,6 +1230,7 @@ public class StreamSwitchingService(
         {
             // Subscribers run after the pool lock is released (see Publish).
             DrainPublished();
+            NoteDroppedStreamsChanged();
         }
     }
 
@@ -1154,6 +1250,7 @@ public class StreamSwitchingService(
                 _playingRow = null;
             }
 
+            NoteDropped(row);
             if (!TryReplaceWithFallback(index, out _))
             {
                 _healthyStreams.RemoveAt(index);
@@ -1190,6 +1287,7 @@ public class StreamSwitchingService(
         {
             // Subscribers run after the pool lock is released (see Publish).
             DrainPublished();
+            NoteDroppedStreamsChanged();
         }
     }
 
@@ -1206,6 +1304,7 @@ public class StreamSwitchingService(
                 _playingRow = null;
             }
 
+            NoteDropped(_healthyStreams[_currentStreamIndex]);
             if (!TryReplaceWithFallback(_currentStreamIndex, out _))
             {
                 _healthyStreams.RemoveAt(_currentStreamIndex);
@@ -1267,6 +1366,42 @@ public class StreamSwitchingService(
 
     // ---- Tried-this-cycle (docs/STREAM_PLAYBACK_RULES.md "No loops") ----
 
+    /// <inheritdoc />
+    public bool IsViewerChoice(EnrichedStream row)
+    {
+        lock (_healthyStreams)
+        {
+            return ReferenceEquals(row, _viewerChosen);
+        }
+    }
+
+    /// <inheritdoc />
+    public void NoteViewerNavigation(bool next)
+    {
+        lock (_healthyStreams)
+        {
+            _viewerChosen = null;
+            var count = _healthyStreams.Count;
+            var step = next ? 1 : -1;
+            var start = _currentStreamIndex < 0 ? (next ? -1 : count) : _currentStreamIndex;
+            for (var k = 1; k <= count; k++)
+            {
+                var i = ((start + (step * k)) % count + count) % count;
+                if (i == _currentStreamIndex)
+                    continue;
+
+                var row = _healthyStreams[i];
+                if (_sweepUnhealthy.Contains(row) || (HasFailedMark(row) && !IsSlowOnly(row)))
+                    continue;
+
+                // A blank row counts too: its 2 minute mark may have expired with its link still cleared.
+                if (HasFailedMark(row) || string.IsNullOrWhiteSpace(row.ResolvedM3U8Url))
+                    _viewerChosen = row;
+                return;
+            }
+        }
+    }
+
     public void MarkTriedInCycle(EnrichedStream? row, string? feedUrl, string reason)
     {
         lock (_healthyStreams)
@@ -1275,12 +1410,25 @@ public class StreamSwitchingService(
             if (row is not null)
             {
                 _triedRows[row] = (now, reason);
+                // Also when the session moves on from the stream it is on: a choice that never
+                // landed does not open the slow row to automatic switching.
+                if (ReferenceEquals(row, _viewerChosen)
+                    || (_currentStreamIndex >= 0 && _currentStreamIndex < _healthyStreams.Count
+                        && ReferenceEquals(row, _healthyStreams[_currentStreamIndex])))
+                    _viewerChosen = null;
             }
 
             var feedKey = StreamUrlNormalizer.M3u8IdentityKey(feedUrl);
             if (feedKey.Length > 0)
             {
                 _failedFeeds[feedKey] = (now, reason);
+                if (row is not null)
+                {
+                    if (!_feedsMarkedBy.TryGetValue(row, out var marked))
+                        _feedsMarkedBy[row] = marked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    marked.Add(feedKey);
+                }
+
                 if (row is not null && _identityKeys.TryGetValue(row, out var rowKey) && rowKey.Length > 0)
                 {
                     _failedFeeds[rowKey] = (now, reason);
@@ -1451,7 +1599,15 @@ public class StreamSwitchingService(
         return -1;
     }
 
-    private bool IsRowSkipped(EnrichedStream row) => _sweepUnhealthy.Contains(row) || HasFailedMark(row);
+    private bool IsRowSkipped(EnrichedStream row)
+        => _sweepUnhealthy.Contains(row)
+           || (HasFailedMark(row) && !(ReferenceEquals(row, _viewerChosen) && IsSlowOnly(row)));
+
+    /// <summary>The row's own mark says it was too slow, and no feed of it has failed.</summary>
+    private bool IsSlowOnly(EnrichedStream row)
+        => _triedRows.TryGetValue(row, out var mark)
+           && mark.Reason == PlaybackPolicy.TooSlowReason
+           && !HasFailedFeed(row);
 
     /// <summary>The row or its feed failed this cycle (a sweep verdict is not a failure).</summary>
     private bool HasFailedMark(EnrichedStream row)
@@ -1466,6 +1622,11 @@ public class StreamSwitchingService(
             _triedRows.Remove(row);
         }
 
+        return HasFailedFeed(row);
+    }
+
+    private bool HasFailedFeed(EnrichedStream row)
+    {
         if (_failedFeeds.Count == 0)
         {
             return false;
@@ -1531,6 +1692,8 @@ public class StreamSwitchingService(
 
     public void Dispose()
     {
+        if (connection is not null)
+            connection.ExitChanged -= NoteDroppedStreamsChanged;
         _healthyStreamsSubject?.Dispose();
         _currentIndexSubject?.Dispose();
         _currentStreamSubject?.Dispose();

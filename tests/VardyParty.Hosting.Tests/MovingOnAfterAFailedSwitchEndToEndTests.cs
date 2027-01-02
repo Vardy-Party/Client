@@ -465,6 +465,88 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Contains(effects, effect => effect.Kind == PlaybackEffectKind.Attach);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStreamThatIsSlowToStart_IsKeptOnlyWhileStillAFirstLoad(bool outOfTime)
+    {
+        // Arrange: a real search lists two channels; the first is attached on a server that is slow to connect to.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page, clock: () => now);
+        var wait = outOfTime
+            ? PlaybackPolicy.FirstLoadLimit
+            : PlaybackPolicy.StallSwitchLimit + TimeSpan.FromSeconds(4);
+        var left = false;
+
+        // Act
+        for (var second = 0; second <= (int)wait.TotalSeconds; second++)
+        {
+            left |= match.Session.Handle(MediaEngineEvent.StallCheck(match.Session.Snapshot.AttachGeneration))
+                .Any(effect => effect.Kind == PlaybackEffectKind.AdvanceToNext);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Assert
+        Assert.Equal(outOfTime, left);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task AChannelLeftAsTooSlow_IsVisitedByTheViewersPress(bool next, bool linkAnswered)
+    {
+        // Arrange: a real search lists three channels with no playback headers; the first never starts and is
+        // left for the second, which shows its picture. For Next the third has failed, so the first is ahead.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        await using var match = await ListAsync(pages: 3, channels: 3, feedOf: page => page, clock: () => now);
+        var rows = match.Pool.GetHealthyStreams();
+        var (first, second, third) = (rows[0], rows[1], rows[2]);
+        for (var tick = 0; tick <= (int)PlaybackPolicy.FirstLoadLimit.TotalSeconds; tick++)
+        {
+            var command = PlaybackCommand.FromEffects(
+                match.Session.Handle(MediaEngineEvent.StallCheck(match.Session.Snapshot.AttachGeneration)));
+            if (command.SwitchPoolToNext)
+            {
+                match.Actions.ClearCurrentResolvedUrl();
+                match.Pool.SwitchToNextStream();
+            }
+
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        await match.Settled();
+        var onSecond = ReferenceEquals(match.Pool.GetCurrentStream(), second);
+        match.ShowPicture(second);
+        if (next)
+            match.Pool.MarkTriedInCycle(third, null, "Response code: 404");
+        if (!linkAnswered)
+            match.Fails.Add(first);
+        match.Attaches.Clear();
+
+        // Act
+        var effects = match.Session.Handle(next ? MediaEngineEvent.UserNext() : MediaEngineEvent.UserPrevious());
+        var moved = next ? match.Pool.SwitchToNextStream() : match.Pool.SwitchToPreviousStream();
+        await match.Settled();
+
+        // Assert
+        Assert.True(onSecond);
+        Assert.True(moved);
+        Assert.Contains(effects, effect =>
+            effect.Kind is PlaybackEffectKind.AdvanceToNext or PlaybackEffectKind.AdvanceToPrevious);
+        if (linkAnswered)
+        {
+            Assert.Equal([first], match.Attaches);
+        }
+        else
+        {
+            // No link to be had: it is skipped, and nothing attaches it.
+            Assert.DoesNotContain(first, match.Attaches);
+            Assert.True(match.Pool.IsSkippedInCycle(first));
+        }
+    }
+
     [Fact]
     public async Task AStreamLeftForSlownessInAnOutage_IsNotReloadedOnceTheSwitchIsGivenUp()
     {

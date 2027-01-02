@@ -80,6 +80,16 @@ public interface IStreamSwitchingService
     /// </summary>
     bool SwitchToRow(EnrichedStream row);
 
+    /// <summary>A row left the pool, or the exit changed: <see cref="TakeDroppedUnderEarlierExit"/> may now give rows.</summary>
+    event Action? DroppedStreamsChanged;
+
+    /// <summary>
+    /// Client#493: the catalog rows dropped from the pool whose link was asked under an earlier exit, to be
+    /// tested again. Each is given once per exit: one that stays out of the pool is given again at the next
+    /// change. The marks that dropped it no longer count. Rows the pool holds again are left out.
+    /// </summary>
+    IReadOnlyList<Kernel.Stream> TakeDroppedUnderEarlierExit();
+
     /// <summary>
     /// Gets the current stream being played
     /// </summary>
@@ -144,6 +154,15 @@ public interface IStreamSwitchingService
     /// answer on the same channel.
     /// </summary>
     bool HasUntriedNewerAnswerForCurrent() => false;
+
+    /// <summary>
+    /// The viewer pressed Next (or Previous): a channel left only for being too slow is one they
+    /// can go to, though automatic switching still skips it. Call before moving.
+    /// </summary>
+    void NoteViewerNavigation(bool next) { }
+
+    /// <summary>Whether <paramref name="row"/> is the channel left as too slow that the viewer's press is on.</summary>
+    bool IsViewerChoice(EnrichedStream row) => false;
 
     /// <summary>Marks <paramref name="row"/> as tried-and-failed this cycle; when <paramref name="feedUrl"/> is set its feed (m3u8 identity) is marked failed too.</summary>
     void MarkTriedInCycle(EnrichedStream? row, string? feedUrl, string reason) { }

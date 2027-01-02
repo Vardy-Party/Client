@@ -180,9 +180,10 @@ flowchart TD
 
 A viewer is never left buffering. Each host raises `MediaEngineEvent.StallCheck` about once a second from attach until the player closes; Core adds up the time the stream has spent loading, buffering or waiting on a retry.
 
-- Over `StallSwitchLimit` (10s) of stalled time within `StallWindow` (30s), the session moves to the next untried stream. That covers one long stall, a stream that never starts, and one that crawls with brief bursts of picture.
-- Too slow is not dead: nothing is reported, the row stays in the pool under its channel number, and its URL is cleared so a later visit gets a fresh `/play`. It is skipped for the rest of this cycle.
-- No reload of the same URL (no repeated footage). Same-stream retries run inside the 10s, not on top of it.
+- Over `StallSwitchLimit` (10s) of stalled time within `StallWindow` (30s), the session moves to the next untried stream. That covers one long stall and one that crawls with brief bursts of picture.
+- Until the attached stream has shown a picture the limit is `FirstLoadLimit` (18s): a server can take several seconds for each connection through a VPN exit (Client#551). It is under the Windows 20s start failsafe, so a stream that never starts is still left as slow, not failed. Time spent on that first load does not count against the 10s once the picture is up. A same-stream retry of a stream that has shown a picture keeps the 10s.
+- Too slow is not dead: nothing is reported, the row stays in the pool under its channel number, and its URL is cleared so a later visit gets a fresh `/play`. Automatic switching skips it for the rest of this cycle; the viewer's own Next and Previous still visit it, in number order (Jon, 1 Jan 2027, Client#551). A failed row is skipped by both.
+- No reload of the same URL (no repeated footage). Same-stream retries run inside that limit (18s before the first picture, 10s after), not on top of it.
 - With nowhere else to go the session keeps trying, and switches as soon as another healthy stream exists.
 - One check adds at most 2s, and a silence over 10s drops what was counted, so time spent suspended is not counted.
 - While the switch is pending, errors and late `/play` results from the left stream are ignored. If nothing attaches within `SlowSwitchRearmDelay` (20s), the stream on screen is timed again.
@@ -614,8 +615,27 @@ Links and cookies can be tied to the address they were asked from.
      unless that game is already following an order.
 5. **An open player is not touched.** It is not stopped, reloaded or moved. The next switch or Next
    resolves afresh.
+6. **Dropped streams are tested again with the player open** (Client#493). A row dropped from the pool
+   whose link was asked through an earlier exit, whether it failed before or after the change, is asked
+   for and probed again while the player stays open. Its tried and failed-feed marks are cleared. One
+   that works rejoins the pool as a new number at the end, or in its listed place when the game is
+   following an order (point 4), and nothing is attached or reloaded. One with no verdict is asked again
+   as in the first pass, or rechecked while the CDN is unreachable. One that stays out is tested again at
+   the next change. A VPN refusal stops the round without a status line; a row that was waiting for a
+   CDN recheck and got no verdict keeps that recheck (also after a fault). With no player open the Find is
+   run again instead (point 3).
+7. **Switch-back asks for a new link** (Client#493). This is the one time option 2 asks LocalService
+   for a link: when the watched stream's link is from an earlier exit, one is asked for before the next
+   probe. The old link is not probed. With none to be had the stream counts as not answering and the
+   schedule goes on. Good probes of the old link no longer count, also when the exit changes while the
+   dwell runs out. A probe during which the exit changed counts as not answering too, so a 401/403/404/410
+   from it does not cancel the return. Cancelling the watch (Next or a chip) cancels the link request. The pool
+   row takes the new link only when the viewer is switched back. Known limit:
+   played segments are remembered by host and path, so a new link on another host (or with its token in
+   the path) is not trimmed against what was watched before the switch.
 
-Tests: `PlaybackUrlExitReuseTests` (Kernel), `PlaybackPoolCommandActionsTests`,
+Tests: `DroppedStreamsAfterExitChangeTests` (Playback), `DroppedStreamRetestTests` (Streaming),
+`SwitchBackAfterExitChangeEndToEndTests` (Hosting), `PlaybackUrlExitReuseTests` (Kernel), `PlaybackPoolCommandActionsTests`,
 `SwitchBackRouteStampTests`, `ChannelOrderAfterExitChangeTests`, `ListedChannelOrderTests` (Playback), `ChannelOrderPoolMoveTests`, `ExitChangeSearchTests` (Streaming),
 `VpnExitChangeEffectTests`, `VpnProfileSwitchTests` (Hosting).
 
@@ -736,7 +756,7 @@ Platforms already fetch playlists themselves (Android `UnwrappingDataSource`, Wi
 
 ### Mid-play switch-back (option 2, 14 Nov 2026)
 
-When option 1 gives up, it is right to switch so video keeps playing. The left row stays in the pool with its channel number (CDN-unreachable is never tried+failed). Option 2 then re-probes **only that row's playlist** (no LocalService `/play` unless a probe is 401/403/404/410, which cancels auto-return).
+When option 1 gives up, it is right to switch so video keeps playing. The left row stays in the pool with its channel number (CDN-unreachable is never tried+failed). Option 2 then re-probes **only that row's playlist** (no LocalService `/play`, except for a new link after an exit change, see "Exit changes"; a probe answering 401/403/404/410 cancels auto-return).
 
 - Default combination: `GamesApi:PlaylistReloadStrategy` = `RetrySameUrlThenSwitchBack`. Set `RetrySameUrl` for option 1 only. Fetch-layer `Decide()` is always option 1.
 - Probe schedule: 5s, 15s, then 30s / 60s / 120s backoff. After **2** consecutive `#EXTM3U` 200s, switch back automatically if this was the user-chosen / previous stream. Always switch immediately when its last known height is higher than the backup's; otherwise wait out a **30s** dwell on the backup (flap guard).
@@ -824,7 +844,7 @@ On Android the player log also records `First frame sent to the surface` once pe
 1. **Revert eligibility.** Last good is only ever a stream that showed video (rule 1 above) and whose feed has not failed this cycle. A stream that fails clears last good when it is the last good stream or the same feed.
 2. **Tried this cycle.** A stream that fails for a stream reason is marked in the pool (`IStreamSwitchingService.MarkTriedInCycle`) for `FailedInCycleTtl` (2 min). A failure that is not a token/playlist error also marks its **feed** (m3u8 identity key, including proven-mirror aliases), so every row resolving to it is skipped. Token failures mark the row only, so a promoted fallback with its own token still plays. Video confirmation clears the marks. Marks never remove a row or change a number.
 3. **Resolved-URL identity (Rule 3).** After `/play` (or with a reusable cached URL), a target whose `M3u8IdentityKey` is a feed that failed this cycle is a duplicate: on auto-advance it is skipped and dropped inheriting the failure (`NotifyDuplicateOfFailed`, no extra report); on Next/Prev/chip it is marked, the index goes back to the playing row and the session moves on. A target resolving to the feed already playing on another row is skipped the same way (unless forced), whether the link was just asked for or was kept from earlier, on every host (Linux: Client#521), also when no row holds the playing address any more and the feed is the one on the row whose picture is up (Client#516).
-4. **Next only goes to untried streams.** `SwitchToNextStream`/`SwitchToPreviousStream`/`GetNextHealthyStream`/`WouldWrapOnNext` skip marked rows; with no marks the index arithmetic (and wraparound) is unchanged. "Untried" means not failed or skipped this cycle; streams that played fine earlier stay eligible.
+4. **Next only goes to untried streams.** `SwitchToNextStream`/`SwitchToPreviousStream`/`GetNextHealthyStream`/`WouldWrapOnNext` skip marked rows; with no marks the index arithmetic (and wraparound) is unchanged. "Untried" means not failed or skipped this cycle; streams that played fine earlier stay eligible. A row left only as too slow is the exception for the viewer: their Next or Previous goes to it (`NoteViewerNavigation`, Client#551), and it is skipped again once they press on or it is left again. A press onto one whose link was cleared asks for a new one, and moves on if there is none.
 5. **Nothing untried.** User Next/Prev stays on the current stream with the toast "No other working stream right now". Something is untried for Next or for moving on only when another numbered channel is: a duplicate or newer answer hidden behind the current channel is reached only by removing it, so it is never announced as a move (Client#517). A switch that fails with nothing untried puts the index back on the row whose picture is up, also when no row holds the playing address any more (`IStreamSwitchingService.RowOnScreen`, Client#471), so a newer answer for the failed channel is not shown without being attached. It does the same before moving on to another untried row, so the advance starts after the stream on screen and never attaches it again (Client#483). When no row holds the playing address, the channel of the row last handed to the player is used, even before it has shown video, and only then the row on screen (Client#517; `MovingOnReachesARowBusinessRulesTests`). A channel the session has already moved on from as CDN unreachable is not one to return to: moving on may reach it again, and with nothing untried and no picture up the session ends. Whether an address is already in the player is one shared decision (`PlaybackSessionController.IsInPlayer`), never true of such a channel, and its address is attached again without force. While nothing is in the player, a switch onto a channel holding no link asks for one, whatever playback headers it has (`PlaybackPoolCommandActions.PlanSwitch`). The return never attaches: it does not publish the pool index (`ReturnIndexTo`) (`FailedSwitchReturnsToPictureBusinessRulesTests`). An automatic advance with nothing untried goes back to an eligible last good, otherwise closes with `"No working stream right now — retrying in background"` (testing resumes). Back always closes the player.
 6. **Infrastructure failures never mark or drop** a stream (unchanged).
 7. Logs: `[Cycle] tried+failed: <channel url> feed=<bool> (<reason>)`, `[Cycle] Next: no untried stream`, `[NativeVideoActivity] Video confirmed (first frame|size WxH)`, `Skipping <channel>: Same feed as ...`.

@@ -294,7 +294,7 @@ public class FakeMediaEnginePlaybackTests
         }
 
         // Act: the host's one-second tick while nothing moves.
-        for (var second = 0; second <= (int)PlaybackPolicy.StallSwitchLimit.TotalSeconds; second++)
+        for (var second = 0; second <= (int)PlaybackPolicy.FirstLoadLimit.TotalSeconds; second++)
         {
             engine.RaiseStallCheck(session.Snapshot.AttachGeneration);
             now += TimeSpan.FromSeconds(1);
@@ -319,7 +319,7 @@ public class FakeMediaEnginePlaybackTests
         var (session, _, engine, host) = CreateHost((_, _) => answer.Task, slow, next);
         host.AttachFromPool();
         engine.RaiseError(session.Snapshot.AttachGeneration, "Response code: 403");
-        for (var second = 0; second <= (int)PlaybackPolicy.StallSwitchLimit.TotalSeconds; second++)
+        for (var second = 0; second <= (int)PlaybackPolicy.FirstLoadLimit.TotalSeconds; second++)
         {
             engine.RaiseStallCheck(session.Snapshot.AttachGeneration);
             now += TimeSpan.FromSeconds(1);

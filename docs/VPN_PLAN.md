@@ -162,7 +162,7 @@ stateDiagram-v2
 
 **Startup window.** The latch is per process. After an app restart a device is never-adopted until its first complete snapshot. The first poll starts at app startup (`MauiProgram` for Windows and Android, `App` for Linux) and runs immediately, not after the first 5s tick, but unless **On** is saved (below), HTTP the app sends before that poll finishes goes direct. That is by design: a device cannot fail closed for an exit it has not heard of yet.
 
-**A saved or switched On holds the block (Client#309, owner decision 23 Dec 2026).** With **Use VPN** saved as On, or once the viewer switches it on, nothing goes direct until a route is up or the switch is turned off, on every device and whether or not it has adopted an exit. The block is installed when the app starts, before the first poll, so the startup window above and the never-adopted rule do not apply to a saved **On**. No local-service, an error from it, another device's claim that is not ready, a tunnel that fails to start, no profile anywhere and a cancelled profile choice all leave the switch on and traffic blocked. First-party API calls still follow the policy above.
+**A saved or switched On holds the block (Client#309, owner decision 23 Dec 2026).** With **Use VPN** saved as On, or once the viewer switches it on, nothing goes direct until a route is up or the switch is turned off, on every device and whether or not it has adopted an exit. The block is installed when the app starts, before the first poll, so the startup window above and the never-adopted rule do not apply to a saved **On**. No local-service, an error from it, another device's claim that is not ready, a tunnel that fails to start, no profile anywhere and a cancelled profile choice all leave the switch on and traffic blocked. This holds while the device becomes the exit too (its claim on another device released, or stale): the route it drops is replaced by the block, not by a direct one (Client#528). First-party API calls still follow the policy above.
 
 ## Use VPN default
 
@@ -369,7 +369,7 @@ Only `Connected` is drawn as connected, and the chip claims no more than the coo
 
 ## Self-test on VPN failure
 
-When the Client hits a VPN failure (exit not ready while traffic is blocked, directory/carrier errors while VPN is wanted, or a tunnel CONNECT failure even if HTTP later retries successfully), `VpnCoordinator` calls `POST /vpn/self-test` once (one in flight) and replaces `Status` with the hop-aware diagnostic. **No UI interaction is required** — including on Android TV with a D-pad remote. When this device's tunnel does not start and no exit is left, no self-test runs: the reason stays on the status line and **Run VPN diagnostics** still asks (Client#489). A CONNECT failure also latches `ConnectionState` to `Reconnecting` until a dial succeeds (or VPN is turned off). A failed self-test hop (including from a manual **Run VPN diagnostics**) does the same only where it is about this device's own path: a device on another device's exit takes every tunnel-path hop, the attached exit owner only `proxy.*` and `egress.*`, and every other device none (Client#485), so local-service saying its own VPN is off never fails a tunnel it is not part of; those are shown as a `local-service reports:` line. An answer that arrives after this device has attached its exit since the run asked is dropped and the check is asked again (Client#488). Any `VPN self-test…` / `VPN CONNECT failed…` / `Running VPN diagnostics…` status is held against the 5s directory poll so it is not wiped by a healthy exit line before it can be read. Home also has a **Run VPN diagnostics** menu button, shown only while Use VPN is on (hidden when off so TV D-pad skips it), focusable in the settings drawer for remotes, that triggers the same path on demand. Status text is shown on `VpnStatus` only.
+When the Client hits a VPN failure (exit not ready while traffic is blocked, directory/carrier errors while VPN is wanted, or a tunnel CONNECT failure even if HTTP later retries successfully), `VpnCoordinator` calls `POST /vpn/self-test` once (one in flight) and replaces `Status` with the hop-aware diagnostic. **No UI interaction is required** — including on Android TV with a D-pad remote. When this device's tunnel does not start and no exit is left, no self-test runs: the reason stays on the status line and **Run VPN diagnostics** still asks (Client#489, Client#502). A failed takeover of a stale claim says traffic is blocked instead and still runs it. A CONNECT failure also latches `ConnectionState` to `Reconnecting` until a dial succeeds (or VPN is turned off). A failed self-test hop (including from a manual **Run VPN diagnostics**) does the same only where it is about this device's own path: a device on another device's exit takes every tunnel-path hop, the attached exit owner only `proxy.*` and `egress.*`, and every other device none (Client#485), so local-service saying its own VPN is off never fails a tunnel it is not part of; those are shown as a `local-service reports:` line. An answer that arrives after this device has attached its exit since the run asked is dropped and the check is asked again (Client#488). Any `VPN self-test…` / `VPN CONNECT failed…` / `Running VPN diagnostics…` status is held against the 5s directory poll so it is not wiped by a healthy exit line before it can be read. Home also has a **Run VPN diagnostics** menu button, shown only while Use VPN is on (hidden when off so TV D-pad skips it), focusable in the settings drawer for remotes, that triggers the same path on demand. Status text is shown on `VpnStatus` only.
 
 The service checks hops in order and stops at the first break:
 
@@ -395,9 +395,10 @@ chip hid (state Off while `Enabled` was false), LocalService still refused every
 - A cold start with a saved On, no live exit, no other device's live claim, a profile on LocalService,
   and the exit role not suspended (not in the background) starts this device's exit like the toggle
   does. It stays fail-closed until traffic is proven through the route. A failed start keeps Use VPN on,
-  shows "VPN is on, but this device's exit could not start. Retrying." and retries on the 30 s
+  says why on the status line, also while it waits out the retry pause (Client#529), and retries on the 30 s
   `AutoStartRetry` pause. Nothing new is saved. Traffic stays blocked through the failed start and its
-  pause (Client#293).
+  pause (Client#293). A start that fails because another device's claim was released waits the same pause
+  (Client#532); it does not hold back using another device's exit.
 - A saved On with its own stored profile does not need LocalService (Client#294): after two polls in which
   nothing answers, or its certificate is refused, this device starts its own tunnel (standalone) and attaches
   when the service is back. A restart also takes back its own unready claim at once, without the 30 s grace.
@@ -511,8 +512,9 @@ The playback rules are in `STREAM_PLAYBACK_RULES.md`, "Exit changes".
 
 Known limits:
 
-- A stream dropped as failed while a player was open stays dropped until the game
-  is picked again, and the switch-back check still asks for the old link.
+- With a player open, an exit change tests again only streams that were in the
+  pool. A stream that failed in the search is asked again only by the live-game
+  sweep, and a page confirmed empty is not asked again in that session.
 - A viewer on another device who pauses for more than 30 seconds, with no
   connection held open, stops counting, so the exit can be moved under the pause.
 - A server that carried traffic and stops later is not replaced automatically:
