@@ -518,6 +518,55 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(anotherUntried, opened.Contains(untried));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AStartWithNoLink_NeverOpensATriedChannel(bool holdsALink)
+    {
+        // Arrange: a real search lists three channels; the first has been tried, with or without a link on it,
+        // and the third will get no link when it is started.
+        await using var match = await ListAsync(pages: 3, channels: 3, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        var tried = $"https://cdn.example.test/kept.m3u8?e={DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()}";
+        rows[0].ResolvedM3U8Url = holdsALink ? tried : null;
+        rows[0].UnusedResolvedUrl = holdsALink;
+        match.Pool.SwitchToStream(1);
+        await match.Settled();
+        match.Pool.MarkTriedInCycle(rows[0], null, "Couldn't switch");
+        rows[2].ResolvedM3U8Url = null;
+        rows[2].UnusedResolvedUrl = false;
+        // The first channel gives nothing when the failed session retries it, and would answer a later ask.
+        var askedOfTried = 0;
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string url, string? _, string? _, string? _, CancellationToken _) =>
+                url.Contains("pages-1.", StringComparison.Ordinal) && Interlocked.Increment(ref askedOfTried) > 1
+                    ? Answer(tried)
+                    : null);
+        var opened = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                opened.Enqueue(url);
+                return Task.FromResult(PlaybackResult.Completed("User closed"));
+            });
+
+        // Act: the second channel's session fails, and the chain starts the third.
+        match.EndSession(PlaybackResult.Completed("Playback failed"));
+        var handled = await UntilAsync(() => match.Pool.GetHealthyStreams().Count == 1);
+        await Task.Delay(500);
+
+        // Assert
+        Assert.True(handled);
+        Assert.DoesNotContain(tried, opened);
+    }
+
     [Fact]
     public async Task AHeadWithItsOwnSwitch_AttachesTheAbandonedStreamAgain()
     {
