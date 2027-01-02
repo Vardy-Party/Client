@@ -50,6 +50,7 @@ public sealed class PlaybackPoolCommandActions(
                 SwitchBackCommands.NoteShowingVideo(session.SwitchBack, row, url);
             },
             untriedStreamAvailable: switching.HasUntriedOther);
+        session.ConfigureViewerNavigation(switching.NoteViewerNavigation);
         session.NewerAnswerProvider = switching.HasUntriedNewerAnswerForCurrent;
         session.UntriedAfterRemovalProvider = switching.HasUntriedAfterRemovingCurrent;
         session.ConfigureStrainReport(switching.NotePlaybackStrain, switching.NotePlaybackHealthy);
@@ -160,6 +161,15 @@ public sealed class PlaybackPoolCommandActions(
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(runWithIndexSwitchSuppressed);
         var channel = target.Stream?.Channel;
+        // Back on the channel the player never left (the next one had not been handed to it): the
+        // index is already there and nothing failed.
+        if (!string.IsNullOrWhiteSpace(playingUrl)
+            && string.IsNullOrWhiteSpace(target.ResolvedM3U8Url)
+            && ReferenceEquals(target, ChannelHandedToPlayer(playingUrl)))
+        {
+            return;
+        }
+
         switching.MarkTriedInCycle(target, null, "Couldn't switch");
         var playing = FindPlayingRow(playingUrl, target);
         ReturnToStreamOnScreen(playingUrl, playing, runWithIndexSwitchSuppressed);
@@ -227,7 +237,10 @@ public sealed class PlaybackPoolCommandActions(
     /// go through <see cref="MediaEngineEvent.UserNext"/>.
     /// </summary>
     public void NotifyViewerNavigation(bool next)
-        => session.SwitchBack.Cancel(next ? "User next" : "User previous");
+    {
+        session.SwitchBack.Cancel(next ? "User next" : "User previous");
+        switching.NoteViewerNavigation(next);
+    }
 
     public async Task AttachCurrentFromPoolAsync()
     {
@@ -376,13 +389,30 @@ public sealed class PlaybackPoolCommandActions(
     public PlaybackSwitchPlan PlanSwitch(EnrichedStream? target)
     {
         var plan = PlaybackUrlReusePolicy.PlanSwitch(target, DateTimeOffset.UtcNow, switching.CurrentWantsVpn, switching.CurrentExit);
-        return plan.Kind == PlaybackSwitchKind.None
-               && target?.Stream is not null
-               && resolveFresh is not null
-               && session.HasAbandoned(session.Snapshot.CurrentUrl)
-            ? new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "nothing in the player and no link")
+        if (plan.Kind != PlaybackSwitchKind.None || target?.Stream is null || resolveFresh is null)
+            return plan;
+
+        var playingUrl = session.Snapshot.CurrentUrl;
+        if (session.HasAbandoned(playingUrl))
+            return new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "nothing in the player and no link");
+
+        // The viewer's Next or Previous onto a channel left as too slow: its link was cleared, so ask
+        // for a new one. Never for the channel on screen, which would show watched footage again
+        // (Client#551).
+        return switching.IsViewerChoice(target)
+               && !string.IsNullOrWhiteSpace(playingUrl)
+               && string.IsNullOrWhiteSpace(target.ResolvedM3U8Url)
+               && !ReferenceEquals(target, ChannelStillInPlayer(playingUrl))
+            ? new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "no link on the row")
             : plan;
     }
+
+    /// <summary>
+    /// The channel the player still holds: the one last handed to it, even before it has shown a
+    /// picture. The row last seen playing only when nothing is recorded as handed over.
+    /// </summary>
+    private EnrichedStream? ChannelStillInPlayer(string playingUrl)
+        => ChannelHandedToPlayer(playingUrl) ?? switching.RowOnScreen;
 
     /// <summary>
     /// Make-before-break index-driven switch (Next / Previous / chip) onto the pool's

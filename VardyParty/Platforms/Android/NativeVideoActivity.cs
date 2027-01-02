@@ -108,7 +108,11 @@ namespace VardyParty.Platforms.Android
                         throw new InvalidOperationException("Report unavailable");
                     await _orchestrator.ReportCurrentStreamAsBadAsync(reason);
                 },
-                requestNext: () => AndroidVideoPlayerService.RequestNextStream(),
+                requestNext: () =>
+                {
+                    _pool?.NotifyViewerNavigation(next: true);
+                    return AndroidVideoPlayerService.RequestNextStream();
+                },
                 cleanupPool: () => _switching?.Cleanup());
             _chrome.StateChanged += (_, __) => RunOnUiThread(ApplyChromeState);
             _chrome.StreamToastDismissed += (_, __) => RunOnUiThread(() =>
