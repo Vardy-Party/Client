@@ -65,6 +65,26 @@ public class FirstPlayOpenStrategyTests
     }
 
     [Fact]
+    public void PlanStart_WithTheNextChannelTried_WarmsTheNextUntriedOne()
+    {
+        // Arrange
+        var start = Plain("https://cdn.example.com/a.m3u8");
+        var tried = Plain("https://cdn.example.com/b.m3u8");
+        var untried = Plain("https://cdn.example.com/c.m3u8");
+        foreach (var row in new[] { start, tried, untried })
+            row.ResolvedM3U8Url = null;
+        tried.Stream.Url = "https://pages.example.com/b";
+        untried.Stream.Url = "https://pages.example.com/c";
+
+        // Act
+        var plan = FirstPlayOpenStrategy.PlanStart(
+            start, [start, tried, untried], Now, isSkipped: row => ReferenceEquals(row, tried));
+
+        // Assert
+        Assert.Same(untried, plan.PartnerToWarm);
+    }
+
+    [Fact]
     public void PlanStart_ReusableRecommended_UseExisting()
     {
         // Arrange
