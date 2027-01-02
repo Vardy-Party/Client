@@ -496,7 +496,8 @@ public sealed partial class VpnProfileSwitchTests
     private readonly LocalServiceConnection _connection = new();
 
     private Rig NewRig(
-        TimeProvider? time = null, IVpnStartServer? startServer = null, IVpnUsePreferencesStore? preferences = null)
+        TimeProvider? time = null, IVpnStartServer? startServer = null, IVpnUsePreferencesStore? preferences = null,
+        VpnPlatformProfile? platform = null)
     {
         var service = new FakeLocalService();
         var lan = _fixture.GetMock<ILocalLanPlayService>();
@@ -525,7 +526,7 @@ public sealed partial class VpnProfileSwitchTests
             carrier.Object,
             tunnel.Object,
             transport,
-            new FixedVpnSupplyGate(true),
+            platform?.ToSupplyGate() ?? new FixedVpnSupplyGate(true),
             NullLogger<VpnCoordinator>.Instance,
             profiles,
             usePreferences: preferences,
@@ -632,6 +633,9 @@ public sealed partial class VpnProfileSwitchTests
         /// <summary>The service turns its VPN off (its profile stays).</summary>
         public void TurnOff() => (Enabled, ExitReady, Token) = (false, false, null);
 
+        /// <summary>The service's profile is deleted.</summary>
+        public void ForgetProfile() => StoredConf = null;
+
         /// <summary>The service already holds a profile, as a household's does before this device starts.</summary>
         public void HoldProfile(string conf) => StoredConf = conf;
 
@@ -684,6 +688,10 @@ public sealed partial class VpnProfileSwitchTests
             using var json = string.IsNullOrEmpty(body) ? null : JsonDocument.Parse(body);
             switch (request.Method.Method + " " + path)
             {
+                case "GET /vpn/profile" when StoredConf is null:
+                    return Reply(HttpStatusCode.NotFound, new { error = "WireGuard profile is not stored" });
+                case "GET /vpn/profile":
+                    return Reply(HttpStatusCode.OK, new { conf = StoredConf, exitDevice = Device });
                 case "PUT /vpn/profile" when RefuseProfile:
                     return Reply(HttpStatusCode.Forbidden, new { error = "VPN profile can only be stored by the local-service account." });
                 case "PUT /vpn/profile":
