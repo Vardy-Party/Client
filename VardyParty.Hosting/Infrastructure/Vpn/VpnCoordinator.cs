@@ -1394,7 +1394,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         {
             // Another device claimed the exit first (Windows and a phone both saved On): expected, not
             // a fault. No pause; the next poll adopts it. Use VPN stays on.
-            _logger.LogInformation(ex, "VPN saved On: another device claimed the exit first; the next poll adopts it");
+            _logger.LogInformation(ex, "VPN held on: another device claimed the exit first; the next poll adopts it");
             SetStatus("VPN exit is in use on another device; reconnecting.");
             return;
         }
@@ -1406,7 +1406,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             _state.NextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
             _logger.LogWarning(
                 ex,
-                "VPN saved On: this device's exit could not start ({Cause}); Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
+                "VPN held on (saved On, or on by default): this device's exit could not start ({Cause}); Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
                 VpnLogText.Clean(ex.Message),
                 (int)AutoStartRetry.TotalSeconds);
             _state.StartFailure = ex.Message;
@@ -1436,7 +1436,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         // has already said why. Pause instead of asking again at once.
         _state.NextAutoStartUtc = _time.GetUtcNow() + AutoStartRetry;
         _logger.LogWarning(
-            "VPN saved On: this device's exit did not start; Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
+            "VPN held on (saved On, or on by default): this device's exit did not start; Use VPN stays on, traffic stays blocked, retrying in {Seconds}s",
             (int)AutoStartRetry.TotalSeconds);
     }
 
@@ -1507,10 +1507,11 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         {
             _autoUnverifiedSinceUtc = null;
             _state.HeldThroughMove = false;
+            _state.HeldAfterLostExit = false;
             return true;
         }
 
-        if (_state.HeldThroughMove || _state.SettlingStartServer || _state.TunnelStoppedUntilAttached)
+        if (_state.HeldThroughMove || _state.HeldAfterLostExit || _state.SettlingStartServer || _state.TunnelStoppedUntilAttached)
         {
             // Client#424: no grace runs while a server move holds VPN on; see VpnState.HeldThroughMove.
             // Client#439: nor while the tunnel is stopped, which can verify nothing; the block is held.
@@ -1559,6 +1560,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
         var ownClaimToken = _state.IsOwner ? _state.TunnelToken : null;
         _autoUnverifiedSinceUtc = null;
         _state.HeldThroughMove = false;
+        _state.HeldAfterLostExit = false;
         if (persist)
         {
             SetUseVpn(false);
@@ -1729,6 +1731,12 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
             }
 
             _state.ExitRoleSuspended = true;
+            // Client#531: remembered across the pause, which forgets the role: on by default on another device's exit.
+            if (_state is { UseVpnChoice: null, UseVpn: true, IsOwner: false, HasAdoptedExit: true })
+            {
+                _state.HeldAfterLostExit = true;
+            }
+
             if (_state.IsOwner && _state.AttachedToLocalService)
             {
                 try
