@@ -311,17 +311,19 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     [Theory]
-    [InlineData(false, false, true)]
-    [InlineData(true, false, true)]
-    [InlineData(false, true, true)]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, false, false, true)]
+    [InlineData(false, false, true, true)]
     public async Task AFailedSwitchAfterAnUnreachableFirstStream_DoesNotLeaveAStoppedPicture(
-        bool stillNothing, bool warmedBack, bool soakHeaders)
+        bool stillNothing, bool warmedBack, bool soakHeaders, bool hadShownVideo)
     {
-        // Arrange: a real search lists two channels; the first is attached, never shows video and is left
-        // as CDN unreachable, and the second one's switch finds nothing.
+        // Arrange: a real search lists two channels; the first is attached and left as CDN unreachable,
+        // before or after it showed video (Client#538), and the second one's switch finds nothing.
         await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
         var (first, second) = (match.Pool.GetHealthyStreams()[0], match.Pool.GetHealthyStreams()[1]);
         // A link with playback headers is single-use; one without them is normally only reused.
@@ -329,6 +331,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
             row.RequestHeaders = soakHeaders ? new Dictionary<string, string> { ["Cookie"] = "fb=1" } : null;
         second.ResolvedM3U8Url = null;
         match.Fails.Add(second);
+        if (hadShownVideo)
+            match.ShowPicture(first);
         var left = false;
         for (var attempt = 0; attempt < 10 && !left; attempt++)
         {
@@ -356,11 +360,15 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         await match.SwitchToAsync(1);
         await match.Settled();
 
-        // Assert
+        // Assert: once the first stream has shown video it counts as tried here, so it is not asked again;
+        // the session closes and the search rechecks it, rather than rest on the stopped picture (Client#538).
+        var closes = stillNothing || hadShownVideo;
         Assert.True(left);
         Assert.Same(first, match.Pool.GetCurrentStream());
-        Assert.Equal(stillNothing ? [] : [first], match.Attaches);
-        Assert.Equal(stillNothing, match.Commands.Any(command => command.CloseSession));
+        Assert.Equal(closes ? [] : [first], match.Attaches);
+        Assert.Equal(closes, match.Commands.Any(command => command.CloseSession));
+        if (closes)
+            Assert.StartsWith(PlaybackCloseReasons.CdnUnreachable, match.Commands.Last(command => command.CloseSession).CloseReason);
     }
 
     [Theory]
