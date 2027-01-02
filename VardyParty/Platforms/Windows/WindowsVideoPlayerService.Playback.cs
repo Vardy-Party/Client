@@ -808,7 +808,8 @@ namespace VardyParty.Platforms.Windows
                         PlaylistReloadRowName.ForUrl(switchingService, url))
                     {
                         FirstPlaylistCompleted = true,
-                        PlayedSegments = session.PlayedSegments
+                        PlayedSegments = session.PlayedSegments,
+                        StreamKey = PlaylistReloadRowName.KeyForUrl(switchingService, url)
                     };
                     session.TrackPlaylistReload(playlistReload);
                     var created = await _host.CreateAdaptiveMediaSourceAsync(
