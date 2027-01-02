@@ -959,7 +959,10 @@ namespace VardyParty.Platforms.Android
             // Row already on screen (e.g. index put back after a failed switch):
             // never re-/play the stream being left.
             if (_session.IsInPlayer(_m3u8Url, current.ResolvedM3U8Url))
+            {
+                _pool?.SkipTargetHoldingThePicture(current, current.ResolvedM3U8Url!, _m3u8Url, ShowSwitchStatusToast, RunWithIndexSwitchSuppressed);
                 return;
+            }
 
             BeginStreamSwitchOverlayScrub();
 
@@ -999,6 +1002,7 @@ namespace VardyParty.Platforms.Android
 
                 if (_session.IsInPlayer(_m3u8Url, url))
                 {
+                    _pool?.SkipTargetHoldingThePicture(current, url, _m3u8Url, ShowSwitchStatusToast, RunWithIndexSwitchSuppressed);
                     EndStreamSwitchOverlayScrub();
                     return;
                 }
@@ -1107,12 +1111,6 @@ namespace VardyParty.Platforms.Android
                     return;
                 }
 
-                if (_session.IsInPlayer(_m3u8Url, url))
-                {
-                    EndIfOwned();
-                    return;
-                }
-
                 RunOnUiThread(() =>
                 {
                     if (cancellationToken.IsCancellationRequested
@@ -1120,6 +1118,13 @@ namespace VardyParty.Platforms.Android
                         return;
                     if (!ReferenceEquals(_switching?.GetCurrentStream(), current))
                     {
+                        EndIfOwned();
+                        return;
+                    }
+
+                    if (_session.IsInPlayer(_m3u8Url, url))
+                    {
+                        _pool?.SkipTargetHoldingThePicture(current, url, _m3u8Url, ShowSwitchStatusToast, RunWithIndexSwitchSuppressed);
                         EndIfOwned();
                         return;
                     }

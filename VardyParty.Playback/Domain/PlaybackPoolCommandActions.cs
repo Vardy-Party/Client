@@ -140,7 +140,8 @@ public sealed class PlaybackPoolCommandActions(
         }
 
         showStatus?.Invoke(PlaybackPolicy.NoOtherWorkingStreamText);
-        if (playing is null)
+        // A picture still in the player is left to it, even when no row holds its address.
+        if (playing is null && (string.IsNullOrWhiteSpace(playingUrl) || session.HasAbandoned(playingUrl)))
             applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
     }
 
@@ -439,11 +440,17 @@ public sealed class PlaybackPoolCommandActions(
         if (plan.Kind == PlaybackSwitchKind.AttachCached || resolveFresh is null)
         {
             var cached = plan.Url ?? target.ResolvedM3U8Url;
-            if (string.IsNullOrWhiteSpace(cached)
-                || (!force && session.IsInPlayer(playingUrl, cached)))
+            if (string.IsNullOrWhiteSpace(cached))
+            {
+                MarkResolvedUrlConsumed(target);
+                return false;
+            }
+
+            if (!force && session.IsInPlayer(playingUrl, cached))
             {
                 // Orchestrator already opened this URL (or same attach) — do not re-/play.
-                MarkResolvedUrlConsumed(target);
+                if (!SkipTargetHoldingThePicture(target, cached, playingUrl, showStatus, runWithIndexSwitchSuppressed))
+                    MarkResolvedUrlConsumed(target);
                 return false;
             }
 
@@ -492,7 +499,8 @@ public sealed class PlaybackPoolCommandActions(
 
         if (!force && session.IsInPlayer(playingUrl, fresh))
         {
-            MarkResolvedUrlConsumed(target);
+            if (!SkipTargetHoldingThePicture(target, fresh, playingUrl, showStatus, runWithIndexSwitchSuppressed))
+                MarkResolvedUrlConsumed(target);
             return false;
         }
 
@@ -503,6 +511,39 @@ public sealed class PlaybackPoolCommandActions(
         }
 
         AttachAndConsume(target, fresh, false, true);
+        return true;
+    }
+
+    /// <summary>
+    /// For a switch onto <paramref name="target"/> whose address is the one in the player, on every head
+    /// (Client#482). When the picture is another channel's, the target is the playing feed: it gives up that
+    /// address and is skipped, and the channel goes back to the picture, even when no row holds the address
+    /// any more. False, with nothing done, when the picture is the target's own.
+    /// </summary>
+    public bool SkipTargetHoldingThePicture(
+        EnrichedStream target,
+        string url,
+        string? playingUrl,
+        Action<string>? showStatus,
+        Action<Action> runWithIndexSwitchSuppressed)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (!session.IsInPlayer(playingUrl, url)
+            || ChannelStillInPlayer(playingUrl!) is not { } held
+            || ReferenceEquals(held, target))
+        {
+            return false;
+        }
+
+        var why = DuplicateFeedReason(target, url, playingUrl) ?? "Same feed as the playing stream";
+        // Left on the row, the address would claim the picture for it.
+        if (string.Equals(target.ResolvedM3U8Url, url, StringComparison.OrdinalIgnoreCase))
+        {
+            target.ResolvedM3U8Url = null;
+            target.UnusedResolvedUrl = false;
+        }
+
+        SkipDuplicateTarget(target, why, playingUrl, showStatus, runWithIndexSwitchSuppressed);
         return true;
     }
 
