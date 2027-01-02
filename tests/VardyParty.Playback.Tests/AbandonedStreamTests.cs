@@ -82,6 +82,25 @@ public class AbandonedStreamTests
         Assert.True(session.IsInPlayer(url, url));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NothingLeftToTry_OnlyKeepsAStreamThatIsStillInThePlayer(bool abandoned)
+    {
+        // Arrange: it showed video, then was or was not left as CDN unreachable (Client#538).
+        var (session, _) = Attached();
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        if (abandoned)
+            CannotReachTheCdn(session);
+
+        // Act
+        var effect = Assert.Single(session.NotifyNoUntriedStream());
+
+        // Assert
+        Assert.Equal(abandoned ? PlaybackEffectKind.CloseSession : PlaybackEffectKind.None, effect.Kind);
+        Assert.Equal(abandoned, effect.Reason!.StartsWith(PlaybackCloseReasons.CdnUnreachable, StringComparison.Ordinal));
+    }
+
     [Fact]
     public void AStreamStillLoading_IsNotAbandoned()
     {

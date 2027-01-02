@@ -464,6 +464,14 @@ public sealed class PlaybackSessionController
 
     private List<PlaybackEffect> StopWithNothingUntried(string reason)
     {
+        // Left as CDN unreachable, so nothing of it is in the player: there is no picture to stay on
+        // (Client#538). Closing this way keeps every row and has them rechecked.
+        if (HasAbandoned(_lastGoodUrl))
+        {
+            _state = PlaybackSessionState.Failed;
+            return [new PlaybackEffect(PlaybackEffectKind.CloseSession, Reason: $"{PlaybackCloseReasons.CdnUnreachable}: {reason}")];
+        }
+
         if (HasEligibleLastGood())
         {
             // Already on it (it is still playing): keep watching it.

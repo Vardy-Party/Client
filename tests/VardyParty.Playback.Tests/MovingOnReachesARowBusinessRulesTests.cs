@@ -298,18 +298,24 @@ public class MovingOnReachesARowBusinessRulesTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFailedSwitchAfterAnUnreachableFirstStream_AsksItAgain_AndAttachesOrCloses(bool stillNothing)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AFailedSwitchAfterAnUnreachableFirstStream_AsksItAgain_AndAttachesOrCloses(
+        bool stillNothing, bool hadShownVideo)
     {
-        // Arrange: north, the first stream, never showed video and was left as CDN unreachable; the
-        // only other channel's switch finds nothing.
+        // Arrange: north, the first stream, was left as CDN unreachable, before or after it showed video
+        // (Client#538); the only other channel's switch finds nothing.
         var north = Row(North, Playlist("north"));
         var south = Row(South, Playlist("south"));
         _pool.AddHealthyStream(north);
         _pool.AddHealthyStream(south);
         var actions = Actions();
-        _session.BeginAttach(north.ResolvedM3U8Url!);
+        if (hadShownVideo)
+            ShowPicture(north);
+        else
+            _session.BeginAttach(north.ResolvedM3U8Url!);
         _answers[north] = Playlist("north-live");
         south.ResolvedM3U8Url = null;
         await CannotReachTheCdnAsync(actions);
@@ -321,10 +327,14 @@ public class MovingOnReachesARowBusinessRulesTests
             _answers[north] = null;
         await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
 
-        // Assert
+        // Assert: a stream that showed video counts as tried, so it is not asked again here; the session
+        // closes as CDN unreachable and the search rechecks it, rather than rest on the stopped picture.
+        var closes = stillNothing || hadShownVideo;
         Assert.Same(north, _pool.GetCurrentStream());
-        Assert.Equal(stillNothing ? [] : [Playlist("north-live")], _attaches);
-        Assert.Equal(stillNothing, _commands.Any(command => command.CloseSession));
+        Assert.Equal(closes ? [] : [Playlist("north-live")], _attaches);
+        Assert.Equal(closes, _commands.Any(command => command.CloseSession));
+        if (hadShownVideo)
+            Assert.StartsWith(PlaybackCloseReasons.CdnUnreachable, _commands.Last(command => command.CloseSession).CloseReason);
     }
 
     [Theory]
