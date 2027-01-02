@@ -1806,6 +1806,25 @@ public class StreamResolutionOrchestrator(
 
         var reportingTask = StartPlaybackHealthReportingAsync(game, enrichedStream.Stream, launcher, playbackCts.Token);
         PlaybackResult? result;
+        // Client#541: whether the session went to another channel during this attempt, and had tried this
+        // one. Noted as it happens, because an emptied pool forgets both.
+        var wentElsewhere = false;
+        var leftTried = false;
+        void NoteWhereTheSessionIs()
+        {
+            if (streamSwitchingService.GetCurrentStream() is not { } current
+                || ReferenceEquals(current, enrichedStream)
+                || (CatalogRowIdentity.Key(current.Stream) is { Length: > 0 } key
+                    && key == CatalogRowIdentity.Key(enrichedStream.Stream)))
+            {
+                return;
+            }
+
+            wentElsewhere = true;
+            leftTried |= streamSwitchingService.IsSkippedInCycle(enrichedStream)
+                         || !streamSwitchingService.GetHealthyStreams().Contains(enrichedStream);
+        }
+
         // One-shot V1 rows: keep the next 1-2 warm (single-flight) for the whole session.
         using var prewarmLoop = prewarmer?.Start(playbackCts.Token);
         try
@@ -1824,6 +1843,9 @@ public class StreamResolutionOrchestrator(
                 usedCachedUrl,
                 racePlayReady,
                 Uri.TryCreate(m3u8Url, UriKind.Absolute, out var openUri) ? openUri.Host : "(relative)");
+            using var moves = usedCachedUrl
+                ? streamSwitchingService.CurrentStreamIndexChanged.Subscribe(_ => NoteWhereTheSessionIs())
+                : null;
             result = await launcher.PlayVideoAsync(
                 m3u8Url,
                 string.IsNullOrWhiteSpace(enrichedStream.Referer) ? enrichedStream.Stream.Url : enrichedStream.Referer,
@@ -1849,8 +1871,10 @@ public class StreamResolutionOrchestrator(
 
         // If we used a cached URL and it failed immediately, the token may have been
         // invalidated. Re-resolve fresh and retry this same stream once.
+        NoteWhereTheSessionIs();
         if (usedCachedUrl && result != null && !result.Success &&
-            !result.ViewerLeft && !result.IsLocalServiceUnavailable && !result.IsPlayerUnavailable)
+            !result.ViewerLeft && !result.IsLocalServiceUnavailable && !result.IsPlayerUnavailable &&
+            StreamCandidateRules.ShouldRetryCachedLink(wentElsewhere, leftTried))
         {
             logger.LogInformation("[StreamResolution] Cached URL failed for {Channel} — retrying with fresh M3U8", enrichedStream.Stream.Channel);
             string? freshUrl;
