@@ -70,7 +70,7 @@ internal static class UnansweredLoopbackPort
 /// The real host, started on an unanswered port whatever the coordinator asks for: 25345 can be busy, and the
 /// host then takes a port from the system's range.
 /// </summary>
-internal sealed class OnAnUnansweredPort(WireProxyHost inner) : IVpnTunnelProgram
+internal sealed class OnAnUnansweredPort(WireProxyHost inner) : IVpnTunnelProgram, IVpnTunnelRetry
 {
     public int HttpPort => inner.HttpPort;
 
@@ -82,6 +82,9 @@ internal sealed class OnAnUnansweredPort(WireProxyHost inner) : IVpnTunnelProgra
 
     public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken) =>
         await inner.StartAsync(conf, await UnansweredLoopbackPort.PickAsync(), cancellationToken);
+
+    public async Task RetryStartAsync(string conf, int httpPort, CancellationToken cancellationToken) =>
+        await inner.RetryStartAsync(conf, await UnansweredLoopbackPort.PickAsync(), cancellationToken);
 
     public Task StopAsync() => inner.StopAsync();
 

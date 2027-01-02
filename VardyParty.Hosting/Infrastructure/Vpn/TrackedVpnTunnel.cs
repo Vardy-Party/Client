@@ -60,7 +60,10 @@ internal sealed class TrackedVpnTunnel : IVpnTunnelProgram
         catch (TunnelNotReadyException) when (!cancellationToken.IsCancellationRequested && !IsStopped)
         {
             _logger.LogInformation("The WireGuard tunnel program was not ready in time; starting it once more");
-            await _inner.StartAsync(conf, httpPort, cancellationToken).ConfigureAwait(false);
+            var again = _inner is IVpnTunnelRetry retry
+                ? retry.RetryStartAsync(conf, httpPort, cancellationToken)
+                : _inner.StartAsync(conf, httpPort, cancellationToken);
+            await again.ConfigureAwait(false);
         }
 
         Volatile.Write(ref _replaced, before);

@@ -215,6 +215,34 @@ public sealed class WireProxyHostReadinessTests : IDisposable
         Assert.NotEqual(0, sut.HttpPort);
     }
 
+    [Fact]
+    public void BothShippedTries_LeaveRoomBeforeAnotherDeviceMayTakeTheExit()
+    {
+        // Arrange
+        var margin = TimeSpan.FromSeconds(5);
+
+        // Act
+        var both = WireProxyHost.DefaultReadyTimeout + WireProxyHost.DefaultRetryReadyTimeout;
+
+        // Assert
+        Assert.True(both <= VpnCoordinator.StaleClaimGrace - margin, $"Both tries take {both.TotalSeconds}s");
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task ASecondTry_WaitsItsOwnShorterTime()
+    {
+        // Arrange: a first wait far longer than this test may run, and a program that never answers.
+        using var sut = new WireProxyHost(
+            TimeSpan.FromMinutes(10), _program.Path, workRoot: _root, retryReadyTimeout: TimeSpan.FromSeconds(1));
+
+        // Act
+        var error = await Record.ExceptionAsync(
+            async () => await sut.RetryStartAsync(Profile(), await UnansweredLoopbackPort.PickAsync(), CancellationToken.None));
+
+        // Assert
+        Assert.IsType<TunnelNotReadyException>(error);
+    }
+
     // ---- business rule: a program that is only slow to start does not switch the VPN off ----
 
     [Fact(Timeout = 60000)]
@@ -281,6 +309,28 @@ public sealed class WireProxyHostReadinessTests : IDisposable
         await supplying;
 
         // Assert
+        Assert.True(coordinator.Enabled);
+        Assert.InRange(tunnel.HttpPort, UnansweredLoopbackPort.First, UnansweredLoopbackPort.Last);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task EndToEnd_AProgramSlowToStart_KeepsTrafficBlockedUntilItAnswers_ThenRoutesThroughIt()
+    {
+        // Arrange
+        using var tunnel = new OnAnUnansweredPort(new WireProxyHost(_program.Path, workRoot: _root));
+        var transport = new VpnClientTransport();
+        using var coordinator = Coordinator(tunnel, transport);
+        var supplying = coordinator.CreateProfileSupply().SupplyProfileAsync(Profile());
+        await Task.Delay(SlowStart);
+        var whileStarting = transport.CurrentDialer;
+
+        // Act
+        using var program = await _program.ListenOnTheConfiguredPortAsync(asTheProgram: true);
+        await supplying;
+
+        // Assert
+        Assert.IsType<FailClosedDialer>(whileStarting);
+        Assert.IsNotType<FailClosedDialer>(transport.CurrentDialer);
         Assert.True(coordinator.Enabled);
         Assert.InRange(tunnel.HttpPort, UnansweredLoopbackPort.First, UnansweredLoopbackPort.Last);
     }
