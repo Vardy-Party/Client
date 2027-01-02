@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using Microsoft.Extensions.Logging;
 
@@ -14,23 +13,26 @@ internal sealed class ConnectTrace
     private readonly ILogger _logger;
     private readonly string _host;
     private readonly int _port;
-    private readonly long _started = Stopwatch.GetTimestamp();
+    private readonly TimeProvider _time;
+    private readonly long _started;
     private readonly List<string> _finished = [];
     // Addresses race each other (IPv6 and IPv4), so each attempt is timed on its own.
     private readonly Dictionary<IPAddress, long> _attempts = [];
     private readonly object _gate = new();
-    private readonly Timer _slow;
+    private readonly ITimer _slow;
     private string _stage = "start";
-    private long _stageStarted = Stopwatch.GetTimestamp();
+    private long _stageStarted;
     private bool _reportedSlow;
     private bool _done;
 
-    public ConnectTrace(ILogger logger, string host, int port, TimeSpan slowAfter)
+    public ConnectTrace(ILogger logger, string host, int port, TimeSpan slowAfter, TimeProvider? time = null)
     {
+        _time = time ?? TimeProvider.System;
+        _started = _stageStarted = _time.GetTimestamp();
         _logger = logger;
         _host = host;
         _port = port;
-        _slow = new Timer(_ => ReportSlow(), null, slowAfter, Timeout.InfiniteTimeSpan);
+        _slow = _time.CreateTimer(_ => ReportSlow(), null, slowAfter, Timeout.InfiniteTimeSpan);
     }
 
     public void Enter(string stage)
@@ -39,7 +41,7 @@ internal sealed class ConnectTrace
         {
             CloseStage();
             _stage = stage;
-            _stageStarted = Stopwatch.GetTimestamp();
+            _stageStarted = _time.GetTimestamp();
         }
     }
 
@@ -51,10 +53,10 @@ internal sealed class ConnectTrace
             {
                 CloseStage();
                 _stage = "tcp";
-                _stageStarted = Stopwatch.GetTimestamp();
+                _stageStarted = _time.GetTimestamp();
             }
 
-            _attempts[address] = Stopwatch.GetTimestamp();
+            _attempts[address] = _time.GetTimestamp();
         }
     }
 
@@ -129,5 +131,5 @@ internal sealed class ConnectTrace
         return string.Join(' ', all);
     }
 
-    private static long Elapsed(long since) => (long)Stopwatch.GetElapsedTime(since).TotalMilliseconds;
+    private long Elapsed(long since) => (long)_time.GetElapsedTime(since).TotalMilliseconds;
 }
