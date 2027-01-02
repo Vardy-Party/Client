@@ -1441,7 +1441,7 @@ public sealed class VpnCoordinatorScenarioTests
     }
 
     [Fact]
-    public async Task Watcher_ExitReleasedByItsOwner_TurnsTheWatcherOffAndClearsTheRoute()
+    public async Task Watcher_ExitReleasedByItsOwner_WithNoTunnelProgram_StaysOnAndBlocked()
     {
         // Arrange
         using var rig = new Rig(_fixture, canSupply: false);
@@ -1454,9 +1454,8 @@ public sealed class VpnCoordinatorScenarioTests
         await rig.Sut.RefreshAsync();
 
         // Assert
-        Assert.False(rig.Sut.Enabled);
-        Assert.Equal(VpnConnectionState.Off, rig.Sut.ConnectionState);
-        Assert.Null(rig.Transport.CurrentDialer);
+        Assert.NotEqual(VpnConnectionState.Connected, rig.Sut.ConnectionState);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
     }
 
     [Fact]

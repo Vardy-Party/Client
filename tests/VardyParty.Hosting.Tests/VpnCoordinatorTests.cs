@@ -5273,7 +5273,7 @@ public sealed class VpnCoordinatorTests
     }
 
     [Fact]
-    public async Task Refresh_WhenWatchingClientSeesRemoteExit_ActivatesAndClearsClientTransport()
+    public async Task Refresh_WhenTheExitAWatchingClientUsedIsReportedOff_KeepsTheClientTransportBlocking()
     {
         // Arrange
         var enabled = true;
@@ -5306,7 +5306,8 @@ public sealed class VpnCoordinatorTests
 
         // Assert
         Assert.True(activeWhenOn);
-        Assert.False(activeWhenOff);
+        Assert.True(activeWhenOff);
+        Assert.IsType<FailClosedDialer>(transport.CurrentDialer);
     }
 
     [Fact]
