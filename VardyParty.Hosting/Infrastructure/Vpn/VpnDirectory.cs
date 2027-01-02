@@ -170,6 +170,12 @@ public interface IVpnDirectory
 
     Task<VpnSnapshot?> GetAsync(CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Client#458: whether anything answers at local-service's address, asked without a sign-in, so that it can be
+    /// told when no token can be had.
+    /// </summary>
+    Task<bool> AnswersAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+
     Task<VpnSnapshot> StoreAsync(string conf, CancellationToken cancellationToken, bool takeover = false);
 
     /// <param name="tunnelToken">
@@ -502,6 +508,36 @@ public sealed class VpnHttpDirectory(
             null,
             null,
             [new VpnSelfTestHop(hop, false, detail)]);
+
+    public async Task<bool> AnswersAsync(CancellationToken cancellationToken)
+    {
+        var baseUrl = await lan.GetServiceBaseUrlAsync(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, baseUrl.TrimEnd('/') + "/vpn");
+            // Any status is an answer: without a sign-in it is a refusal.
+            using var response = await httpFactory.CreateClient(HttpName).SendAsync(request, cancellationToken)
+                .ConfigureAwait(false);
+            lan.ReportServiceResponded();
+            return true;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException
+            && !cancellationToken.IsCancellationRequested)
+        {
+            if (!LocalServiceNoAnswer.IsNoAnswer(ex, cancellationToken))
+            {
+                return true; // a TLS or pin refusal
+            }
+
+            lan.ReportTransportFailure(baseUrl, ex);
+            return false;
+        }
+    }
 
     public Task<string?> AccessTokenAsync(CancellationToken cancellationToken) =>
         tokens.GetAccessTokenAsync(cancellationToken);

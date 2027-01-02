@@ -91,6 +91,26 @@ public sealed class VpnCoordinatorScenarioTests
 
         public Exception? GetFailure { get; set; }
 
+        /// <summary>Whether the address answers a request without a sign-in.</summary>
+        public bool Answers { get; set; } = true;
+
+        /// <summary>The ask without a sign-in takes this long on the given clock, unless cancelled.</summary>
+        public (TimeSpan Time, TimeProvider Clock)? SlowAsk { get; set; }
+
+        public Exception? AskFailure { get; set; }
+
+        public int Asks { get; private set; }
+
+        public async Task<bool> AnswersAsync(CancellationToken cancellationToken)
+        {
+            Asks++;
+            if (AskFailure is not null)
+                throw AskFailure;
+            if (SlowAsk is { } slow)
+                await Task.Delay(slow.Time, slow.Clock, cancellationToken);
+            return Answers;
+        }
+
         /// <summary>Reads take this long on the given clock, and end early only when cancelled.</summary>
         public (TimeSpan Time, TimeProvider Clock)? SlowGet { get; set; }
 
