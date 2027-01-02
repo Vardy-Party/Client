@@ -367,6 +367,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Same(first, match.Pool.GetCurrentStream());
         Assert.Equal(closes ? [] : [first], match.Attaches);
         Assert.Equal(closes, match.Commands.Any(command => command.CloseSession));
+        if (closes)
+            Assert.StartsWith(PlaybackCloseReasons.CdnUnreachable, match.Commands.Last(command => command.CloseSession).CloseReason);
     }
 
     [Theory]

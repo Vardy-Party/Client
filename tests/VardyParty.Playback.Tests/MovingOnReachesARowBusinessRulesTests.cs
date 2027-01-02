@@ -335,7 +335,7 @@ public class MovingOnReachesARowBusinessRulesTests
         Assert.Same(north, _pool.GetCurrentStream());
         Assert.Equal(closes ? [] : [Playlist("north-live")], _attaches);
         Assert.Equal(closes, _commands.Any(command => command.CloseSession));
-        if (hadShownVideo)
+        if (closes)
             Assert.StartsWith(PlaybackCloseReasons.CdnUnreachable, _commands.Last(command => command.CloseSession).CloseReason);
     }
 

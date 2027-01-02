@@ -466,7 +466,8 @@ public sealed class PlaybackSessionController
     {
         // Left as CDN unreachable, so nothing of it is in the player: there is no picture to stay on
         // (Client#538). Closing this way keeps every row and has them rechecked.
-        if (HasAbandoned(_lastGoodUrl))
+        // Whether or not it ever showed video; a different, still eligible last good is gone back to.
+        if (HasAbandoned(_currentUrl) && (!HasEligibleLastGood() || HasAbandoned(_lastGoodUrl)))
         {
             _state = PlaybackSessionState.Failed;
             return [new PlaybackEffect(PlaybackEffectKind.CloseSession, Reason: $"{PlaybackCloseReasons.CdnUnreachable}: {reason}")];

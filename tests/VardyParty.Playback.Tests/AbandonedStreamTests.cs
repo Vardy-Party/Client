@@ -82,6 +82,21 @@ public class AbandonedStreamTests
         Assert.True(session.IsInPlayer(url, url));
     }
 
+    [Fact]
+    public void NothingLeftToTry_AfterAStreamThatNeverShowedVideoWasLeft_ClosesAsCdnUnreachable()
+    {
+        // Arrange
+        var (session, _) = Attached();
+        CannotReachTheCdn(session);
+
+        // Act
+        var effect = Assert.Single(session.NotifyNoUntriedStream());
+
+        // Assert
+        Assert.Equal(PlaybackEffectKind.CloseSession, effect.Kind);
+        Assert.StartsWith(PlaybackCloseReasons.CdnUnreachable, effect.Reason);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
