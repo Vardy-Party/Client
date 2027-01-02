@@ -29,6 +29,7 @@ public sealed class LinuxHlsLocalProxy : IDisposable
     private bool _started;
     private PlaylistReloadSession? _playlistSession;
     private string? _playlistRow;
+    private string? _playlistStreamKey;
 
     private readonly PlayedSegmentMemory _playedSegments;
 
@@ -50,7 +51,7 @@ public sealed class LinuxHlsLocalProxy : IDisposable
     }
 
     private PlaylistReloadSession NewPlaylistSession(string? row) =>
-        new(_playlistReload, row) { PlayedSegments = _playedSegments };
+        new(_playlistReload, row) { PlayedSegments = _playedSegments, StreamKey = _playlistStreamKey };
 
     public int Port => _port;
 
@@ -95,7 +96,7 @@ public sealed class LinuxHlsLocalProxy : IDisposable
         _rewrittenSegments = urls;
 
     /// <summary>Local playlist URI LibVLC should open (IPv4 loopback, never localhost).</summary>
-    public Uri Wrap(string originUrl, string? row = null)
+    public Uri Wrap(string originUrl, string? row = null, string? streamKey = null)
     {
         if (!VardyParty.Kernel.HlsUriResolver.TryGetHttpUrl(originUrl, out var origin))
         {
@@ -105,6 +106,7 @@ public sealed class LinuxHlsLocalProxy : IDisposable
         lock (_playlistStateLock)
         {
             _playlistRow = string.IsNullOrWhiteSpace(row) ? null : row.Trim();
+            _playlistStreamKey = streamKey;
             _playlistSession = NewPlaylistSession(_playlistRow);
         }
 
