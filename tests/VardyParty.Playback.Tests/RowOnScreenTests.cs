@@ -135,6 +135,37 @@ public class RowOnScreenTests
         switching.Verify(s => s.MarkTriedInCycle(target, null, "Same feed as the playing stream"), duplicate);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void SkipTargetHoldingThePicture_SkipsOnlyAnotherChannel_AndTakesTheAddressOffIt(
+        bool otherChannel, bool expected)
+    {
+        // Arrange
+        var onScreen = Row("shown");
+        var target = otherChannel ? Row("target") : onScreen;
+        var playing = onScreen.ResolvedM3U8Url!;
+        var switching = _fixture.GetMock<IStreamSwitchingService>();
+        switching.Setup(s => s.GetHealthyStreams()).Returns([onScreen, target]);
+        switching.Setup(s => s.GetCurrentStream()).Returns(onScreen);
+        switching.Setup(s => s.RowOnScreen).Returns(onScreen);
+        switching.Setup(s => s.ChannelOf(onScreen)).Returns(onScreen);
+        switching.Setup(s => s.FailedFeedReason(It.IsAny<string?>())).Returns((string?)null);
+        var session = new PlaybackSessionController();
+        var actions = new PlaybackPoolCommandActions(
+            session, switching.Object, resolveFresh: null, (_, _, _) => { }, _ => { });
+        session.BeginAttach(playing, usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        target.ResolvedM3U8Url = playing;
+
+        // Act
+        var skipped = actions.SkipTargetHoldingThePicture(target, playing, playing, null, action => action());
+
+        // Assert
+        Assert.Equal(expected, skipped);
+        Assert.Equal(expected ? null : playing, target.ResolvedM3U8Url);
+    }
+
     [Fact]
     public void ReturnIndexTo_MovesTheIndexWithoutPublishingIt()
     {

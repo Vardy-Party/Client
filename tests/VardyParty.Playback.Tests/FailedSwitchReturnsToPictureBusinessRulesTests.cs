@@ -87,6 +87,56 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
         Assert.Equal(third, commands.Count == 1);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheSkippedChannelPickedAgain_NeverTakesTheChannelFromThePicture(bool warmed)
+    {
+        // Arrange: north's picture is up at an address its row no longer holds. South either answered with
+        // it and was skipped, or was warmed with it.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        var attaches = new List<string>();
+        var session = new PlaybackSessionController();
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            (row, _) =>
+            {
+                row.ResolvedM3U8Url = Playlist("north");
+                row.UnusedResolvedUrl = true;
+                return Task.FromResult<string?>(Playlist("north"));
+            },
+            (url, _, _) => attaches.Add(url),
+            _ => { });
+        session.BeginAttach(Playlist("north"), usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        _pool.ConfirmPlaying(north);
+        north.ResolvedM3U8Url = null;
+        _pool.SwitchToStream(1);
+        if (warmed)
+        {
+            south.ResolvedM3U8Url = Playlist("north");
+            south.UnusedResolvedUrl = true;
+            south.RequestHeaders = null;
+        }
+        else
+        {
+            await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+            _pool.SwitchToStream(1);
+        }
+
+        // Act
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.Same(north, _pool.GetCurrentStream());
+        Assert.Null(south.ResolvedM3U8Url);
+        Assert.Empty(attaches);
+    }
+
     [Fact]
     public async Task TheChannelOnScreenAnsweringWithItsOwnAddress_IsNotMarkedTried()
     {

@@ -436,11 +436,13 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(anotherUntried, opened.Contains(untried));
     }
 
-    [Fact]
-    public async Task AChannelAnsweringWithTheAddressInThePlayer_ReturnsTheChannelToThePictureOnScreen()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AChannelAnsweringWithTheAddressInThePlayer_ReturnsTheChannelToThePictureOnScreen(bool warmed)
     {
         // Arrange: a real search lists two channels; the first is on screen at an address its row no longer holds,
-        // which the second then answers with.
+        // which the second then answers with; the second channel is then picked again.
         await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
         var rows = match.Pool.GetHealthyStreams().ToList();
         var address = $"https://cdn.example.test/again/{rows[1].Stream!.Channel}.m3u8";
@@ -451,6 +453,14 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         rows[1].RequestHeaders = new Dictionary<string, string> { ["Cookie"] = "fb=1" };
 
         // Act
+        await match.SwitchToAsync(1);
+        if (warmed)
+        {
+            rows[1].ResolvedM3U8Url = address;
+            rows[1].UnusedResolvedUrl = true;
+            rows[1].RequestHeaders = null;
+        }
+
         await match.SwitchToAsync(1);
 
         // Assert
