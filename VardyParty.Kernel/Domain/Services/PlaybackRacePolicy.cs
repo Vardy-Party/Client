@@ -82,15 +82,16 @@ public static class PlaybackRacePolicy
         IReadOnlyList<EnrichedStream> healthy,
         EnrichedStream recommended,
         DateTimeOffset now,
-        Func<EnrichedStream, bool>? isWarmOrInFlight = null)
+        Func<EnrichedStream, bool>? isWarmOrInFlight = null,
+        Func<EnrichedStream, bool>? isSkipped = null)
     {
         ArgumentNullException.ThrowIfNull(healthy);
         ArgumentNullException.ThrowIfNull(recommended);
         if (!NeedsFreshPlay(recommended, now))
             return null;
 
-        // The partner is the next channel in switch order (the one Next will open).
-        var next = PlaybackUrlReusePolicy.UpcomingInSwitchOrder(healthy, recommended, 1);
+        // The partner is the next channel in switch order (the one Next will open, so never a tried one).
+        var next = PlaybackUrlReusePolicy.UpcomingInSwitchOrder(healthy, recommended, 1, isSkipped);
         if (next.Count == 0)
             return null;
 
