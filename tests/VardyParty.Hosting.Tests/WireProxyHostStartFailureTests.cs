@@ -129,7 +129,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
     {
         // Arrange
         var logger = new RecordingLogger();
-        using var sut = new WireProxyHost(HangingProgram("ERROR: bind refused for 203.0.113.7:51820"), logger, _root);
+        using var sut = new WireProxyHost(TimeSpan.FromSeconds(5), HangingProgram("ERROR: bind refused for 203.0.113.7:51820"), logger, _root);
 
         // Act
         await Assert.ThrowsAsync<TunnelNotReadyException>(() => StartOnAnUnansweredPortAsync(sut));
@@ -233,7 +233,7 @@ public sealed class WireProxyHostStartFailureTests : IDisposable
         // Arrange
         var logger = new RecordingLogger();
         using var tunnel = new OnAnUnansweredPort(
-            new WireProxyHost(HangingProgram("ERROR: waiting on the network"), logger, _root));
+            new WireProxyHost(TimeSpan.FromSeconds(5), HangingProgram("ERROR: waiting on the network"), logger, _root));
         var factory = _fixture.GetMock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName)).Returns(() => new HttpClient());
         using var sut = new VpnCoordinator(

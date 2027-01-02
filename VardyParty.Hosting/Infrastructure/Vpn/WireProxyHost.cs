@@ -118,7 +118,11 @@ public static class WireProxyConfig
 /// <remarks>A program still running but not ready in time throws <see cref="TunnelNotReadyException"/>.</remarks>
 public sealed class WireProxyHost : IVpnTunnelProgram
 {
-    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// How long a program that is still running gets to answer on its port. A start on a busy device
+    /// can take well over 5s (Client#552); one that has exited is reported at once.
+    /// </summary>
+    internal static readonly TimeSpan DefaultReadyTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan ReadyPollInterval = TimeSpan.FromMilliseconds(50);
 
     private const int JobObjectExtendedLimitInformation = 9;
@@ -134,6 +138,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
     private readonly string? _binaryOverride;
     private readonly string _workRoot;
+    private readonly TimeSpan _readyTimeout;
     private readonly ILogger _logger;
     private readonly EventHandler _processExitHandler;
     private readonly object _lifecycle = new();
@@ -152,7 +157,15 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     /// Defaults to the shared temp root; a head can pass an app-private folder.
     /// </param>
     public WireProxyHost(string? binaryOverride = null, ILogger<WireProxyHost>? logger = null, string? workRoot = null)
+        : this(DefaultReadyTimeout, binaryOverride, logger, workRoot)
     {
+    }
+
+    /// <summary>Test seam: a shorter wait for a program that is meant never to answer.</summary>
+    internal WireProxyHost(
+        TimeSpan readyTimeout, string? binaryOverride = null, ILogger<WireProxyHost>? logger = null, string? workRoot = null)
+    {
+        _readyTimeout = readyTimeout;
         _binaryOverride = binaryOverride;
         _logger = (ILogger?)logger ?? NullLogger.Instance;
         _workRoot = string.IsNullOrWhiteSpace(workRoot) ? Path.GetTempPath() : workRoot;
@@ -954,14 +967,14 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     /// hold the port, so an answer alone proves nothing: each try sends a request with a method made up for
     /// this start, and only the program that reads it names that method in the output this host reads.
     /// </summary>
-    private static async Task WaitForListenerAsync(
+    private async Task WaitForListenerAsync(
         Process process,
         int port,
         ReadyProbe probe,
         Func<string> stderrSnapshot,
         CancellationToken cancellationToken)
     {
-        var deadline = DateTimeOffset.UtcNow + ReadyTimeout;
+        var deadline = DateTimeOffset.UtcNow + _readyTimeout;
         while (true)
         {
             if (process.HasExited)
