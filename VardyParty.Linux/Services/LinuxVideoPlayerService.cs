@@ -1162,7 +1162,10 @@ public class LinuxVideoPlayerService : INativeVideoPlayerService, IDisposable
             {
                 _hlsProxy.SetPlaybackHeaders(requestHeaders, referer);
                 _hlsProxy.SetRewrittenSegments(_switching.GetCurrentStream()?.RewrittenSegments);
-                playUrl = _hlsProxy.Wrap(m3u8Url, PlaylistReloadRowName.ForUrl(_switching, m3u8Url)).AbsoluteUri;
+                playUrl = _hlsProxy.Wrap(
+                    m3u8Url,
+                    PlaylistReloadRowName.ForUrl(_switching, m3u8Url),
+                    PlaylistReloadRowName.KeyForUrl(_switching, m3u8Url)).AbsoluteUri;
                 playViaProxy = true;
                 // So a stream left during a reload outage can be returned to.
                 _session.TrackPlaylistReload(_hlsProxy.CurrentPlaylistSession());
