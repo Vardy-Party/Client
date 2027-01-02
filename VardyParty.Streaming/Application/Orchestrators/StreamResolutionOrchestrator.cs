@@ -1850,7 +1850,10 @@ public class StreamResolutionOrchestrator(
         // If we used a cached URL and it failed immediately, the token may have been
         // invalidated. Re-resolve fresh and retry this same stream once.
         if (usedCachedUrl && result != null && !result.Success &&
-            !result.ViewerLeft && !result.IsLocalServiceUnavailable && !result.IsPlayerUnavailable)
+            !result.ViewerLeft && !result.IsLocalServiceUnavailable && !result.IsPlayerUnavailable &&
+            StreamCandidateRules.ShouldRetryCachedLink(
+                streamSwitchingService.GetCurrentStream() is { } current && !ReferenceEquals(current, enrichedStream),
+                streamSwitchingService.IsSkippedInCycle(enrichedStream)))
         {
             logger.LogInformation("[StreamResolution] Cached URL failed for {Channel} — retrying with fresh M3U8", enrichedStream.Stream.Channel);
             string? freshUrl;

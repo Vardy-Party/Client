@@ -14,4 +14,10 @@ public static class StreamCandidateRules
     public static bool ShouldAcceptFreshM3U8(string? failedCachedUrl, string? freshUrl)
         => !string.IsNullOrWhiteSpace(freshUrl)
            && !string.Equals(failedCachedUrl, freshUrl, StringComparison.OrdinalIgnoreCase);
-}
+
+    /// <summary>
+    /// Whether a session that failed after opening a row on a cached link may ask that row once more.
+    /// Not once the session has moved to another row and this one is tried: that would reopen a
+    /// channel already tried (Client#541).
+    /// </summary>
+    public static bool ShouldRetryCachedLink(bool sessionMovedOn, bool rowTried) => !(sessionMovedOn && rowTried);}

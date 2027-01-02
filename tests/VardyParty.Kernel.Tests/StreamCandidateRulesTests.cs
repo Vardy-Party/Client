@@ -38,4 +38,20 @@ public class StreamCandidateRulesTests
         // Assert
         Assert.True(shouldAccept);
     }
-}
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public void ShouldRetryCachedLink_OnlyRefusesATriedRowTheSessionHasLeft(bool movedOn, bool tried, bool retry)
+    {
+        // Arrange
+        var (sessionMovedOn, rowTried) = (movedOn, tried);
+
+        // Act
+        var result = StreamCandidateRules.ShouldRetryCachedLink(sessionMovedOn, rowTried);
+
+        // Assert
+        Assert.Equal(retry, result);
+    }}
