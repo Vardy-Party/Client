@@ -45,6 +45,9 @@ public class StreamResolutionOrchestrator(
     /// <summary>Test seam for the CDN-unreachable recheck waits (2 min, 5 min, then 10 min).</summary>
     internal Func<TimeSpan, CancellationToken, Task> CdnRecheckDelayAsync { get; set; } = Task.Delay;
 
+    /// <summary>Test seam: called with the other waits just before the dropped-row watch goes to sleep.</summary>
+    internal Action<Task>? BeforeDroppedWatchSleeps { get; set; }
+
     /// <summary>Test seam: holds back the cancel for a viewer who left, which otherwise arrives from the pool.</summary>
     internal Func<Task<PlaybackResult?>, CancellationTokenSource, Task> WatchViewerLeaves { get; set; } =
         CancelEnumerationWhenViewerLeaves;
@@ -995,6 +998,10 @@ public class StreamResolutionOrchestrator(
                     while (true)
                     {
                         var next = Volatile.Read(ref changed).Task;
+                        // Read once per turn (Client#557): the decision to stop and what is waited for must
+                        // agree, or a task that ends in between is never woken for.
+                        var othersDone = others.IsCompleted;
+                        var cdnDone = cdnRecheck.IsCompleted;
                         // Cancelled, or the viewer closed the player: nothing more is asked.
                         if (enumerationCts.IsCancellationRequested)
                             return !cancellationToken.IsCancellationRequested && await ViewerLeftAsync();
@@ -1034,7 +1041,7 @@ public class StreamResolutionOrchestrator(
                         int unreachable;
                         lock (cdnDeferred)
                             unreachable = cdnDeferred.Count;
-                        if (recheck is null && unreachable > 0 && cdnRecheck.IsCompletedSuccessfully
+                        if (recheck is null && unreachable > 0 && cdnDone && cdnRecheck.IsCompletedSuccessfully
                             && CdnReachabilityPolicy.ShouldKeepRechecking(game, UtcNow()))
                         {
                             // Client#544: the cancel for a viewer who left comes from the pool and may not be here yet.
@@ -1051,18 +1058,19 @@ public class StreamResolutionOrchestrator(
                         if (recheck is null)
                         {
                             DoneRetesting();
-                            if (!open && others.IsCompleted)
+                            if (!open && othersDone)
                                 return false;
                         }
 
+                        BeforeDroppedWatchSleeps?.Invoke(others);
                         var wake = new List<Task> { next };
                         if (open)
                             wake.Add(playing!);
                         if (recheck is not null)
                             wake.Add(recheck);
-                        if (!cdnRecheck.IsCompleted)
+                        if (!cdnDone)
                             wake.Add(cdnRecheck);
-                        if (!others.IsCompleted)
+                        if (!othersDone)
                             wake.Add(others);
                         await Task.WhenAny(wake).ConfigureAwait(false);
                     }
