@@ -466,6 +466,31 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStreamThatIsSlowToStart_IsKeptOnlyWhileStillAFirstLoad(bool outOfTime)
+    {
+        // Arrange: a real search lists two channels; the first is attached on a server that is slow to connect to.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page, clock: () => now);
+        var wait = outOfTime
+            ? PlaybackPolicy.FirstLoadLimit
+            : PlaybackPolicy.StallSwitchLimit + TimeSpan.FromSeconds(4);
+        var left = false;
+
+        // Act
+        for (var second = 0; second <= (int)wait.TotalSeconds; second++)
+        {
+            left |= match.Session.Handle(MediaEngineEvent.StallCheck(match.Session.Snapshot.AttachGeneration))
+                .Any(effect => effect.Kind == PlaybackEffectKind.AdvanceToNext);
+            now += TimeSpan.FromSeconds(1);
+        }
+
+        // Assert
+        Assert.Equal(outOfTime, left);
+    }
+
+    [Theory]
     [InlineData(true, true)]
     [InlineData(true, false)]
     [InlineData(false, true)]

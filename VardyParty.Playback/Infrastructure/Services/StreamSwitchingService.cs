@@ -1394,7 +1394,8 @@ public class StreamSwitchingService
                 if (_sweepUnhealthy.Contains(row) || (HasFailedMark(row) && !IsSlowOnly(row)))
                     continue;
 
-                if (HasFailedMark(row))
+                // A blank row counts too: its 2 minute mark may have expired with its link still cleared.
+                if (HasFailedMark(row) || string.IsNullOrWhiteSpace(row.ResolvedM3U8Url))
                     _viewerChosen = row;
                 return;
             }

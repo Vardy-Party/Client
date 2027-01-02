@@ -176,6 +176,72 @@ public class ViewerNextVisitsSlowRowsBusinessRulesTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APressBackToASlowRowThatHadBeenPlaying_AsksForItsLinkOnceTheNextIsInThePlayer(bool nextHandedOver)
+    {
+        // Arrange: two was playing and is left as too slow; three is chosen, and either handed to the
+        // player (no picture yet) or still asking for its link.
+        var rows = Rows("one", "two", "three");
+        var session = new PlaybackSessionController();
+        var attached = new List<string>();
+        var link = $"https://cdn.example.test/{_fixture.Create<string>()}/index.m3u8";
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            (row, _) => Task.FromResult<string?>(row.ResolvedM3U8Url = link),
+            (url, cached, force) =>
+            {
+                attached.Add(url);
+                session.BeginAttach(url, cached, force);
+            },
+            _ => { });
+        _pool.SwitchToStream(1);
+        await actions.SwitchToCurrentAsync(force: true, showStatus: null, action => action());
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        _pool.ConfirmPlaying(rows[1]);
+        Slow(rows[1]);
+        rows[1].ResolvedM3U8Url = null;
+        _pool.SwitchToStream(2);
+        if (nextHandedOver)
+            await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+        attached.Clear();
+        _pool.NoteViewerNavigation(next: false);
+        _pool.SwitchToPreviousStream();
+
+        // Act
+        var plan = actions.PlanSwitch(rows[1]);
+        if (plan.Kind == PlaybackSwitchKind.None)
+            actions.SkipFailedSwitchTarget(rows[1], session.Snapshot.CurrentUrl, showStatus: null, action => action());
+        else
+            await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert: one still in the player is only returned to; one that was replaced is asked for again.
+        Assert.Same(rows[1], _pool.GetCurrentStream());
+        Assert.Equal(nextHandedOver ? [link] : [], attached);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheViewersPressOntoABlankRowWhoseMarkHasExpired_IsStillTheViewersChoice(bool next)
+    {
+        // Arrange: a row left as too slow long enough ago that its mark has gone, its link still cleared.
+        var now = new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        _pool.SetClock(() => now);
+        var rows = Rows("one", "two");
+        Slow(rows[1]);
+        rows[1].ResolvedM3U8Url = null;
+        now += TimeSpan.FromMinutes(10);
+
+        // Act
+        _pool.NoteViewerNavigation(next);
+
+        // Assert
+        Assert.True(_pool.IsViewerChoice(rows[1]));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ASwitchOntoARowHoldingNoLink_AsksForOne(bool answered)

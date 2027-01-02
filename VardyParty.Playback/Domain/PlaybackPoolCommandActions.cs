@@ -161,6 +161,15 @@ public sealed class PlaybackPoolCommandActions(
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(runWithIndexSwitchSuppressed);
         var channel = target.Stream?.Channel;
+        // Back on the channel the player never left (the next one had not been handed to it): the
+        // index is already there and nothing failed.
+        if (!string.IsNullOrWhiteSpace(playingUrl)
+            && string.IsNullOrWhiteSpace(target.ResolvedM3U8Url)
+            && ReferenceEquals(target, ChannelHandedToPlayer(playingUrl)))
+        {
+            return;
+        }
+
         switching.MarkTriedInCycle(target, null, "Couldn't switch");
         var playing = FindPlayingRow(playingUrl, target);
         ReturnToStreamOnScreen(playingUrl, playing, runWithIndexSwitchSuppressed);
@@ -393,11 +402,17 @@ public sealed class PlaybackPoolCommandActions(
         return switching.IsViewerChoice(target)
                && !string.IsNullOrWhiteSpace(playingUrl)
                && string.IsNullOrWhiteSpace(target.ResolvedM3U8Url)
-               && !ReferenceEquals(target, switching.RowOnScreen)
-               && !ReferenceEquals(target, ChannelHandedToPlayer(playingUrl))
+               && !ReferenceEquals(target, ChannelStillInPlayer(playingUrl))
             ? new PlaybackSwitchPlan(PlaybackSwitchKind.ResolveFresh, null, "no link on the row")
             : plan;
     }
+
+    /// <summary>
+    /// The channel the player still holds: the one last handed to it, even before it has shown a
+    /// picture. The row last seen playing only when nothing is recorded as handed over.
+    /// </summary>
+    private EnrichedStream? ChannelStillInPlayer(string playingUrl)
+        => ChannelHandedToPlayer(playingUrl) ?? switching.RowOnScreen;
 
     /// <summary>
     /// Make-before-break index-driven switch (Next / Previous / chip) onto the pool's
