@@ -24,6 +24,7 @@ public class NothingFoundBusinessRulesTests
 {
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly List<string> _statuses = [];
+    private bool _stillChecking;
     private readonly Game _game;
     private readonly StreamModel _page;
     private readonly Mock<IProbingPlayService> _play;
@@ -308,7 +309,7 @@ public class NothingFoundBusinessRulesTests
         using var cancel = new CancellationTokenSource();
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
         var waiting = await AsyncWait.UntilAsync(() =>
-            _statuses.Contains(StreamResolutionOrchestrator.WaitingForAnswerStatus));
+            Volatile.Read(ref _stillChecking));
         var heldWhileWaiting = want.Invocations.Count == 0;
 
         // Act
@@ -321,100 +322,6 @@ public class NothingFoundBusinessRulesTests
         Assert.IsAssignableFrom<OperationCanceledException>(thrown);
         Assert.False(pending.Task.IsCompleted);
         want.Verify(w => w.Dispose(), Times.Once);
-    }
-
-    [Fact]
-    public async Task WhileAnAnswerIsAwaited_TheViewerIsToldWhetherTheRequestIsQueuedOrBeingResolved()
-    {
-        // Arrange: the request starts behind another one.
-        var pending = PendingAnswer(out _);
-        var phase = V2PendingPhase.Queued;
-        Action? changed = null;
-        _play.Setup(p => p.CurrentV2Phase()).Returns(() => phase);
-        _play.Setup(p => p.WatchV2Phase(It.IsAny<Action>()))
-            .Returns((Action onChange) =>
-            {
-                changed = onChange;
-                return _fixture.GetMock<IDisposable>().Object;
-            });
-        var answered = false;
-        Answers(rows => rows.Select(r => answered ? Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r) : Slow(r)));
-        var sut = Sut((_, _) => Task.CompletedTask);
-        sut.UtcNow = () => _game.Start.AddDays(1);
-        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
-        var queued = await AsyncWait.UntilAsync(() =>
-            _statuses.Contains(StreamResolutionOrchestrator.QueuedAnswerStatus));
-
-        // Act: its turn comes.
-        phase = V2PendingPhase.Resolving;
-        changed?.Invoke();
-        var resolving = _statuses.Contains(StreamResolutionOrchestrator.ResolvingAnswerStatus);
-        answered = true;
-        pending.SetResult();
-        await run.WaitAsync(TimeSpan.FromSeconds(30));
-
-        // Assert
-        Assert.True(queued, string.Join(" | ", _statuses));
-        Assert.True(resolving, string.Join(" | ", _statuses));
-    }
-
-    [Fact]
-    public async Task ARequestThatEndsWhileRowsAreStillTested_IsNoLongerSaidToBeQueued()
-    {
-        // Arrange: the first pass is still testing while the request is queued.
-        var phase = V2PendingPhase.Unknown;
-        var changed = WatchedPhase(() => phase);
-        var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Answers(() => After(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
-        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
-        using var cancel = new CancellationTokenSource();
-        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
-        await AsyncWait.UntilAsync(() => changed() is not null);
-        phase = V2PendingPhase.Queued;
-        changed()!.Invoke();
-        var whileQueued = _statuses[^1];
-
-        // Act: the request ends with a miss.
-        phase = V2PendingPhase.Unknown;
-        changed()!.Invoke();
-        var afterwards = _statuses[^1];
-        cancel.Cancel();
-        await Record.ExceptionAsync(() => run);
-
-        // Assert
-        Assert.Equal(StreamResolutionOrchestrator.QueuedAnswerStatus, whileQueued);
-        Assert.Equal("Searching for streams...", afterwards);
-    }
-
-    [Theory]
-    [InlineData(StreamResolutionStatus.Healthy, StreamDeferReason.None)]
-    [InlineData(StreamResolutionStatus.Deferred, StreamDeferReason.ServiceNotReady)]
-    public async Task ProgressLines_LeaveAFoundStreamAndOtherMessagesAlone(
-        StreamResolutionStatus status, StreamDeferReason reason)
-    {
-        // Arrange: one row has its verdict and testing carries on.
-        var phase = V2PendingPhase.Unknown;
-        var changed = WatchedPhase(() => phase);
-        var more = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var verdict = Row(status, reason);
-        var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Answers(() => ThenWait(verdict, handled, more.Task));
-        var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
-        using var cancel = new CancellationTokenSource();
-        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
-        await handled.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        var before = _statuses[^1];
-
-        // Act
-        phase = V2PendingPhase.Resolving;
-        changed()!.Invoke();
-        var after = _statuses[^1];
-        cancel.Cancel();
-        await Record.ExceptionAsync(() => run);
-
-        // Assert
-        Assert.Equal(before, after);
-        Assert.DoesNotContain(StreamResolutionOrchestrator.ResolvingAnswerStatus, _statuses);
     }
 
     [Fact]
@@ -437,7 +344,7 @@ public class NothingFoundBusinessRulesTests
         sut.ProgressUpdated.Subscribe(new Updates(progress));
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
         await AsyncWait.UntilAsync(() =>
-            _statuses.Contains(StreamResolutionOrchestrator.WaitingForAnswerStatus));
+            Volatile.Read(ref _stillChecking));
 
         // Act
         answered = true;
@@ -465,7 +372,7 @@ public class NothingFoundBusinessRulesTests
         sut.UtcNow = () => _game.Start.AddDays(1);
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
         await AsyncWait.UntilAsync(() =>
-            _statuses.Contains(StreamResolutionOrchestrator.WaitingForAnswerStatus));
+            Volatile.Read(ref _stillChecking));
         var asksBefore = asks;
 
         // Act
@@ -666,7 +573,7 @@ public class NothingFoundBusinessRulesTests
         sut.UtcNow = () => _game.Start.AddDays(1);
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
         await AsyncWait.UntilAsync(() =>
-            _statuses.Contains(StreamResolutionOrchestrator.WaitingForAnswerStatus));
+            Volatile.Read(ref _stillChecking));
 
         // Act
         answered = true;
@@ -1190,7 +1097,7 @@ public class NothingFoundBusinessRulesTests
         sut.ProgressUpdated.Subscribe(new Updates(progress));
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
         await AsyncWait.UntilAsync(() =>
-            _statuses.Contains(StreamResolutionOrchestrator.WaitingForAnswerStatus));
+            Volatile.Read(ref _stillChecking));
 
         // Act
         answered = true;
@@ -1199,69 +1106,6 @@ public class NothingFoundBusinessRulesTests
 
         // Assert
         Assert.Equal(3, progress[^1].TotalStreams);
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AProgressLinePublishedLate_NeverReplacesANewerOne(bool searchEnds)
-    {
-        // Arrange: a progress line's publish is held after it has started reading the state.
-        using var held = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        var holdThread = 0;
-        var phase = V2PendingPhase.Unknown;
-        var changed = WatchedPhase(() =>
-        {
-            if (Environment.CurrentManagedThreadId != Volatile.Read(ref holdThread))
-                return phase;
-            Volatile.Write(ref holdThread, 0);
-            held.Set();
-            release.Wait(TimeSpan.FromSeconds(10));
-            return V2PendingPhase.Queued;
-        });
-        var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Answers(() => After(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
-        var sut = Sut((_, _) => Task.CompletedTask);
-        sut.UtcNow = () => _game.Start.AddDays(1);
-        var progress = new List<StreamResolutionProgress>();
-        sut.ProgressUpdated.Subscribe(new Updates(progress));
-        using var cancel = new CancellationTokenSource();
-        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
-        await AsyncWait.UntilAsync(() => changed() is not null);
-        var older = Task.Run(() =>
-        {
-            Volatile.Write(ref holdThread, Environment.CurrentManagedThreadId);
-            changed()!.Invoke();
-        });
-        held.Wait(TimeSpan.FromSeconds(10));
-
-        // Act: something newer is published while the older line is held. A cancelled search
-        // leaves the status text as it was, so only the publish order says it ended.
-        phase = V2PendingPhase.Resolving;
-        Task newer;
-        if (searchEnds)
-        {
-            cancel.Cancel();
-            newer = Record.ExceptionAsync(() => run);
-        }
-        else
-        {
-            newer = Task.Run(() => changed()!.Invoke());
-        }
-
-        await Task.WhenAny(newer, Task.Delay(500));
-        release.Set();
-        await Task.WhenAll(older, newer).WaitAsync(TimeSpan.FromSeconds(30));
-        var last = progress[^1];
-        probing.TrySetResult();
-        await Record.ExceptionAsync(() => run).WaitAsync(TimeSpan.FromSeconds(30));
-
-        // Assert
-        if (searchEnds)
-            Assert.False(last.IsResolving);
-        else
-            Assert.Equal(StreamResolutionOrchestrator.ResolvingAnswerStatus, last.Status);
     }
 
     [Fact]
@@ -1396,62 +1240,66 @@ public class NothingFoundBusinessRulesTests
     }
 
     [Fact]
-    public async Task AResetWhileAProgressLineIsPublishing_IsWhatStays()
+    public async Task AResetWhileAnUpdateIsPublishing_IsWhatStays()
     {
-        // Arrange: a progress line's publish is held after it has started reading the state.
+        // Arrange: a row's verdict is held while it is being published.
         using var held = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        var holdThread = 0;
-        var changed = WatchedPhase(() =>
-        {
-            if (Environment.CurrentManagedThreadId != Volatile.Read(ref holdThread))
-                return V2PendingPhase.Unknown;
-            Volatile.Write(ref holdThread, 0);
-            held.Set();
-            release.Wait(TimeSpan.FromSeconds(10));
-            return V2PendingPhase.Queued;
-        });
         var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Answers(() => After(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
+        // The answer never ends, so the search publishes nothing after the held update.
+        Answers(() => ThenHang(probing.Task, Row(StreamResolutionStatus.Failed, StreamDeferReason.None)));
         var sut = Sut((_, ct) => Task.Delay(Timeout.Infinite, ct));
         var progress = new List<StreamResolutionProgress>();
+        sut.ProgressUpdated.Subscribe(new Held(held, release));
         sut.ProgressUpdated.Subscribe(new Updates(progress));
+        using var landed = new ManualResetEventSlim();
+        sut.ProgressUpdated.Subscribe(new When(p => p.StreamsTested == 1, landed.Set));
         using var cancel = new CancellationTokenSource();
         var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
-        await AsyncWait.UntilAsync(() => changed() is not null);
-        var older = Task.Run(() =>
-        {
-            Volatile.Write(ref holdThread, Environment.CurrentManagedThreadId);
-            changed()!.Invoke();
-        });
-        held.Wait(TimeSpan.FromSeconds(10));
+        probing.SetResult();
+        var holding = held.Wait(TimeSpan.FromSeconds(10));
 
         // Act
         var reset = Task.Run(sut.Reset);
         await Task.WhenAny(reset, Task.Delay(500));
         release.Set();
-        await Task.WhenAll(older, reset).WaitAsync(TimeSpan.FromSeconds(30));
+        await reset.WaitAsync(TimeSpan.FromSeconds(30));
+        var delivered = landed.Wait(TimeSpan.FromSeconds(30));
         var last = progress[^1];
         cancel.Cancel();
         await Record.ExceptionAsync(() => run).WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert
+        Assert.True(holding);
+        Assert.True(delivered);
         Assert.Equal(string.Empty, last.Status);
         Assert.False(last.IsResolving);
     }
 
-    /// <summary>The probe reports <paramref name="phase"/>; returns the callback the search registered.</summary>
-    private Func<Action?> WatchedPhase(Func<V2PendingPhase> phase)
+    // ---- business rule (Client#549): a slow local-service is not mentioned ----
+
+    [Fact]
+    public async Task WhileAnAnswerIsAwaited_NothingIsSaidAboutTheLocalService()
     {
-        Action? changed = null;
-        _play.Setup(p => p.CurrentV2Phase()).Returns(phase);
-        _play.Setup(p => p.WatchV2Phase(It.IsAny<Action>()))
-            .Returns((Action onChange) =>
-            {
-                changed = onChange;
-                return _fixture.GetMock<IDisposable>().Object;
-            });
-        return () => changed;
+        // Arrange
+        var pending = PendingAnswer(out _);
+        var answered = false;
+        Answers(rows => rows.Select(r => answered ? Row(StreamResolutionStatus.Failed, StreamDeferReason.None, r) : Slow(r)));
+        var sut = Sut((_, _) => Task.CompletedTask);
+        sut.UtcNow = () => _game.Start.AddDays(1);
+        var run = sut.StartAsync(_game, _fixture.GetMock<INativeVideoPlayerService>().Object);
+        var waiting = await AsyncWait.UntilAsync(() => Volatile.Read(ref _stillChecking));
+
+        // Act
+        var said = _statuses[^1];
+        answered = true;
+        pending.SetResult();
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert
+        Assert.True(waiting);
+        Assert.Equal("Searching for streams...", said);
+        Assert.DoesNotContain(_statuses, s => s.Contains("local service", StringComparison.OrdinalIgnoreCase));
     }
 
     // Completes handled once the search has taken the row and asked for the next one.
@@ -1550,6 +1398,7 @@ public class NothingFoundBusinessRulesTests
         sut.DelayAsync = (_, _) => Task.CompletedTask;
         sut.LiveRefreshDelayAsync = betweenAsks;
         sut.ProgressUpdated.Subscribe(new Statuses(_statuses));
+        sut.ProgressUpdated.Subscribe(new When(p => p.StillChecking, () => Volatile.Write(ref _stillChecking, true)));
         return sut;
     }
 
@@ -1586,9 +1435,56 @@ public class NothingFoundBusinessRulesTests
         yield return row;
     }
 
+    private static async IAsyncEnumerable<EnrichedStream> ThenHang(
+        Task release, EnrichedStream row, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await release.WaitAsync(ct);
+        yield return row;
+        await Task.Delay(Timeout.Infinite, ct);
+    }
+
     private sealed class Updates(List<StreamResolutionProgress> updates) : IObserver<StreamResolutionProgress>
     {
         public void OnNext(StreamResolutionProgress value) => updates.Add(value);
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
+    }
+
+    private sealed class When(Func<StreamResolutionProgress, bool> match, Action seen) : IObserver<StreamResolutionProgress>
+    {
+        public void OnNext(StreamResolutionProgress value)
+        {
+            if (match(value))
+                seen();
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
+    }
+
+    /// <summary>Holds the first publish that says a row was tested, on the thread that publishes it.</summary>
+    private sealed class Held(ManualResetEventSlim held, ManualResetEventSlim release) : IObserver<StreamResolutionProgress>
+    {
+        private int _once;
+
+        public void OnNext(StreamResolutionProgress value)
+        {
+            if (value.StreamsTested != 1 || Interlocked.Exchange(ref _once, 1) == 1)
+                return;
+            held.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+        }
 
         public void OnError(Exception error)
         {

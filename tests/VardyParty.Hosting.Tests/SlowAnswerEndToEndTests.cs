@@ -97,7 +97,7 @@ public class SlowAnswerEndToEndTests
     }
 
     [Fact]
-    public async Task ProgressLinesThenTheTimeLimit_SayQueuedThenResolving_AndSlow_NeverUnavailable()
+    public async Task ProgressLinesThenTheTimeLimit_SayNothingAboutTheService_AndEndAsSlow()
     {
         // Arrange: the first request streams progress lines; any later one is refused at the limit at once.
         var body = new Pipe();
@@ -123,9 +123,8 @@ public class SlowAnswerEndToEndTests
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         await WriteAsync(body, """{"type":"progress","phase":"queued","elapsedSeconds":10}""");
         var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
-        await UntilAsync(() => overlay.Saw("finish another search"));
+        await UntilAsync(() => overlay.Saw("Searching for streams"));
         await WriteAsync(body, """{"type":"progress","phase":"resolving","elapsedSeconds":20}""");
-        await UntilAsync(() => overlay.Saw("still looking at this page"));
 
         // Act
         await WriteAsync(body, TimeLimitLine);
@@ -134,8 +133,8 @@ public class SlowAnswerEndToEndTests
 
         // Assert
         Assert.True(askedForProgress);
-        Assert.True(overlay.Saw("finish another search"));
-        Assert.True(overlay.Saw("still looking at this page"));
+        Assert.False(overlay.Saw("another search"));
+        Assert.False(overlay.Saw("this page"));
         Assert.True(outcome.LocalServiceSlow);
         Assert.False(outcome.LocalServiceUnavailable);
         Assert.False(outcome.NoWorkingStreams);
