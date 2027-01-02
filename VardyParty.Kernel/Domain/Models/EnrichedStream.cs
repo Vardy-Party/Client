@@ -86,6 +86,12 @@ public class EnrichedStream
     public bool RequestUnanswered { get; set; }
 
     /// <summary>
+    /// The row's search ran its whole time limit while LocalService reported it: deferred as slow and
+    /// not queued again by this search.
+    /// </summary>
+    public bool SearchRanOut { get; set; }
+
+    /// <summary>
     /// The deferred row's request timed out on a local service that is up and may still be
     /// working on it: slow, not unavailable.
     /// </summary>

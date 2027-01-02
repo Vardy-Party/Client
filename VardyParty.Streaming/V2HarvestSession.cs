@@ -32,8 +32,9 @@ public sealed class V2HarvestSession
     public static readonly TimeSpan DefaultProbeReadyWait = TimeSpan.FromSeconds(45);
 
     /// <summary>
-    /// Hard cap on the unlabeled seed wait, measured from harvest start, even if
-    /// <c>captcha-cleared</c> resets the first-chip clock.
+    /// Cap on the unlabeled seed wait, measured from harvest start, even if
+    /// <c>captcha-cleared</c> resets the first-chip clock. Progress lines hold the wait open past it:
+    /// it is never less than <see cref="ProbeReadyWait"/> from the last one.
     /// </summary>
     public static readonly TimeSpan DefaultHarvestHardCap = TimeSpan.FromSeconds(90);
 
@@ -109,8 +110,8 @@ public sealed class V2HarvestSession
     /// <summary>
     /// Longest a waiter holds out (rule 7): the seed counts from the POST; a chip that
     /// only has a playlist counts from its playlist line; a listed chip LocalService has
-    /// not sent counts from the harvest's last line (chips event or chip), so a harvest
-    /// that makes no progress for this long is treated as stalled (infrastructure).
+    /// not sent counts from the harvest's last line (chips event, chip or progress), so a
+    /// harvest that says nothing for this long is treated as stalled (infrastructure).
     /// </summary>
     public TimeSpan ProbeReadyWait { get; }
 
@@ -714,6 +715,15 @@ public sealed class V2HarvestSession
         if (_done)
             return;
 
+        bool reported;
+        lock (_gate)
+        {
+            reported = _lastAliveAt is not null;
+        }
+
+        if (reported && fault.Reason == LocalServiceUnavailableReason.CallTimeout)
+            fault = new LocalServiceUnavailableException(fault.Reason, fault.Message, fault) { SearchRanOut = true };
+
         _fault = fault;
         _error = fault.Message;
         _done = true;
@@ -797,7 +807,11 @@ public sealed class V2HarvestSession
     {
         var fault = _fault!;
         return HasPlaylist
-            ? new LocalServiceUnavailableException(fault.Reason, fault.Message, fault) { FromFinishedHarvest = true }
+            ? new LocalServiceUnavailableException(fault.Reason, fault.Message, fault)
+            {
+                FromFinishedHarvest = true,
+                SearchRanOut = fault.SearchRanOut,
+            }
             : fault;
     }
 
@@ -897,7 +911,13 @@ public sealed class V2HarvestSession
         var clockLeft = ProbeReadyWait - (now - _seedClockAt);
         var capLeft = _harvestHardCap - (now - _startedAt);
         var left = clockLeft < capLeft ? clockLeft : capLeft;
-        if (_lastAliveAt is not { } aliveAt)
+        DateTimeOffset? lastAlive;
+        lock (_gate)
+        {
+            lastAlive = _lastAliveAt;
+        }
+
+        if (lastAlive is not { } aliveAt)
             return left;
 
         var aliveLeft = ProbeReadyWait - (now - aliveAt);

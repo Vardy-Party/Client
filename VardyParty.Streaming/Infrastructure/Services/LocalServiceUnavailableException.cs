@@ -84,6 +84,12 @@ public sealed class LocalServiceUnavailableException(
     /// </summary>
     public bool FromFinishedHarvest { get; init; }
 
+    /// <summary>
+    /// The search was reported as running (progress lines) until LocalService's time limit or ours ran
+    /// out. It is slow, and asking for it again would only run the whole wait again (Client#553).
+    /// </summary>
+    public bool SearchRanOut { get; init; }
+
     /// <summary>For <see cref="LocalServiceUnavailableReason.NotReady"/>: how long the service asked us to wait.</summary>
     public TimeSpan? RetryAfter { get; init; }
 
@@ -98,6 +104,7 @@ public sealed class LocalServiceUnavailableException(
     /// </summary>
     public override bool IsRetryable =>
         !FromFinishedHarvest
+        && !SearchRanOut
         && Reason is not (LocalServiceUnavailableReason.V2Disabled
             or LocalServiceUnavailableReason.Unauthorized
             or LocalServiceUnavailableReason.CdnUnreachable

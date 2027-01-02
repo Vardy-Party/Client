@@ -942,7 +942,7 @@ Tests: `V2HarvestSessionTests` (`IsConfirmedEmpty` cases), `LocalLanPlayServiceM
 - A Next-button resolve (`HandleNextStreamRequestedAsync`) that hits infrastructure shows "Switch failed - local service unavailable" (or "... has not answered yet") and keeps the current stream. The Android one-shot switch treats it like "no URL": it stays on the playing row and puts the index back.
 - Prefetch and the prewarmer already swallow failures. They never report or drop a row.
 - LocalService's own `/v2` time limit (status 504, reason `time-limit`, as an HTTP status or an `error` line) is the same as our wait running out: `CallTimeout`, so slow, not unavailable. Chips already sent stay usable.
-- The Client sends `X-Vardy-V2-Progress: 1`. `progress` lines change what the searching and waiting status shows (queued behind another search, or resolving) until the request is answered, and each one restarts the seed wait and the stall clock (Client#553). A search that stops sending them is given up one wait after the last; a LocalService that sends none behaves as before.
+- The Client sends `X-Vardy-V2-Progress: 1`. `progress` lines change what the searching and waiting status shows (queued behind another search, or resolving) until the request is answered, and each one restarts the seed wait and the stall clock (Client#553). A search that stops sending them is given up one wait after the last; one that reports until a time limit ends it is not asked again by that search; a LocalService that sends none behaves as before.
 
 ### Known limitations
 

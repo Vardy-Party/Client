@@ -217,6 +217,35 @@ public class SlowAnswerEndToEndTests
     }
 
     [Fact]
+    public async Task ASearchThatReportsUntilTheServicesLimit_IsAskedOnce_AndSaidAsSlow()
+    {
+        // Arrange: every request would report, then hit the service's limit.
+        var posts = 0;
+        var (game, sut, _) = Search((request, _) =>
+        {
+            if (request.Method != HttpMethod.Post)
+                return Task.FromResult(Body("{}", "application/json"));
+            Interlocked.Increment(ref posts);
+            return Task.FromResult(Body(
+                """{"type":"progress","phase":"resolving","elapsedSeconds":290}""" + "\n" + TimeLimitLine + "\n",
+                V2Ndjson.ContentType));
+        });
+        var overlay = new Overlay();
+        sut.ProgressUpdated.Subscribe(overlay);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+
+        // Act
+        var outcome = await sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+
+        // Assert
+        Assert.Equal(1, posts);
+        Assert.True(outcome.LocalServiceSlow);
+        Assert.False(outcome.LocalServiceUnavailable);
+        Assert.Equal(1, outcome.DeferredStreamCount);
+        Assert.True(overlay.Saw("has not answered yet"));
+    }
+
+    [Fact]
     public async Task TheTimeLimitSentAsTheHttpStatus_IsSaidAsSlow_NeverAsUnavailable()
     {
         // Arrange
