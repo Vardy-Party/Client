@@ -887,7 +887,14 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     {
         // The viewer acted: a held diagnostics line has been read and must not outlive the switch.
         Volatile.Write(ref _diagnosticHold, null);
-        return _profileSupply.SetEnabledAsync(enabled, cancellationToken);
+        return enabled ? _profileSupply.SetEnabledAsync(true, cancellationToken) : TurnOffAsync(cancellationToken);
+    }
+
+    // Client#458: a read the poll is waiting on is not waited for.
+    private async Task TurnOffAsync(CancellationToken cancellationToken)
+    {
+        using var abandoned = _state.AbandonReads();
+        await _profileSupply.SetEnabledAsync(false, cancellationToken).ConfigureAwait(false);
     }
 
     public Task SupplyProfileAsync(string conf, CancellationToken cancellationToken = default)
@@ -1658,6 +1665,7 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     /// </summary>
     public async Task SetForegroundAsync(bool foreground, CancellationToken cancellationToken = default)
     {
+        using var abandoned = foreground ? null : _state.AbandonReads();
         await _state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

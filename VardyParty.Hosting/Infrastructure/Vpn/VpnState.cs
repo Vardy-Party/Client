@@ -33,6 +33,61 @@ internal sealed class VpnState
 
     public SemaphoreSlim Gate { get; } = new(1, 1);
 
+    private readonly object _readsLock = new();
+    private CancellationTokenSource _reads = new();
+    private int _abandoningReads;
+
+    /// <summary>Client#458: cancels when a read the poll waits on, holding <see cref="Gate"/>, is given up.</summary>
+    public CancellationToken ReadsAbandoned
+    {
+        get
+        {
+            lock (_readsLock)
+            {
+                return _reads.Token;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gives up those reads, and any asked for until the result is disposed, so that turning the VPN off does not
+    /// wait for them.
+    /// </summary>
+    public IDisposable AbandonReads()
+    {
+        CancellationTokenSource reads;
+        lock (_readsLock)
+        {
+            _abandoningReads++;
+            reads = _reads;
+        }
+
+        // Outside the lock: cancelling runs the read's continuations.
+        reads.Cancel();
+        return new ReadAbandonment(this);
+    }
+
+    private sealed class ReadAbandonment(VpnState state) : IDisposable
+    {
+        private VpnState? _state = state;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _state, null) is not { } owner)
+            {
+                return;
+            }
+
+            lock (owner._readsLock)
+            {
+                if (--owner._abandoningReads == 0)
+                {
+                    owner._reads = new CancellationTokenSource();
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// The role is per process: after a restart a device is <see cref="VpnRole.None"/> until it supplies or
     /// adopts an exit.

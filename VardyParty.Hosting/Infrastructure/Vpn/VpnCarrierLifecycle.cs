@@ -1090,13 +1090,19 @@ internal sealed class VpnCarrierLifecycle
 
         VpnSnapshot? snapshot;
         using var budget = new CancellationTokenSource(ReattachStopAfter / 4, _time);
+        var abandoned = _state.ReadsAbandoned;
         try
         {
-            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token, abandoned);
             snapshot = await _directory.GetAsync(read.Token).ConfigureAwait(false);
             _state.LastSnapshot = snapshot;
             _state.LocalServiceUnreachable = false;
             _state.UnansweredSinceStop = 0;
+        }
+        catch (Exception) when (abandoned.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // Client#458: whoever turns the VPN off is waiting for the gate.
+            return;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1105,13 +1111,13 @@ internal sealed class VpnCarrierLifecycle
             // Client#453: a device that never had a claim runs alone again once nothing answers, twice in a row as a
             // saved On does (Client#294).
             // A read this poll's budget cut short (a hanging connect, slow discovery) got no answer either.
-            var unanswered = IsNoServiceAnswer(ex) || budget.IsCancellationRequested;
+            var neverJoined = _state is { TunnelStoppedUntilAttached: true, ExitHost: null };
+            var unanswered = IsNoServiceAnswer(ex) || budget.IsCancellationRequested
+                || (neverJoined && await NothingAnswersWithoutSignInAsync(ex, cancellationToken).ConfigureAwait(false));
             _state.UnansweredSinceStop = unanswered ? _state.UnansweredSinceStop + 1 : 0;
-            if (_state.UnansweredSinceStop >= 2
-                && _state is { TunnelStoppedUntilAttached: true, ExitHost: null }
-                && await NothingAnswersAsync(cancellationToken).ConfigureAwait(false))
+            if (_state.UnansweredSinceStop >= 2 && neverJoined)
             {
-                await _exits.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
+                await ReadAgainOrRunAloneAsync(cancellationToken).ConfigureAwait(false);
             }
 
             return;
@@ -1120,17 +1126,59 @@ internal sealed class VpnCarrierLifecycle
         await ActOnClaimAsync(snapshot, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>A read with no budget of the poll's own, so that a local-service that is only slow is not missed.</summary>
-    private async Task<bool> NothingAnswersAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// A read with no budget of the poll's own, so that a local-service that is only slow is not missed: what it
+    /// answers is acted on (Client#458), and with nothing there the device runs alone again.
+    /// </summary>
+    private async Task ReadAgainOrRunAloneAsync(CancellationToken cancellationToken)
     {
+        var abandoned = _state.ReadsAbandoned;
+        VpnSnapshot? answer;
         try
         {
-            await _directory.GetAsync(cancellationToken).ConfigureAwait(false);
-            return false;
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, abandoned);
+            answer = await _directory.GetAsync(read.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            return IsNoServiceAnswer(ex);
+            if (!abandoned.IsCancellationRequested
+                && (IsNoServiceAnswer(ex) || await NothingAnswersWithoutSignInAsync(ex, cancellationToken).ConfigureAwait(false))
+                && !abandoned.IsCancellationRequested)
+            {
+                await _exits.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        _state.LastSnapshot = answer;
+        _state.LocalServiceUnreachable = false;
+        _state.UnansweredSinceStop = 0;
+        await ActOnClaimAsync(answer, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Client#458: a read that failed before anything was sent (no token can be had) says nothing about
+    /// local-service, so its address is asked without one.
+    /// </summary>
+    private async Task<bool> NothingAnswersWithoutSignInAsync(Exception failure, CancellationToken cancellationToken)
+    {
+        if (VpnLocalServiceReachability.IsAnswered(failure))
+        {
+            return false;
+        }
+
+        var abandoned = _state.ReadsAbandoned;
+        using var budget = new CancellationTokenSource(ReattachStopAfter / 4, _time);
+        using var ask = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token, abandoned);
+        try
+        {
+            return !await _directory.AnswersAsync(ask.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Cut short by the budget: no answer. Given up for Use VPN going off: nothing to conclude.
+            return !abandoned.IsCancellationRequested;
         }
     }
 

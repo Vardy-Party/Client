@@ -1760,6 +1760,60 @@ public sealed class VpnTunnelExitTests
         Assert.Equal("VPN is on (this device).", rig.Sut.Status);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WithNoToken_AStoppedDeviceRunsAlone_OnlyWhenNothingAnswersWithoutOne(bool somethingAnswers)
+    {
+        // Arrange: stopped by an answered error; after that no token can be had, so no read is ever sent.
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.GetFailure = AnsweredError(0);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        rig.Service.GetFailure = new InvalidOperationException("Not signed in.");
+        rig.Service.Answers = somethingAnswers;
+
+        // Act
+        await PollAsync(rig, 2);
+
+        // Assert
+        Assert.Equal(!somethingAnswers, tunnel.Value);
+        Assert.Equal(somethingAnswers, ReferenceEquals(FailClosedDialer.Instance, rig.Transport.CurrentDialer));
+    }
+
+    [Fact]
+    public async Task UseVpnOff_WhileTheSecondReadHangs_DoesNotWaitForIt()
+    {
+        // Arrange: stopped, and every read hangs: one poll has been cut short and the next is on its second read.
+        using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
+        var tunnel = new TunnelRunning(rig);
+        rig.Service.GetFailure = AnsweredError(0);
+        await rig.Sut.SupplyProfileAsync(VpnCoordinatorScenarioTests.Conf());
+        rig.Service.GetFailure = null;
+        rig.Service.SlowGet = (TimeSpan.FromHours(1), rig.Time);
+        await SlowPollAsync(rig);
+        var gets = rig.Service.Gets;
+        rig.Time.Advance(PollStep);
+        var poll = rig.Sut.RefreshAsync();
+        for (var second = 0; second < 60 && rig.Service.Gets < gets + 2; second++)
+        {
+            rig.Time.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
+
+        var readingTwice = rig.Service.Gets >= gets + 2 && !poll.IsCompleted;
+        rig.Service.SlowGet = null;
+
+        // Act
+        await rig.Sut.SetEnabledAsync(false).WaitAsync(Cap);
+        await poll.WaitAsync(Cap);
+
+        // Assert
+        Assert.True(readingTwice);
+        Assert.False(rig.Sut.Enabled);
+        Assert.False(tunnel.Value);
+    }
+
     /// <summary>A poll whose reads take time: the fake clock runs until it ends.</summary>
     private static async Task SlowPollAsync(Rig rig)
     {
@@ -1777,7 +1831,7 @@ public sealed class VpnTunnelExitTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AReadThatOutlastsItsBudget_CountsAsNoAnswer_OnlyWhenNothingThenAnswers(bool serviceIsThere)
+    public async Task AReadThatOutlastsItsBudget_RejoinsWhenTheSecondReadAnswers_AndElseRunsAlone(bool serviceIsThere)
     {
         // Arrange — stopped by an answered error; after that each read is slower than the poll's budget for it.
         using var rig = new Rig(_fixture, ownRoute: new VpnCoordinatorScenarioTests.OwnRoute(_fixture).Factory);
@@ -1792,7 +1846,8 @@ public sealed class VpnTunnelExitTests
         await SlowPollAsync(rig);
 
         // Assert
-        Assert.Equal(!serviceIsThere, tunnel.Value);
+        Assert.True(tunnel.Value);
+        Assert.Equal(serviceIsThere, rig.Sut.State.AttachedToLocalService);
     }
 
     [Fact]
