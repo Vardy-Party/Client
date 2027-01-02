@@ -311,17 +311,19 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
     }
 
     [Theory]
-    [InlineData(false, false, true)]
-    [InlineData(true, false, true)]
-    [InlineData(false, true, true)]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, false, false, true)]
+    [InlineData(false, false, true, true)]
     public async Task AFailedSwitchAfterAnUnreachableFirstStream_DoesNotLeaveAStoppedPicture(
-        bool stillNothing, bool warmedBack, bool soakHeaders)
+        bool stillNothing, bool warmedBack, bool soakHeaders, bool hadShownVideo)
     {
-        // Arrange: a real search lists two channels; the first is attached, never shows video and is left
-        // as CDN unreachable, and the second one's switch finds nothing.
+        // Arrange: a real search lists two channels; the first is attached and left as CDN unreachable,
+        // before or after it showed video (Client#538), and the second one's switch finds nothing.
         await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
         var (first, second) = (match.Pool.GetHealthyStreams()[0], match.Pool.GetHealthyStreams()[1]);
         // A link with playback headers is single-use; one without them is normally only reused.
@@ -329,6 +331,8 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
             row.RequestHeaders = soakHeaders ? new Dictionary<string, string> { ["Cookie"] = "fb=1" } : null;
         second.ResolvedM3U8Url = null;
         match.Fails.Add(second);
+        if (hadShownVideo)
+            match.ShowPicture(first);
         var left = false;
         for (var attempt = 0; attempt < 10 && !left; attempt++)
         {
@@ -356,11 +360,15 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         await match.SwitchToAsync(1);
         await match.Settled();
 
-        // Assert
+        // Assert: once the first stream has shown video it counts as tried here, so it is not asked again;
+        // the session closes and the search rechecks it, rather than rest on the stopped picture (Client#538).
+        var closes = stillNothing || hadShownVideo;
         Assert.True(left);
         Assert.Same(first, match.Pool.GetCurrentStream());
-        Assert.Equal(stillNothing ? [] : [first], match.Attaches);
-        Assert.Equal(stillNothing, match.Commands.Any(command => command.CloseSession));
+        Assert.Equal(closes ? [] : [first], match.Attaches);
+        Assert.Equal(closes, match.Commands.Any(command => command.CloseSession));
+        if (closes)
+            Assert.StartsWith(PlaybackCloseReasons.CdnUnreachable, match.Commands.Last(command => command.CloseSession).CloseReason);
     }
 
     [Theory]
@@ -434,6 +442,55 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.True(played);
         Assert.DoesNotContain(tried, opened);
         Assert.Equal(anotherUntried, opened.Contains(untried));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AStartWithNoLink_NeverOpensATriedChannel(bool holdsALink)
+    {
+        // Arrange: a real search lists three channels; the first has been tried, with or without a link on it,
+        // and the third will get no link when it is started.
+        await using var match = await ListAsync(pages: 3, channels: 3, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        var tried = $"https://cdn.example.test/kept.m3u8?e={DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()}";
+        rows[0].ResolvedM3U8Url = holdsALink ? tried : null;
+        rows[0].UnusedResolvedUrl = holdsALink;
+        match.Pool.SwitchToStream(1);
+        await match.Settled();
+        match.Pool.MarkTriedInCycle(rows[0], null, "Couldn't switch");
+        rows[2].ResolvedM3U8Url = null;
+        rows[2].UnusedResolvedUrl = false;
+        // The first channel gives nothing when the failed session retries it, and would answer a later ask.
+        var askedOfTried = 0;
+        _fixture.GetMock<IApiService>()
+            .Setup(a => a.GetM3U8UrlAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string url, string? _, string? _, string? _, CancellationToken _) =>
+                url.Contains("pages-1.", StringComparison.Ordinal) && Interlocked.Increment(ref askedOfTried) > 1
+                    ? Answer(tried)
+                    : null);
+        var opened = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _fixture.GetMock<INativeVideoPlayerService>()
+            .Setup(p => p.PlayVideoAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Func<Task>?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns((string url, string _, string _, Func<Task>? _, string? _, string? _, string? _,
+                IReadOnlyDictionary<string, string>? _) =>
+            {
+                opened.Enqueue(url);
+                return Task.FromResult(PlaybackResult.Completed("User closed"));
+            });
+
+        // Act: the second channel's session fails, and the chain starts the third.
+        match.EndSession(PlaybackResult.Completed("Playback failed"));
+        var handled = await UntilAsync(() => match.Pool.GetHealthyStreams().Count == 1);
+        await Task.Delay(500);
+
+        // Assert
+        Assert.True(handled);
+        Assert.DoesNotContain(tried, opened);
     }
 
     [Fact]
