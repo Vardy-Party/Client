@@ -2332,7 +2332,7 @@ public class StreamResolutionOrchestrator(
 
             logger.LogInformation(
                 "[StreamResolution] Start failed on {Failed} ({Message}) - playing next healthy {Next}",
-                failed?.Stream?.Channel, result.Message, next.Stream?.Channel);
+                (failed ?? stream).Stream?.Channel, result.Message, next.Stream?.Channel);
             PublishProgress();
             stream = next;
         }

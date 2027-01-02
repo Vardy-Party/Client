@@ -192,7 +192,7 @@ A viewer is never left buffering. Each host raises `MediaEngineEvent.StallCheck`
 The first healthy row (first come, first served) starts `RunPlaybackChainAsync` **while candidate testing continues**. When a play returns `Success == false` (not viewer-left):
 
 1. Local service unavailable (no verdict): no report, nothing removed; the chain parks and the next row to join the pool starts playback.
-2. Otherwise report health `failed` once for the row that failed (the row tried if the player never opened, else the pool's current row) and remove it.
+2. Otherwise report health `failed` once for the row that failed (the row tried if the player never opened, else the pool's current row) and remove it. Exception: a session that closed with nothing left to try (`PlaybackCloseReasons.NoWorkingStream`) has already dealt with what failed, so the chain reports and removes nothing and goes on to step 3 with the untried row, if there is one.
 3. Play the row now under the pool index (the merged fallback or the following row). The old `TryNextHealthyStreamAsync` called `GetNextHealthyStream` here, skipped a row, left the index on a row that was not playing, and dropped the next play's result.
 4. Pool empty: status "All available streams failed - testing others..."; the next healthy row added by enumeration starts the chain again. After the sweep a failed chain resumes selection testing.
 
