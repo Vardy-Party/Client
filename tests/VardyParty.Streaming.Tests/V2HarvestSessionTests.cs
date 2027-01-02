@@ -75,7 +75,7 @@ public sealed class V2HarvestSessionTests
     }
 
     [Fact]
-    public async Task ProgressLines_DoNotRestartTheStallClock()
+    public async Task ProgressLines_RestartTheStallClock()
     {
         // Arrange
         var time = new FakeTimeProvider(Start);
@@ -89,9 +89,7 @@ public sealed class V2HarvestSessionTests
         time.Advance(TimeSpan.FromSeconds(1));
 
         // Assert
-        var fault = await Assert.ThrowsAsync<LocalServiceUnavailableException>(
-            () => waiting.WaitAsync(TimeSpan.FromSeconds(10)));
-        Assert.Equal(LocalServiceUnavailableReason.CallTimeout, fault.Reason);
+        Assert.False(waiting.IsCompleted);
     }
 
     [Fact]

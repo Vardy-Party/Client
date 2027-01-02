@@ -142,6 +142,80 @@ public class SlowAnswerEndToEndTests
         Assert.False(overlay.Saw("unavailable"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASearchThatKeepsReporting_IsNotGivenUpOn_ButASilentOneIs(bool reports)
+    {
+        // Arrange: the first request stays open; any later one is refused at the limit at once.
+        var body = new Pipe();
+        var posts = 0;
+        var (game, sut, time) = Search((request, _) =>
+        {
+            if (request.Method != HttpMethod.Post)
+                return Task.FromResult(Body("{}", "application/json"));
+            return Task.FromResult(Interlocked.Increment(ref posts) == 1
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(body.Reader.AsStream())
+                    {
+                        Headers = { ContentType = new MediaTypeHeaderValue(V2Ndjson.ContentType) }
+                    }
+                }
+                : Body(TimeLimitLine, V2Ndjson.ContentType, HttpStatusCode.GatewayTimeout));
+        });
+        var phases = 0;
+        var overlay = new Overlay();
+        sut.ProgressUpdated.Subscribe(overlay);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        await WriteAsync(body, """{"type":"progress","phase":"queued","elapsedSeconds":10}""");
+        var run = sut.StartAsync(game, _fixture.GetMock<INativeVideoPlayerService>().Object, cancel.Token);
+        await UntilAsync(() => overlay.Saw("finish another search"));
+
+        // Act: 100 seconds, with a progress line every ten from a service that reports. Each change of
+        // phase is read off the status, so the line is known to have arrived before the clock moves on.
+        for (var step = 0; step < 10 && !run.IsCompleted; step++)
+        {
+            time.Advance(TimeSpan.FromSeconds(10));
+            if (!reports)
+                continue;
+            var queued = phases++ % 2 == 1;
+            var seen = overlay.Count(queued ? "finish another search" : "still looking at this page");
+            await WriteAsync(body, $$"""{"type":"progress","phase":"{{(queued ? "queued" : "resolving")}}","elapsedSeconds":20}""");
+            await UntilAsync(() => overlay.Count(queued ? "finish another search" : "still looking at this page") > seen);
+        }
+
+        // A silent search runs out its waits and asks, and the search ends as slow.
+        while (!reports && !run.IsCompleted && !cancel.IsCancellationRequested)
+        {
+            time.Advance(TimeSpan.FromSeconds(1));
+            await Task.Delay(20);
+        }
+
+        var askedWhileOpen = Volatile.Read(ref posts);
+        var endedWhileOpen = run.IsCompleted;
+        await WriteAsync(body, """{"type":"error","statusCode":404,"error":"MP page has no player.","reason":"no-player"}""");
+        await body.Writer.CompleteAsync();
+        var outcome = await run;
+
+        // Assert
+        if (reports)
+        {
+            Assert.False(endedWhileOpen);
+            Assert.Equal(1, askedWhileOpen);
+            Assert.True(outcome.NoWorkingStreams);
+            Assert.False(outcome.LocalServiceSlow);
+            Assert.False(overlay.Saw("has not answered yet"));
+        }
+        else
+        {
+            Assert.True(endedWhileOpen);
+            Assert.True(askedWhileOpen > 1);
+            Assert.True(outcome.LocalServiceSlow);
+            Assert.True(overlay.Saw("has not answered yet"));
+        }
+    }
+
     [Fact]
     public async Task TheTimeLimitSentAsTheHttpStatus_IsSaidAsSlow_NeverAsUnavailable()
     {
@@ -557,6 +631,12 @@ public class SlowAnswerEndToEndTests
         public StreamResolveOverlayView? View => _view;
 
         public bool Waiting => _view is not null;
+
+        public int Count(string text)
+        {
+            lock (Statuses)
+                return Statuses.FindAll(s => s.Contains(text, StringComparison.OrdinalIgnoreCase)).Count;
+        }
 
         public bool Saw(string text)
         {

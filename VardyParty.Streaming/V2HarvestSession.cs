@@ -64,6 +64,7 @@ public sealed class V2HarvestSession
     private Action? _phaseChanged;
     private LocalServiceUnavailableException? _fault;
     private DateTimeOffset _lastProgressAt;
+    private DateTimeOffset? _lastAliveAt;
     private DateTimeOffset? _completedAt;
     private ITimer? _stallTimer;
     private volatile bool _done;
@@ -176,11 +177,17 @@ public sealed class V2HarvestSession
     }
 
     /// <summary>
-    /// A progress line only says the request is alive: it restarts neither the seed clock nor the
-    /// stall clock (rule 7).
+    /// A progress line says the service is still working on the request, so the seed wait and the
+    /// stall clock both start again, past the harvest's hard cap too (rule 7, Client#553).
     /// </summary>
     private void NotePhase(string? phase)
     {
+        lock (_gate)
+        {
+            _lastAliveAt = _time.GetUtcNow();
+            Progress();
+        }
+
         var next = phase switch
         {
             V2PlayEvent.PhaseQueued => V2PendingPhase.Queued,
@@ -880,13 +887,21 @@ public sealed class V2HarvestSession
     private static bool IsHarvestedMiss(M3U8Response response) =>
         string.IsNullOrWhiteSpace(response.Url);
 
-    /// <summary>Remaining unlabeled seed wait: 45s from the current clock, capped from harvest start.</summary>
+    /// <summary>
+    /// Remaining unlabeled seed wait: 45s from the current clock, capped from harvest start, and never
+    /// less than 45s from the last progress line.
+    /// </summary>
     private TimeSpan SeedWaitRemaining()
     {
         var now = _time.GetUtcNow();
         var clockLeft = ProbeReadyWait - (now - _seedClockAt);
         var capLeft = _harvestHardCap - (now - _startedAt);
-        return clockLeft < capLeft ? clockLeft : capLeft;
+        var left = clockLeft < capLeft ? clockLeft : capLeft;
+        if (_lastAliveAt is not { } aliveAt)
+            return left;
+
+        var aliveLeft = ProbeReadyWait - (now - aliveAt);
+        return aliveLeft > left ? aliveLeft : left;
     }
 
     private static bool IsV2PageFailFast(V2PlayEvent ev) =>
