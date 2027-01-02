@@ -80,7 +80,6 @@ public static class DualStackSocketsHttpHandler
         ILocalServiceTrust? localServiceTrust = null,
         CookieContainer? cookieContainer = null,
         ILogger? connectLogger = null,
-        TimeSpan? slowConnect = null,
         TimeProvider? connectTime = null)
     {
         var resolver = hostNameResolver ?? SystemDnsHostNameResolver.Instance;
@@ -92,7 +91,7 @@ public static class DualStackSocketsHttpHandler
             UseCookies = useCookies,
             ConnectCallback = (context, cancellationToken) =>
                 ConnectViaDnsAsync(
-                    context, resolver, vpnTransport, connectLogger, slowConnect ?? SlowConnect, connectTime, cancellationToken)
+                    context, resolver, vpnTransport, connectLogger, SlowConnect, connectTime, cancellationToken)
         };
 
         if (connectLogger is not null)

@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AutoFixture;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using VardyParty.Hosting;
 using VardyParty.Ports;
@@ -24,7 +25,7 @@ public class ConnectTraceTests
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly LineLogger _log = new();
     // The slow line is written when a test says so: after the stage it is about has been reached.
-    private readonly HandTime _time = new();
+    private readonly FakeTimeProvider _time = new();
 
     [Fact]
     public void AQuickConnection_SaysNothing()
@@ -132,9 +133,10 @@ public class ConnectTraceTests
         await asked.Task.WaitAsync(TimeSpan.FromSeconds(20));
         giveUp.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
-        _time.FireTimers();
+        var early = ReachTheSlowLine();
 
         // Assert
+        Assert.Equal(0, early);
         var line = Assert.Single(_log.Lines);
         Assert.Contains("last stage dns", line);
         Assert.DoesNotContain("secret", line);
@@ -157,12 +159,13 @@ public class ConnectTraceTests
         using var server = await accepted.WaitAsync(TimeSpan.FromSeconds(20));
         // The client's hello has arrived, so the handshake is under way.
         await server.GetStream().ReadExactlyAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
-        _time.FireTimers();
+        var early = ReachTheSlowLine();
         var line = Assert.Single(_log.Lines);
         giveUp.Cancel();
         await Assert.ThrowsAnyAsync<Exception>(() => request);
 
         // Assert
+        Assert.Equal(0, early);
         Assert.Contains("last stage tls", line);
         Assert.Contains("tcp:127.0.0.1=", line);
     }
@@ -187,7 +190,7 @@ public class ConnectTraceTests
         // Act
         var body = await client.GetStringAsync($"http://segments.fictional-lane.test:{port}/a.ts");
         await served;
-        _time.FireTimers();
+        _time.Advance(DualStackSocketsHttpHandler.SlowConnect);
 
         // Assert
         Assert.Equal("ok", body);
@@ -208,58 +211,15 @@ public class ConnectTraceTests
         return resolver.Object;
     }
 
-    /// <summary>A clock that moves, and timers that fire, only when the test says.</summary>
-    private sealed class HandTime : TimeProvider
+    /// <summary>Moves to just short of the slow line, then onto it. Returns the lines written before it was due.</summary>
+    private int ReachTheSlowLine()
     {
-        private readonly List<HandTimer> _timers = [];
-        private long _now;
-
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public override long GetTimestamp() => Interlocked.Read(ref _now);
-
-        public void Advance(TimeSpan by) => Interlocked.Add(ref _now, by.Ticks);
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            var timer = new HandTimer(callback, state);
-            lock (_timers)
-                _timers.Add(timer);
-            return timer;
-        }
-
-        public void FireTimers()
-        {
-            List<HandTimer> timers;
-            lock (_timers)
-                timers = _timers.ToList();
-            Assert.NotEmpty(timers);
-            foreach (var timer in timers)
-                timer.Fire();
-        }
-
-        private sealed class HandTimer(TimerCallback callback, object? state) : ITimer
-        {
-            private bool _disposed;
-
-            public void Fire()
-            {
-                if (!Volatile.Read(ref _disposed))
-                    callback(state);
-            }
-
-            public bool Change(TimeSpan dueTime, TimeSpan period) => !_disposed;
-
-            public void Dispose() => Volatile.Write(ref _disposed, true);
-
-            public ValueTask DisposeAsync()
-            {
-                Dispose();
-                return ValueTask.CompletedTask;
-            }
-        }
+        var justShort = DualStackSocketsHttpHandler.SlowConnect - TimeSpan.FromMilliseconds(1);
+        _time.Advance(justShort);
+        var early = _log.Lines.Count;
+        _time.Advance(TimeSpan.FromMilliseconds(1));
+        return early;
     }
-
     private sealed class LineLogger : ILogger
     {
         private readonly List<string> _lines = [];
