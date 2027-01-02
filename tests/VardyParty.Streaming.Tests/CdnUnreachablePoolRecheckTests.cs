@@ -176,6 +176,47 @@ public class CdnUnreachablePoolRecheckTests
         Assert.DoesNotContain(Snapshot(h), r => r.Status is "failed" or "unknown");
     }
 
+    // ---- Client#557: the search ends when everything else ends just as the dropped-row watch goes to sleep ----
+
+    [Fact]
+    public async Task EverythingElseEndingAsTheDroppedWatchGoesToSleep_StillEndsTheSearch()
+    {
+        // Arrange: the game stops being live while the player is open, so the give-up is counted and not
+        // rechecked. The local-service sweep is held, and is let go just before the watch sleeps.
+        var kickOff = new DateTime(2026, 10, 31, 19, 0, 0, DateTimeKind.Utc);
+        var stream = CreateStream();
+        var launcher = _fixture.GetMock<IPlaybackLauncher>();
+        var h = Build(stream, _ => Healthy(stream), new Queue<PlaybackResult>(),
+            clock: () => launcher.Invocations.Count == 0
+                ? kickOff.AddMinutes(50)
+                : kickOff + CdnReachabilityPolicy.MaxLiveWindow + TimeSpan.FromMinutes(1));
+        var playing = new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        launcher.Setup(p => p.PlayVideoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<Func<Task>?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<IReadOnlyDictionary<string, string>?>()))
+            .Returns(playing.Task);
+        var sweep = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Sut.LiveRefreshDelayAsync = (_, _) => sweep.Task;
+        var othersEnded = false;
+        h.Sut.BeforeDroppedWatchSleeps = others =>
+        {
+            if (playing.TrySetResult(GaveUpCdnUnreachable()) || othersEnded)
+                return;
+            // The give-up is dealt with first, so nothing is left that would wake the watch again.
+            Thread.Sleep(500);
+            sweep.TrySetResult();
+            othersEnded = others.Wait(TimeSpan.FromSeconds(20));
+        };
+
+        // Act
+        var run = Task.Run(() => h.Sut.StartAsync(LiveGame(kickOff), launcher.Object));
+        var ended = await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(40))) == run;
+
+        // Assert
+        Assert.True(ended, "The search never ended");
+        Assert.True(othersEnded);
+        Assert.Equal(1, (await run).CdnUnreachableStreamCount);
+    }
     [Fact]
     public async Task PlayerGivesUpAfterTheGameLeftTheLiveWindow_RowsAreCounted_NotRechecked()
     {
