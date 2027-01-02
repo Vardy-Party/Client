@@ -526,9 +526,15 @@ public sealed class VpnHttpDirectory(
             lan.ReportServiceResponded();
             return true;
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException
-            || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException
+            && !cancellationToken.IsCancellationRequested)
         {
+            if (!LocalServiceNoAnswer.IsNoAnswer(ex, cancellationToken))
+            {
+                return true; // a TLS or pin refusal
+            }
+
+            lan.ReportTransportFailure(baseUrl, ex);
             return false;
         }
     }

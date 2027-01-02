@@ -1113,7 +1113,7 @@ internal sealed class VpnCarrierLifecycle
             // A read this poll's budget cut short (a hanging connect, slow discovery) got no answer either.
             var neverJoined = _state is { TunnelStoppedUntilAttached: true, ExitHost: null };
             var unanswered = IsNoServiceAnswer(ex) || budget.IsCancellationRequested
-                || (neverJoined && await NothingAnswersWithoutSignInAsync(ex, cancellationToken).ConfigureAwait(false));
+                || (neverJoined && await NothingAnswersWithoutSignInAsync(ex, confirming: false, cancellationToken).ConfigureAwait(false));
             _state.UnansweredSinceStop = unanswered ? _state.UnansweredSinceStop + 1 : 0;
             if (_state.UnansweredSinceStop >= 2 && neverJoined)
             {
@@ -1142,7 +1142,7 @@ internal sealed class VpnCarrierLifecycle
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             if (!abandoned.IsCancellationRequested
-                && (IsNoServiceAnswer(ex) || await NothingAnswersWithoutSignInAsync(ex, cancellationToken).ConfigureAwait(false))
+                && (IsNoServiceAnswer(ex) || await NothingAnswersWithoutSignInAsync(ex, confirming: true, cancellationToken).ConfigureAwait(false))
                 && !abandoned.IsCancellationRequested)
             {
                 await _exits.TryStartSavedOnExitAsync(cancellationToken).ConfigureAwait(false);
@@ -1159,9 +1159,11 @@ internal sealed class VpnCarrierLifecycle
 
     /// <summary>
     /// Client#458: a read that failed before anything was sent (no token can be had) says nothing about
-    /// local-service, so its address is asked without one.
+    /// local-service, so its address is asked without one. The poll's ask has its budget; the confirming ask has
+    /// none, so that a local-service that is only slow is not taken to be absent.
     /// </summary>
-    private async Task<bool> NothingAnswersWithoutSignInAsync(Exception failure, CancellationToken cancellationToken)
+    private async Task<bool> NothingAnswersWithoutSignInAsync(
+        Exception failure, bool confirming, CancellationToken cancellationToken)
     {
         if (VpnLocalServiceReachability.IsAnswered(failure))
         {
@@ -1169,16 +1171,18 @@ internal sealed class VpnCarrierLifecycle
         }
 
         var abandoned = _state.ReadsAbandoned;
-        using var budget = new CancellationTokenSource(ReattachStopAfter / 4, _time);
-        using var ask = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token, abandoned);
+        using var budget = confirming ? null : new CancellationTokenSource(ReattachStopAfter / 4, _time);
+        using var ask = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, budget?.Token ?? CancellationToken.None, abandoned);
         try
         {
             return !await _directory.AnswersAsync(ask.Token).ConfigureAwait(false);
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            // Cut short by the budget: no answer. Given up for Use VPN going off: nothing to conclude.
-            return !abandoned.IsCancellationRequested;
+            // Only the poll's budget cutting it short says nothing answered: anything else leaves the block.
+            _logger.LogDebug(ex, "VPN: local-service could not be asked without a sign-in");
+            return budget is { IsCancellationRequested: true } && !abandoned.IsCancellationRequested;
         }
     }
 

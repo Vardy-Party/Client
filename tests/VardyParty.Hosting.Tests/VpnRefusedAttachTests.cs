@@ -254,7 +254,54 @@ public sealed class VpnRefusedAttachTests
     }
 
     [Fact]
-    public async Task UseVpnOff_IsNotHeldUpByAReadThatHangs_ThroughTheRealDirectory()
+    public async Task ALocalServiceSlowToRefuseWithoutASignIn_KeepsTheDeviceBlocked_ThroughTheRealDirectory()
+    {
+        // Arrange: stopped by an answered error; then no token, and every refusal takes longer than a poll allows.
+        var service = new SlowLocalService();
+        var signedIn = true;
+        var (sut, running) = await StoppedByAnAnsweredError(service, () => signedIn);
+        using var _ = sut;
+        signedIn = false;
+        service.Slow = TimeSpan.FromSeconds(7);
+
+        // Act
+        for (var poll = 0; poll < 3; poll++)
+        {
+            await SlowPollAsync(sut, service.Time);
+        }
+
+        // Assert
+        Assert.NotEqual(0, service.Gets);
+        Assert.False(running());
+    }
+
+    [Theory]
+    [InlineData(false)] // nothing there
+    [InlineData(true)] // something there that refuses the certificate
+    public async Task AskingWithoutASignIn_CountsOnlySilenceAgainstTheAddress(bool tlsRefusal)
+    {
+        // Arrange
+        var lan = _fixture.GetMock<ILocalLanPlayService>();
+        lan.Setup(l => l.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>())).ReturnsAsync(ServiceUrl);
+        var error = tlsRefusal ? HttpRequestError.SecureConnectionError : HttpRequestError.ConnectionError;
+        var factory = _fixture.GetMock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName))
+            .Returns(() => new HttpClient(new FixtureService(_ => throw new HttpRequestException(error))));
+        var sut = new VpnHttpDirectory(factory.Object, lan.Object, _fixture.GetMock<IAuthTokenProvider>().Object,
+            _fixture.Create<LocalServiceConnection>());
+
+        // Act
+        var answers = await sut.AnswersAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(tlsRefusal, answers);
+        lan.Verify(l => l.ReportTransportFailure(ServiceUrl, It.IsAny<Exception>()), tlsRefusal ? Times.Never() : Times.Once());
+    }
+
+    [Theory]
+    [InlineData(false)] // Use VPN off
+    [InlineData(true)] // the app goes to the background
+    public async Task GivingUp_IsNotHeldUpByAReadThatHangs_ThroughTheRealDirectory(bool background)
     {
         // Arrange: stopped; one poll has been cut short and the next is reading for the second time.
         var service = new SlowLocalService();
@@ -275,12 +322,13 @@ public sealed class VpnRefusedAttachTests
         service.Slow = null;
 
         // Act
-        await sut.SetEnabledAsync(false).WaitAsync(TimeSpan.FromSeconds(30));
+        await (background ? sut.SetForegroundAsync(false) : sut.SetEnabledAsync(false))
+            .WaitAsync(TimeSpan.FromSeconds(30));
         await poll.WaitAsync(TimeSpan.FromSeconds(30));
 
-        // Assert
+        // Assert: in the background Use VPN stays on.
         Assert.True(readingTwice);
-        Assert.False(sut.Enabled);
+        Assert.Equal(background, sut.Enabled);
         Assert.False(running());
     }
 
@@ -298,7 +346,8 @@ public sealed class VpnRefusedAttachTests
     }
 
     /// <summary>A coordinator on the real directory whose tunnel an answered error has just stopped.</summary>
-    private async Task<(VpnCoordinator Sut, Func<bool> Running)> StoppedByAnAnsweredError(SlowLocalService service)
+    private async Task<(VpnCoordinator Sut, Func<bool> Running)> StoppedByAnAnsweredError(
+        SlowLocalService service, Func<bool>? signedIn = null)
     {
         var lan = _fixture.GetMock<ILocalLanPlayService>();
         lan.Setup(l => l.GetServiceBaseUrlAsync(It.IsAny<CancellationToken>())).ReturnsAsync(ServiceUrl);
@@ -306,7 +355,7 @@ public sealed class VpnRefusedAttachTests
         factory.Setup(f => f.CreateClient(VpnHttpDirectory.HttpName))
             .Returns(() => new HttpClient(service, disposeHandler: false));
         var tokens = _fixture.GetMock<IAuthTokenProvider>();
-        tokens.Setup(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>())).ReturnsAsync("access-token");
+        tokens.Setup(t => t.GetAccessTokenAsync(It.IsAny<CancellationToken>(), It.IsAny<bool>())).ReturnsAsync(() => signedIn?.Invoke() == false ? null : "access-token");
         var directory = new VpnHttpDirectory(factory.Object, lan.Object, tokens.Object, _fixture.Create<LocalServiceConnection>());
         var tunnel = _fixture.GetMock<IVpnTunnelProgram>();
         tunnel.SetupGet(t => t.HttpPort).Returns(25345);
