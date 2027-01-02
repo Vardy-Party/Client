@@ -53,4 +53,20 @@ public class PlaybackResultTests
         Assert.DoesNotContain("IsUserClosed", json);
         Assert.DoesNotContain("IsPlayerClosed", json);
     }
+
+    [Theory]
+    [InlineData(PlaybackCloseReasons.NoWorkingStream, true)]
+    [InlineData("Playback failed", false)]
+    [InlineData(null, false)]
+    public void IsNothingLeftToTry_IsOnlyTheSessionsOwnClose(string? message, bool expected)
+    {
+        // Arrange
+        var closed = new PlaybackResult { Message = message! };
+
+        // Act
+        var result = closed.IsNothingLeftToTry;
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
 }

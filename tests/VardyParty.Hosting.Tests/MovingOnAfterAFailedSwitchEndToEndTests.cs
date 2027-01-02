@@ -387,6 +387,37 @@ public class MovingOnAfterAFailedSwitchEndToEndTests
         Assert.Equal(anotherUntried ? [rows[1]] : [], match.Attaches);
     }
 
+    [Fact]
+    public async Task ASessionWithNothingLeftToTry_KeepsTheChannelItLeftAsUnreachable()
+    {
+        // Arrange: a real search lists two channels; the first was left as unreachable, and the session
+        // removed the second when it failed (Client#543).
+        await using var match = await ListAsync(pages: 2, channels: 2, feedOf: page => page);
+        var rows = match.Pool.GetHealthyStreams().ToList();
+        var reported = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _fixture.GetMock<IStreamHealthService>()
+            .Setup(s => s.ReportHealthAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<StreamHealthReport>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, string, StreamHealthReport, CancellationToken>((_, _, _, r, _) =>
+            {
+                if (r.Status == "failed")
+                    reported.Enqueue(r.StreamUrl);
+            })
+            .Returns(Task.CompletedTask);
+        match.Pool.SwitchToStream(1);
+        await match.Settled();
+        match.Pool.MarkTriedInCycle(rows[0], null, PlaybackCloseReasons.CdnUnreachable);
+        match.Pool.MarkTriedInCycle(rows[1], null, "Couldn't switch");
+        match.Pool.RemoveCurrentStream();
+        await match.Settled();
+
+        // Act
+        match.EndSession(PlaybackResult.Completed(PlaybackPolicy.NoWorkingStreamReason, true));
+        var costARow = await UntilAsync(() => !match.Pool.GetHealthyStreams().Contains(rows[0]) || !reported.IsEmpty);
+
+        // Assert
+        Assert.False(costARow);
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

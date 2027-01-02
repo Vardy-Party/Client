@@ -1,3 +1,5 @@
+using VardyParty.Kernel;
+
 namespace VardyParty.Playback;
 
 /// <summary>
@@ -34,7 +36,7 @@ public static partial class PlaybackPolicy
     public const string NoOtherWorkingStreamText = "No other working stream right now";
 
     /// <summary>Close reason when every stream has been tried and none works.</summary>
-    public const string NoWorkingStreamReason = "No working stream right now \u2014 retrying in background";
+    public const string NoWorkingStreamReason = PlaybackCloseReasons.NoWorkingStream;
 
     /// <summary>
     /// Whether a failure marks the FEED (m3u8 identity) as failed, not just the pool row.

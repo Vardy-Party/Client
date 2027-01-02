@@ -2297,8 +2297,11 @@ public class StreamResolutionOrchestrator(
 
             // The player never opened: the row we tried is the one that failed. Once it
             // opened, the native session may have moved through the pool, so the row
-            // under the pool index is the one it ended on.
-            var failed = attempt.PlayerOpened ? streamSwitchingService.GetCurrentStream() : stream;
+            // under the pool index is the one it ended on - unless it ended with nothing left to try,
+            // when it has removed what failed and another row sits there.
+            var failed = !attempt.PlayerOpened ? stream
+                : result.IsNothingLeftToTry ? null
+                : streamSwitchingService.GetCurrentStream();
             if (failed != null)
             {
                 _ = ReportHealthAsync(game, failed.Stream, "failed", result.Message, failed.Health, cancellationToken);

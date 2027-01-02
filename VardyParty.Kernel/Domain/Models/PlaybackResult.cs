@@ -12,6 +12,9 @@ public static class PlaybackCloseReasons
     /// <summary>The viewer pressed Back / Stop and the session controller closed the session.</summary>
     public const string UserClosed = "User closed";
 
+    /// <summary>The session controller's close when every stream has been tried and none works.</summary>
+    public const string NoWorkingStream = "No working stream right now \u2014 retrying in background";
+
     /// <summary>
     /// The Android player activity was destroyed without going through the session controller
     /// (system teardown, Home, task removal, the OnBackPressed fallback).
@@ -121,6 +124,14 @@ public class PlaybackResult
     [JsonIgnore]
     public bool IsCdnUnreachable =>
         (Message ?? string.Empty).Contains(PlaybackCloseReasons.CdnUnreachable, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The session ended because nothing was left to try. It has then already dealt with what
+    /// failed, so the row under the pool index is not to be reported or removed for it (Client#543).
+    /// </summary>
+    [JsonIgnore]
+    public bool IsNothingLeftToTry =>
+        (Message ?? string.Empty).Contains(PlaybackCloseReasons.NoWorkingStream, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The video engine cannot run at all (see <see cref="PlaybackCloseReasons.PlayerUnavailable"/>).
