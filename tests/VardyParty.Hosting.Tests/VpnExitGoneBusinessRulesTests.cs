@@ -3,6 +3,9 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
+using VardyParty.TestSupport;
 using Xunit;
 
 namespace VardyParty.Hosting.Tests;
@@ -95,4 +98,83 @@ public sealed partial class VpnProfileSwitchTests
         // Assert
         Assert.Null(rig.Transport.CurrentDialer);
     }
+
+    private const string RecommendedRelay = "192.0.2.72";
+
+    /// <summary>A watcher on by default whose first start of its own is moved to a recommended server.</summary>
+    private async Task<(Rig Rig, FakeTimeProvider Time, TaskCompletionSource Settled)> RigWithARecommendedServer()
+    {
+        var time = new FakeTimeProvider();
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = _fixture.GetMock<IDisposable>();
+        hold.Setup(h => h.Dispose()).Callback(() => settled.TrySetResult());
+        var chooser = _fixture.GetMock<IVpnStartServer>();
+        chooser.Setup(c => c.PickAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VpnStartServerPick(RelayConf(RecommendedRelay), hold.Object, () => { }));
+        var rig = await RigWithoutAProfileOnAnotherDevicesExit(savedOn: false, time: time, startServer: chooser.Object);
+        rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(2);
+        return (rig, time, settled);
+    }
+
+    private static async Task SettleAsync(Rig rig, FakeTimeProvider time, TaskCompletionSource settled)
+    {
+        await Until(() =>
+        {
+            time.Advance(TimeSpan.FromMilliseconds(500));
+            return settled.Task.IsCompleted;
+        });
+    }
+
+    /// <summary>Well past the grace an unsaved default has to verify its own tunnel.</summary>
+    private static async Task PollPastTheGrace(Rig rig, FakeTimeProvider time)
+    {
+        for (var poll = 0; poll < 3; poll++)
+        {
+            await rig.Sut.RefreshAsync();
+            time.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        await rig.Sut.RefreshAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnByDefault_WhenTheRecommendedServerCarriesNothing_NeverGoesDirect(bool savedServerCarries)
+    {
+        // Arrange
+        var (rig, time, settled) = await RigWithARecommendedServer();
+        rig.Carries = conf => savedServerCarries && conf == RelayConf("192.0.2.71");
+        rig.Service.TurnOff();
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await SettleAsync(rig, time, settled);
+        await PollPastTheGrace(rig, time);
+
+        // Assert
+        Assert.True(rig.Sut.Enabled);
+        Assert.NotNull(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task OnByDefault_WhenTheAttachOnTheRecommendedServerFails_NeverGoesDirect()
+    {
+        // Arrange
+        var (rig, time, settled) = await RigWithARecommendedServer();
+        rig.Carries = _ => false;
+        rig.Service.RefuseReady = true;
+        rig.Service.TurnOff();
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await SettleAsync(rig, time, settled);
+        rig.Service.RefuseReady = false;
+        await PollPastTheGrace(rig, time);
+
+        // Assert
+        Assert.True(rig.Sut.Enabled);
+        Assert.NotNull(rig.Transport.CurrentDialer);
+    }
+
 }

@@ -106,9 +106,10 @@ public sealed partial class VpnProfileSwitchTests
     /// by default with no saved choice.
     /// </summary>
     private async Task<Rig> RigWithoutAProfileOnAnotherDevicesExit(
-        bool savedOn, TimeProvider? time = null, VpnPlatformProfile? platform = null)
+        bool savedOn, TimeProvider? time = null, VpnPlatformProfile? platform = null,
+        IVpnStartServer? startServer = null)
     {
-        var rig = NewRig(time, platform: platform);
+        var rig = NewRig(time, startServer, platform: platform);
         rig.Carries = _ => true;
         rig.Service.HoldProfile(RelayConf("192.0.2.71"));
         rig.Service.RunByAnotherDevice("Famed Toucan", "192.0.2.30", 48800);
@@ -125,4 +126,73 @@ public sealed partial class VpnProfileSwitchTests
         Assert.Empty(rig.TunnelStarts);
         return rig;
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnByDefault_PausedWhileTheExitGoes_IsStillBlockedWhenTheTunnelWillNotStart(bool turnedOff)
+    {
+        // Arrange
+        var rig = await RigWithoutAProfileOnAnotherDevicesExit(savedOn: false);
+        await rig.Sut.SetForegroundAsync(false);
+        if (turnedOff)
+            rig.Service.TurnOff();
+        else
+            rig.Service.ClaimByAnotherDevice("Famed Toucan");
+        rig.OnTunnelStart = _ => throw new InvalidOperationException(StartFailure);
+
+        // Act
+        await rig.Sut.SetForegroundAsync(true);
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.True(rig.Sut.Enabled || rig.Transport.IsActive);
+        Assert.IsType<FailClosedDialer>(rig.Transport.CurrentDialer);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatFindsNoProfile_AsksForOneOnce_UntilThePauseIsOver()
+    {
+        // Arrange
+        var time = new FakeTimeProvider();
+        var rig = await RigWithoutAProfileOnAnotherDevicesExit(savedOn: true, time: time);
+        rig.Service.ClaimByAnotherDevice("Famed Toucan");
+        rig.Service.ForgetProfile();
+        var asked = 0;
+        rig.Sut.ProfileRequested += () => asked++;
+        await rig.Sut.RefreshAsync();
+        time.Advance(VpnCoordinator.StaleClaimGrace);
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+        var duringThePause = asked;
+        time.Advance(VpnCoordinator.AutoStartRetry);
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Equal(1, duringThePause);
+        Assert.Equal(2, asked);
+    }
+
+    [Fact]
+    public async Task ATakeoverThatFails_SaysWhy_ThroughThePause()
+    {
+        // Arrange
+        var time = new FakeTimeProvider();
+        var rig = await RigWithoutAProfileOnAnotherDevicesExit(savedOn: true, time: time);
+        rig.Service.ClaimByAnotherDevice("Famed Toucan");
+        await rig.Sut.RefreshAsync();
+        time.Advance(VpnCoordinator.StaleClaimGrace);
+        rig.OnTunnelStart = _ => throw new InvalidOperationException(StartFailure);
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+
+        // Assert
+        Assert.Contains(StartFailure, rig.Sut.Status, StringComparison.Ordinal);
+    }
+
 }

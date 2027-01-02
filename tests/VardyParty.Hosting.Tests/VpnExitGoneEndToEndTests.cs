@@ -3,6 +3,8 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using VardyParty.Ports;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
 using Xunit;
 
 namespace VardyParty.Hosting.Tests;
@@ -18,7 +20,7 @@ public sealed partial class VpnProfileSwitchTests
     public async Task TheExitTurnedOff_RefusesConnectionsWhileTheTunnelWillNotStart_ThenCarriesThemOnItsOwn()
     {
         // Arrange
-        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var time = new FakeTimeProvider();
         var rig = await RigWithoutAProfileOnAnotherDevicesExit(savedOn: false, time: time);
         rig.OnTunnelStart = _ => throw new InvalidOperationException(StartFailure);
         rig.Service.TurnOff();
@@ -36,4 +38,44 @@ public sealed partial class VpnProfileSwitchTests
         Assert.IsType<RunningServerDialer>(rig.Transport.CurrentDialer);
         Assert.True(rig.Service.ExitReady);
     }
+
+    [Fact]
+    public async Task TheExitTurnedOff_WithARecommendedServerAndNothingCarrying_RefusesEveryConnection()
+    {
+        // Arrange
+        var (rig, time, settled) = await RigWithARecommendedServer();
+        rig.Carries = _ => false;
+        rig.Service.TurnOff();
+
+        // Act
+        await rig.Sut.RefreshAsync();
+        await SettleAsync(rig, time, settled);
+        await PollPastTheGrace(rig, time);
+        var connect = await Record.ExceptionAsync(() => rig.Transport.ConnectAsync("192.0.2.80", 443, CancellationToken.None));
+
+        // Assert
+        Assert.IsType<IOException>(connect);
+        Assert.True(rig.Transport.IsActive);
+    }
+
+    [Fact]
+    public async Task TheExitTurnedOffWhileInTheBackground_RefusesConnectionsAfterReturn()
+    {
+        // Arrange
+        var rig = await RigWithoutAProfileOnAnotherDevicesExit(savedOn: false, platform: VpnPlatformProfile.Android);
+        await rig.Sut.SetForegroundAsync(false);
+        rig.Service.TurnOff();
+        rig.OnTunnelStart = _ => throw new InvalidOperationException(WireProxyHost.CouldNotBeStarted);
+
+        // Act
+        await rig.Sut.SetForegroundAsync(true);
+        await rig.Sut.RefreshAsync();
+        await rig.Sut.RefreshAsync();
+        var connect = await Record.ExceptionAsync(() => rig.Transport.ConnectAsync("192.0.2.80", 443, CancellationToken.None));
+
+        // Assert
+        Assert.IsType<IOException>(connect);
+        Assert.True(rig.Transport.IsActive);
+    }
+
 }
