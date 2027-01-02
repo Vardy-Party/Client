@@ -111,7 +111,7 @@ public sealed class PlaylistReloadSession
     /// <summary>
     /// No-replay rule (all platforms): the first media playlist served for this attach,
     /// or the next one after <see cref="PlayedSegmentMemory.ArmTrimOnce"/>, drops the
-    /// leading segments already fetched this viewing. A master playlist passes through
+    /// segments up to the last one already fetched this viewing. A master playlist passes through
     /// untouched and does not use up the first-media-playlist trim.
     /// </summary>
     public byte[] DropPlayedSegments(byte[] body, string? playlistUrl, out int dropped)

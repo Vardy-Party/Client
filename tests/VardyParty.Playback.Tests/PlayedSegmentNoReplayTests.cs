@@ -71,6 +71,24 @@ public class PlayedSegmentNoReplayTests
     }
 
     [Fact]
+    public async Task Reattach_ASegmentWasNeverFetched_NothingWatchedAfterItIsServedAgain()
+    {
+        // Arrange: 101 failed and was skipped; 100 and 102 were watched (Client#567).
+        var memory = new PlayedSegmentMemory();
+        memory.NoteSegment("https://cdn.example.com/live/home-united/seg100.ts");
+        memory.NoteSegment("https://cdn.example.com/live/home-united/seg102.ts");
+        var reattach = new PlaylistReloadSession { PlayedSegments = memory };
+
+        // Act
+        var served = await ServeAsync(reattach, MediaPlaylist(100, 5));
+
+        // Assert
+        Assert.DoesNotContain("seg102.ts", served, StringComparison.Ordinal);
+        Assert.Contains("seg103.ts", served, StringComparison.Ordinal);
+        Assert.Contains("#EXT-X-MEDIA-SEQUENCE:103", served, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Reattach_EverySegmentPlayed_KeepsOnlyTheLiveEdgeSegment()
     {
         // Arrange
