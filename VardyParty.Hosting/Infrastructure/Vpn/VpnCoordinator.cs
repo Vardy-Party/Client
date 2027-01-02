@@ -915,6 +915,10 @@ public sealed class VpnCoordinator : IVpnCoordinator, IVpnStatusSink, IVpnRouteC
     }
 
     /// <inheritdoc />
+    public string? RunningProfile =>
+        _state.UseVpn && _state.IsOwner && !_state.ExitRoleSuspended ? _state.Conf : null;
+
+    /// <inheritdoc />
     public string? OwnTunnelProfile =>
         _state.UseVpn
         && _state.IsOwner

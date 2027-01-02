@@ -300,6 +300,60 @@ public sealed partial class VpnProfileSwitchTests
         Assert.StartsWith(VpnSelfTestStatus.ForPrefix, rig.Sut.Status, StringComparison.Ordinal);
     }
 
+    // ---- business rule (Client#550): while the recommended server is not yet proven, it is the one named ----
+
+    [Fact]
+    public async Task BeforeTheRecommendedServerIsProven_TheMenuNamesIt_NotTheSavedOne()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        var carries = false;
+        app.Rig.Carries = _ => Volatile.Read(ref carries);
+        app.Rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        await app.Rig.Sut.RefreshAsync();
+        using var describer = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object, app.Rig.Sut, app.Rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+
+        // Act
+        await describer.EnsureFreshAsync();
+        var named = describer.Current?.RelayHostname;
+        var saved = await app.Rig.Profiles.LoadAsync(CancellationToken.None);
+        Volatile.Write(ref carries, true);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
+
+        // Assert
+        Assert.Equal(ThereName, named);
+        Assert.Equal(VpnServerFixtures.Conf(), saved);
+    }
+
+    // ---- end to end (Client#550): the menu and the diagnostics line name the same server ----
+
+    [Fact]
+    public async Task BeforeTheRecommendedServerIsProven_TheDiagnosticsLineAndTheMenuAgree()
+    {
+        // Arrange
+        var app = await NewStart(savedChoice: true);
+        var carries = false;
+        app.Rig.Carries = _ => Volatile.Read(ref carries);
+        app.Rig.Sut.ServerProofBudget = TimeSpan.FromSeconds(60);
+        await app.Rig.Sut.RefreshAsync();
+        using var describer = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object, app.Rig.Sut, app.Rig.Profiles, NullLogger<VpnExitDescriber>.Instance);
+
+        // Act
+        await app.Rig.Sut.RunDiagnosticsAsync();
+        await Until(() => app.Rig.Sut.Status.StartsWith(VpnSelfTestStatus.ForPrefix, StringComparison.Ordinal));
+        var line = app.Rig.Sut.Status;
+        await describer.EnsureFreshAsync();
+        var menu = describer.Current?.RelayHostname;
+        Volatile.Write(ref carries, true);
+        await Until(() => !(_activity.IsSearching || _activity.IsPlaying || _activity.IsSwitching));
+
+        // Assert
+        Assert.Contains(ThereName, line, StringComparison.Ordinal);
+        Assert.Equal(ThereName, menu);
+    }
+
     private sealed record Start(
         Rig Rig,
         InMemoryVpnUsePreferencesStore Preferences,

@@ -50,6 +50,30 @@ public sealed class VpnExitDescriberTests
         """;
 
     [Fact]
+    public async Task ARunningTunnel_IsNamedFromWhatItWasStartedOn_NotTheSavedProfile()
+    {
+        // Arrange
+        var coordinator = _fixture.GetMock<IVpnCoordinator>();
+        coordinator.SetupGet(c => c.Enabled).Returns(true);
+        coordinator.SetupGet(c => c.RemoteProfileInUse).Returns((VpnProfileInUse?)null);
+        coordinator.SetupGet(c => c.RunningProfile).Returns(Conf("192.0.2.50:51820", new string('A', 43) + "="));
+        _fixture.GetMock<IVpnProfileStore>()
+            .Setup(s => s.LoadAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Conf());
+        using var sut = new VpnExitDescriber(
+            _fixture.GetMock<IHttpClientFactory>().Object,
+            coordinator.Object,
+            _fixture.GetMock<IVpnProfileStore>().Object,
+            NullLogger<VpnExitDescriber>.Instance);
+
+        // Act
+        await sut.EnsureFreshAsync();
+
+        // Assert
+        Assert.Equal("192.0.2.50", sut.Current?.EndpointHost);
+    }
+
+    [Fact]
     public void ConfDiagnostics_ReadTheDeviceNamePeerKeyAndEndpointHost()
     {
         // Arrange
@@ -241,6 +265,7 @@ public sealed class VpnExitDescriberTests
         // Arrange — callers fire and forget; nothing may escape.
         var coordinator = _fixture.GetMock<IVpnCoordinator>();
         coordinator.SetupGet(c => c.Enabled).Returns(true);
+        coordinator.SetupGet(c => c.RunningProfile).Returns((string?)null);
         coordinator.SetupGet(c => c.ConnectionState).Returns(VpnConnectionState.Connected);
         var store = _fixture.GetMock<IVpnProfileStore>();
         store.Setup(s => s.LoadAsync(It.IsAny<CancellationToken>()))
@@ -286,6 +311,7 @@ public sealed class VpnExitDescriberTests
             .Returns(() => new HttpClient(handler, disposeHandler: false));
         var coordinator = fixture.GetMock<IVpnCoordinator>();
         coordinator.SetupGet(c => c.Enabled).Returns(enabled);
+        coordinator.SetupGet(c => c.RunningProfile).Returns((string?)null);
         coordinator.SetupGet(c => c.ConnectionState).Returns(state);
         // This device runs its own tunnel (the fixture would otherwise invent another device's profile).
         coordinator.SetupGet(c => c.RemoteProfileInUse).Returns((VpnProfileInUse?)null);

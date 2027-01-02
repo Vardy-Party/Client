@@ -229,10 +229,12 @@ public sealed class VpnExitDescriber : IVpnExitDescriber, IVpnRelayList, IDispos
             return;
         }
 
-        string? conf;
+        // Client#550: the running tunnel is named from what it was started on; the saved profile keeps the
+        // previous server until the new one has carried traffic.
+        var conf = _coordinator.RunningProfile;
         try
         {
-            conf = await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            conf ??= await _profileStore.LoadAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException)
         {
