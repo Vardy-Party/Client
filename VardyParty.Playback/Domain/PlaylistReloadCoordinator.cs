@@ -312,9 +312,18 @@ public static class PlaylistReloadRowName
 {
     public static string? ForUrl(IStreamSwitchingService? switching, string? url)
     {
-        var row = PlaybackRowRequestContext.FindRow(switching, url) ?? switching?.GetCurrentStream();
-        return ForRow(row);
+        return ForRow(RowFor(switching, url));
     }
+
+    /// <summary>
+    /// The catalog page and chip of the row <paramref name="url"/> belongs to, for
+    /// <see cref="PlaylistReloadSession.StreamKey"/>; null with no such row or page.
+    /// </summary>
+    public static string? KeyForUrl(IStreamSwitchingService? switching, string? url) =>
+        CatalogRowIdentity.Key(RowFor(switching, url)?.Stream);
+
+    private static EnrichedStream? RowFor(IStreamSwitchingService? switching, string? url) =>
+        PlaybackRowRequestContext.FindRow(switching, url) ?? switching?.GetCurrentStream();
 
     public static string? ForRow(EnrichedStream? row) =>
         PlayerOverlayFormatter.ResolveChipOrChannelLabel(row?.Stream)
