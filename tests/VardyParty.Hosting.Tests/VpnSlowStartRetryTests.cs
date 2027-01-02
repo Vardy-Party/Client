@@ -74,6 +74,53 @@ public sealed class VpnSlowStartRetryTests
         Assert.Equal(1, _starts);
     }
 
+    [Fact]
+    public async Task ASecondTry_GoesToTheProgramsShorterOne()
+    {
+        // Arrange
+        var inner = new SlowProgramWithItsOwnRetry();
+        var sut = new TrackedVpnTunnel(inner);
+
+        // Act
+        await sut.StartAsync(_fixture.Create<string>(), _fixture.Create<int>(), CancellationToken.None);
+
+        // Assert
+        Assert.Equal((1, 1), (inner.Starts, inner.Retries));
+    }
+
+    private sealed class SlowProgramWithItsOwnRetry : IVpnTunnelProgram, IVpnTunnelRetry
+    {
+        public int Starts { get; private set; }
+
+        public int Retries { get; private set; }
+
+        public int HttpPort => 0;
+
+        public event Action? ExitedUnexpectedly
+        {
+            add { }
+            remove { }
+        }
+
+        public Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken)
+        {
+            Starts++;
+            return Task.FromException(new TunnelNotReadyException());
+        }
+
+        public Task RetryStartAsync(string conf, int httpPort, CancellationToken cancellationToken)
+        {
+            Retries++;
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync() => Task.CompletedTask;
+
+        public void Dispose()
+        {
+        }
+    }
+
     private TrackedVpnTunnel Sut(int failures, InvalidOperationException thrown, ILogger? logger = null)
     {
         var inner = _fixture.GetMock<IVpnTunnelProgram>();

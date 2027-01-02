@@ -24,6 +24,15 @@ namespace VardyParty.Hosting.Tests;
 [Collection(UnansweredLoopbackPort.Collection)]
 public sealed class WireProxyHostReadinessTests : IDisposable
 {
+    /// <summary>For a start that is meant to fail: the shipped wait would only make the test slow.</summary>
+    private static readonly TimeSpan NeverReadyWait = TimeSpan.FromSeconds(5);
+
+    /// <summary>Longer than the 5s a start used to get.</summary>
+    private static readonly TimeSpan SlowStart = TimeSpan.FromSeconds(7);
+
+    /// <summary>Longer than the two 5s tries a start used to get between them.</summary>
+    private static readonly TimeSpan SlowerThanBothOldTries = TimeSpan.FromSeconds(12);
+
     private readonly IFixture _fixture = AutoMoqFixture.Create();
     private readonly string _root = Path.Combine(Path.GetTempPath(), "vardy-ready-test-" + Guid.NewGuid().ToString("N"));
     private readonly TunnelProgramStandIn _program;
@@ -52,7 +61,7 @@ public sealed class WireProxyHostReadinessTests : IDisposable
     public async Task AnotherListenerOnThePort_EvenOneRepeatingTheRequest_DoesNotMakeTheStartReady()
     {
         // Arrange
-        using var sut = new WireProxyHost(_program.Path, workRoot: _root);
+        using var sut = new WireProxyHost(NeverReadyWait, _program.Path, workRoot: _root);
         var starting = sut.StartAsync(Profile(), await UnansweredLoopbackPort.PickAsync(), CancellationToken.None);
         using var other = await _program.ListenOnTheConfiguredPortAsync(asTheProgram: false);
 
@@ -121,7 +130,7 @@ public sealed class WireProxyHostReadinessTests : IDisposable
     public async Task AProgramThatOnlyPrintsTheMethodAsAnInfoPortPath_IsNotReady()
     {
         // Arrange
-        using var sut = new WireProxyHost(_program.Path, workRoot: _root);
+        using var sut = new WireProxyHost(NeverReadyWait, _program.Path, workRoot: _root);
         var starting = sut.StartAsync(Profile(), await UnansweredLoopbackPort.PickAsync(), CancellationToken.None);
         using var listener = await _program.ListenOnTheConfiguredPortAsync(
             asTheProgram: true, says: "Health metric request: /");
@@ -176,13 +185,92 @@ public sealed class WireProxyHostReadinessTests : IDisposable
         Assert.True(read > 0);
     }
 
+    [Fact]
+    public void TheShippedWaitForTheProgram_IsTwentySeconds()
+    {
+        // Arrange
+        var wait = WireProxyHost.DefaultReadyTimeout;
+
+        // Act
+        var seconds = wait.TotalSeconds;
+
+        // Assert
+        Assert.Equal(20, seconds);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task AProgramSlowerThanFiveSecondsToAnswer_IsStillReady()
+    {
+        // Arrange
+        using var sut = new WireProxyHost(_program.Path, workRoot: _root);
+        var starting = sut.StartAsync(Profile(), await UnansweredLoopbackPort.PickAsync(), CancellationToken.None);
+        await Task.Delay(SlowStart);
+
+        // Act
+        using var program = await _program.ListenOnTheConfiguredPortAsync(asTheProgram: true);
+        var error = await Record.ExceptionAsync(() => starting);
+
+        // Assert
+        Assert.Null(error);
+        Assert.NotEqual(0, sut.HttpPort);
+    }
+
+    [Fact]
+    public void BothShippedTries_LeaveRoomBeforeAnotherDeviceMayTakeTheExit()
+    {
+        // Arrange
+        var margin = TimeSpan.FromSeconds(5);
+
+        // Act
+        var both = WireProxyHost.DefaultReadyTimeout + WireProxyHost.DefaultRetryReadyTimeout;
+
+        // Assert
+        Assert.True(both <= VpnCoordinator.StaleClaimGrace - margin, $"Both tries take {both.TotalSeconds}s");
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task ASecondTry_WaitsItsOwnShorterTime()
+    {
+        // Arrange: a first wait far longer than this test may run, and a program that never answers.
+        using var sut = new WireProxyHost(
+            TimeSpan.FromMinutes(10), _program.Path, workRoot: _root, retryReadyTimeout: TimeSpan.FromSeconds(1));
+
+        // Act
+        var error = await Record.ExceptionAsync(
+            async () => await sut.RetryStartAsync(Profile(), await UnansweredLoopbackPort.PickAsync(), CancellationToken.None));
+
+        // Assert
+        Assert.IsType<TunnelNotReadyException>(error);
+    }
+
+    // ---- business rule: a program that is only slow to start does not switch the VPN off ----
+
+    [Fact(Timeout = 60000)]
+    public async Task UseVpnWithAProgramSlowToStart_TurnsOnAndRoutesThroughIt()
+    {
+        // Arrange
+        using var tunnel = new OnAnUnansweredPort(new WireProxyHost(_program.Path, workRoot: _root));
+        var transport = new VpnClientTransport();
+        using var coordinator = Coordinator(tunnel, transport);
+        var supplying = coordinator.CreateProfileSupply().SupplyProfileAsync(Profile());
+        await Task.Delay(SlowerThanBothOldTries);
+
+        // Act
+        using var program = await _program.ListenOnTheConfiguredPortAsync(asTheProgram: true);
+        await supplying;
+
+        // Assert
+        Assert.True(coordinator.Enabled);
+        Assert.IsNotType<FailClosedDialer>(transport.CurrentDialer);
+    }
+
     // ---- business rule: a check that fails never leaves traffic going direct ----
 
     [Fact(Timeout = 60000)]
     public async Task ARestartAnsweredOnlyByAnotherListener_KeepsTrafficBlocked()
     {
         // Arrange
-        using var tunnel = new OnAnUnansweredPort(new WireProxyHost(_program.Path, workRoot: _root));
+        using var tunnel = new OnAnUnansweredPort(new WireProxyHost(NeverReadyWait, _program.Path, workRoot: _root));
         var transport = new VpnClientTransport();
         using var coordinator = Coordinator(tunnel, transport);
         var supplying = coordinator.CreateProfileSupply().SupplyProfileAsync(Profile());
@@ -226,10 +314,32 @@ public sealed class WireProxyHostReadinessTests : IDisposable
     }
 
     [Fact(Timeout = 60000)]
-    public async Task EndToEnd_WhenOnlyAnotherListenerAnswers_UseVpnDoesNotTurnOn()
+    public async Task EndToEnd_AProgramSlowToStart_KeepsTrafficBlockedUntilItAnswers_ThenRoutesThroughIt()
     {
         // Arrange
         using var tunnel = new OnAnUnansweredPort(new WireProxyHost(_program.Path, workRoot: _root));
+        var transport = new VpnClientTransport();
+        using var coordinator = Coordinator(tunnel, transport);
+        var supplying = coordinator.CreateProfileSupply().SupplyProfileAsync(Profile());
+        await Task.Delay(SlowStart);
+        var whileStarting = transport.CurrentDialer;
+
+        // Act
+        using var program = await _program.ListenOnTheConfiguredPortAsync(asTheProgram: true);
+        await supplying;
+
+        // Assert
+        Assert.IsType<FailClosedDialer>(whileStarting);
+        Assert.IsNotType<FailClosedDialer>(transport.CurrentDialer);
+        Assert.True(coordinator.Enabled);
+        Assert.InRange(tunnel.HttpPort, UnansweredLoopbackPort.First, UnansweredLoopbackPort.Last);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task EndToEnd_WhenOnlyAnotherListenerAnswers_UseVpnDoesNotTurnOn()
+    {
+        // Arrange
+        using var tunnel = new OnAnUnansweredPort(new WireProxyHost(NeverReadyWait, _program.Path, workRoot: _root));
         using var coordinator = Coordinator(tunnel, new VpnClientTransport());
 
         // Act

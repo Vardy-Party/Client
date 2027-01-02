@@ -36,6 +36,12 @@ public interface IVpnTunnelProgram : IDisposable
         Task.FromResult<WireGuardTunnelStats?>(null);
 }
 
+/// <summary>A tunnel program that gives a second try, after one that ran out, its own shorter wait.</summary>
+internal interface IVpnTunnelRetry
+{
+    Task RetryStartAsync(string conf, int httpPort, CancellationToken cancellationToken);
+}
+
 /// <summary>
 /// WireGuard's own counters for the tunnel's peer, from the device's IPC "get" output
 /// (<c>last_handshake_time_sec</c>, <c>tx_bytes</c>, <c>rx_bytes</c>). Keys are never kept.
@@ -116,9 +122,20 @@ public static class WireProxyConfig
 /// <c>VARDY_WIREPROXY</c>, beside the app (<c>AppContext.BaseDirectory</c>), or PATH.
 /// </summary>
 /// <remarks>A program still running but not ready in time throws <see cref="TunnelNotReadyException"/>.</remarks>
-public sealed class WireProxyHost : IVpnTunnelProgram
+public sealed class WireProxyHost : IVpnTunnelProgram, IVpnTunnelRetry
 {
-    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// How long a program that is still running gets to answer on its port. A start on a busy device
+    /// can take well over 5s (Client#552); one that has exited is reported at once.
+    /// </summary>
+    internal static readonly TimeSpan DefaultReadyTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// How long the second try gets. With the first it must stay under
+    /// <see cref="VpnCoordinator.StaleClaimGrace"/>: this device's claim is not ready while it starts,
+    /// and another device may take an exit that stays so.
+    /// </summary>
+    internal static readonly TimeSpan DefaultRetryReadyTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ReadyPollInterval = TimeSpan.FromMilliseconds(50);
 
     private const int JobObjectExtendedLimitInformation = 9;
@@ -134,6 +151,8 @@ public sealed class WireProxyHost : IVpnTunnelProgram
 
     private readonly string? _binaryOverride;
     private readonly string _workRoot;
+    private readonly TimeSpan _readyTimeout;
+    private readonly TimeSpan _retryReadyTimeout;
     private readonly ILogger _logger;
     private readonly EventHandler _processExitHandler;
     private readonly object _lifecycle = new();
@@ -152,7 +171,20 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     /// Defaults to the shared temp root; a head can pass an app-private folder.
     /// </param>
     public WireProxyHost(string? binaryOverride = null, ILogger<WireProxyHost>? logger = null, string? workRoot = null)
+        : this(DefaultReadyTimeout, binaryOverride, logger, workRoot)
     {
+    }
+
+    /// <summary>Test seam: a shorter wait for a program that is meant never to answer.</summary>
+    internal WireProxyHost(
+        TimeSpan readyTimeout,
+        string? binaryOverride = null,
+        ILogger<WireProxyHost>? logger = null,
+        string? workRoot = null,
+        TimeSpan? retryReadyTimeout = null)
+    {
+        _readyTimeout = readyTimeout;
+        _retryReadyTimeout = retryReadyTimeout ?? DefaultRetryReadyTimeout;
         _binaryOverride = binaryOverride;
         _logger = (ILogger?)logger ?? NullLogger.Instance;
         _workRoot = string.IsNullOrWhiteSpace(workRoot) ? Path.GetTempPath() : workRoot;
@@ -289,7 +321,14 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         return staged;
     }
 
-    public async Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken)
+    public Task StartAsync(string conf, int httpPort, CancellationToken cancellationToken) =>
+        StartAsync(conf, httpPort, _readyTimeout, cancellationToken);
+
+    /// <inheritdoc />
+    public Task RetryStartAsync(string conf, int httpPort, CancellationToken cancellationToken) =>
+        StartAsync(conf, httpPort, _retryReadyTimeout, cancellationToken);
+
+    private async Task StartAsync(string conf, int httpPort, TimeSpan readyTimeout, CancellationToken cancellationToken)
     {
         Interlocked.Exchange(ref _stopped, 0);
         await StopAsync().ConfigureAwait(false);
@@ -427,7 +466,7 @@ public sealed class WireProxyHost : IVpnTunnelProgram
         var started = Stopwatch.StartNew();
         try
         {
-            await WaitForListenerAsync(process, bindPort, probe, () =>
+            await WaitForListenerAsync(process, bindPort, readyTimeout, probe, () =>
             {
                 lock (stderr)
                 {
@@ -957,11 +996,12 @@ public sealed class WireProxyHost : IVpnTunnelProgram
     private static async Task WaitForListenerAsync(
         Process process,
         int port,
+        TimeSpan readyTimeout,
         ReadyProbe probe,
         Func<string> stderrSnapshot,
         CancellationToken cancellationToken)
     {
-        var deadline = DateTimeOffset.UtcNow + ReadyTimeout;
+        var deadline = DateTimeOffset.UtcNow + readyTimeout;
         while (true)
         {
             if (process.HasExited)
