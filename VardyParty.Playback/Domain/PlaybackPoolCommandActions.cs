@@ -140,7 +140,8 @@ public sealed class PlaybackPoolCommandActions(
         }
 
         showStatus?.Invoke(PlaybackPolicy.NoOtherWorkingStreamText);
-        if (playing is null)
+        // A picture still in the player is left to it, even when no row holds its address.
+        if (playing is null && (string.IsNullOrWhiteSpace(playingUrl) || session.HasAbandoned(playingUrl)))
             applyCommand(PlaybackCommand.FromEffects(session.NotifyNoUntriedStream()));
     }
 
@@ -492,6 +493,15 @@ public sealed class PlaybackPoolCommandActions(
 
         if (!force && session.IsInPlayer(playingUrl, fresh))
         {
+            // Another channel answering with the address in the player is the playing feed: the channel
+            // goes back to the picture, even when no row holds that address any more (Client#482).
+            if (ChannelStillInPlayer(playingUrl!) is { } held && !ReferenceEquals(held, target))
+            {
+                var why = DuplicateFeedReason(target, fresh, playingUrl) ?? "Same feed as the playing stream";
+                SkipDuplicateTarget(target, why, playingUrl, showStatus, runWithIndexSwitchSuppressed);
+                return false;
+            }
+
             MarkResolvedUrlConsumed(target);
             return false;
         }

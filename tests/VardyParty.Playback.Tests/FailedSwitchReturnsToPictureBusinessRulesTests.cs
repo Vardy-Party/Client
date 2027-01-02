@@ -46,6 +46,75 @@ public class FailedSwitchReturnsToPictureBusinessRulesTests
     private static string Playlist(string name) => $"https://cdn.example.test/{name}/index.m3u8";
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AChannelAnsweringWithTheAddressInThePlayer_LeavesTheChannelOnThePictureAndMovesOn(bool third)
+    {
+        // Arrange: north's picture is up and its row no longer holds the address; south answers with it.
+        var north = Row(North, Playlist("north"));
+        var south = Row(South, Playlist("south"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(south);
+        if (third)
+            _pool.AddHealthyStream(Row(East, Playlist("east")));
+        var attaches = new List<string>();
+        var commands = new List<PlaybackCommand>();
+        var session = new PlaybackSessionController();
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            (row, _) =>
+            {
+                row.ResolvedM3U8Url = Playlist("north");
+                return Task.FromResult<string?>(Playlist("north"));
+            },
+            (url, _, _) => attaches.Add(url),
+            commands.Add);
+        session.BeginAttach(Playlist("north"), usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        _pool.ConfirmPlaying(north);
+        north.ResolvedM3U8Url = null;
+        _pool.SwitchToStream(1);
+
+        // Act
+        var switched = await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.False(switched);
+        Assert.Empty(attaches);
+        Assert.Same(north, _pool.GetCurrentStream());
+        Assert.True(_pool.IsSkippedInCycle(south));
+        Assert.Equal(third, commands.Count == 1);
+    }
+
+    [Fact]
+    public async Task TheChannelOnScreenAnsweringWithItsOwnAddress_IsNotMarkedTried()
+    {
+        // Arrange
+        var north = Row(North, Playlist("north"));
+        _pool.AddHealthyStream(north);
+        _pool.AddHealthyStream(Row(South, Playlist("south")));
+        var session = new PlaybackSessionController();
+        var actions = new PlaybackPoolCommandActions(
+            session,
+            _pool,
+            (_, _) => Task.FromResult<string?>(Playlist("north")),
+            (_, _, _) => { },
+            _ => { });
+        session.BeginAttach(Playlist("north"), usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        _pool.ConfirmPlaying(north);
+
+        // Act
+        var switched = await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        Assert.False(switched);
+        Assert.Same(north, _pool.GetCurrentStream());
+        Assert.False(_pool.IsSkippedInCycle(north));
+    }
+
+    [Theory]
     [InlineData(null, null)]
     [InlineData("north-moved", null)]
     [InlineData(null, "north")]

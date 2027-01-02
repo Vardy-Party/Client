@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using AutoFixture;
 using Moq;
 using VardyParty.Kernel;
@@ -98,6 +99,40 @@ public class RowOnScreenTests
 
         // Assert
         Assert.Equal(expectedDuplicate ? "Same feed as the playing stream" : null, why);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ATargetResolvingToTheAddressInThePlayer_IsADuplicateOnlyWhenAnotherChannelHoldsThePicture(
+        bool targetIsOnScreen)
+    {
+        // Arrange: no row holds the address the player was given.
+        var onScreen = Row("moved");
+        var target = targetIsOnScreen ? onScreen : Row("target");
+        var switching = _fixture.GetMock<IStreamSwitchingService>();
+        switching.Setup(s => s.GetHealthyStreams()).Returns([onScreen, target]);
+        switching.Setup(s => s.RowOnScreen).Returns(onScreen);
+        switching.Setup(s => s.GetCurrentStream()).Returns(onScreen);
+        switching.Setup(s => s.IsViewerChoice(target)).Returns(true);
+        switching.Setup(s => s.ChannelOf(onScreen)).Returns(onScreen);
+        switching.Setup(s => s.ChannelOf(target)).Returns(target);
+        switching.Setup(s => s.FailedFeedReason(It.IsAny<string?>())).Returns((string?)null);
+        const string playing = "https://cdn.example.test/first/index.m3u8";
+        var session = new PlaybackSessionController();
+        var actions = new PlaybackPoolCommandActions(
+            session, switching.Object, (_, _) => Task.FromResult<string?>(playing), (_, _, _) => { }, _ => { });
+        session.BeginAttach(playing, usedCachedUrl: false);
+        session.Handle(MediaEngineEvent.Ready(session.Snapshot.AttachGeneration));
+        switching.Setup(s => s.GetCurrentStream()).Returns(target);
+        target.ResolvedM3U8Url = null;
+
+        // Act
+        await actions.SwitchToCurrentAsync(force: false, showStatus: null, action => action());
+
+        // Assert
+        var duplicate = targetIsOnScreen ? Times.Never() : Times.Once();
+        switching.Verify(s => s.MarkTriedInCycle(target, null, "Same feed as the playing stream"), duplicate);
     }
 
     [Fact]
